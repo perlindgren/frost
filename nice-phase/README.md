@@ -78,6 +78,19 @@ MODE knob snaps to whole settings under the drag and the wheel; the rail
 between the meters shows where the sweep is, where its two cancellation
 holes actually sit right now (the green ticks), and the rail's rail ends.
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows at the panel's bottom-right
+corner — in the app they stand just left of the cog — do the same two things for
+a pointer, and an arrow is dim when there is nothing that way to take. One act
+is one step: a drag over a knob, however far it went, and a run of wheel notches
+on one knob, are each a single step back to where that knob stood before you
+touched it, while every click on a setting name is a step of its own — a click
+has positions and no travel. A turn of the MODE knob folds as a drag does,
+because a turn crosses the names under the hand. A knob wound out of its own
+value and back leaves no step at all, and the record holds the five parameters
+and nothing else — not the window's size, not which device the app is listening
+to — kept in memory only, so a new window starts with nothing to undo.
+
 ## The five settings
 
 All five share one sweep — 100 Hz to 1.6 kHz of stage frequency. No

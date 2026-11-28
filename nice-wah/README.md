@@ -75,6 +75,19 @@ The pedal bar at the bottom fills green to where the filter *actually* sits —
 treadle plus envelope — while a pale tick marks where the treadle itself is.
 The gap between them is the envelope's answer, drawn.
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows that do the same two things
+for a pointer stand at the left end of the voice row — the buttons own the
+top-right corner in both builds — and an arrow is dim when there is nothing that
+way to take. One act is one step: a drag along a knob or down the treadle,
+however far it went, and a run of wheel notches on one knob, are each a single
+step back to where that control was before you touched it. A voice button is a
+step of its own, and that one step takes all five numbers back at once. What the
+record holds is the panel's controls and nothing else — not the window's size,
+not which device the app is listening to — and it is kept in memory only, so a
+new window starts with nothing to undo. The standalone build names what it moved
+on the app's news line at the foot of the panel: `Undo — TOE 4.0 kHz`.
+
 ## The three voices
 
 The buttons write five parameters each — HEEL, TOE, RESONANCE, TAPER, OUT —
@@ -127,6 +140,12 @@ links without nice-plug, whose debug allocator and the counter's allocator
 cannot share a binary. The standalone tests need no hardware: the pump moves
 ring buffers through a real plugin instance, the settings file round-trips,
 and the dummy backend resolves to exactly the silence it promises.
+
+The undo tests are arithmetic rather than acoustic: they walk the history the way
+a hand does — a drag frame by frame, a run of wheel notches, a voice button
+between two of them — and ask what Ctrl-Z is left holding afterwards. Why a step
+is spelled the way it is, and why the two arrows stand where they do, is in
+[DECISIONS.md](DECISIONS.md).
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone

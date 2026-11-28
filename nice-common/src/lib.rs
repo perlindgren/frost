@@ -2,11 +2,24 @@
 //! host needs around them: the command endpoint between panel and audio owner,
 //! and the rate conversion between two devices. A plugin host owns its devices and
 //! its placement; only a standalone application enables `devices` and `standalone`.
+//!
+//! The undo stack the rack and every plugin panel walk on is here as well
+//! (`history`), because this is the one crate both sides already depend on and
+//! the folding rules are subtle enough that they should not exist twice.
 #![deny(unsafe_code)]
 
+/// Which key press asked for a step back, and the box that request waits in
+/// until a frame may run it. Ungated like [`history`], because the rack hears it
+/// off winit's events and every plugin panel hears it off baseview's, and the
+/// rules of the chord are not allowed to differ between them.
+pub mod chord;
 #[cfg(feature = "standalone")]
 pub mod control;
 pub mod dropdown;
+/// What a panel or a rack remembers, and how a step is folded, taken back and
+/// put back again. Ungated like `meter`: the host wants it and so does every
+/// plugin, and it needs nothing but a `Vec`.
+pub mod history;
 #[cfg(feature = "standalone")]
 pub mod resample;
 pub mod settings;

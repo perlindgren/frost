@@ -97,6 +97,17 @@ Nine parameters, exactly as the host sees them:
 | Echo Switch | stepped, 0–1, "Normal"/"Echo" | | ECHO is the 100 %-echo position (A-7). |
 | Output Level | stepped, 0–2, "H"/"M"/"L" | 0 / −8 / −20 dB | The service manual's output jacks. |
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows just left of the settings
+cog do the same two things for a pointer, and an arrow is dim when there is
+nothing that way to take. One act is one step: a drag across a knob, however far
+it went, a run of wheel notches on one knob, and a turn of the Mode knob across
+its detents are each a single step back to where that control was before you
+touched it, while every click on Echo Switch or Output Level is a step of its
+own — those two have positions and no travel to fold. The record holds these
+nine values and nothing else, and it lives in memory only: a standalone launch
+still seeds from the settings file, but it starts with nothing to undo.
+
 ### Where the controls sit on a fresh instance
 
 Mode "11" — all three heads and the spring, the widest position the dial

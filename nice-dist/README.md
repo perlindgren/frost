@@ -28,6 +28,17 @@ changes without requiring host latency renegotiation. The FIR implementation is
 shared with nice-clone in `nice-common::oversample`; Clone retains its own
 existing latency/switching policy.
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows beside the settings cog do the
+same two things for a pointer, and an arrow is dim when there is nothing that way
+to take. One act is one step: a drag across a knob, however far it went, and a run
+of wheel notches on one knob, are each a single step back to where the knob was
+before you touched it, while every click on the model pill and every click on the
+OS pill is a step of its own. What the record holds is these three knobs and those
+two pills and nothing else — not the window's size, not which device the app is
+listening to — and it is kept in memory only, so a new window starts with nothing
+to undo.
+
 ## Models and references
 
 The TS808/TS9 nominal signal path follows the buffered [Pedal Parts TS808/TS9 schematic](https://pedalparts.co.uk/docs/ToobScreamer.pdf):

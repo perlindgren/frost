@@ -80,6 +80,17 @@ The standalone remembers knob positions in `nice-clone-settings.ron`, alongside
 shared audio and window settings. Drag vertically or use the mouse wheel; Shift
 provides finer movement. The settings cog opens nice-common's audio panel.
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows beside the settings cog do
+the same two things for a pointer, and an arrow is dim when there is nothing
+that way to take. One act is one step: a drag across a dial, however far it
+went, and a run of wheel notches on one dial, are each a single step back to
+where the dial was before you touched it, while every pick from the
+oversampling list is a step of its own. What the record holds is the panel's
+three dials and the oversampling rate and nothing else — not the window's size,
+not which device the app is listening to — and it is kept in memory only, so a
+new window starts with nothing to undo.
+
 ```sh
 cargo check -p nice-clone
 cargo run -p nice-clone --features standalone --bin nice-clone-standalone

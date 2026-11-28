@@ -89,6 +89,17 @@ rows offer and refuse.
   IRs are resampled to the processing rate by the engine. The output device can
   independently use another rate.
 
+Undo reaches the gate and nothing else. `Ctrl-Z` takes the last input-gate pick
+back and `Ctrl-Shift-Z` puts it again (the Command key answers for Control on
+macOS), and two arrows at the panel's top-right corner do the same for a
+pointer — left of the settings cog, where a standalone build draws one. A dim
+arrow is the whole answer for a direction with nothing to take: the record
+lives in memory only, so a fresh window has nothing to undo. The gate selector
+has rows and no travel, so nothing folds: every pick is one act, and a pick
+that leaves the threshold where it was is no act at all. The file rows are not
+steps — loading, swapping and removing a model or cabinet moves files about,
+which is not a control with a value to return to.
+
 The background loader prepares models and cabinet FFTs, negotiates a maximum
 256-sample inference block, and transfers ownership through bounded SPSC queues.
 Plugin DSP splits arbitrary host blocks, allocates no buffers and takes

@@ -150,3 +150,54 @@ clicks, loads or ships.
   climbing), which is the kind of off-by-a-quarter-cycle detail the
   first draft of that test got wrong and the corrected numbers prove
   right.
+
+## 8. Undo: what one act is, and where the two arrows stand
+
+The machinery is not here. The stack, its sixty-four-step cap, the folding
+rule, the chord that hears Ctrl-Z on the window's event stream, and the pair of
+arrows that draw and ask are all `nice_common::{chord, history}` — eleven panels
+each growing their own copy of a `Vec` would be eleven chances to disagree with
+the rack about what undo means. What is here is this panel's own answer to two
+questions: which of its acts are one act, and where the arrows stand in a corner
+it had already given away.
+
+- **A knob is one act, however many writes it took.** A drag writes the
+  parameter on every frame it moves and the wheel writes on every notch; both
+  fold into one step whose `from` is the value the press found, because the
+  player moved one control once. The folding key is the knob's place in
+  `Knob::ALL`, so a run that strays to another knob splits, and a second act on
+  the first knob takes back on its own —
+  `a_run_of_notches_folds_onto_its_knob_and_a_mode_click_does_not`.
+- **A click on a setting name never folds, while a turn of the MODE knob
+  always does** — the one place where two controls writing one parameter
+  disagree, on purpose. The strip has positions and no travel, so every click is
+  an act of its own and `Step::Mode` names no folding key at all. The knob has
+  travel, and a turn crosses the names under the hand; counting the detents it
+  passes as five acts would make Ctrl-Z a way to lose a setting rather than a
+  way to take one back.
+- **Reading the stack and moving through it are separate, and a step that undoes
+  itself vanishes.** `undo()` and `redo()` are reads: the panel takes the tip
+  and commits only once the world actually moved, so an empty walk leaves the
+  record as it was. And a knob pressed, wobbled and released back where it
+  started is not a thing that happened — it must not eat the step before it.
+- **No `replaying` flag, unlike nice-eq and nice-clone.** Those panels funnel
+  every write, the walk's included, through one recording door, so the walk has
+  to say who it is. Here the record sits with the pointer's acts — a drag's
+  release, a wheel notch, a click on the strip — and the walk goes through
+  `write_knob`, the door with no record behind it. A guard nobody needs states a
+  fact about a code path that does not exist.
+- **The record lives in the panel, the mailbox in the window.** A device-lost
+  run in standalone rebuilds the engine and with it the editor, so the rebuilt
+  panel starts with nothing to undo while the window goes on hearing chords.
+  Accepted: the audio page is a corner of the app, and a player whose device
+  just vanished has larger news than a lost Ctrl-Z.
+- **The arrows are fixed pixels in the bottom-right corner, four clear of the
+  cog's grab.** The corner is shared, which makes its geometry a fact the panel
+  can be wrong about, and the test is where it is checked. The cog answers a
+  pointer anywhere within ±16 px of `(w/2 − 26, −h/2 + 24)`, so the redo's click
+  box stops at `cog_x − 20`; the rail, with the frequency printed at its end,
+  owns everything left of that and ends at `w/2 − 194·fit` for the widest string
+  it ever speaks, while the undo's box begins at `w/2 − 96` —
+  `the_arrows_stand_in_the_corner_beside_the_cog`. Nothing here scales with
+  `fit`, because the cog's plate does not either: a target a hand aims at is not
+  part of the picture a player is reading.

@@ -87,6 +87,16 @@ rack gives its trim corners — and it goes through the same parameter door as a
 drag, so a host records one gesture and remembers it, and a third click starts a
 new pair instead of continuing the one it just closed.
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows at the panel's top-right
+corner do the same two things for a pointer, and an arrow is dim when there is
+nothing that way to take. One act is one step: a drag along a rail, however far
+it went, and a run of wheel notches on one rail, are each a single step back to
+where the rail was before you touched it, while every click on a stepped switch
+is a step of its own. What the record holds is the panel's controls and nothing
+else — not the window's size, not which device the app is listening to — and it
+is kept in memory only, so a new window starts with nothing to undo.
+
 The row stands on the analyser's axis: a rail is at the x its frequency has in
 the picture below it, so the rail a hand reaches for sits over the part of the
 curve it moves, and a window wide enough for both spreads them together. The

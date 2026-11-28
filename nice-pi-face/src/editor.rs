@@ -12,9 +12,10 @@ pub(crate) fn create(params: Arc<PiFaceParams>, shared: Arc<PiFaceSharedState>) 
             min_size: MIN_SIZE,
             resize_hint: RESIZE_HINT,
         },
-        move |context| {
+        move |context, chords| {
             let mut ui = crate::ui::PiFaceUi::new(Arc::clone(&shared), nice_plugin::font());
             ui.set_params(Arc::clone(&params));
+            ui.set_chords(chords);
             if let Some(context) = context {
                 ui.set_gui_context(context);
             }

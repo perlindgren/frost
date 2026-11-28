@@ -3,6 +3,7 @@ use crate::editor::{Factory, WindowConfig, WindowState};
 use baseview::{EventStatus, HandlerError, WindowContext, WindowHandler};
 use frost::embedded::{Embedded, EmbeddedConfig, FrameError};
 use nice_common::WindowGeom;
+use nice_common::chord::{Chord, Chords};
 use nice_plug::context::gui::GuiContext;
 use std::{
     cell::{Cell, RefCell},
@@ -15,6 +16,14 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     frame: FrameDriver<U>,
     state: Arc<dyn WindowState>,
     standalone: bool,
+
+    /// What the event stream has said about the keys the undo chord is made of,
+    /// and the box its answers land in for the panel to run next frame. Both
+    /// belong to this window: `Chords` because a second instance of the same
+    /// plugin must not undo the first one's work, and the reader because a window
+    /// that goes away unfocused will not say which keys it was holding.
+    chord: Cell<Chord>,
+    chords: Arc<Chords>,
 
     /// Last geometry successfully written; size changes persist on every OS.
     geom_saved: Cell<Option<WindowGeom>>,
@@ -42,12 +51,14 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         gui_context: Option<GuiContext>,
         standalone: bool,
     ) -> Result<Self, HandlerError> {
+        let chords = Arc::new(Chords::new());
         let frame = FrameDriver {
             window: window.clone(),
             engine: RefCell::new(None),
             factory,
             config,
             gui_context,
+            chords: Arc::clone(&chords),
             frames: std::sync::atomic::AtomicU64::new(0),
         };
         let this = Self {
@@ -55,6 +66,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             frame,
             state,
             standalone,
+            chord: Cell::new(Chord::default()),
+            chords,
             geom_saved: Cell::new(None),
         };
         this.frame.spawn_engine()?;
@@ -126,6 +139,13 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     }
 
     fn on_event(&self, event: baseview::Event) -> EventStatus {
+        // The undo chord first, and off the event rather than off what the panel
+        // samples next frame: frost keeps the *level* of a key, and a quick tap
+        // can have both its press and its release fall between two frames. The
+        // event then goes on to the panel untouched — `Z` still types.
+        if let Some(direction) = crate::chord::read(&self.chord, &event) {
+            self.chords.note(direction);
+        }
         if let Ok(mut guard) = self.frame.engine.try_borrow_mut()
             && let Some(engine) = guard.as_mut()
         {
@@ -165,6 +185,10 @@ struct FrameDriver<U: frost::Process + 'static> {
     factory: Factory<U>,
     config: WindowConfig,
     gui_context: Option<nice_plug::context::gui::GuiContext>,
+    /// Handed to the panel when the engine is built, and handed over again if the
+    /// device is lost and the panel is rebuilt: the box belongs to the window, so
+    /// a panel that comes back starts listening on the same one.
+    chords: Arc<Chords>,
     /// Ticks answered, for `trace_frame`.
     frames: std::sync::atomic::AtomicU64,
 }
@@ -267,7 +291,7 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
         surface.configure(&device, &surface_config);
         let format = surface_config.format;
 
-        let (scene, ui) = (self.factory)(self.gui_context.clone());
+        let (scene, ui) = (self.factory)(self.gui_context.clone(), Arc::clone(&self.chords));
 
         // The instance and the adapter move in: frost keeps both for capability
         // queries, and both must be the very ones this device and surface came

@@ -223,13 +223,11 @@ struct RackUi {
     /// set, which is the whole of what keeps an undo from recording itself and
     /// then undoing the undo.
     replaying: bool,
-    /// Ctrl (or Super) as it stands right now, tracked off the raw event
-    /// stream. See `note_history_key` for why the rack keeps its own copy of
-    /// this instead of asking frost once a frame.
-    history_control: bool,
-    /// Shift as it stands right now, for the same reason and from the same
-    /// stream: it decides which of the two chords a Z press is.
-    history_shift: bool,
+    /// The Ctrl-Z chord as it stands right now, tracked off the raw event
+    /// stream. The rules of it live in `nice_common::chord`, shared with every
+    /// plugin panel; see `note_history_key` for why the rack keeps its own
+    /// reader instead of asking frost once a frame.
+    history_chord: nice_common::chord::Chord,
     /// A step the operator asked for and the rack has not run yet — by the
     /// chord or by the button beside it. Both routes only ask; the frame runs
     /// it, because a step moves audio and only a frame may stop it.
@@ -2253,8 +2251,7 @@ pub fn run(
         mark_offsets: Default::default(),
         history: Default::default(),
         replaying: false,
-        history_control: false,
-        history_shift: false,
+        history_chord: Default::default(),
         history_pending: None,
     };
     let scene = Scene::new(SceneNode {
@@ -2541,41 +2538,40 @@ impl RackUi {
         self.replaying = was;
         taken
     }
-    /// The chord as a pure function: it owns the two modifier flags through
-    /// mutable references and says what this one key event asked for, if
-    /// anything. Split out because the interesting part — which press counts,
-    /// and which one does not — needs neither a window nor a frame to test.
+    /// What one frost key code means to the shared chord machine.
     ///
-    /// Only a press counts, and only a press that is not the window manager
-    /// repeating a key the operator is still holding: a held Ctrl-Z is one
-    /// step, exactly as it was when the chord was read once a frame.
-    fn history_request(
-        control: &mut bool,
-        shift: &mut bool,
-        code: frost::KeyCode,
-        down: bool,
-        repeat: bool,
-    ) -> Option<crate::history::Direction> {
+    /// The rules of the chord — which press counts, that a key the window
+    /// manager is repeating for a hand still holding it is not a second step,
+    /// that shift turns the chord round — live in `nice_common::chord`, which
+    /// every panel in this family reads the same way. What cannot be shared is
+    /// the alphabet: the rack hears keys as winit codes and a plugin panel as
+    /// keyboard-types codes, and those are two different enums even though both
+    /// spell the keys the same. So each side writes its own few lines of
+    /// translation, and this is the rack's.
+    ///
+    /// It is a function on its own because it wants testing without a window,
+    /// and because it is the only place in the rack that knows a Mac command key
+    /// answers for control. The rack never reads the event's modifier state:
+    /// winit 0.30 does not report it on a key event at all, so the presses
+    /// themselves are what arms the chord and `Mods::NONE` says so.
+    fn chord_key(code: frost::KeyCode) -> nice_common::chord::ChordKey {
         use frost::KeyCode::{
             ControlLeft, ControlRight, KeyZ, ShiftLeft, ShiftRight, SuperLeft, SuperRight,
         };
+        use nice_common::chord::ChordKey;
         match code {
-            ControlLeft | ControlRight | SuperLeft | SuperRight => *control = down,
-            ShiftLeft | ShiftRight => *shift = down,
-            KeyZ if down && !repeat && *control => {
-                return Some(if *shift {
-                    crate::history::Direction::Redo
-                } else {
-                    crate::history::Direction::Undo
-                });
-            }
-            _ => {}
+            KeyZ => ChordKey::Z,
+            ControlLeft | ControlRight | SuperLeft | SuperRight => ChordKey::Control,
+            ShiftLeft | ShiftRight => ChordKey::Shift,
+            _ => ChordKey::Other,
         }
-        None
     }
     /// Ctrl-Z takes the last thing back, Ctrl-Shift-Z puts it back. On macOS
     /// the command key answers for control, since that is where the operator's
-    /// thumb already is and what every other Mac application says.
+    /// thumb already is and what every other Mac application says. The chord
+    /// itself belongs to `nice_common::chord`, the same reader every plugin
+    /// panel uses; this function only says what the rack's keys mean, and where
+    /// the answer goes.
     ///
     /// The chord is read off the key events rather than off
     /// `Context::key_down`, because frost keeps the *level* of a key — put
@@ -2590,12 +2586,11 @@ impl RackUi {
         let winit::keyboard::PhysicalKey::Code(code) = key.physical_key else {
             return;
         };
-        let direction = Self::history_request(
-            &mut self.history_control,
-            &mut self.history_shift,
-            code,
+        let direction = self.history_chord.key(
+            Self::chord_key(code),
             key.state == winit::event::ElementState::Pressed,
             key.repeat,
+            nice_common::chord::Mods::NONE,
         );
         if let Some(direction) = direction {
             self.history_pending = Some(direction);
@@ -3250,8 +3245,7 @@ impl Process for RackUi {
             // A window that goes away does not say which keys it was holding.
             // Forgetting them is what keeps a Ctrl pressed before an
             // alt-tab from turning the next lone Z into an undo.
-            self.history_control = false;
-            self.history_shift = false;
+            self.history_chord.forget();
         }
         false
     }
@@ -3615,57 +3609,34 @@ impl Process for RackUi {
         // Undo and redo, to the left of the cog and on its line, so the three
         // read as one group of window tools — and clickable, because a chord
         // is not available to everyone and not every rack sits under hands
-        // that know it. Each is drawn dim and answers nothing while its own
-        // half of the stack is empty: a button that would only say "nothing
-        // to undo" is a message, not a button.
-        let undo = [gx - 84.0, gy];
-        let redo = [gx - 42.0, gy];
-        let (can_undo, can_redo) = (self.history.can_undo(), self.history.can_redo());
-        // An empty direction cannot be hot, so the pointer never lights up a
-        // control that will not answer it.
-        let undo_hot = can_undo && hit(mouse, undo[0], undo[1], 18.0, 18.0);
-        let redo_hot = can_redo && hit(mouse, redo[0], redo[1], 18.0, 18.0);
-        // `ic_fluent_arrow_undo_24_regular` (U+F19A) and
-        // `ic_fluent_arrow_redo_24_regular` (U+F16F), the same font the cog is
-        // drawn from; `nice-common/assets/fonts/FluentSystemIcons-Regular.json`
-        // is the name map both numbers come from.
-        for (at, glyph, live, hot) in [
-            (undo, '\u{f19a}', can_undo, undo_hot),
-            (redo, '\u{f16f}', can_redo, redo_hot),
-        ] {
-            ctx.text(
-                at[0],
-                at[1],
-                &self.icons,
-                glyph,
-                28.0,
-                400.0,
-                if !live {
-                    rgb(88, 84, 102)
-                } else if hot {
-                    rgb(103, 237, 175)
-                } else {
-                    rgb(180, 174, 193)
-                },
-                0.2,
-            );
-        }
-        if clicked && self.choosing.is_none() {
+        // that know it. The pair is the one every panel in this family draws
+        // and answers the same way: dim while its own half of the stack is
+        // empty, since a button that would only say "nothing to undo" is a
+        // message, not a button.
+        let arrows = nice_common::history::buttons::Pair {
+            at: [gx - 84.0, gy],
+            pitch: 42.0,
+            size: 28.0,
+            touch: 18.0,
+            ink: Default::default(),
+        };
+        arrows.draw(ctx, &self.icons, &self.history, mouse);
+        if clicked
+            && self.choosing.is_none()
+            && let Some(at) = mouse
+            && let Some(direction) = arrows.press(&self.history, at)
+        {
             // Asked for, not done: the step runs at the top of the next frame,
             // through the same door the chord uses, where the rack is allowed
             // to stop the audio it has to rebuild.
-            if undo_hot {
-                self.history_pending = Some(crate::history::Direction::Undo);
-            } else if redo_hot {
-                self.history_pending = Some(crate::history::Direction::Redo);
-            }
+            self.history_pending = Some(direction);
         }
         let cog = hit(mouse, gx, gy, 18.0, 18.0);
         ctx.text(
             gx,
             gy,
             &self.icons,
-            "\u{f6aa}",
+            nice_common::fonts::ICON_SETTINGS,
             28.0,
             400.0,
             if cog {
@@ -5347,38 +5318,69 @@ mod tests {
     #[test]
     fn a_tapped_control_z_is_read_once_and_shift_turns_it_into_redo() {
         use crate::history::Direction;
-        use frost::KeyCode::{ControlLeft, ControlRight, KeyZ, ShiftLeft, ShiftRight};
-        let mut control = false;
-        let mut shift = false;
-        let mut ask = |code, down, repeat| {
-            RackUi::history_request(&mut control, &mut shift, code, down, repeat)
-        };
-        // Z on its own is a letter the rack has no use for.
+        use frost::KeyCode::{ControlLeft, ControlRight, Escape, KeyZ, ShiftLeft, ShiftRight};
+        use nice_common::chord::{Chord, Mods};
+        // What the rack owns is the mapping from its own key codes onto the
+        // chord; the rules the mapping is fed to — which press counts, that a
+        // repeat is not a second step, that shift turns the chord round — are
+        // tested where they live, in `nice_common::chord`.
+        let mut chord = Chord::default();
+        let mut ask =
+            |code, down, repeat| chord.key(RackUi::chord_key(code), down, repeat, Mods::NONE);
+        // Z on its own is a letter the rack has no use for, and so is any key
+        // the mapping does not know.
+        assert_eq!(ask(Escape, true, false), None);
         assert_eq!(ask(KeyZ, true, false), None);
+        let _ = ask(KeyZ, false, false);
         // The chord: either control, and either shift, and the release says
         // nothing.
-        assert_eq!(ask(ControlLeft, true, false), None);
+        let _ = ask(ControlLeft, true, false);
         assert_eq!(ask(KeyZ, true, false), Some(Direction::Undo));
         assert_eq!(ask(KeyZ, false, false), None);
-        assert_eq!(ask(ControlLeft, false, false), None);
-        assert_eq!(ask(ControlRight, true, false), None);
-        assert_eq!(ask(ShiftRight, true, false), None);
+        let _ = ask(ControlLeft, false, false);
+        let _ = ask(ControlRight, true, false);
+        let _ = ask(ShiftRight, true, false);
         assert_eq!(ask(KeyZ, true, false), Some(Direction::Redo));
-        assert_eq!(ask(ShiftRight, false, false), None);
-        assert_eq!(ask(ShiftLeft, true, false), None);
-        assert_eq!(ask(ControlRight, false, false), None);
-        assert_eq!(ask(ControlLeft, true, false), None);
-        assert_eq!(ask(ShiftLeft, true, false), None);
+        let _ = ask(KeyZ, false, false);
+        let _ = ask(ShiftRight, false, false);
+        let _ = ask(ShiftLeft, true, false);
+        let _ = ask(ControlRight, false, false);
+        let _ = ask(ControlLeft, true, false);
         assert_eq!(ask(KeyZ, true, false), Some(Direction::Redo));
-        // Held keys repeat: one press is one step, however long it is held.
+        // Held keys repeat: one press is one step, however long it is held,
+        // and the key has to come up before the next press is a press.
         assert_eq!(ask(KeyZ, true, true), None);
         assert_eq!(ask(KeyZ, true, true), None);
+        let _ = ask(KeyZ, false, false);
         // Letting go of shift leaves plain undo, and letting go of control
         // takes the chord away again.
-        assert_eq!(ask(ShiftLeft, false, false), None);
+        let _ = ask(ShiftLeft, false, false);
         assert_eq!(ask(KeyZ, true, false), Some(Direction::Undo));
-        assert_eq!(ask(ControlLeft, false, false), None);
+        let _ = ask(KeyZ, false, false);
+        let _ = ask(ControlLeft, false, false);
         assert_eq!(ask(KeyZ, true, false), None);
+    }
+
+    #[test]
+    fn the_command_key_answers_for_control() {
+        use frost::KeyCode::{KeyZ, SuperLeft, SuperRight};
+        use nice_common::chord::{Chord, Mods};
+        let mut chord = Chord::default();
+        let mut ask =
+            |code, down, repeat| chord.key(RackUi::chord_key(code), down, repeat, Mods::NONE);
+        let _ = ask(SuperLeft, true, false);
+        assert_eq!(
+            ask(KeyZ, true, false),
+            Some(crate::history::Direction::Undo),
+            "the Mac command key arms the chord, because that is where the thumb is"
+        );
+        let _ = ask(SuperLeft, false, false);
+        let _ = ask(KeyZ, false, false);
+        let _ = ask(SuperRight, true, false);
+        assert_eq!(
+            ask(KeyZ, true, false),
+            Some(crate::history::Direction::Undo)
+        );
     }
 
     #[test]

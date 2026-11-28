@@ -141,6 +141,17 @@ harmonics of a chord as it sweeps up and down") and the schematic has no diode
 stopping at ninety-five. Whether the model behaves there is the filter's problem,
 not a reason to shorten the control.
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows at the panel's top-right
+corner — beside the cog, where the app shows one — do the same two things for a
+pointer, and an arrow is dim when there is nothing that way to take. One act is
+one step: a drag across a dial, however far it went, and a run of wheel notches
+on one dial, are each a single step back to where the dial was before you
+touched it, while every click on a switch is a step of its own. What the record
+holds is the panel's controls and nothing else — not the window's size, not
+which device the app is listening to — and it is kept in memory only, so a new
+window starts with nothing to undo.
+
 ### Where the controls sit on a fresh instance
 
 The manual has a starting configuration — "Start with this" — and the plugin's

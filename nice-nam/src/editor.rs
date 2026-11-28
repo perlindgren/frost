@@ -14,11 +14,12 @@ pub(crate) fn create(params: Arc<NamParams>, shared: Arc<NamSharedState>) -> Nam
             min_size: MIN_SIZE,
             resize_hint: RESIZE_HINT,
         },
-        move |context| {
+        move |context, chords| {
             let mut ui = crate::ui::NamUi::new(Arc::clone(&shared), nice_plugin::font());
             if let Some(context) = context {
                 ui.set_host(Arc::clone(&params), context);
             }
+            ui.set_chords(chords);
             (crate::ui::static_scene(), ui)
         },
     )

@@ -3,6 +3,9 @@ use crate::NamSharedState;
 #[cfg(feature = "standalone")]
 use crate::settings::Settings;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 #[cfg(feature = "standalone")]
 use nice_common::ui::{AudioPanel, Event};
 #[cfg(windows)]
@@ -171,6 +174,62 @@ pub fn static_scene() -> Scene {
         ..Default::default()
     }
 }
+
+/// What the operator did to a parameter. On this panel that is exactly one
+/// thing: a pick of the input gate's threshold, carried from the value the
+/// selector was showing to the one it shows now.
+///
+/// The panel's other three controls load, swap and remove model and cabinet
+/// files — file operations, not parameter writes. There is no pair of values
+/// a step could carry for them: what a model path held before is a file the
+/// player may have deleted in between, and taking a load back would take the
+/// engine's working chain with it. So the vocabulary has one kind, and that
+/// kind does not pretend to be continuous: `gesture()` answers `None`, every
+/// pick stands as its own step, and nothing folds. With nothing to fold there
+/// is no folding key either — a number could only name a group the stack may
+/// fold into, and this stack has none — so there is no `column()` to write,
+/// and no branch of one to borrow a number into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// One pick of the gate selector: from the decibels it was showing to the
+    /// decibels it was clicked onto. −60 dB is the selector's word for a gate
+    /// that gates nothing, and the step keeps it, because a step is written in
+    /// the control's terms, not the engine's.
+    Gate { from: f32, to: f32 },
+}
+
+impl Command for Step {
+    /// The control and the value it was left at, in the words the selector
+    /// prints its rows in — "INPUT GATE -40 dB".
+    fn label(&self) -> String {
+        let Self::Gate { to, .. } = *self;
+        format!("INPUT GATE {to:.0} dB")
+    }
+
+    /// A pick is a whole act: a click has no travel to fold along.
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        None
+    }
+
+    fn fold(&mut self, later: &Self) {
+        // Never asked of this kind: the stack folds only two commands whose
+        // gestures matched, and this one has none to match with. The body says
+        // what folding would mean — keep the start, take the later end —
+        // because the trait asks for a body, not because a call can come.
+        let Self::Gate { to, .. } = self;
+        let Self::Gate { to: later_to, .. } = *later;
+        *to = later_to;
+    }
+
+    /// A click on the row the gate already stood on: the selector answered and
+    /// the world did not move. Both values are parses of the selector's own
+    /// strings, so this `==` compares two rows, not two computations.
+    fn is_void(&self) -> bool {
+        let Self::Gate { from, to } = *self;
+        from == to
+    }
+}
+
 pub struct NamUi {
     shared: Arc<NamSharedState>,
     host: Option<(Arc<crate::NamParams>, nice_plug::context::gui::GuiContext)>,
@@ -183,6 +242,19 @@ pub struct NamUi {
     gate_drag: bool,
     pressed: bool,
     armed: Option<usize>,
+    /// What this window can take back. The stack belongs to the window and not
+    /// to the plugin: it is the hand at this window's gate that is being
+    /// undone, and the plugin's own truth — the paths, the engine's working
+    /// chain — is a step no stack here has any business taking back. A window
+    /// reopened is a window reborn: with nothing to undo.
+    history: History<Step>,
+    /// The chord this panel's window heard, parked there by the event thread.
+    /// Shared with the window, so a panel rebuilt while the window stayed open
+    /// starts listening on the box its operator has already been pressing.
+    chords: Arc<Chords>,
+    /// A step an arrow asked for, which waits for the top of a frame like the
+    /// chord does. Both doors only ask; one frame runs one of them.
+    asked: Option<Direction>,
     settings_page: bool,
     message: String,
     /// A file dialog open on its own thread, waiting to be asked what it
@@ -206,6 +278,13 @@ impl NamUi {
     ) {
         self.host = Some((params, context));
     }
+    /// Receives the box the window parks its `Ctrl-Z` in. The panel cannot hear
+    /// the chord itself — the events come to the window, and this end only ever
+    /// sees a frame — so the window hands over the mailbox and the panel reads
+    /// it once a frame, at the top.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
+    }
     fn edit_assets(&self, change: impl FnOnce(&mut crate::settings::NamPreferences)) {
         crate::asset_revision::edit(&self.shared.engine.paths, change, || {
             if let Some((params, context)) = &self.host {
@@ -219,6 +298,66 @@ impl NamUi {
                 setter.end_set_parameter(&params.asset_revision);
             }
         });
+    }
+    /// The gate's one door: the selector's pick and a walked history step both
+    /// come through here and nowhere else. The mirror the meters and the
+    /// selector read, and the persisted paths — through the same
+    /// `edit_assets` door a path change uses, so a host is told the instance's
+    /// state moved — always move together; in standalone the settings file the
+    /// act ends on follows them. It records nothing, and that is the point: a
+    /// pick writes its own step from the pointer, and a walk writes through
+    /// here precisely so that it does not write itself down. So there is no
+    /// `replaying` flag on this panel — the only writer that could need
+    /// guarding is the walk, and this door was built to not notice the stack.
+    ///
+    /// The value answers with nothing, because on this panel it cannot refuse:
+    /// every row the selector offers is a value the paths accept, and the one
+    /// refusal left, a settings file that will not save, is news for the
+    /// message line rather than a step that did not happen.
+    fn write_gate(&mut self, gate: f32) {
+        self.shared.gate_db.store(gate);
+        let value = (gate != -60.0).then_some(gate);
+        self.edit_assets(|paths| paths.gate_db = value);
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            let mut settings = Settings::load().0;
+            settings.gate_db = value;
+            if let Err(error) = settings.save() {
+                self.message = error;
+            }
+        }
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step
+    /// the panel refused has not happened. Running it means the gate's own
+    /// door, `write_gate`, which records nothing — the walk and the hand share
+    /// the door and not the bookkeeping.
+    fn apply_history(&mut self, direction: Direction) {
+        let Some(step) = (match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        })
+        .copied() else {
+            #[cfg(feature = "standalone")]
+            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+                self.message = match direction {
+                    Direction::Undo => "Nothing left to undo".into(),
+                    Direction::Redo => "Nothing to redo".into(),
+                };
+            }
+            return;
+        };
+        match (step, direction) {
+            (Step::Gate { from, .. }, Direction::Undo) => self.write_gate(from),
+            (Step::Gate { to, .. }, Direction::Redo) => self.write_gate(to),
+        }
+        self.history.commit(direction);
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
     }
 
     pub fn new(shared: Arc<NamSharedState>, font: Arc<[u8]>) -> Self {
@@ -234,6 +373,9 @@ impl NamUi {
             gate_drag: false,
             pressed: false,
             armed: None,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
             settings_page: false,
             message: String::new(),
             #[cfg(windows)]
@@ -443,6 +585,11 @@ impl Process for NamUi {
         }
         #[cfg(feature = "standalone")]
         if self.settings_page {
+            // The page owns the panel, including the chord: an ask heard here
+            // is emptied out rather than kept, because a step that walked the
+            // gate while the operator was choosing an audio device would
+            // arrive as news when the page closed.
+            let _ = self.chords.take();
             let down = ctx.mouse_button_down(frost::MouseButton::Left);
             let clicked = down && !self.pressed;
             self.pressed = down;
@@ -490,6 +637,16 @@ impl Process for NamUi {
             #[cfg(feature = "diag")]
             self.diag.process(ctx, _dt);
             return;
+        }
+        // One step, if the operator asked for one — by the chord the window
+        // heard on its event stream, or by a click on the arrows at the panel's
+        // corner. It runs here, above everything this view reads of the gate,
+        // so the picture drawn below is the picture after the walk, and the
+        // newest ask is the one that wins. The mirror published a few lines up
+        // cannot be left stale by it: the walk's own door republishes it.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if let Some(direction) = ask {
+            self.apply_history(direction);
         }
         self.text(ctx, -260.0, "NICE NAM", 32.0, rgb(235, 230, 241));
         let mut rows: Vec<(String, bool, bool)> = Vec::new();
@@ -637,6 +794,33 @@ impl Process for NamUi {
                 1.0,
             );
         }
+        // The two arrows, so that a step back does not depend on knowing a
+        // chord or on reaching a keyboard: the same pair the rack draws, out of
+        // the same font. They stand on the cog's own line at the panel's
+        // top-right corner, counted back from the cog's grab in fixed pixels:
+        // `at[0] = gx − 16 − 26 − 12 − 4`, the grab's reach, the redo's offset,
+        // the touch box, four of air. The cog's plate stands there in the
+        // standalone build only, but the corner and its line are the panel's in
+        // both builds, and the pair is drawn unconditionally. Its sizes are
+        // fixed rather than scaled, as the cog's are, so it stays a
+        // twenty-four-pixel target however big the window is.
+        // `the_arrows_stand_on_the_cogs_line_clear_of_everything` is what
+        // proved the place at the smallest window: the redo's box ends at
+        // gx − 20 where the grab begins at gx − 16, the floor clears the
+        // topmost row's press band by fifty-three pixels, and the centred
+        // selector reaches nowhere near the corner.
+        let arrows = Pair {
+            at: [gx - 16.0 - 26.0 - 12.0 - 4.0, gy],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink {
+                // Where the chrome of this panel is drawn, so the arrows sit
+                // with the title and not under the plates behind it.
+                z: 1.0,
+                ..Default::default()
+            },
+        };
         let hover = ctx.mouse_position().and_then(|[x, y]| {
             if self.gate_open {
                 return None;
@@ -662,7 +846,22 @@ impl Process for NamUi {
             self.button(ctx, -205.0 + i as f32 * 40.0, label, *enabled, *default);
         }
         let down = ctx.mouse_button_down(frost::MouseButton::Left);
-        if down && !self.pressed {
+        let rising = down && !self.pressed;
+        // An arrow gets the first claim on a press while the gate's selector is
+        // shut. With it open the popup owns the pointer, and a press beside the
+        // rows closes the popup — the same answer the rest of the panel gives
+        // that press — rather than walking the stack and closing it in one
+        // click.
+        if rising
+            && !self.gate_open
+            && let Some([mx, my]) = ctx.mouse_position()
+            && let Some(direction) = arrows.press(&self.history, [mx, my])
+        {
+            // Asked for, not done: the walk runs at the top of the next frame,
+            // through the same door the chord uses.
+            self.asked = Some(direction);
+        }
+        if rising {
             self.armed = hover;
         }
         let click = if !down && self.pressed && self.armed == hover {
@@ -670,7 +869,6 @@ impl Process for NamUi {
         } else {
             None
         };
-        let rising = down && !self.pressed;
         self.pressed = down;
         if self.gate_open {
             if ctx.key_down(frost::KeyCode::Escape) {
@@ -703,17 +901,16 @@ impl Process for NamUi {
             );
             if let Some(index) = response.picked {
                 let gate = items[index].1.parse::<f32>().unwrap();
-                self.shared.gate_db.store(gate);
-                let value = (gate != -60.0).then_some(gate);
-                self.edit_assets(|paths| paths.gate_db = value);
-                #[cfg(feature = "standalone")]
-                if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-                    let mut settings = Settings::load().0;
-                    settings.gate_db = value;
-                    if let Err(error) = settings.save() {
-                        self.message = error;
-                    }
-                }
+                // The step starts from the value the selector was showing —
+                // the mirror it drew its tick from — read here, before the
+                // write, because the write is what buries it. It ends on the
+                // row's own number, the value the door actually lands. A click
+                // is a whole act, and this is where its step is written down:
+                // at the pointer that made it, the only place on this panel a
+                // step is ever written.
+                let from = self.shared.gate_db.load();
+                self.write_gate(gate);
+                self.history.record(Step::Gate { from, to: gate });
                 self.gate_open = false;
             } else if rising && !response.consumed {
                 self.gate_open = false;
@@ -746,6 +943,16 @@ impl Process for NamUi {
             14.0,
             rgb(250, 190, 115),
         );
+        // The two arrows, painted last of the chrome, so no row, plate or
+        // popup comes over them, and first to answer a press. What the
+        // keyboard
+        // does with a chord, this panel also offers to the pointer, so a
+        // player who gated the input too tight has a thing to point at to get
+        // the old threshold back. Where there is no line of news to print —
+        // a hosted build — the dim arrow is the whole answer for a direction
+        // with nothing to take.
+        let mouse = ctx.mouse_position();
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
         #[cfg(feature = "diag")]
         self.diag.process(ctx, _dt);
     }
@@ -753,7 +960,7 @@ impl Process for NamUi {
 
 #[cfg(test)]
 mod tests {
-    use super::{ELLIPSIS, elide_middle, wrap};
+    use super::{Command, Direction, ELLIPSIS, History, Ink, Pair, Step, elide_middle, wrap};
 
     /// A ruler on which every character is ten units wide, so that fitting is
     /// arithmetic. These hold the algorithm to its contract; what a string of this
@@ -827,5 +1034,176 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(lines.concat(), long, "cutting lost characters");
+    }
+
+    /// The two halves of one walk, done the way every caller does them: read
+    /// the tip, run it, and tell the stack to move only once the world has.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }?;
+        let step = *step;
+        history.commit(direction);
+        Some(step)
+    }
+
+    fn gate(from: f32, to: f32) -> Step {
+        Step::Gate { from, to }
+    }
+
+    #[test]
+    fn every_pick_of_the_gate_is_its_own_step() {
+        // The selector has rows and no travel, so this panel has no continuous
+        // act whose frames could fold; what stands in its place is the rule
+        // that two picks are two acts, walked out in both directions.
+        let mut history = History::default();
+        history.record(gate(-60.0, -40.0));
+        history.record(gate(-40.0, -50.0));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gate(-40.0, -50.0)),
+            "the last pick goes back first"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gate(-60.0, -40.0)),
+            "the pick before it stands on its own, not folded into the one after"
+        );
+        assert!(
+            walk(&mut history, Direction::Undo).is_none(),
+            "the past runs out quietly"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(gate(-60.0, -40.0)),
+            "and the future walks forward in order"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(gate(-40.0, -50.0)),
+            "one pick at a time"
+        );
+        assert!(
+            walk(&mut history, Direction::Redo).is_none(),
+            "and so does the future"
+        );
+    }
+
+    #[test]
+    fn a_pick_that_left_the_gate_where_it_was_records_nothing() {
+        let mut history = History::default();
+        history.record(gate(-60.0, -40.0));
+        walk(&mut history, Direction::Undo);
+        // A click on the row the gate already stood on: the selector answered
+        // and the world did not move.
+        history.record(gate(-60.0, -60.0));
+        assert!(history.can_redo(), "a nothing does not eat the redo");
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(gate(-60.0, -40.0))
+        );
+        walk(&mut history, Direction::Undo);
+        history.record(gate(-60.0, -60.0));
+        assert!(
+            !history.can_undo(),
+            "and it is not a step to take back either"
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_gate_in_the_words_the_panel_prints() {
+        // The row's own words, including its word for silence: -60 dB is what
+        // the selector calls a gate that gates nothing, and that is what the
+        // step says, not what the engine stores.
+        assert_eq!(gate(-60.0, -40.0).label(), "INPUT GATE -40 dB");
+        assert_eq!(gate(-40.0, -60.0).label(), "INPUT GATE -60 dB");
+        assert_eq!(
+            gate(-60.0, -40.0).gesture(),
+            None,
+            "a pick is a whole act; there is no gesture for the stack to fold on"
+        );
+    }
+
+    /// The pair as the panel places it, so the test argues about the same
+    /// numbers the drawing does: the cog's centre, its grab's reach, and the
+    /// fixed count back from it.
+    fn arrows(w: f32, h: f32) -> Pair {
+        let (gx, gy) = (w / 2.0 - 26.0, h / 2.0 - 22.0);
+        Pair {
+            at: [gx - 16.0 - 26.0 - 12.0 - 4.0, gy],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink::default(),
+        }
+    }
+
+    #[test]
+    fn the_arrows_stand_on_the_cogs_line_clear_of_everything() {
+        // A pair that does not scale, at the corner of a panel that does: the
+        // place has to hold at every size the window can be resized to, which
+        // is what these three are.
+        for (w, h) in [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (crate::DEFAULT_SIZE.width, crate::DEFAULT_SIZE.height),
+            (1_600.0, 1_000.0),
+        ] {
+            let arrows = arrows(w, h);
+            let (gx, gy) = (w / 2.0 - 26.0, h / 2.0 - 22.0);
+            // The line they share: the pair's centre is the cog's own y, and
+            // it is the cog's grab that decides the x below.
+            assert_eq!(arrows.at[1], gy, "the pair sits on the cog's line");
+            // The redo's click box stops four pixels short of that grab —
+            // sixteen around its centre — so a press on the line belongs to
+            // exactly one of them, at every window size.
+            assert!(
+                arrows.redo()[0] + arrows.touch < gx - 16.0,
+                "the redo reaches the cog's grab at {w} x {h}"
+            );
+            // Inside the window, both boxes and not just their ink.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= w / 2.0,
+                "the redo's box leaves the window at {w} x {h}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -w / 2.0,
+                "the undo's box leaves the window at {w} x {h}"
+            );
+            assert!(
+                arrows.at[1] + arrows.touch < h / 2.0,
+                "the pair's ink touches the top edge at {w} x {h}"
+            );
+            // Above the topmost button row's press band: the rows stand at
+            // layout y -205, -165 and -125 with a band of ±18 each, and the
+            // pair is on nobody's row.
+            assert!(
+                arrows.at[1] - arrows.touch > 205.0 + 18.0,
+                "the pair reaches the LOAD MODEL band at {w} x {h}: its floor is {}",
+                arrows.at[1] - arrows.touch
+            );
+            // Clear of the title, measured with a stated metric and no
+            // rendering: this face sets six-tenths of its body as an advance,
+            // so its 32-point glyphs are 19.2 at the widest, and eight to the
+            // twelve is the round figure above that. "NICE NAM", centred at
+            // x 0, ends at half its width — and the pair's box starts well
+            // right of there.
+            let title_end = "NICE NAM".len() as f32 * (8.0 * (32.0 / 12.0)) / 2.0;
+            assert!(
+                arrows.at[0] - arrows.touch > title_end,
+                "the pair stands on the title at {w} x {h}: the box starts at {} \
+                 and the title ends at {title_end}",
+                arrows.at[0] - arrows.touch
+            );
+            // And clear of the gate's selector, which is centred and reaches at
+            // most its button's 110 plus the frame's border of 1.5 and padding
+            // of 9, all scaled by the panel's `fit` — so 120.5 at its widest,
+            // at a window 900 or wider — while the pair's box never stands
+            // nearer the centre than 224 in any window this panel can shrink to.
+            assert!(
+                arrows.at[0] - arrows.touch > 120.5,
+                "the centred selector would reach the pair at {w} x {h}"
+            );
+        }
     }
 }

@@ -14,8 +14,9 @@ pub(crate) fn create(params: Arc<TunerParams>, shared: Arc<TunerSharedState>) ->
             min_size: MIN_SIZE,
             resize_hint: RESIZE_HINT,
         },
-        move |context| {
+        move |context, chords| {
             let mut ui = crate::tuner_ui::TunerUi::new(Arc::clone(&shared), nice_plugin::font());
+            ui.set_chords(chords);
             if let Some(context) = context {
                 ui.set_host_controls(crate::host_controls::HostControls::new(
                     Arc::clone(&params),

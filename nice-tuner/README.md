@@ -415,6 +415,25 @@ Windows); the bundling step clears `RUSTFLAGS`, explained in the script and in
   vendored copy of the engine whose whole point was that winit had been deleted;
   that copy is gone, and the rule is now where it belongs: on our own code.
 
+## Undo and redo
+
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows to the left of the settings
+cog do the same two things for a pointer, and an arrow is dim when there is
+nothing that way to take.
+
+Every step here is one act already whole — one row of the A4 reference, the
+input gate, the in-tune window or the gauge curve, or one press of the output
+caption — so nothing folds: undoing twice takes back the last two choices, not
+the whole run of them. A walk writes the older value through the same door a
+click used, so it reaches the meter, the settings file and the host exactly as
+a click would.
+
+What the record holds is those five controls and nothing else: not which device
+the app is listening to, not the window's size, not what the settings page holds
+in draft. It lives in this window's memory only, so a new window starts with
+nothing to undo.
+
 ## Settings panel (standalone)
 
 The standalone app's tuner screen has a settings cogwheel (top-right) opening a

@@ -17,7 +17,10 @@ use crate::TunerSharedState;
 use crate::host_controls::{HostControls, HostParameter};
 use crate::settings::Settings;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
 use nice_common::dropdown::Placement;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use pitch::freq_to_note;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -29,6 +32,12 @@ use std::sync::{Arc, atomic::Ordering};
 const CENTS_PX: f32 = 4.8;
 /// Half-width of the gauge, in fit units (50 ¢ × CENTS_PX).
 const GAUGE_HALF: f32 = 50.0 * CENTS_PX;
+/// Default A4 reference, in hertz (the panel can change it live:
+/// `Settings::a4_ref`).
+const A4_REF_HZ: f32 = 440.0;
+/// Default input gate, in dBFS (the panel can change it live:
+/// `Settings::gate_db`).
+const GATE_DB: f32 = -60.0;
 /// Default curvature knee of the gauge scale, in cents (the panel can
 /// change it live: `Settings::gauge_knee_cents`).
 const GAUGE_KNEE_CENTS: f32 = 5.0;
@@ -101,6 +110,23 @@ pub struct TunerUi {
     freq_shown: f64,
     stable_ms: f32,
     green_t: f32, // 0 = amber, 1 = green (lerped) // decayed meter fill, 0..1
+    // ---- undo: what has been done at this window's controls ----
+    /// What this window can take back. The stack belongs to the window and not
+    /// to the plugin: a reopened editor is a new piece of work, and it starts
+    /// with nothing to undo.
+    history: History<Step>,
+    /// The chord the window's event thread parked — Ctrl-Z one way,
+    /// Ctrl-Shift-Z the other, Command for Control on macOS. Shared with the
+    /// window, so a panel rebuilt after a lost device listens on the box its
+    /// operator has already been pressing.
+    chords: Arc<Chords>,
+    /// A walk an arrow asked for, which waits for the top of a frame the way
+    /// the chord does. Both doors only ask; one frame runs one of them.
+    asked: Option<Direction>,
+    /// Whether the write happening right now came out of the stack rather than
+    /// out of the operator's hand. Recording is off while it is set, which is
+    /// what keeps an undo from writing itself down as a step.
+    replaying: bool,
     // ---- settings page (host audio fields are read-only) ----
     page: Page,
     prev_mouse_down: bool,
@@ -216,6 +242,10 @@ impl TunerUi {
             freq_shown: 0.0,
             stable_ms: 0.0,
             green_t: 0.0,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
+            replaying: false,
             page: Page::Main,
             prev_mouse_down: false,
             settings: Settings::default(),
@@ -261,6 +291,13 @@ impl TunerUi {
             note_frequency: None,
             waveform: Waveform::default(),
         }
+    }
+
+    /// The box the window's event thread parks the undo chord in, so a panel
+    /// rebuilt after a lost device listens on the box its operator has already
+    /// been pressing.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
     }
 
     pub(crate) fn set_host_controls(&mut self, controls: HostControls) {
@@ -523,6 +560,19 @@ impl Process for TunerUi {
         if !self.is_hosted() {
             self.poll_audio_apply();
         }
+        // One step, if the operator asked for one — by the chord the window's
+        // event thread heard, or by a click on the arrows at the corner. It runs
+        // here, above everything the frame reads, so the picture drawn below is
+        // the picture after the walk and the newest ask is the one that wins.
+        // While the settings page owns the frame there is nothing here to walk:
+        // its rows are a draft of the audio setup, not the live controls, so an
+        // ask that arrived while it was up is drained and dropped, not deferred.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if self.page == Page::Main
+            && let Some(direction) = ask
+        {
+            self.apply_history(direction);
+        }
         self.analyze();
         self.waveform.advance(dt);
 
@@ -607,27 +657,44 @@ impl Process for TunerUi {
             return;
         }
         {
-            let gx = w / 2.0 - 26.0 * fit;
-            let gy = h / 2.0 - 22.0 * fit;
-            let hov = point_in(ctx.mouse_position(), gx, gy, 16.0 * fit, 16.0 * fit);
+            // The corner: the settings cog, and the two arrows beside its plate.
+            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - 22.0 * fit];
+            let cog_grab = 16.0 * fit;
+            let arrows = Self::arrows(cog, cog_grab);
+            if clicked
+                && self.open_dropdown.is_none()
+                && let Some(point) = ctx.mouse_position()
+                && let Some(direction) = arrows.press(&self.history, point)
+            {
+                // Asked for, not done: the walk runs at the top of the next
+                // frame, through the same door the chord uses. A popup owns the
+                // pointer while it is open, so the pair waits for it to close.
+                self.asked = Some(direction);
+            }
+            let hov = point_in(ctx.mouse_position(), cog[0], cog[1], cog_grab, cog_grab);
             ctx.rectangle(
-                gx,
-                gy,
-                16.0 * fit,
-                16.0 * fit,
+                cog[0],
+                cog[1],
+                cog_grab,
+                cog_grab,
                 if hov { HOVER } else { TRACK },
                 0.4,
             );
             ctx.text(
-                gx,
-                gy,
+                cog[0],
+                cog[1],
                 &self.icon_font,
-                "\u{f6aa}", // ic_fluent_settings_24_regular (see local glyph map)
+                nice_common::fonts::ICON_SETTINGS, // with the two arrows beside it
                 24.0 * fit,
                 400.0,
                 if hov { AMBER } else { DIM },
                 0.41,
             );
+            // Inked with the plate they stand beside, and drawn here rather than
+            // at the end of the frame because this frame returns early in more
+            // than one place below — a click on the mute caption must not blank
+            // the corner for a frame.
+            arrows.draw(ctx, &self.icon_font, &self.history, ctx.mouse_position());
             if hov && clicked {
                 self.open_settings_page();
                 return;
@@ -921,7 +988,7 @@ enum Page {
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Dropdown {
     Backend,
     Rate,
@@ -971,6 +1038,111 @@ const GATE_OPTIONS: [f32; 7] = [-80.0, -70.0, -60.0, -50.0, -40.0, -30.0, -20.0]
 const IN_TUNE_OPTIONS: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0];
 /// Gauge curvature knee choices, cents (5.0 = the original steep middle).
 const GAUGE_KNEE_OPTIONS: [f32; 6] = [3.0, 4.0, 5.0, 7.0, 10.0, 20.0];
+
+/// One act on one of the panel's five live controls, carrying both of its
+/// values.
+///
+/// Both are carried because the state a step walks back to may have moved on:
+/// a step can be taken back a hundred frames later, after the host has moved
+/// the same parameter or the settings file has been rewritten, and a step that
+/// had to ask what used to be there would find out too late that nothing
+/// remembers. That is the rule [`nice_common::history`] is built on; what lives
+/// here is only this panel's vocabulary.
+///
+/// The five are everything this panel lets a pointer change by itself: the A4
+/// reference on the frequency column, the input gate on the input meter, the
+/// in-tune window on the green band, the gauge curve on the gauge, and the
+/// output mute on that meter's caption. Each is chosen from a list of rows, or
+/// toggled — nothing on this panel travels under the pointer, and the wheel is
+/// read nowhere — so every step is an act already whole, and nothing folds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// A4 reference, hertz.
+    A4 { from: f32, to: f32 },
+    /// Input gate, dBFS.
+    Gate { from: f32, to: f32 },
+    /// In-tune window, cents.
+    InTune { from: f32, to: f32 },
+    /// Gauge curve knee, cents.
+    GaugeCurve { from: f32, to: f32 },
+    /// Output mute, in the spelling the host parameter uses: 1.0 mutes.
+    Mute { from: f32, to: f32 },
+}
+
+impl Step {
+    /// The step one write of one control makes, both values in the units that
+    /// control's door spells them in.
+    fn of(parameter: HostParameter, from: f32, to: f32) -> Self {
+        match parameter {
+            HostParameter::A4 => Step::A4 { from, to },
+            HostParameter::Gate => Step::Gate { from, to },
+            HostParameter::InTune => Step::InTune { from, to },
+            HostParameter::GaugeCurve => Step::GaugeCurve { from, to },
+            HostParameter::Mute => Step::Mute { from, to },
+        }
+    }
+
+    /// The door this step writes back through, and the end of it the walk is
+    /// heading for: `from` going back, `to` going forward.
+    fn leg(&self, direction: Direction) -> (HostParameter, f32) {
+        let end = |from: f32, to: f32| match direction {
+            Direction::Undo => from,
+            Direction::Redo => to,
+        };
+        match self {
+            Step::A4 { from, to } => (HostParameter::A4, end(*from, *to)),
+            Step::Gate { from, to } => (HostParameter::Gate, end(*from, *to)),
+            Step::InTune { from, to } => (HostParameter::InTune, end(*from, *to)),
+            Step::GaugeCurve { from, to } => (HostParameter::GaugeCurve, end(*from, *to)),
+            Step::Mute { from, to } => (HostParameter::Mute, end(*from, *to)),
+        }
+    }
+}
+
+impl Command for Step {
+    fn label(&self) -> String {
+        // The words the control itself prints: the name its dropdown floats
+        // under, and the value with the unit the row it was clicked on shows.
+        // Mute has no dropdown — it is the caption, so it says the caption.
+        match self {
+            Step::A4 { to, .. } => format!("A4 REFERENCE {to:.0} Hz"),
+            Step::Gate { to, .. } => format!("INPUT GATE {to:.0} dB"),
+            Step::InTune { to, .. } => format!("IN-TUNE WINDOW {to:.0} \u{a2}"),
+            Step::GaugeCurve { to, .. } => format!("GAUGE CURVE {to:.0} \u{a2} knee"),
+            Step::Mute { to, .. } => {
+                if *to >= 0.5 {
+                    "OUTPUT — MUTED".to_string()
+                } else {
+                    "OUTPUT — MUTE OFF".to_string()
+                }
+            }
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        // Nothing, for every kind: a step here is a choice of a row, and two
+        // choices on one control are two acts. A number for any of them would
+        // name an act-group the stack folds on, and the only thing it could
+        // fold is a click the operator meant on its own.
+        None
+    }
+
+    fn fold(&mut self, later: &Self) {
+        // The stack only ever calls this for two steps whose gestures matched,
+        // and no step here has one, so there is nothing to absorb.
+        let _ = later;
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::A4 { from, to }
+            | Step::Gate { from, to }
+            | Step::InTune { from, to }
+            | Step::GaugeCurve { from, to }
+            | Step::Mute { from, to } => from == to,
+        }
+    }
+}
 
 fn point_in(p: Option<[f32; 2]>, cx: f32, cy: f32, hw: f32, hh: f32) -> bool {
     p.is_some_and(|[x, y]| (x - cx).abs() <= hw && (y - cy).abs() <= hh)
@@ -2169,64 +2341,24 @@ impl TunerUi {
                 self.settings.input_channel = if at_default { None } else { raw.parse().ok() };
             }
             // Params are live the moment they are picked (no restart needed);
-            // Main-view selections also persist immediately in standalone mode.
+            // the door they go through is the one a history walk walks back
+            // through, and it records the step and persists it there.
             Dropdown::A4 => {
-                let v: f32 = raw.parse().unwrap_or(440.0);
-                self.shared
-                    .a4_ref_bits
-                    .store((v as f64).to_bits(), Ordering::Relaxed);
-                self.settings.a4_ref = if at_default { None } else { Some(v) };
+                self.write_parameter(HostParameter::A4, raw.parse().unwrap_or(A4_REF_HZ))
             }
             Dropdown::Gate => {
-                let v: f32 = raw.parse().unwrap_or(-60.0);
-                self.shared.gate_db.store(v);
-                self.settings.gate_db = if at_default { None } else { Some(v) };
+                self.write_parameter(HostParameter::Gate, raw.parse().unwrap_or(GATE_DB))
             }
             // Editor look/judgement: applied the instant they are picked
-            // (draw + verdict re-read settings every frame); main-view picks save below.
-            Dropdown::InTune => {
-                let v: f32 = raw.parse().unwrap_or(IN_TUNE_CENTS as f32);
-                self.settings.in_tune_cents = if at_default { None } else { Some(v) };
-            }
-            Dropdown::GaugeCurve => {
-                let v: f32 = raw.parse().unwrap_or(GAUGE_KNEE_CENTS);
-                self.settings.gauge_knee_cents = if at_default { None } else { Some(v) };
-            }
-        }
-        if let Some(host) = &self.host_controls {
-            let change = match dd {
-                Dropdown::A4 => Some((HostParameter::A4, self.settings.a4_ref.unwrap_or(440.0))),
-                Dropdown::Gate => {
-                    Some((HostParameter::Gate, self.settings.gate_db.unwrap_or(-60.0)))
-                }
-                Dropdown::InTune => Some((
-                    HostParameter::InTune,
-                    self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32),
-                )),
-                Dropdown::GaugeCurve => Some((
-                    HostParameter::GaugeCurve,
-                    self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS),
-                )),
-                _ => None,
-            };
-            if let Some((parameter, value)) = change {
-                host.set(parameter, value);
-            }
-        }
-        if self.page == Page::Main && !Self::is_audio_field(dd) {
-            // These controls have already changed the running view/DSP. Keep
-            // the audio baseline, and persist only the live preferences.
-            self.applied.preferences = self.settings.preferences.clone();
-            if crate::STANDALONE_MODE.load(Ordering::Relaxed) && !self.is_hosted() {
-                let mut settings = self.with_current_window(self.saved.clone());
-                settings.preferences = self.settings.preferences.clone();
-                match settings.save() {
-                    Ok(()) => self.saved = settings,
-                    Err(error) => {
-                        self.save_note = Some(format!("Could not save settings: {error}"))
-                    }
-                }
-            }
+            // (draw + verdict re-read settings every frame).
+            Dropdown::InTune => self.write_parameter(
+                HostParameter::InTune,
+                raw.parse().unwrap_or(IN_TUNE_CENTS as f32),
+            ),
+            Dropdown::GaugeCurve => self.write_parameter(
+                HostParameter::GaugeCurve,
+                raw.parse().unwrap_or(GAUGE_KNEE_CENTS),
+            ),
         }
         self.open_dropdown = None;
         self.list_scroll = 0.0;
@@ -2857,11 +2989,79 @@ impl TunerUi {
 }
 
 impl TunerUi {
-    fn set_muted(&mut self, muted: bool) {
-        self.shared.muted.store(muted, Ordering::Relaxed);
-        self.settings.muted = Some(muted);
+    /// Where one of the five stands right now, in the units its step carries.
+    /// A setting the panel never decided resolves to the default its row shows,
+    /// which is the same truth the drawing reads.
+    fn parameter_value(&self, parameter: HostParameter) -> f32 {
+        match parameter {
+            HostParameter::A4 => self.shared.a4_ref() as f32,
+            HostParameter::Gate => self.shared.gate_db.load(),
+            HostParameter::InTune => self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32),
+            HostParameter::GaugeCurve => self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS),
+            HostParameter::Mute => {
+                if self.shared.muted.load(Ordering::Relaxed) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// The one door of the five live controls, which the pointer's acts and a
+    /// history walk both go through: the cell the audio thread and the drawing
+    /// read, the setting they resolve from, the host parameter when this editor
+    /// is embedded, and — from the main view of the standalone app — the
+    /// settings file. An undone value leaves the panel by the door a clicked one
+    /// would, so the walk needs no machinery of its own.
+    ///
+    /// The old value is read before anything moves: the step says where the
+    /// control stood, not where the last frame left it.
+    fn write_parameter(&mut self, parameter: HostParameter, value: f32) {
+        let from = self.parameter_value(parameter);
+        // A control left exactly at its default value is not a decision, so the
+        // setting goes back to following the default — the rule its dropdown's
+        // default row follows as well.
+        match parameter {
+            HostParameter::A4 => {
+                self.shared
+                    .a4_ref_bits
+                    .store((value as f64).to_bits(), Ordering::Relaxed);
+                self.settings.a4_ref = (value != A4_REF_HZ).then_some(value);
+            }
+            HostParameter::Gate => {
+                self.shared.gate_db.store(value);
+                self.settings.gate_db = (value != GATE_DB).then_some(value);
+            }
+            HostParameter::InTune => {
+                self.settings.in_tune_cents = (value != IN_TUNE_CENTS as f32).then_some(value);
+            }
+            HostParameter::GaugeCurve => {
+                self.settings.gauge_knee_cents = (value != GAUGE_KNEE_CENTS).then_some(value);
+            }
+            HostParameter::Mute => {
+                let muted = value >= 0.5;
+                self.shared.muted.store(muted, Ordering::Relaxed);
+                // Mute has no default row to fall back to: the file remembers
+                // which way the caption was left, however it got there.
+                self.settings.muted = Some(muted);
+            }
+        }
         if let Some(host) = &self.host_controls {
-            host.set(HostParameter::Mute, if muted { 1.0 } else { 0.0 });
+            host.set(parameter, value);
+        }
+        self.record(Step::of(parameter, from, value));
+        self.commit_live_preferences();
+    }
+
+    /// A live control has already changed the running view and the DSP, so the
+    /// audio baseline takes the new preferences with it and the standalone app
+    /// writes them to its file. What a walk leaves the panel at is as much what
+    /// the operator left it with as what their own hand left, so it belongs in
+    /// the file too — one write at the end of an act, never one per frame.
+    fn commit_live_preferences(&mut self) {
+        if self.page != Page::Main {
+            return;
         }
         self.applied.preferences = self.settings.preferences.clone();
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) && !self.is_hosted() {
@@ -2873,15 +3073,79 @@ impl TunerUi {
             }
         }
     }
+
+    /// Write a step down, unless it was the history that moved the value: a step
+    /// that recorded itself would leave the operator undoing an undo, and the
+    /// step back they asked for would be the thing that got taken back.
+    fn record(&mut self, step: Step) {
+        if !self.replaying {
+            self.history.record(step);
+        }
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step the
+    /// panel refused has not happened either. Running it means the one door the
+    /// operator's own hand uses, with recording off for the duration so a host
+    /// hears a walk's write as the write it is. This view prints no news of its
+    /// own, so the two arrows are all that a walk says.
+    fn apply_history(&mut self, direction: Direction) {
+        let Some(step) = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        }
+        .copied() else {
+            return;
+        };
+        let (parameter, value) = step.leg(direction);
+        self.replaying = true;
+        self.write_parameter(parameter, value);
+        self.replaying = false;
+        self.history.commit(direction);
+    }
+
+    /// The output caption's toggle: the same door, with the state spelled the
+    /// way the host parameter spells it.
+    fn set_muted(&mut self, muted: bool) {
+        self.write_parameter(HostParameter::Mute, if muted { 1.0 } else { 0.0 });
+    }
+
+    /// The two arrows, on the cog's line and counted back from its grab in fixed
+    /// pixels: `at[0] = cog_x − cog_grab − pitch − touch − air`, with a pitch of
+    /// 26, a click box of 12 about each glyph and eight pixels of air — so the
+    /// right-hand arrow's box ends eight pixels short of where the cog's grab
+    /// begins. The cog owns this corner in a host build as much as in the
+    /// standalone app, and moving it is not this pair's to do, so the pair stands
+    /// on its line rather than over it. The size stays in fixed pixels, as the
+    /// rack and nice-eq keep it, so the pair is a twenty-four pixel target
+    /// however big the window is;
+    /// `the_arrows_stand_where_the_cogs_line_has_room` says the numbers and fails
+    /// if the corner is ever taken back.
+    fn arrows(cog: [f32; 2], cog_grab: f32) -> Pair {
+        Pair {
+            at: [cog[0] - cog_grab - 26.0 - 12.0 - 8.0, cog[1]],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink {
+                // The depth this corner's plate and glyph are drawn at, so the
+                // arrows belong to the chrome they stand in.
+                z: 0.4,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Dropdown, TunerUi};
+    use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
         GAUGE_KNEE_OPTIONS, cents_to_units, fmt_rate, frequency_readout, tabular_glyphs, trim_zeros,
     };
     use crate::TunerSharedState;
+    use nice_common::history::{Command, Direction};
     use std::sync::Arc;
 
     fn channel_ui() -> TunerUi {
@@ -3604,5 +3868,201 @@ mod tests {
             cents_to_units(10.0, 5.0) < 120.0,
             "edges compress too weakly"
         );
+    }
+
+    /// The row a picker shows for a value, so a test can name the value it
+    /// means to pick rather than a position in a list.
+    fn row(ui: &TunerUi, dd: Dropdown, raw: &str) -> usize {
+        ui.dropdown_rows(dd)
+            .0
+            .iter()
+            .position(|(_, value)| value == raw)
+            .unwrap_or_else(|| panic!("the {} list has no {raw} row", setting_name(dd)))
+    }
+
+    #[test]
+    fn a_step_names_the_control_and_where_it_left_it() {
+        let cents = "\u{a2}";
+        let a4 = Step::A4 {
+            from: 440.0,
+            to: 432.0,
+        };
+        let gate = Step::Gate {
+            from: -60.0,
+            to: -50.0,
+        };
+        let window = Step::InTune { from: 3.0, to: 5.0 };
+        let knee = Step::GaugeCurve { from: 5.0, to: 7.0 };
+        let mute_on = Step::Mute { from: 0.0, to: 1.0 };
+        let mute_off = Step::Mute { from: 1.0, to: 0.0 };
+        assert_eq!(a4.label(), "A4 REFERENCE 432 Hz");
+        assert_eq!(gate.label(), "INPUT GATE -50 dB");
+        assert_eq!(window.label(), format!("IN-TUNE WINDOW 5 {cents}"));
+        assert_eq!(knee.label(), format!("GAUGE CURVE 7 {cents} knee"));
+        assert_eq!(mute_on.label(), "OUTPUT — MUTED");
+        assert_eq!(mute_off.label(), "OUTPUT — MUTE OFF");
+
+        // Nothing folds, because nothing travels: every one of the five is a row
+        // the pointer chose, so a step belongs to no longer act and two choices
+        // on one control stay two separate things to take back.
+        for step in [a4, gate, window, knee, mute_on] {
+            assert_eq!(step.gesture(), None, "{} claims an act", step.label());
+        }
+        // And a write that left the control where it stood is no step at all.
+        let slip = Step::A4 {
+            from: 440.0,
+            to: 440.0,
+        };
+        assert!(slip.is_void());
+        assert!(!mute_on.is_void());
+    }
+
+    #[test]
+    fn two_picks_on_one_control_are_two_steps_a_walk_returns_one_at_a_time() {
+        let mut ui = channel_ui();
+        let (down, up) = (row(&ui, Dropdown::A4, "432"), row(&ui, Dropdown::A4, "446"));
+        ui.pick(Dropdown::A4, down);
+        ui.pick(Dropdown::A4, up);
+        assert_eq!(ui.shared.a4_ref(), 446.0);
+        // The first step back lands on 432 and not on 440: the panel saw two
+        // clicks, and undoing one of them leaves the other in place.
+        ui.apply_history(Direction::Undo);
+        assert_eq!(ui.shared.a4_ref(), 432.0);
+        ui.apply_history(Direction::Undo);
+        assert_eq!(ui.shared.a4_ref(), 440.0);
+        assert!(
+            !ui.history.can_undo(),
+            "the panel started with nothing to take back"
+        );
+        ui.apply_history(Direction::Redo);
+        ui.apply_history(Direction::Redo);
+        assert_eq!(ui.shared.a4_ref(), 446.0);
+        assert!(!ui.history.can_redo(), "and the walk ran out both ways");
+    }
+
+    #[test]
+    fn a_walk_writes_the_older_value_through_the_same_host_door() {
+        use crate::host_controls::HostParameter;
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        let (a4, gate) = (
+            row(&ui, Dropdown::A4, "442"),
+            row(&ui, Dropdown::Gate, "-40"),
+        );
+        ui.pick(Dropdown::A4, a4);
+        ui.pick(Dropdown::Gate, gate);
+        events.borrow_mut().clear();
+        ui.apply_history(Direction::Undo);
+        assert_eq!(*events.borrow(), vec![(HostParameter::Gate, -60.0)]);
+        assert_eq!(ui.settings.gate_db, None, "back to following the default");
+        assert_eq!(ui.shared.gate_db.load(), -60.0);
+        // A walk is not an act: the record still holds the two picks and nothing
+        // the walk itself wrote, so the next step back is the other click.
+        ui.apply_history(Direction::Undo);
+        assert_eq!(
+            *events.borrow(),
+            vec![(HostParameter::Gate, -60.0), (HostParameter::A4, 440.0)]
+        );
+        assert_eq!(ui.settings.a4_ref, None);
+        assert!(!ui.history.can_undo());
+        ui.apply_history(Direction::Redo);
+        ui.apply_history(Direction::Redo);
+        assert_eq!(ui.shared.a4_ref(), 442.0);
+        assert_eq!(ui.shared.gate_db.load(), -40.0);
+        assert_eq!(ui.settings.gate_db, Some(-40.0));
+    }
+
+    #[test]
+    fn two_toggles_of_the_output_caption_are_two_steps() {
+        use crate::host_controls::HostParameter;
+        use std::sync::atomic::Ordering;
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        ui.set_muted(true);
+        ui.set_muted(false);
+        events.borrow_mut().clear();
+        // The last act was the second toggle, so taking it back mutes the output
+        // again rather than cancelling both presses at once.
+        ui.apply_history(Direction::Undo);
+        assert!(ui.shared.muted.load(Ordering::Relaxed));
+        assert_eq!(*events.borrow(), vec![(HostParameter::Mute, 1.0)]);
+        assert_eq!(ui.settings.muted, Some(true));
+    }
+
+    #[test]
+    fn a_pick_that_changed_nothing_is_no_step_and_leaves_the_redo() {
+        let mut ui = channel_ui();
+        let (wide, default) = (
+            row(&ui, Dropdown::InTune, "7"),
+            row(&ui, Dropdown::InTune, "3"),
+        );
+        ui.pick(Dropdown::InTune, wide);
+        ui.apply_history(Direction::Undo);
+        assert!(ui.history.can_redo());
+        // The default row again while the control already holds that value: the
+        // panel writes the number it had, which is no act — and a no-act must
+        // not be allowed to eat the step the operator was still standing behind.
+        ui.pick(Dropdown::InTune, default);
+        assert!(ui.history.can_redo(), "a slip is not a new direction");
+        assert!(!ui.history.can_undo(), "and it left no step behind");
+        ui.apply_history(Direction::Redo);
+        assert_eq!(ui.settings.in_tune_cents, Some(7.0));
+    }
+
+    #[test]
+    fn the_arrows_stand_where_the_cogs_line_has_room() {
+        // The cog scales with the panel and the pair does not, so the room on
+        // that line has to hold at every size the window can be resized to: the
+        // two the panel is configured with, and a big one on top.
+        for (w, h) in [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (crate::DEFAULT_SIZE.width, crate::DEFAULT_SIZE.height),
+            (1_600.0f32, 1_000.0),
+        ] {
+            let fit = (w / 640.0).min(h / 400.0).max(0.35);
+            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - 22.0 * fit];
+            let cog_grab = 16.0 * fit;
+            let arrows = TunerUi::arrows(cog, cog_grab);
+            // Clear of the cog's grab by the eight pixels of air the placement
+            // counts, so no press can ever answer for both controls.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= cog[0] - cog_grab - 8.0,
+                "the pair crowds the cog at {w} x {h}: the redo's box ends at {}, \
+                 the cog's grab begins at {}",
+                arrows.redo()[0] + arrows.touch,
+                cog[0] - cog_grab
+            );
+            // Whole click boxes, inside the window on every side: a target that
+            // hangs off an edge is a target the pointer leaves.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= w / 2.0,
+                "the redo's box leaves the right edge at {w} x {h}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -w / 2.0,
+                "the undo's box leaves the left edge at {w} x {h}"
+            );
+            assert!(
+                arrows.at[1] + arrows.touch <= h / 2.0,
+                "the pair's box leaves the top edge at {w} x {h}: its ceiling is {}, \
+                 the edge is at {}",
+                arrows.at[1] + arrows.touch,
+                h / 2.0
+            );
+            // And clear of the one other thing on this line: a hosted panel
+            // prints its audio summary from the left margin at 16.2 × fit.
+            // Measured with the metric the axis tests state — seven pixels to a
+            // glyph of twelve — at the longest line the panel can print, so the
+            // corner stays the arrows' in a host build too.
+            let summary = "4294967295 in · 4294967295 out · rate unavailable";
+            let glyph = 7.0 * (16.2 * fit / 12.0);
+            let end = -w / 2.0 + 16.0 * fit + summary.chars().count() as f32 * glyph;
+            assert!(
+                arrows.at[0] - arrows.touch > end,
+                "the pair stands on the hosted summary at {w} x {h}: it ends at \
+                 {end}, the undo's box begins at {}",
+                arrows.at[0] - arrows.touch
+            );
+        }
     }
 }

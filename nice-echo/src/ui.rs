@@ -19,6 +19,9 @@
 use crate::{EchoParams, EchoSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use nice_common::knob::{self, AMBER, BORE, GREEN, MUTED, PANEL, TEXT};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
@@ -75,7 +78,7 @@ const BG: Color = rgb(32, 28, 44);
 /// place in the layout, and nothing else about a dial lives here — value, range
 /// and formatting come off the parameter itself, so a range change in `lib.rs`
 /// cannot leave the view disagreeing with the DSP.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dial {
     RepeatRate,
     Intensity,
@@ -160,7 +163,7 @@ impl Dial {
 /// has no slot: twelve names do not fit a column, so it gets a stepped rotary
 /// of its own at the bottom — turned by drag or wheel, detenting through the
 /// twelve positions the way the panel switch does.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Switch {
     Mode,
     Echo,
@@ -252,6 +255,95 @@ fn mode_detent(travel: f32, delta_px: f32, start: f32) -> usize {
     ((t * last).round() as usize).min(crate::dsp::MODES - 1)
 }
 
+/// One thing the operator did to one control, in the two values that describe
+/// it: what the control held before, and what it holds now.
+///
+/// Both are carried, and neither is looked up at replay time, because the world
+/// the step returns to may have moved on: a step can be walked a hundred frames
+/// later, after automation has touched the same parameter, and a step that had
+/// to ask what used to be there would find out too late that nothing remembers.
+/// That is the rule [`nice_common::history`] is built on; what lives here is
+/// only this panel's vocabulary and the split between its two kinds of act.
+///
+/// A dial is travel and the Mode knob is a turn, so both name the act they
+/// belong to and the stack folds the frames or detents of one hand into the one
+/// step worth taking back. The two switches in the columns have positions and no
+/// travel — a click of a toggle is a whole act — so they name nothing, every
+/// click stands alone, and a step back walks one position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Dial { dial: Dial, from: f32, to: f32 },
+    Switch { switch: Switch, from: i32, to: i32 },
+}
+
+impl Step {
+    /// Which of the panel's controls this step stands on, in the one number the
+    /// stack folds on: the dials counted as they are declared and the switches
+    /// counted after them, so a turn of the Mode knob can never be taken for a
+    /// dial. Only the two kinds that fold are ever asked, but a number looked up
+    /// in one place cannot drift from the control it names.
+    fn column(self) -> u64 {
+        match self {
+            Step::Dial { dial, .. } => {
+                Dial::ALL.iter().position(|one| *one == dial).unwrap_or(0) as u64
+            }
+            Step::Switch { switch, .. } => {
+                Dial::ALL.len() as u64
+                    + Switch::ALL
+                        .iter()
+                        .position(|one| *one == switch)
+                        .unwrap_or(0) as u64
+            }
+        }
+    }
+}
+
+impl Command for Step {
+    fn label(&self) -> String {
+        match self {
+            // The panel's own caption and the panel's own readout, joined: the
+            // words the control prints next to itself, which are the words the
+            // operator just watched move.
+            Step::Dial { dial, to, .. } => format!("{} {}", dial.label(), dial.readout(*to)),
+            Step::Switch { switch, to, .. } => format!(
+                "{} {}",
+                switch.label(),
+                usize::try_from(*to)
+                    .ok()
+                    .and_then(|position| switch.positions().get(position))
+                    .copied()
+                    .unwrap_or("?")
+            ),
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        match self {
+            Step::Dial { .. }
+            | Step::Switch {
+                switch: Switch::Mode,
+                ..
+            } => Some((0, self.column(), 0)),
+            Step::Switch { .. } => None,
+        }
+    }
+
+    fn fold(&mut self, later: &Self) {
+        match (self, later) {
+            (Step::Dial { to, .. }, Step::Dial { to: last, .. }) => *to = *last,
+            (Step::Switch { to, .. }, Step::Switch { to: last, .. }) => *to = *last,
+            _ => {}
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::Dial { from, to, .. } => from == to,
+            Step::Switch { from, to, .. } => from == to,
+        }
+    }
+}
+
 /// What the pointer is on. A control of the view's own making: the cog is not a
 /// parameter in this sense, so it is named beside them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -316,8 +408,10 @@ enum Drag {
     Dial(Dial),
     /// The Mode rotary: a drag winds through the twelve detents, and every
     /// detent it crosses is written as it is crossed — the way turning a
-    /// panel switch makes the machine change as your hand moves.
-    Mode,
+    /// panel switch makes the machine change as your hand moves. The position
+    /// the press found rides along with it, because that, and not the previous
+    /// detent, is where the one step the turn leaves in the history starts.
+    Mode(i32),
 }
 
 pub struct EchoUi {
@@ -330,15 +424,33 @@ pub struct EchoUi {
     output_meter: PeakMeter,
     was_down: bool,
     drag: Option<Drag>,
-    /// The pointer coordinate and control value at the moment a drag grabbed:
-    /// moves are deltas from there, so the value under the finger never jumps,
-    /// however the control was last set.
+    /// The pointer coordinate and the dial's own value at the moment a drag
+    /// grabbed: moves are deltas from there, so the value under the finger never
+    /// jumps, however the control was last set — and it is the same number a
+    /// drag's step starts from.
     drag_anchor: f32,
     drag_start: f32,
     hovered: Option<Hit>,
     /// What the current press started on. A release over the same thing is a
     /// click; a release anywhere else was a drag that wandered off.
     armed: Option<Hit>,
+    /// What this window can take back. The stack belongs to the window and not
+    /// to the plugin, because it is the hand at this window's controls that is
+    /// being undone: two instances of this panel over one set of parameters each
+    /// undo their own work, and neither is surprised by the other.
+    history: History<Step>,
+    /// The chord this panel's window heard, parked there by the event thread.
+    /// Shared with the window, so a view rebuilt after a lost device starts
+    /// listening on the box its operator has already been pressing.
+    chords: Arc<Chords>,
+    /// A step an arrow asked for, which waits for the top of a frame the way the
+    /// chord does. Both doors only ask; one frame runs one of them.
+    asked: Option<Direction>,
+    /// Whether what is being written right now came out of the history rather
+    /// than out of the operator's hand. Recording is off while it is set, which
+    /// is the whole of what keeps an undo from writing itself down and then
+    /// handing back its own taking-back as the next step.
+    replaying: bool,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -369,6 +481,10 @@ impl EchoUi {
             drag_start: 0.0,
             hovered: None,
             armed: None,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
+            replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -394,6 +510,14 @@ impl EchoUi {
     /// the truth and carry the writes instead.
     pub fn set_gui_context(&mut self, context: GuiContext) {
         self.context = Some(context);
+    }
+
+    /// Receives the box the window parks its `Ctrl-Z` in. The view cannot hear
+    /// the chord itself — the key events come to the window, and this end only
+    /// ever sees a frame — so the window hands over the mailbox and the view
+    /// reads it once a frame, at the top, before it reads anything else.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
     }
 
     fn text(&self, ctx: &mut Context, x: f32, y: f32, text: String, size: f32, color: Color) {
@@ -424,11 +548,30 @@ impl EchoUi {
         }
     }
 
-    /// A dial write: clamp through the parameter's own range, ride the host's
-    /// automation door when there is one, and always leave the cell saying the
-    /// same thing — in a host the next block's mirror confirms it, in standalone
-    /// the cell *is* the sound.
+    /// A dial write worth remembering: the door the wheel walks and the door a
+    /// replay of the history walks, with the value the control held read *before*
+    /// the write so that the step carries both of its values. The settings file
+    /// is written after it, from here and not from the caller, because what the
+    /// history puts back is as much what the player left this panel with as what
+    /// their own hand left there.
     fn set_dial(&mut self, params: &EchoParams, dial: Dial, value: f32) {
+        let from = self.dial_value(params, dial);
+        let to = self.write_dial(params, dial, value);
+        self.record(Step::Dial { dial, from, to });
+        self.save_preferences();
+    }
+
+    /// The write on its own: clamp through the parameter's own range, ride the
+    /// host's automation door when there is one, and always leave the cell saying
+    /// the same thing — in a host the next block's mirror confirms it, in
+    /// standalone the cell *is* the sound. A drag goes through here rather than
+    /// through [`Self::set_dial`], because the step a drag belongs to starts where
+    /// the press found the dial, not where last frame left it. Answers with the
+    /// value that was actually written, because that is the value a step has to be
+    /// written down as: the number the pointer asked for may never have existed on
+    /// the parameter, and a step holding it would move the dial somewhere it
+    /// cannot go.
+    fn write_dial(&self, params: &EchoParams, dial: Dial, value: f32) -> f32 {
         let param = dial.param(params);
         let t = param.range().normalize(value).clamp(0.0, 1.0);
         let value = param.range().unnormalize(t);
@@ -436,26 +579,33 @@ impl EchoUi {
             context.param_setter().set_parameter(param, value);
         }
         dial.cell(&self.shared).store(value);
+        value
     }
 
     fn set_switch(&mut self, params: &EchoParams, switch: Switch, position: i32) {
+        let from = self.switch_value(params, switch);
         let param = switch.param(params);
         if let Some(context) = &self.context {
             context.param_setter().begin_set_parameter(param);
         }
-        self.write_switch(params, switch, position);
+        let to = self.write_switch(params, switch, position);
         if let Some(context) = &self.context {
             context.param_setter().end_set_parameter(param);
         }
+        self.record(Step::Switch { switch, from, to });
         self.save_preferences();
     }
 
-    /// A switch write without the automation door's begin/end pair or the
-    /// settings file. A drag brackets its whole travel in one pair of those
+    /// A switch write without the automation door's begin/end pair, the settings
+    /// file or the record: a drag brackets its whole travel in one pair of those
     /// and saves once at the release, rather than announcing every detent
     /// it crosses as a separate gesture the host would have to undo one by
-    /// one.
-    fn write_switch(&mut self, params: &EchoParams, switch: Switch, position: i32) {
+    /// one. A turn of the Mode knob writes through here and records its one step
+    /// itself, from the position the press found. Answers with the position that
+    /// was actually written, clamped into the parameter's own range so a stale
+    /// cell or a hand-edited file cannot put a switch in a position it does not
+    /// have.
+    fn write_switch(&mut self, params: &EchoParams, switch: Switch, position: i32) -> i32 {
         let param = switch.param(params);
         let (min, max) = switch.bounds(params);
         let position = position.clamp(min, max);
@@ -463,6 +613,58 @@ impl EchoUi {
             context.param_setter().set_parameter(param, position);
         }
         switch.cell(&self.shared).store(position);
+        position
+    }
+
+    /// Write a step down, unless it was the history that moved the value: a step
+    /// that recorded itself would leave the operator undoing an undo, and the step
+    /// back they asked for would be the thing that got taken back.
+    fn record(&mut self, step: Step) {
+        if !self.replaying {
+            self.history.record(step);
+        }
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step there
+    /// was none of has not happened, and a stack that moved anyway would leave the
+    /// operator standing one step away from the picture in front of them. Running
+    /// it means the same two doors the operator's own hand uses, with recording off
+    /// for the duration — so a host hears a replay as the writes they are, while
+    /// the walk itself is never written down again.
+    fn apply_history(&mut self, params: &EchoParams, direction: Direction) {
+        let Some(step) = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        }
+        .copied() else {
+            #[cfg(feature = "standalone")]
+            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+                self.message = match direction {
+                    Direction::Undo => "Nothing left to undo".into(),
+                    Direction::Redo => "Nothing to redo".into(),
+                };
+            }
+            return;
+        };
+        self.replaying = true;
+        match (step, direction) {
+            (Step::Dial { dial, from, .. }, Direction::Undo) => self.set_dial(params, dial, from),
+            (Step::Dial { dial, to, .. }, Direction::Redo) => self.set_dial(params, dial, to),
+            (Step::Switch { switch, from, .. }, Direction::Undo) => {
+                self.set_switch(params, switch, from)
+            }
+            (Step::Switch { switch, to, .. }, Direction::Redo) => {
+                self.set_switch(params, switch, to)
+            }
+        }
+        self.replaying = false;
+        self.history.commit(direction);
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
     }
 
     /// Standalone persistence: what the player sets is what the next launch
@@ -708,6 +910,11 @@ impl Process for EchoUi {
         }
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) && self.settings_page {
+            // The page owns the panel, the chord included: an ask heard here is
+            // emptied out rather than kept, because a step that walked the
+            // controls while the operator was choosing an audio device would
+            // arrive as news when the page closed.
+            let _ = self.chords.take();
             self.draw_settings_page(ctx);
             return;
         }
@@ -715,6 +922,15 @@ impl Process for EchoUi {
             self.text(ctx, 0.0, 0.0, "NICE BRAIN LAG MULTI".into(), 24.0, MUTED);
             return;
         };
+        // One step, if the operator asked for one — by the chord the window heard
+        // on its event stream, or by a click on the arrows at the panel's right
+        // hand end. It runs here, above everything the frame reads, so the picture
+        // drawn below is the picture after the walk and the newest ask is the one
+        // that wins.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if let Some(direction) = ask {
+            self.apply_history(&params, direction);
+        }
         let (w, h) = ctx.size();
         let layout = Layout::new(w, h);
         let fit = layout.fit;
@@ -728,6 +944,30 @@ impl Process for EchoUi {
         let mode_y = layout.mode_y;
         let mode_radius = layout.mode_radius;
 
+        // The two arrows, so that a step back does not depend on knowing a chord or
+        // on reaching a keyboard: the same pair the rack draws, out of the same
+        // font. This panel's top-right corner belongs to the cog — the cog stands
+        // on the title's line, and it is the one control here that only exists in a
+        // standalone build — so a pair painted in every build counts back from its
+        // plate instead of standing on it: the cog's own sixteen pixels, the twelve
+        // of a touch box, the twenty-six between the arrows, and four of air.
+        // `the_arrows_stand_beside_the_cog_the_panel_has` holds that at every size
+        // the window can be resized to. The size is fixed rather than scaled, as
+        // the cog's is, so the pair is a twenty-four pixel target wherever the
+        // panel is drawn.
+        let arrows = Pair {
+            at: [cog_x - 58.0, y_title],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink {
+                // Where this panel's chrome — the cog's plate above all — is drawn,
+                // so the arrows sit with it rather than under it.
+                z: 1.0,
+                ..Default::default()
+            },
+        };
+
         let rows = self.rows(&params, &layout);
 
         // ---- pointer bookkeeping: an edge on press, a delta against this
@@ -738,6 +978,18 @@ impl Process for EchoUi {
         let released = !down && self.was_down;
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
+
+        // An arrow gets the first claim on a press: it stands where nothing else is
+        // clickable, and a step taken here must not also grab whatever the corner
+        // ever grows next to it.
+        if pressed
+            && let Some([mx, my]) = mouse
+            && let Some(direction) = arrows.press(&self.history, [mx, my])
+        {
+            // Asked for, not done: the walk runs at the top of the next frame,
+            // through the same door the chord uses.
+            self.asked = Some(direction);
+        }
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
@@ -760,10 +1012,7 @@ impl Process for EchoUi {
             self.armed = hover;
             self.drag_anchor = mouse.map(|[mx, _]| mx).unwrap_or(0.0);
             if let Some(Hit::Dial(dial)) = hover {
-                self.drag_start = dial
-                    .param(&params)
-                    .range()
-                    .normalize(self.dial_value(&params, dial));
+                self.drag_start = self.dial_value(&params, dial);
                 self.drag = Some(Drag::Dial(dial));
                 if let Some(context) = &self.context {
                     context
@@ -771,12 +1020,13 @@ impl Process for EchoUi {
                         .begin_set_parameter(dial.param(&params));
                 }
             } else if hover == Some(Hit::Switch(Switch::Mode)) {
-                // The knob is grabbed where it points: the drag is a delta
-                // from this detent, exactly as a dial's is from its value.
+                // The knob is grabbed where it points: the drag is a delta from
+                // this detent, exactly as a dial's is from its value — and the
+                // detent itself rides along in the grab, because it is where the
+                // one step this turn leaves behind starts.
                 let last = crate::dsp::MODES as i32 - 1;
-                self.drag_start =
-                    self.switch_value(&params, Switch::Mode).clamp(0, last) as f32 / last as f32;
-                self.drag = Some(Drag::Mode);
+                let detent = self.switch_value(&params, Switch::Mode).clamp(0, last);
+                self.drag = Some(Drag::Mode(detent));
                 if let Some(context) = &self.context {
                     context.param_setter().begin_set_parameter(&params.mode);
                 }
@@ -792,16 +1042,40 @@ impl Process for EchoUi {
             match dragged {
                 Drag::Dial(dial) => {
                     let param = dial.param(&params);
-                    let t = (self.drag_start + (mx - self.drag_anchor) / travel).clamp(0.0, 1.0);
+                    let t = (param.range().normalize(self.drag_start)
+                        + (mx - self.drag_anchor) / travel)
+                        .clamp(0.0, 1.0);
                     let value = param.range().unnormalize(t);
-                    self.set_dial(&params, dial, value);
+                    // The frame's write, and the step it is a frame of. `from`
+                    // is the value this frame found, not the one the press
+                    // found: folding only ever moves `to`, so the step the stack
+                    // is left holding still runs from where the hand grabbed —
+                    // and the frame that walks the dial back to that number
+                    // arrives with two different values, folds, and leaves a
+                    // void tip for the stack to take out. Spelled from the grab
+                    // instead, that last frame would be void on arrival, be
+                    // dropped before it could fold, and leave behind a step for
+                    // a drag that had changed nothing.
+                    let from = self.dial_value(&params, dial);
+                    let to = self.write_dial(&params, dial, value);
+                    self.record(Step::Dial { dial, from, to });
                 }
-                Drag::Mode => {
+                Drag::Mode(from) => {
                     // Every detent the hand crosses is written as it is
-                    // crossed; the sound follows the knob mid-turn.
-                    let detent = mode_detent(travel, mx - self.drag_anchor, self.drag_start);
+                    // crossed; the sound follows the knob mid-turn. The step is
+                    // written once for the turn, because the frames of a turn are
+                    // one act: `from` is the detent the press found, so the fold
+                    // leaves a step that puts the knob back under the hand.
+                    let last = crate::dsp::MODES as i32 - 1;
+                    let detent =
+                        mode_detent(travel, mx - self.drag_anchor, from as f32 / last as f32);
                     if detent as i32 != self.switch_value(&params, Switch::Mode) {
-                        self.write_switch(&params, Switch::Mode, detent as i32);
+                        let to = self.write_switch(&params, Switch::Mode, detent as i32);
+                        self.record(Step::Switch {
+                            switch: Switch::Mode,
+                            from,
+                            to,
+                        });
                     }
                 }
             }
@@ -812,7 +1086,7 @@ impl Process for EchoUi {
                     let setter = context.param_setter();
                     match dragged {
                         Drag::Dial(dial) => setter.end_set_parameter(dial.param(&params)),
-                        Drag::Mode => setter.end_set_parameter(&params.mode),
+                        Drag::Mode(_) => setter.end_set_parameter(&params.mode),
                     }
                 }
                 self.save_preferences();
@@ -856,7 +1130,6 @@ impl Process for EchoUi {
                         .clamp(0.0, 1.0);
                     let value = param.range().unnormalize(t);
                     self.set_dial(&params, dial, value);
-                    self.save_preferences();
                 }
                 Some(Hit::Switch(switch)) => {
                     let current = self.switch_value(&params, switch);
@@ -1016,7 +1289,7 @@ impl Process for EchoUi {
         // and the two lines under it name the position and say, in words
         // the mode table itself writes, what that position routes.
         let mode_hot = self.hovered == Some(Hit::Switch(Switch::Mode))
-            || matches!(self.drag, Some(Drag::Mode));
+            || matches!(self.drag, Some(Drag::Mode(_)));
         let mode_value = self
             .switch_value(&params, Switch::Mode)
             .clamp(0, crate::dsp::MODES as i32 - 1) as usize;
@@ -1080,8 +1353,8 @@ impl Process for EchoUi {
             if mode_hot { AMBER } else { MUTED },
         );
 
-        // The cog, last of the chrome: a plate, an icon, and — the one door the
-        // plugin build does not have — the app's own audio.
+        // The cog: a plate, an icon, and — the one door the plugin build does not
+        // have — the app's own audio.
         if cog {
             ctx.rectangle(cog_x, y_title, 16.0, 16.0, PANEL, 0.5);
             ctx.text(
@@ -1099,6 +1372,13 @@ impl Process for EchoUi {
                 1.0,
             );
         }
+
+        // The two arrows, last of the chrome and first to answer a press: what the
+        // keyboard does with a chord, this panel also offers to the pointer, so
+        // that a player who wound the Intensity into a howl has a thing to point
+        // at. They stand on the title's line beside the cog, and they are painted
+        // here, after every plate, so nothing comes over them.
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things a
         // host would otherwise be the player's only channel for.
@@ -1165,7 +1445,9 @@ impl Process for EchoUi {
 /// not a button.
 #[cfg(test)]
 mod tests {
-    use super::{Dial, Layout, Placement, Switch, mode_detent};
+    use super::{
+        Command, Dial, Direction, History, Ink, Layout, Pair, Placement, Step, Switch, mode_detent,
+    };
 
     #[test]
     fn every_control_has_a_caption_a_tip_and_a_place() {
@@ -1387,5 +1669,275 @@ mod tests {
             "the design width lost meter length: {}",
             design.half
         );
+    }
+
+    /// Walk the stack the one way its own doc asks for: read the tip, run it —
+    /// here, say nothing, since these tests are about the stack and not about the
+    /// parameters — and move the tip only for a step there was.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }
+        .copied();
+        if step.is_some() {
+            history.commit(direction);
+        }
+        step
+    }
+
+    /// A dial's travel, spelled shortly, because these tests name a great many of
+    /// them.
+    fn dial(dial: Dial, from: f32, to: f32) -> Step {
+        Step::Dial { dial, from, to }
+    }
+
+    /// A click on one of the two switches standing in the columns.
+    fn click(switch: Switch, from: i32, to: i32) -> Step {
+        Step::Switch { switch, from, to }
+    }
+
+    /// A detent crossed on the Mode knob.
+    fn turn(from: i32, to: i32) -> Step {
+        Step::Switch {
+            switch: Switch::Mode,
+            from,
+            to,
+        }
+    }
+
+    #[test]
+    fn one_drag_across_a_dial_is_one_step_back() {
+        // The frames of one drag on Intensity. The view wrote the parameter on
+        // every one of them, because that is what a continuous control means: the
+        // value moved three times and the operator moved the knob once.
+        let mut history = History::default();
+        history.record(dial(Dial::Intensity, 0.4, 0.5));
+        history.record(dial(Dial::Intensity, 0.5, 0.62));
+        history.record(dial(Dial::Intensity, 0.62, 0.8));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Intensity, 0.4, 0.8)),
+            "one step back, to where the drag picked the knob up"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(dial(Dial::Intensity, 0.4, 0.8)),
+            "and one step on puts it down where the drag left it"
+        );
+
+        // A slip: the pointer went down on a dial, wobbled, and came up on the
+        // value it found. The view cannot know that at the time, so it writes the
+        // write; the stack is what knows it was nothing.
+        history.record(dial(Dial::Treble, 0.5, 0.5));
+        assert!(
+            history.can_undo(),
+            "and a slip does not eat the step before it"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Intensity, 0.4, 0.8)),
+            "so Ctrl-Z still takes back the drag, not the wobble"
+        );
+    }
+
+    #[test]
+    fn a_turn_of_the_mode_knob_is_one_step_back() {
+        // Three detents crossed in one turn of the knob. Each one moved the sound
+        // as it was reached — that is the point of a stepped rotary — and each one
+        // is a frame of the same act.
+        let mut history = History::default();
+        history.record(turn(3, 4));
+        history.record(turn(4, 6));
+        history.record(turn(6, 7));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(turn(3, 7)),
+            "the knob goes back to the position the hand took it from"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(turn(3, 7)),
+            "and comes to the position it was let go on"
+        );
+
+        // A turn out and a turn back: every detent was real, and there is nothing
+        // there for Ctrl-Z to take back.
+        let mut home = History::default();
+        home.record(turn(7, 9));
+        home.record(turn(9, 7));
+        assert!(
+            !home.can_undo(),
+            "a knob wound out and back to itself leaves no step behind"
+        );
+    }
+
+    #[test]
+    fn a_run_of_writes_folds_onto_its_own_dial_and_a_click_stands_alone() {
+        let mut history = History::default();
+        // Two wheel notches on the bass dial: one act.
+        history.record(dial(Dial::Bass, 0.5, 0.55));
+        history.record(dial(Dial::Bass, 0.55, 0.6));
+        // The treble in between: a different control, so a different act even
+        // though the numbers are the same shape.
+        history.record(dial(Dial::Treble, 0.5, 0.45));
+        // And back to the bass. The run that folded at the tip has ended, so this
+        // is the operator's second act on that dial and takes back on its own.
+        history.record(dial(Dial::Bass, 0.6, 0.7));
+        // Two clicks on the output-level selector, which has positions and no
+        // travel.
+        history.record(click(Switch::OutputLevel, 0, 1));
+        history.record(click(Switch::OutputLevel, 1, 2));
+
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(click(Switch::OutputLevel, 1, 2)),
+            "the second click first, and not folded into the first"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(click(Switch::OutputLevel, 0, 1)),
+            "two clicks on one switch are two steps back"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Bass, 0.6, 0.7))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Treble, 0.5, 0.45))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Bass, 0.5, 0.6)),
+            "both notches together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            None,
+            "and no further back than that"
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_control_and_where_it_left_it() {
+        // The words the control prints beside itself, which are the words the
+        // operator just watched move.
+        assert_eq!(dial(Dial::Intensity, 0.0, 0.42).label(), "INTENSITY 42%");
+        assert_eq!(click(Switch::Echo, 0, 1).label(), "ECHO SWITCH Echo");
+        assert_eq!(click(Switch::OutputLevel, 2, 0).label(), "OUTPUT LEVEL H");
+        assert_eq!(turn(0, 6).label(), "MODE 7");
+        // The repeat rate is the one dial whose readout is not a percentage, and
+        // its label is the same caption with the milliseconds the panel prints.
+        assert_eq!(
+            dial(Dial::RepeatRate, 0.0, 0.5).label(),
+            format!("REPEAT RATE {}", Dial::RepeatRate.readout(0.5))
+        );
+        // A position the panel does not have — from a settings file, say, at
+        // either end of the integers — is still a step, and still says which
+        // control it belongs to.
+        assert_eq!(turn(0, 40).label(), "MODE ?");
+        assert_eq!(click(Switch::Echo, 0, -2).label(), "ECHO SWITCH ?");
+
+        // The number the stack folds on: the dials as they are declared, the
+        // switches counted after them, and no number at all for a click.
+        assert_eq!(
+            dial(Dial::RepeatRate, 0.0, 1.0)
+                .gesture()
+                .map(|(_, c, _)| c),
+            Some(0)
+        );
+        assert_eq!(
+            dial(Dial::ReverbVolume, 0.0, 1.0)
+                .gesture()
+                .map(|(_, c, _)| c),
+            Some((Dial::ALL.len() - 1) as u64)
+        );
+        assert_eq!(
+            turn(0, 1).gesture().map(|(_, c, _)| c),
+            Some(Dial::ALL.len() as u64),
+            "the Mode knob stands after every dial, so a turn never folds onto one"
+        );
+        assert_eq!(
+            click(Switch::Echo, 0, 1).gesture(),
+            None,
+            "a toggle has no travel to fold"
+        );
+        assert_eq!(click(Switch::OutputLevel, 0, 1).gesture(), None);
+    }
+
+    /// The pair as the panel places it, so the test argues about the same numbers
+    /// the drawing does.
+    fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
+        Pair {
+            at: [w / 2.0 - 26.0 * fit - 58.0, y_title],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink::default(),
+        }
+    }
+
+    #[test]
+    fn the_arrows_stand_beside_the_cog_the_panel_has() {
+        // This panel's top-right corner belongs to the cog: it is drawn on the
+        // title's line at `w/2 − 26·fit`, and it is the one control here that only
+        // exists in a standalone build, while the arrows are drawn in both. So the
+        // pair counts back from the cog's plate, and the numbers it counts are the
+        // ones this test re-states — the cog's own ±16 box, the pair's twelve of
+        // touch box, the twenty-six between the two arrows, and four of air — at
+        // every size the window can be resized to, the smallest of them first.
+        for (width, height) in [(620.0f32, 400.0), (900.0, 520.0), (2_000.0, 1_200.0)] {
+            let layout = Layout::new(width, height);
+            let fit = layout.fit;
+            let y_title = height / 2.0 - 26.0 * fit;
+            let cog_x = width / 2.0 - 26.0 * fit;
+            let arrows = arrows(width, fit, y_title);
+            // Clear of the cog's plate and of the box a press is accepted over, so
+            // a pointer aimed at the one never asks for the other.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= cog_x - 16.0,
+                "the redo's box reaches the cog at {width} x {height}: it ends at {}, \
+                 the cog's box starts at {}",
+                arrows.redo()[0] + arrows.touch,
+                cog_x - 16.0
+            );
+            // Inside the window with its box, both ways: a target hanging off the
+            // edge is a target the pointer leaves.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= width / 2.0,
+                "the redo's box leaves the window at {width} x {height}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -width / 2.0,
+                "the undo's box leaves the window at {width} x {height}"
+            );
+            // Above the first row's hit box, which is as high as the controls reach
+            // and the only hit box near the line: the pair answers a pointer aimed
+            // at the corner, and nothing down the panel may answer it too.
+            let row_top = layout.row_y(0) + 11.0 * fit;
+            assert!(
+                arrows.at[1] - arrows.touch > row_top,
+                "the arrows reach down into the first row at {width} x {height}: their \
+                 floor is {}, the row's box tops out at {}",
+                arrows.at[1] - arrows.touch,
+                row_top
+            );
+            // And clear of the title and its subtitle, the only other things on the
+            // line. Measured with the metric this crate's other geometry tests
+            // state — seven pixels to a twelve-pixel glyph — scaled to the size
+            // each of them is printed at.
+            let glyph = |size: f32| 7.0 * (size / 12.0) * fit;
+            let margin = -width / 2.0 + 22.0 * fit;
+            let title = margin + "NICE BRAIN LAG MULTI".len() as f32 * glyph(21.0);
+            let subtitle =
+                margin + "MODELLED ON THE ROLAND RE-201 SPACE ECHO".len() as f32 * glyph(12.0);
+            assert!(
+                arrows.at[0] - arrows.touch > title.max(subtitle) + 16.0 * fit,
+                "the arrows stand on the title at {width} x {height}: it ends at {title}, \
+                 the subtitle at {subtitle}, the undo's box starts at {}",
+                arrows.at[0] - arrows.touch
+            );
+        }
     }
 }

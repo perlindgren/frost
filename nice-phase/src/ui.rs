@@ -10,6 +10,9 @@ use crate::dsp::{self, Mode};
 use crate::{PhaseParams, PhaseSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
@@ -69,7 +72,7 @@ const MUTED: Color = rgb(150, 142, 166);
 /// lives here — value, range and formatting all come off the parameter
 /// itself, so a range change in `lib.rs` cannot leave the view disagreeing
 /// with the DSP.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knob {
     Speed,
     Mode,
@@ -175,6 +178,65 @@ enum Drag {
     Knob(Knob),
 }
 
+/// One thing the operator did to one control, in the two values that describe
+/// it: what the control held before, and what it holds now. Both are carried,
+/// because the world a step returns to may have moved on — a step is walked
+/// whenever the chord is heard, which can be long after the act and after
+/// automation has been at the same parameter — and nothing here remembers what
+/// used to be there. This is the rule [`nice_common::history`] is built on;
+/// what lives here is only this panel's vocabulary.
+///
+/// A knob is a continuous thing, so [`Step::Dial`] names the knob it belongs to
+/// and a run of writes to one knob folds into one step: the release of a drag
+/// and every notch of the wheel that follows it are the operator setting *that
+/// knob*, once. A mode button has positions and no travel, so [`Step::Mode`]
+/// names nothing and every click takes back on its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Dial { knob: Knob, from: f32, to: f32 },
+    Mode { from: usize, to: usize },
+}
+
+impl Command for Step {
+    fn label(&self) -> String {
+        match self {
+            // The knob's own readout, so a step says `SPEED 3.5 Hz` and
+            // `OUT -2.0 dB` in the units the panel prints under them.
+            Step::Dial { knob, to, .. } => format!("{} {}", knob.label(), knob.readout(*to)),
+            Step::Mode { to, .. } => format!(
+                "MODE {}",
+                dsp::MODES.get(*to).map(|one| one.name).unwrap_or("?")
+            ),
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        match self {
+            Step::Dial { knob, .. } => Some((
+                0,
+                Knob::ALL.iter().position(|one| *one == *knob).unwrap_or(0) as u64,
+                0,
+            )),
+            Step::Mode { .. } => None,
+        }
+    }
+
+    fn fold(&mut self, later: &Self) {
+        match (self, later) {
+            (Step::Dial { to, .. }, Step::Dial { to: last, .. }) => *to = *last,
+            (Step::Mode { to, .. }, Step::Mode { to: last, .. }) => *to = *last,
+            _ => {}
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::Dial { from, to, .. } => from == to,
+            Step::Mode { from, to } => from == to,
+        }
+    }
+}
+
 pub struct PhaseUi {
     shared: Arc<PhaseSharedState>,
     font: Arc<[u8]>,
@@ -198,6 +260,18 @@ pub struct PhaseUi {
     /// What the current press started on. A release over the same thing is
     /// a click; a release anywhere else was a drag that wandered off.
     armed: Option<Hover>,
+    /// What the operator did to this panel, newest last, so Ctrl-Z has
+    /// something to take back. It lives here rather than with the window
+    /// because a step is written by the same code that writes a parameter, and
+    /// it is not saved: undo is this sitting-down's doing, not the patch's.
+    history: History<Step>,
+    /// The box the window drops an heard chord into. The window owns it, not
+    /// this panel, so a rebuild after an audio device went away starts on a
+    /// fresh stack and an old mailbox.
+    chords: Arc<Chords>,
+    /// A step the pointer asked for by clicking an arrow, kept for the top of
+    /// the next frame, where the keyboard's ask is read too.
+    asked: Option<Direction>,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -228,6 +302,9 @@ impl PhaseUi {
             drag_start: 0.0,
             hovered: None,
             armed: None,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -255,6 +332,14 @@ impl PhaseUi {
         self.context = Some(context);
     }
 
+    /// Receives the mailbox the window drops a heard Ctrl-Z into. The chord is
+    /// heard on the window's event stream, where the keyboard arrives, and the
+    /// panel takes it here when it next draws: a step moves audio, so it walks
+    /// at the top of a frame and not in the middle of an event.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
+    }
+
     fn text(&self, ctx: &mut Context, x: f32, y: f32, text: String, size: f32, color: Color) {
         ctx.text(x, y, &self.font, text, size, TEXT_WEIGHT, color, 0.5);
     }
@@ -275,9 +360,81 @@ impl PhaseUi {
         }
     }
 
+    /// The one door a value goes out through. Where there is a host the value
+    /// rides its setter — the only door automation can hear, and the one the
+    /// host may record or veto — and every build stores into the shared cell
+    /// too, because in standalone the cell *is* the parameter: nice-plug gives
+    /// a `FloatParam` no public setter, and a hostless app has no host to write
+    /// through. The `begin` and `end` of a gesture belong to the caller, so a
+    /// drag stays one gesture to the host while this stays one write.
+    fn write_knob(&mut self, params: &PhaseParams, knob: Knob, value: f32) {
+        if let Some(context) = &self.context {
+            context
+                .param_setter()
+                .set_parameter(knob.param(params), value);
+        }
+        knob.cell(&self.shared).store(value);
+    }
+
+    /// Say that the operator just set a control. A slip — the wheel on a knob
+    /// already at the end of its travel, a drag that came back to where it
+    /// started — is dropped by the stack, which is what makes Ctrl-Z mean "the
+    /// last thing that actually changed something".
+    ///
+    /// There is no flag to keep a replay out of here, and none is needed: these
+    /// calls sit on the pointer's own acts — the release of a drag, a notch of
+    /// the wheel, a click on a name — and a walk runs none of them. It writes
+    /// through [`PhaseUi::write_knob`] and [`PhaseUi::apply_mode`], which record
+    /// nothing.
+    fn record(&mut self, step: Step) {
+        self.history.record(step);
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step
+    /// that was not run has not happened, and a stack that moved anyway would
+    /// leave the operator one step away from the picture in front of them.
+    /// Running one is the same write the operator's own hand makes, so a host
+    /// hears a walk as the parameter change it is.
+    fn apply_history(&mut self, params: &PhaseParams, direction: Direction) {
+        let Some(step) = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        }
+        .copied() else {
+            #[cfg(feature = "standalone")]
+            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+                self.message = match direction {
+                    Direction::Undo => "Nothing left to undo".into(),
+                    Direction::Redo => "Nothing to redo".into(),
+                };
+            }
+            return;
+        };
+        match (step, direction) {
+            (Step::Dial { knob, from, .. }, Direction::Undo) => self.write_knob(params, knob, from),
+            (Step::Dial { knob, to, .. }, Direction::Redo) => self.write_knob(params, knob, to),
+            (Step::Mode { from, .. }, Direction::Undo) => self.apply_mode(params, from),
+            (Step::Mode { to, .. }, Direction::Redo) => self.apply_mode(params, to),
+        }
+        self.history.commit(direction);
+        // The walk ends an act like any other, so it is where the settings file
+        // is written: what the player left this panel with is what the next
+        // launch seeds from, and a step back leaves the panel with something too.
+        self.save_preferences();
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
+    }
+
     /// A mode button is one parameter write — that is the whole of it, which
     /// is why a button, a host preset and a hand-edit of the settings file
-    /// all mean the same thing to this plugin.
+    /// all mean the same thing to this plugin. The settings file is not written
+    /// here: the act that ends with this call writes it, once, so that a drag, a
+    /// notch and a walk through the record each say their piece once and not once
+    /// per frame.
     fn apply_mode(&mut self, params: &PhaseParams, index: usize) {
         if let Some(setter) = self.context.as_ref().map(|context| context.param_setter()) {
             setter.begin_set_parameter(&params.mode);
@@ -287,7 +444,6 @@ impl PhaseUi {
         // The cell takes the write either way: in a host the next block's
         // mirror confirms it, in standalone it is the sound.
         self.shared.mode.store(index as f32);
-        self.save_preferences();
     }
 
     /// Standalone persistence: what the player sets is what the next launch
@@ -437,6 +593,11 @@ impl Process for PhaseUi {
         }
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) && self.settings_page {
+            // The page owns the panel, including the chord: an ask heard here is
+            // emptied out rather than kept, because a step that walked the
+            // controls while the operator was choosing an audio device would
+            // arrive as news when the page closed.
+            let _ = self.chords.take();
             self.draw_settings_page(ctx);
             return;
         }
@@ -446,6 +607,15 @@ impl Process for PhaseUi {
             self.text(ctx, 0.0, 0.0, "NICE PHASE".into(), 24.0, MUTED);
             return;
         };
+        // One step, if the operator asked for one — by the chord the window
+        // heard on its event stream, or by a click on the arrows at the panel's
+        // corner. It runs here, above everything the frame reads, so the picture
+        // drawn below is the picture after the walk, and the newest ask is the
+        // one that wins.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if let Some(direction) = ask {
+            self.apply_history(&params, direction);
+        }
         // Geometry first: every row's position comes from the window, and
         // both the drawing and the hit tests below read these numbers, so
         // what you can click is exactly what you can see.
@@ -485,6 +655,29 @@ impl Process for PhaseUi {
         // host, so there would be nothing behind the door to open.
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
+        // The two arrows, at the panel's bottom-right corner beside the cog:
+        // what the keyboard does with a chord, this panel also offers to the
+        // pointer, so an operator who swept SPEED too far has a thing to point
+        // at. The corner is where the cog already lives; the title row's right
+        // end is not, because the mode names are right-aligned on it. The size
+        // is fixed pixels rather than scaled, as the cog's plate is, so the pair
+        // is a twenty-four pixel target however big the window is drawn. The
+        // redo stands thirty-two pixels left of the cog's centre, which at the
+        // smallest window this panel resizes to keeps its box four pixels clear
+        // of the cog's own hover box and clear of the rail above it —
+        // `the_arrows_stand_in_the_corner_beside_the_cog` holds that line.
+        let arrows = Pair {
+            at: [cog_x - 58.0, cog_y],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink {
+                // With the cog's glyph and not under the plates: this panel
+                // draws its chrome at 0.5 and its icons at 1.0.
+                z: 1.0,
+                ..Default::default()
+            },
+        };
 
         // Meter values: the audio thread publishes linear readings and
         // stamps the frame it published one; a thread that has gone quiet
@@ -530,6 +723,17 @@ impl Process for PhaseUi {
         let released = !down && self.was_down;
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
+        // An arrow gets the first claim on a press: it stands in a corner of its
+        // own, and a step asked for here must not also be read as a grab of
+        // whatever else the corner ever grows.
+        if pressed
+            && let Some([mx, my]) = mouse
+            && let Some(direction) = arrows.press(&self.history, [mx, my])
+        {
+            // Asked for, not done: the walk runs at the top of the next frame,
+            // through the same door the chord uses.
+            self.asked = Some(direction);
+        }
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
@@ -569,58 +773,60 @@ impl Process for PhaseUi {
             self.drag_anchor = my;
             self.drag_start = self.knob_value(&params, kind);
         }
-        // Move. Where there is a host, values ride the host's setter — the
-        // only door automation can hear, and the one the host may record or
-        // veto — and every build also stores into the shared cell, because
-        // in standalone the cell *is* the parameter: nice-plug gives a
-        // FloatParam no public setter, and a hostless app has no host to
-        // write through. The selector snaps to whole modes mid-drag, so the
-        // host never records a mode number that only rounds into meaning.
-        if let Some(drag) = self.drag
+        // Move. Every write leaves through [`PhaseUi::write_knob`], which is the
+        // host's setter where there is a host and the shared cell in every
+        // build; the gesture the press opened stays open across the frames. The
+        // selector snaps to whole modes mid-drag, so the host never records a
+        // mode number that only rounds into meaning.
+        if let Some(Drag::Knob(kind)) = self.drag
             && let Some([_, my]) = mouse
         {
-            let setter = self.context.as_ref().map(|context| context.param_setter());
-            let (param, cell, value) = match drag {
-                Drag::Knob(kind) => {
-                    let param = kind.param(&params);
-                    let travel = if fine { KNOB_TRAVEL_FINE } else { KNOB_TRAVEL };
-                    let range = param.range();
-                    let t = (range.normalize(self.drag_start) + (my - self.drag_anchor) / travel)
-                        .clamp(0.0, 1.0);
-                    let value = range.unnormalize(t);
-                    (
-                        Some(param),
-                        kind.cell(&self.shared),
-                        if kind == Knob::Mode {
-                            dsp::mode_index(value) as f32
-                        } else {
-                            value
-                        },
-                    )
-                }
+            let param = kind.param(&params);
+            let travel = if fine { KNOB_TRAVEL_FINE } else { KNOB_TRAVEL };
+            let range = param.range();
+            let t = (range.normalize(self.drag_start) + (my - self.drag_anchor) / travel)
+                .clamp(0.0, 1.0);
+            let value = range.unnormalize(t);
+            let value = if kind == Knob::Mode {
+                dsp::mode_index(value) as f32
+            } else {
+                value
             };
-            if let (Some(setter), Some(param)) = (&setter, param) {
-                setter.set_parameter(param, value);
-            }
-            cell.store(value);
+            self.write_knob(&params, kind, value);
         }
         // Release closes the gesture the press opened, and a release over
         // what the press armed is a click on it.
         if released {
-            if self.drag.is_some() {
+            if let Some(Drag::Knob(kind)) = self.drag {
                 if let Some(context) = &self.context {
-                    let setter = context.param_setter();
-                    match self.drag {
-                        Some(Drag::Knob(kind)) => setter.end_set_parameter(kind.param(&params)),
-                        None => {}
-                    }
+                    context
+                        .param_setter()
+                        .end_set_parameter(kind.param(&params));
                 }
                 self.drag = None;
                 self.save_preferences();
+                // One act, written down once: the value the press found and the
+                // one the pointer left it at, however many frames it travelled
+                // between. A drag that came back to where it started is a slip,
+                // and the stack is what knows it was nothing.
+                let to = self.knob_value(&params, kind);
+                self.record(Step::Dial {
+                    knob: kind,
+                    from: self.drag_start,
+                    to,
+                });
             }
             if let Some(click) = self.armed.take().filter(|armed| Some(*armed) == hover) {
                 match click {
-                    Hover::Mode(i) => self.apply_mode(&params, i),
+                    Hover::Mode(i) => {
+                        let from = dsp::mode_index(self.knob_value(&params, Knob::Mode));
+                        self.apply_mode(&params, i);
+                        // A click on a name is an act of its own: the strip has
+                        // positions and no travel, so two clicks are two steps
+                        // back rather than one jump to where the hand began.
+                        self.record(Step::Mode { from, to: i });
+                        self.save_preferences();
+                    }
                     Hover::Cog => {
                         #[cfg(feature = "standalone")]
                         {
@@ -642,22 +848,30 @@ impl Process for PhaseUi {
         {
             let param = kind.param(&params);
             let range = param.range();
+            let from = self.knob_value(&params, kind);
             let value = if kind == Knob::Mode {
                 let last = (dsp::MODES.len() - 1) as f32;
-                (self.knob_value(&params, kind) + wheel.signum()).clamp(0.0, last)
+                (from + wheel.signum()).clamp(0.0, last)
             } else {
-                let t = (range.normalize(self.knob_value(&params, kind)) + wheel / 100.0)
-                    .clamp(0.0, 1.0);
+                let t = (range.normalize(from) + wheel / 100.0).clamp(0.0, 1.0);
                 range.unnormalize(t)
             };
             if let Some(context) = &self.context {
-                let setter = context.param_setter();
-                setter.begin_set_parameter(param);
-                setter.set_parameter(param, value);
-                setter.end_set_parameter(param);
+                context.param_setter().begin_set_parameter(param);
             }
-            kind.cell(&self.shared).store(value);
+            self.write_knob(&params, kind, value);
+            if let Some(context) = &self.context {
+                context.param_setter().end_set_parameter(param);
+            }
             self.save_preferences();
+            // A notch is a write like any other, so a run of them folds into the
+            // step this knob is already the tip of: Ctrl-Z after six notches
+            // takes six back, which is the thing the operator did.
+            self.record(Step::Dial {
+                knob: kind,
+                from,
+                to: value,
+            });
         }
         self.was_down = down;
 
@@ -875,7 +1089,7 @@ impl Process for PhaseUi {
                 cog_x,
                 cog_y,
                 &self.icon_font,
-                "\u{f6aa}",
+                nice_common::fonts::ICON_SETTINGS,
                 24.0,
                 400.0,
                 if matches!(hover, Some(Hover::Cog)) {
@@ -886,6 +1100,11 @@ impl Process for PhaseUi {
                 1.0,
             );
         }
+        // The arrows, after the cog and last over the corner they share with it,
+        // so that the line of news the app prints along the bottom — which
+        // reaches this far, and is painted under both — cannot come between the
+        // pointer and a step.
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things
         // a host would otherwise be the player's only channel for.
@@ -950,7 +1169,10 @@ fn sweep_range(mode: &Mode) -> String {
 /// simply not a button.
 #[cfg(test)]
 mod tests {
-    use super::{Knob, dsp, format_hz, format_speed, sweep_range};
+    use super::{
+        Command, Direction, History, Ink, Knob, Pair, Step, dsp, format_hz, format_speed,
+        sweep_range,
+    };
 
     #[test]
     fn hz_speaks_like_a_player() {
@@ -1017,6 +1239,200 @@ mod tests {
     fn every_mode_introduces_itself() {
         for mode in dsp::MODES {
             assert!(sweep_range(&mode).contains('–'));
+        }
+    }
+
+    /// Walk the stack the one way it asks for: read the tip, and move it only
+    /// for a step there was.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }
+        .copied();
+        if step.is_some() {
+            history.commit(direction);
+        }
+        step
+    }
+
+    /// A knob write, spelled shortly, because these tests name a great many.
+    fn dial(knob: Knob, from: f32, to: f32) -> Step {
+        Step::Dial { knob, from, to }
+    }
+
+    #[test]
+    fn one_drag_over_a_knob_is_one_step_back() {
+        let mut history = History::default();
+        // The frames of one drag on SPEED. The parameter was written on every
+        // one of them, because that is what a knob is: it moved three times and
+        // the operator moved one control once.
+        history.record(dial(Knob::Speed, 0.5, 1.2));
+        history.record(dial(Knob::Speed, 1.2, 2.4));
+        history.record(dial(Knob::Speed, 2.4, 3.5));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Speed, 0.5, 3.5)),
+            "one step back, to where the press found the knob"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(dial(Knob::Speed, 0.5, 3.5)),
+            "and one step on puts it where the release left it"
+        );
+
+        // A notch that went nowhere — the knob was already at the end of its
+        // travel — was written, and is not a thing that happened.
+        history.record(dial(Knob::Depth, 0.8, 0.8));
+        assert!(history.can_undo(), "and it does not eat the step before it");
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Speed, 0.5, 3.5)),
+            "so Ctrl-Z still takes back the drag, not the notch"
+        );
+    }
+
+    #[test]
+    fn a_run_of_notches_folds_onto_its_knob_and_a_mode_click_does_not() {
+        let mut history = History::default();
+        history.record(dial(Knob::Mix, 0.2, 0.3));
+        history.record(dial(Knob::Mix, 0.3, 0.4));
+        // A different knob is a different act, even in the same run of minutes.
+        history.record(dial(Knob::Out, 0.0, -1.5));
+        // And back to MIX: the run folded at the tip has ended, so this is the
+        // second act on that knob and takes back on its own.
+        history.record(dial(Knob::Mix, 0.4, 0.6));
+        // Two clicks on the strip of names.
+        history.record(Step::Mode { from: 0, to: 1 });
+        history.record(Step::Mode { from: 1, to: 2 });
+
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(Step::Mode { from: 1, to: 2 })
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(Step::Mode { from: 0, to: 1 }),
+            "two clicks, two steps: the strip has positions and no travel"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Mix, 0.4, 0.6))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Out, 0.0, -1.5))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Mix, 0.2, 0.4)),
+            "both notches of one knob together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            None,
+            "and no further back"
+        );
+
+        // A knob wound up and wound back again: the writes were real, and there
+        // is nothing there for Ctrl-Z to take back.
+        let mut home = History::default();
+        home.record(dial(Knob::Out, 0.0, 3.0));
+        home.record(dial(Knob::Out, 3.0, 0.0));
+        assert!(
+            !home.can_undo(),
+            "a knob turned out of itself and back leaves no step behind"
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_control_in_the_units_the_panel_prints() {
+        assert_eq!(dial(Knob::Speed, 0.0, 3.5).label(), "SPEED 3.5 Hz");
+        assert_eq!(dial(Knob::Out, 0.0, -2.0).label(), "OUT -2.0 dB");
+        assert_eq!(dial(Knob::Depth, 0.0, 0.42).label(), "DEPTH 42%");
+        assert_eq!(
+            Step::Mode { from: 0, to: 1 }.label(),
+            format!("MODE {}", dsp::MODES[1].name)
+        );
+
+        // The number the stack folds on is one per knob, in the order the knobs
+        // stand; and no number at all for a click.
+        for (index, kind) in Knob::ALL.iter().enumerate() {
+            assert_eq!(
+                dial(*kind, 0.0, 1.0).gesture().map(|(_, column, _)| column),
+                Some(index as u64)
+            );
+        }
+        assert_eq!(Step::Mode { from: 0, to: 1 }.gesture(), None);
+    }
+
+    /// The pair as the panel places it, so the test argues about the numbers the
+    /// drawing uses rather than about a copy of the idea.
+    fn arrows(w: f32, h: f32) -> Pair {
+        Pair {
+            at: [w / 2.0 - 26.0 - 58.0, -h / 2.0 + 24.0],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink::default(),
+        }
+    }
+
+    #[test]
+    fn the_arrows_stand_in_the_corner_beside_the_cog() {
+        use super::Rail;
+        let mode = &dsp::MODES[0];
+        for (w, h) in [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (860.0f32, 560.0),
+            (1_600.0, 1_000.0),
+        ] {
+            let fit = (w / 860.0).clamp(0.45, 1.0);
+            let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
+            let arrows = arrows(w, h);
+            // Clear of the cog's box. The cog answers a pointer anywhere within
+            // sixteen pixels of its centre, and a press meant for an arrow must
+            // not open the audio page — nor the other way round.
+            assert!(
+                arrows.redo()[0] + arrows.touch < cog_x - 16.0,
+                "the redo's box reaches under the cog at {w} x {h}: it ends at {}, \
+                 the cog begins at {}",
+                arrows.redo()[0] + arrows.touch,
+                cog_x - 16.0
+            );
+            // And clear of everything the bottom row has left: the rail, and the
+            // frequency printed at its right end — centred thirty fits past the
+            // rail's end, and half of eight glyphs of twelve pixels wide, which
+            // is the widest string the rail can be asked to print.
+            let rail = Rail::new(
+                -w / 2.0 + 84.0 * fit,
+                w / 2.0 - 168.0 * fit,
+                -h / 2.0 + 52.0 * fit,
+                7.0 * fit,
+                mode,
+            );
+            let printed = rail.x_left + 2.0 * rail.half + 58.0 * fit;
+            assert!(
+                arrows.at[0] - arrows.touch > printed,
+                "the undo's box reaches the rail at {w} x {h}: it begins at {}, the \
+                 rail and its label end at {}",
+                arrows.at[0] - arrows.touch,
+                printed
+            );
+            // Inside the window on every side, click box included: a target the
+            // pointer slides off is a target nobody hits.
+            assert!(
+                arrows.at[0] - arrows.touch > -w / 2.0,
+                "off the left at {w} x {h}"
+            );
+            assert!(
+                arrows.redo()[0] + arrows.touch < w / 2.0,
+                "off the right at {w} x {h}"
+            );
+            assert!(
+                cog_y - arrows.touch > -h / 2.0,
+                "off the bottom at {w} x {h}"
+            );
         }
     }
 }

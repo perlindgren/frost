@@ -2,7 +2,10 @@ use crate::dsp::Oversampling;
 use crate::{CloneParams, CloneSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
 use nice_common::dropdown::{Placement, draw_dropdown};
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
@@ -20,6 +23,29 @@ const METER_LIVE_MS: u64 = 250;
 
 const KNOB_TRAVEL: f32 = knob::TRAVEL;
 const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
+
+/// The row of three dials: the line they are centred on, the pitch from one
+/// centre to the next and the radius they are drawn at, all in scaled units.
+/// The corner the two arrows stand in is measured against the row, so these are
+/// spelled once here rather than twice.
+const KNOB_LINE: f32 = 5.0;
+const KNOB_COLUMN: f32 = 190.0;
+const KNOB_RADIUS: f32 = 43.0;
+
+/// The settings cog: how far in from the window's corner it stands, and how
+/// wide a grab around it answers a press.
+const COG_INSET: f32 = 30.0;
+const COG_GRAB: f32 = 20.0;
+
+/// The two arrows, in pixels that do not scale with the window, as the cog's
+/// plate does not: the pair stays a twenty-four pixel target however big the
+/// panel is drawn.
+const ARROW_PITCH: f32 = 26.0;
+const ARROW_SIZE: f32 = 20.0;
+const ARROW_TOUCH: f32 = 12.0;
+/// The clear air the pair keeps between its own click box and the cog's grab,
+/// so a press aimed at either answers the one it landed on and not both.
+const ARROW_GAP: f32 = 8.0;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -44,7 +70,49 @@ const GREEN: Color = rgb(103, 237, 175);
 const TEXT: Color = rgb(235, 230, 241);
 const MUTED: Color = rgb(150, 142, 166);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// How the panel scales with its window. Everything drawn on the panel is
+/// measured in these units except the two arrows, whose target has to stay a
+/// size a hand can hit whatever the window was dragged to.
+fn fit(w: f32, h: f32) -> f32 {
+    (w / 860.0).min(h / 440.0).clamp(0.45, 1.5)
+}
+
+/// The window's own tools, which stand in its top-right corner: the settings
+/// cog, and the two arrows beside it. Placed in one place so that the drawing
+/// and the test guarding the corner argue about the same numbers.
+struct Chrome {
+    /// The cog, inset from the corner the panel keeps for it.
+    cog: [f32; 2],
+    /// The undo and redo pair, to the left of the cog's grab and on its line,
+    /// so the three read as one group of window tools.
+    arrows: Pair,
+}
+
+fn chrome(w: f32, h: f32) -> Chrome {
+    let fit = fit(w, h);
+    let cog = [w / 2.0 - COG_INSET * fit, h / 2.0 - COG_INSET * fit];
+    Chrome {
+        cog,
+        arrows: Pair {
+            at: [
+                cog[0] - COG_GRAB * fit - ARROW_PITCH - ARROW_TOUCH - ARROW_GAP,
+                cog[1],
+            ],
+            pitch: ARROW_PITCH,
+            size: ARROW_SIZE,
+            touch: ARROW_TOUCH,
+            ink: Ink {
+                // The depth this panel's text and plates are drawn at, so the
+                // arrows sit with the chrome they belong to and under the
+                // oversampling menu, which owns the pointer while it is open.
+                z: 0.5,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knob {
     Gain,
     Treble,
@@ -78,6 +146,82 @@ impl Knob {
     }
 }
 
+/// One thing the operator did to one control, in the two values that describe
+/// it: what the control held before, and what it holds now.
+///
+/// Both are carried and neither is looked up at replay time, because the world
+/// the step returns to has moved on by then — a step can be walked a hundred
+/// frames later, or after automation has touched the same parameter, and a step
+/// that had to ask what used to be there would find out too late that nothing
+/// remembers. That is the rule [`nice_common::history`] is built on; what lives
+/// here is only this panel's vocabulary and the one difference between its two
+/// kinds of act.
+///
+/// A dial is a continuous thing — a drag is one act however many frames the
+/// pointer took, and a run of wheel notches is one act too — so a [`Step::Turn`]
+/// names the act it belongs to and the stack folds its frames into one step to
+/// take back. The oversampling choice has positions and no travel: every pick
+/// from the list is an act of its own, and every step back walks one pick, which
+/// is why [`Step::Rate`] names nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// A dial, at the two positions the act ran between.
+    Turn { kind: Knob, from: f32, to: f32 },
+    /// One pick from the oversampling list.
+    Rate {
+        from: Oversampling,
+        to: Oversampling,
+    },
+}
+
+impl Step {
+    /// Which number the stack folds one dial's writes onto: the dial's place in
+    /// `Knob::ALL`, looked up in one place so the number cannot drift from the
+    /// dial it names.
+    ///
+    /// The oversampling choice takes no part here, and that is why there is no
+    /// step in the signature to take a number from: [`Step::gesture`] gives a
+    /// pick no number at all, and a number invented for one would either name an
+    /// act-group nothing folds on or borrow a dial's, letting a pick be folded
+    /// into a turn.
+    fn column(kind: Knob) -> u64 {
+        Knob::ALL.iter().position(|one| *one == kind).unwrap_or(0) as u64
+    }
+}
+
+impl Command for Step {
+    fn label(&self) -> String {
+        match self {
+            // The words the dial itself prints: its caption and its readout.
+            Step::Turn { kind, to, .. } => format!("{} {}", kind.label(), kind.readout(*to)),
+            // The word the chip prints, and the rate it prints beside it.
+            Step::Rate { to, .. } => format!("OVERSAMPLING {}", to.label()),
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        match self {
+            Step::Turn { kind, .. } => Some((0, Self::column(*kind), 0)),
+            Step::Rate { .. } => None,
+        }
+    }
+
+    fn fold(&mut self, later: &Self) {
+        match (self, later) {
+            (Step::Turn { to, .. }, Step::Turn { to: last, .. }) => *to = *last,
+            (Step::Rate { to, .. }, Step::Rate { to: last, .. }) => *to = *last,
+            _ => {}
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::Turn { from, to, .. } => from == to,
+            Step::Rate { from, to } => from == to,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Hover {
     Knob(Knob),
@@ -107,6 +251,24 @@ pub struct CloneUi {
     oversampling_scroll: f32,
     oversampling_dragging: bool,
     settings_page: bool,
+    /// What this window can take back. The stack belongs to the window and not
+    /// to the plugin, because it is the hand at this window's controls that is
+    /// being undone: two instances of this panel on the same parameters each
+    /// undo their own work, and neither is surprised by the other.
+    history: History<Step>,
+    /// The chord this panel's window heard, parked there by the event thread.
+    /// The box lives with the window rather than with the view, so a panel
+    /// rebuilt for the same window starts listening where its operator has
+    /// already been pressing.
+    chords: Arc<Chords>,
+    /// A step an arrow asked for, which waits for the top of a frame like the
+    /// chord does. Both doors only ask; one frame runs one of them.
+    asked: Option<Direction>,
+    /// Whether what is being written right now came out of the history rather
+    /// than out of the operator's hand. Recording is off while it is set, which
+    /// is the whole of what keeps an undo from recording itself and then
+    /// offering the undo of the undo as a step.
+    replaying: bool,
     #[cfg(feature = "standalone")]
     message: String,
     #[cfg(feature = "standalone")]
@@ -136,6 +298,10 @@ impl CloneUi {
             oversampling_scroll: 0.0,
             oversampling_dragging: false,
             settings_page: false,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
+            replaying: false,
             #[cfg(feature = "standalone")]
             message: String::new(),
             #[cfg(feature = "standalone")]
@@ -149,6 +315,14 @@ impl CloneUi {
 
     pub fn set_params(&mut self, params: Arc<CloneParams>) {
         self.params = Some(params);
+    }
+
+    /// Receives the box the window parks its `Ctrl-Z` in. The panel cannot hear
+    /// the chord itself — the events come to the window, and this end only ever
+    /// sees a frame — so the window hands over the mailbox and the panel reads
+    /// it once a frame, at the top.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
     }
 
     pub fn set_gui_context(&mut self, context: GuiContext) {
@@ -175,7 +349,10 @@ impl CloneUi {
         })
     }
 
+    /// The oversampling write, and the step it is worth: the rate the chip held
+    /// before the pick, read first, and the rate that was actually stored.
     fn set_oversampling(&mut self, params: &CloneParams, mode: Oversampling) {
+        let from = self.oversampling(params);
         if let Some(context) = &self.context {
             let setter = context.param_setter();
             setter.begin_set_parameter(&params.oversampling);
@@ -183,6 +360,7 @@ impl CloneUi {
             setter.end_set_parameter(&params.oversampling);
         }
         self.shared.oversampling.store(mode.index());
+        self.record(Step::Rate { from, to: mode });
         self.save_preferences();
     }
 
@@ -208,7 +386,7 @@ impl CloneUi {
             return;
         };
         let (w, h) = ctx.size();
-        let fit = (w / 860.0).min(h / 440.0).clamp(0.45, 1.5);
+        let fit = fit(w, h);
         let mouse = ctx.mouse_position();
         let down = ctx.mouse_button_down(frost::MouseButton::Left);
         let pressed = down && !self.was_down;
@@ -354,13 +532,75 @@ pub fn static_scene() -> Scene {
 }
 
 impl CloneUi {
-    fn set_value(&self, params: &CloneParams, kind: Knob, value: f32) {
+    /// The dial write itself: the host's door where there is one, and the shared
+    /// cell in every build, because in standalone the cell *is* the sound. The
+    /// value is taken through the parameter's own range on the way in, and the
+    /// answer is what was actually written — a step has to be written down as a
+    /// value the dial can hold, not as the one the pointer asked for.
+    fn write_knob(&self, params: &CloneParams, kind: Knob, value: f32) -> f32 {
+        let range = kind.param(params).range();
+        let value = range.unnormalize(range.normalize(value).clamp(0.0, 1.0));
         if let Some(context) = &self.context {
             context
                 .param_setter()
                 .set_parameter(kind.param(params), value);
         }
         kind.cell(&self.shared).store(value);
+        value
+    }
+
+    /// A dial moved by anything but a drag in progress: a wheel notch, or the
+    /// history putting a value back. The gesture is opened and closed around the
+    /// one write, so a host hears it as the single act it is, and the step is
+    /// written from the value the dial held before it.
+    fn set_knob(&mut self, params: &CloneParams, kind: Knob, value: f32) {
+        let from = self.knob_value(params, kind);
+        let param = kind.param(params);
+        if let Some(context) = &self.context {
+            context.param_setter().begin_set_parameter(param);
+        }
+        let to = self.write_knob(params, kind, value);
+        if let Some(context) = &self.context {
+            context.param_setter().end_set_parameter(param);
+        }
+        self.record(Step::Turn { kind, from, to });
+        self.save_preferences();
+    }
+
+    /// Write a step down, unless it was the history that moved the value: a step
+    /// that recorded itself would leave the operator undoing an undo, and the
+    /// step back they asked for would be the thing that got taken back.
+    fn record(&mut self, step: Step) {
+        if !self.replaying {
+            self.history.record(step);
+        }
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a walk with
+    /// nothing on the tip has not happened, and a stack that moved anyway would
+    /// leave the operator standing one step away from the picture in front of
+    /// them. Running a step means the same doors the operator's own hand uses,
+    /// with recording off for the duration, so that a host hears a write as a
+    /// write and the walk does not write itself down.
+    fn apply_history(&mut self, params: &CloneParams, direction: Direction) {
+        let Some(step) = (match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        })
+        .copied() else {
+            return;
+        };
+        self.replaying = true;
+        match (step, direction) {
+            (Step::Turn { kind, from, .. }, Direction::Undo) => self.set_knob(params, kind, from),
+            (Step::Turn { kind, to, .. }, Direction::Redo) => self.set_knob(params, kind, to),
+            (Step::Rate { from, .. }, Direction::Undo) => self.set_oversampling(params, from),
+            (Step::Rate { to, .. }, Direction::Redo) => self.set_oversampling(params, to),
+        }
+        self.replaying = false;
+        self.history.commit(direction);
     }
 }
 
@@ -373,6 +613,11 @@ impl Process for CloneUi {
             self.panel = None;
         }
         if self.settings_page {
+            // The page owns the whole frame, and so it owns both asks: a step
+            // taken while the operator was choosing something else would arrive
+            // as news when the page closed.
+            let _ = self.chords.take();
+            self.asked = None;
             #[cfg(feature = "standalone")]
             if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
                 self.draw_settings_page(ctx);
@@ -384,12 +629,24 @@ impl Process for CloneUi {
         let Some(params) = self.params.clone() else {
             return;
         };
+        // One step, if the operator asked for one — by the chord the window
+        // heard on its event stream, or by a click on the arrows at the panel's
+        // corner. It runs here, above everything the frame reads, so the picture
+        // drawn below is the picture after the walk, and the newest ask is the
+        // one that wins.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if let Some(direction) = ask {
+            self.apply_history(&params, direction);
+        }
         let (w, h) = ctx.size();
-        let fit = (w / 860.0).min(h / 440.0).clamp(0.45, 1.5);
-        let radius = 43.0 * fit;
-        let x = |i: usize| (i as f32 - 1.0) * 190.0 * fit;
-        let y = 5.0 * fit;
-        let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
+        let fit = fit(w, h);
+        let radius = KNOB_RADIUS * fit;
+        let x = |i: usize| (i as f32 - 1.0) * KNOB_COLUMN * fit;
+        let y = KNOB_LINE * fit;
+        let Chrome {
+            cog: cog_at,
+            arrows,
+        } = chrome(w, h);
         let oversampling_at = [80.0 * fit, h / 2.0 - 85.0 * fit];
         let oversampling_half = [60.0 * fit, 15.0 * fit];
         let menu_was_open = self.oversampling_open;
@@ -399,6 +656,20 @@ impl Process for CloneUi {
         let released = !down && self.was_down;
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
+        // An arrow gets the first claim on a press, before anything is asked what
+        // the pointer is on: the pair stands where nothing else is clickable, and
+        // a step taken here must not also grab whatever the corner grows next to
+        // it. The menu owns the pointer while it is open, so it answers nothing
+        // then either.
+        if pressed
+            && !menu_was_open
+            && let Some(at) = mouse
+            && let Some(direction) = arrows.press(&self.history, at)
+        {
+            // Asked for, not done: the walk runs at the top of the next frame,
+            // through the same door the chord uses.
+            self.asked = Some(direction);
+        }
         let mut hover = None;
         if let Some(at) = mouse
             && !menu_was_open
@@ -408,7 +679,9 @@ impl Process for CloneUi {
                     hover = Some(Hover::Knob(*kind));
                 }
             }
-            if (at[0] - cog_at[0]).abs() < 20.0 * fit && (at[1] - cog_at[1]).abs() < 20.0 * fit {
+            if (at[0] - cog_at[0]).abs() < COG_GRAB * fit
+                && (at[1] - cog_at[1]).abs() < COG_GRAB * fit
+            {
                 hover = Some(Hover::Cog);
             }
         }
@@ -438,7 +711,18 @@ impl Process for CloneUi {
             let travel = if fine { KNOB_TRAVEL_FINE } else { KNOB_TRAVEL };
             let t = (range.normalize(self.drag_start) + (my - self.drag_anchor) / travel)
                 .clamp(0.0, 1.0);
-            self.set_value(&params, kind, range.unnormalize(t));
+            // The frame's write, and the step it is a frame of. `from` is the
+            // value this frame found, not the one the press found: folding only
+            // ever moves `to`, so the step the stack is left holding still runs
+            // from where the hand grabbed — and the frame that walks the dial
+            // back to that number arrives with two different values, folds, and
+            // leaves a void tip for the stack to take out. Spelled from the
+            // grab instead, that last frame would be void on arrival, be
+            // dropped before it could fold, and leave behind a step for a drag
+            // that had changed nothing.
+            let from = self.knob_value(&params, kind);
+            let to = self.write_knob(&params, kind, range.unnormalize(t));
+            self.record(Step::Turn { kind, from, to });
         }
         if released {
             if let Some(Drag::Knob(kind)) = self.drag.take() {
@@ -468,19 +752,14 @@ impl Process for CloneUi {
             && wheel != 0.0
             && let Some(Hover::Knob(kind)) = hover
         {
-            let param = kind.param(&params);
-            let range = param.range();
+            let range = kind.param(&params).range();
             let t = (range.normalize(self.knob_value(&params, kind))
                 + wheel / if fine { 400.0 } else { 100.0 })
             .clamp(0.0, 1.0);
-            if let Some(context) = &self.context {
-                context.param_setter().begin_set_parameter(param);
-            }
-            self.set_value(&params, kind, range.unnormalize(t));
-            if let Some(context) = &self.context {
-                context.param_setter().end_set_parameter(param);
-            }
-            self.save_preferences();
+            // A notch goes through the same door as a click and as the history,
+            // each one written from the value the last left behind. The stack is
+            // what knows a run of them on one dial was one act.
+            self.set_knob(&params, kind, range.unnormalize(t));
         }
         self.was_down = down;
         self.text(
@@ -499,18 +778,16 @@ impl Process for CloneUi {
             12.0 * fit,
             MUTED,
         );
-        {
-            ctx.text(
-                cog_at[0],
-                cog_at[1],
-                &self.icon_font,
-                "\u{f6aa}",
-                20.0 * fit,
-                TEXT_WEIGHT,
-                TEXT,
-                0.5,
-            );
-        }
+        ctx.text(
+            cog_at[0],
+            cog_at[1],
+            &self.icon_font,
+            nice_common::fonts::ICON_SETTINGS,
+            20.0 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            0.5,
+        );
         self.text(
             ctx,
             -70.0 * fit,
@@ -608,6 +885,15 @@ impl Process for CloneUi {
             11.0 * fit,
             MUTED,
         );
+        // The two arrows, last of the panel's own chrome: what the keyboard does
+        // with a chord, this panel also offers to the pointer, so that a player
+        // who wound the gain too far has a thing to point at. They stand beside
+        // the cog rather than in the corner over it, because the cog owns that
+        // corner in both builds and its grab reaches up past the title's line;
+        // `the_arrows_stand_clear_of_the_cog_that_owns_the_corner` keeps the
+        // clearance. Only the oversampling menu comes over them, and it is the one
+        // thing here that takes the pointer for itself.
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
         // Shared selector draws last and owns all pointer/wheel input while open.
         if self.oversampling_open {
             let items: Vec<_> = Oversampling::ALL
@@ -636,6 +922,237 @@ impl Process for CloneUi {
             } else if (pressed && !response.consumed) || ctx.key_down(frost::KeyCode::Escape) {
                 self.oversampling_open = false;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The margin `knob::contains` gives a round target beyond its drawn edge.
+    /// The panel asks for a dial at its drawn radius, so this is the row's real
+    /// reach — and it belongs to the hit test, which is why it lives here and
+    /// not with the panel's own numbers.
+    const KNOB_MARGIN: f32 = 4.0;
+
+    /// Walk the stack the one way its own doc asks for: read the tip, run it —
+    /// here, say nothing, since these tests are about the stack and not about the
+    /// parameters — and move the tip only for a step there was.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }
+        .copied();
+        if step.is_some() {
+            history.commit(direction);
+        }
+        step
+    }
+
+    /// A dial moved from one position to another, spelled shortly, because these
+    /// tests name a great many of them.
+    fn turn(kind: Knob, from: f32, to: f32) -> Step {
+        Step::Turn { kind, from, to }
+    }
+
+    /// A pick from the oversampling list, likewise.
+    fn rate(from: Oversampling, to: Oversampling) -> Step {
+        Step::Rate { from, to }
+    }
+
+    #[test]
+    fn one_drag_across_a_dial_is_one_step_back() {
+        // The frames of one drag on the gain. The panel wrote the parameter on
+        // every one of them, because that is what a continuous control means:
+        // the value moved three times and the operator moved the dial once.
+        let mut history = History::default();
+        history.record(turn(Knob::Gain, 0.5, 0.58));
+        history.record(turn(Knob::Gain, 0.58, 0.63));
+        history.record(turn(Knob::Gain, 0.63, 0.72));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(turn(Knob::Gain, 0.5, 0.72)),
+            "one step back, to where the drag picked the dial up"
+        );
+        assert!(
+            !history.can_undo(),
+            "the three frames are one step, and nothing lies beneath them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(turn(Knob::Gain, 0.5, 0.72)),
+            "and one step on puts it down where the drag left it"
+        );
+        assert!(
+            !history.can_redo(),
+            "the tip is back at the last value the drag wrote"
+        );
+    }
+
+    #[test]
+    fn a_slip_leaves_the_step_before_it_alone() {
+        let mut history = History::default();
+        history.record(turn(Knob::Treble, 0.25, 0.4));
+        // The pointer went down on the output dial, wobbled, and came up on the
+        // value it found. The panel cannot know at the time that the hand moved
+        // and came back, so it writes what the hand asked for; the stack is what
+        // knows the write was nothing.
+        history.record(turn(Knob::Output, 0.5, 0.5));
+        assert!(
+            history.can_undo(),
+            "a slip that emptied the stack would be a lost control"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(turn(Knob::Treble, 0.25, 0.4)),
+            "so the walk takes back the treble, not the wobble"
+        );
+
+        // A dial wound up and back down again within one drag: the frames were
+        // real, and there is nothing there for the walk to take back.
+        let mut home = History::default();
+        home.record(turn(Knob::Output, 0.3, 0.55));
+        home.record(turn(Knob::Output, 0.55, 0.3));
+        assert!(
+            !home.can_undo(),
+            "a dial walked out and back to itself leaves no step behind"
+        );
+    }
+
+    #[test]
+    fn a_run_of_writes_folds_onto_its_own_dial_and_a_pick_stands_alone() {
+        let mut history = History::default();
+        // Two notches of the wheel on the output dial: one act.
+        history.record(turn(Knob::Output, 0.5, 0.6));
+        history.record(turn(Knob::Output, 0.6, 0.7));
+        // The treble, in between: a different dial, so a different act even
+        // though the numbers are the same shape.
+        history.record(turn(Knob::Treble, 0.5, 0.45));
+        // And back to the output. The run folded at the tip has ended, so this is
+        // the operator's second act on that dial and takes back on its own.
+        history.record(turn(Knob::Output, 0.7, 0.8));
+        // Two picks from the oversampling list, which has rates and no travel.
+        history.record(rate(Oversampling::X8, Oversampling::X4));
+        history.record(rate(Oversampling::X4, Oversampling::X2));
+
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(rate(Oversampling::X4, Oversampling::X2)),
+            "the second pick first, and not folded into the first"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(rate(Oversampling::X8, Oversampling::X4))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(turn(Knob::Output, 0.7, 0.8))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(turn(Knob::Treble, 0.5, 0.45))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(turn(Knob::Output, 0.5, 0.7)),
+            "both notches together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            None,
+            "and no further back than that"
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_control_and_where_it_left_it() {
+        // The words off the panel: the caption a dial carries and the readout
+        // under it, the caption the chip carries and the rate in its box.
+        assert_eq!(turn(Knob::Gain, 0.0, 0.5).label(), "GAIN 50%");
+        assert_eq!(turn(Knob::Treble, 0.5, 0.25).label(), "TREBLE 25%");
+        assert_eq!(turn(Knob::Output, 0.25, 1.0).label(), "OUTPUT 100%");
+        assert_eq!(
+            rate(Oversampling::X8, Oversampling::X4).label(),
+            "OVERSAMPLING 4×"
+        );
+
+        // The number the stack folds on: the three dials by their place in the
+        // row, and no number at all for a rate.
+        assert_eq!(
+            turn(Knob::Gain, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(0)
+        );
+        assert_eq!(
+            turn(Knob::Treble, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(1)
+        );
+        assert_eq!(
+            turn(Knob::Output, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(2)
+        );
+        assert_eq!(rate(Oversampling::Off, Oversampling::X2).gesture(), None);
+    }
+
+    #[test]
+    fn the_arrows_stand_clear_of_the_cog_that_owns_the_corner() {
+        // The smallest window the panel can be resized to, the one it opens at,
+        // and one wider still: the cog scales with the window and the pair does
+        // not, so the gap between them is only real if it holds at all three.
+        for (w, h) in [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (crate::DEFAULT_SIZE.width, crate::DEFAULT_SIZE.height),
+            (1_600.0, 1_000.0),
+        ] {
+            let fit = fit(w, h);
+            let Chrome { cog, arrows } = chrome(w, h);
+            // The cog's grab is the corner's own: nothing of the pair's click box
+            // reaches it, so a press aimed at either answers the one it landed on.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= cog[0] - COG_GRAB * fit - ARROW_GAP,
+                "the pair leans on the cog at {w} x {h}: its box ends at {}, the grab \
+                 starts at {}",
+                arrows.redo()[0] + arrows.touch,
+                cog[0] - COG_GRAB * fit
+            );
+            // The output dial's grab is the nearest thing beside them, and the
+            // pair stands over the row it belongs to.
+            let dial_grab = (KNOB_COLUMN + KNOB_RADIUS) * fit + KNOB_MARGIN;
+            assert!(
+                arrows.at[0] - arrows.touch > dial_grab,
+                "the pair reaches over the output dial at {w} x {h}: its box starts at \
+                 {}, the dial's grab ends at {dial_grab}",
+                arrows.at[0] - arrows.touch
+            );
+            let dial_top = (KNOB_LINE + KNOB_RADIUS) * fit + KNOB_MARGIN;
+            assert!(
+                arrows.at[1] - arrows.touch > dial_top,
+                "the pair reaches into the dials at {w} x {h}: its floor is {}, the row's \
+                 grab tops out at {dial_top}",
+                arrows.at[1] - arrows.touch
+            );
+            // Clear of the title as well, which is centred on the panel and so
+            // reaches furthest right of anything else on this line. Measured with
+            // the metric the house measures an unshaped word with: seven pixels to
+            // a glyph of twelve points.
+            let title_end = "NICE CLONE".len() as f32 * 7.0 * (25.0 / 12.0) * fit / 2.0;
+            assert!(
+                arrows.at[0] - arrows.touch > title_end + 16.0,
+                "the pair stands on the title at {w} x {h}: it ends at {title_end}, the \
+                 undo's box starts at {}",
+                arrows.at[0] - arrows.touch
+            );
+            // And inside the window, click box and all, at every size: a target
+            // the pointer can leave is a target that answers nothing.
+            assert!(
+                arrows.redo()[0] + arrows.touch < w / 2.0,
+                "the redo's box leaves the window at {w} x {h}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -w / 2.0,
+                "the undo's box leaves the window at {w} x {h}"
+            );
         }
     }
 }

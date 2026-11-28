@@ -22,6 +22,9 @@ use crate::spectrum::{self, Analyser, FftSize, Slot, Style};
 use crate::{EqParams, EqSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::{FloatParam, IntParam, IntRange};
@@ -127,7 +130,7 @@ const COLUMNS: usize = BANDS + 1;
 /// Which column is which control. The bands are positions in the ladder so the
 /// labels come from the ladder itself; a second mode with different frequencies
 /// therefore renames its own faders without this file being told.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fader {
     Band(usize),
     Out,
@@ -196,7 +199,7 @@ fn hz_caption(hz: f32) -> String {
 /// one is a switch on the machine, and each one is drawn as the segments it
 /// has, because a player should be able to see how many positions there are
 /// without clicking through them.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Setting {
     Mode,
     Scope,
@@ -295,6 +298,103 @@ impl Setting {
             .copied()
             .unwrap_or("?")
             .to_string()
+    }
+}
+
+/// One thing the operator did to one control, in the two values that describe
+/// it: what the control held before, and what it holds now.
+///
+/// Both are carried, and neither is looked up at replay time, because the world
+/// the step returns to may have moved on: a step can be walked a hundred frames
+/// later, after automation has touched the same parameter, or after the
+/// preferences have been reloaded, and a step that had to ask what used to be
+/// there would find out too late that nothing remembers. This is the rule
+/// [`nice_common::history`] is built on; what lives here is only this panel's
+/// vocabulary and the one difference between its two kinds of act.
+///
+/// A rail is a continuous thing — a drag is one act however many frames the
+/// pointer took — so a [`Step::Gain`] names the act it belongs to and the stack
+/// folds the frames of one drag into one step to take back. A switch has
+/// positions and no travel: every click is an act of its own, and every step
+/// back walks one position, which is why [`Step::Switch`] names nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Gain {
+        fader: Fader,
+        from: f32,
+        to: f32,
+    },
+    Switch {
+        setting: Setting,
+        from: i32,
+        to: i32,
+    },
+}
+
+impl Step {
+    /// Which of the panel's columns a rail stands in — the one number the stack
+    /// folds a run of writes onto, so that the number is looked up in one place
+    /// and cannot drift from the rail it names. The bands by their rail, the
+    /// output trim last of them.
+    ///
+    /// A switch has no column, and that is the whole reason there is no step in
+    /// the signature to take one from: [`Step::gesture`] gives a switch no number
+    /// at all, and a number invented here for a click would name an act-group
+    /// that nothing folds on — or worse, borrow a band's number and let a click
+    /// be taken for a drag.
+    fn column(fader: Fader) -> u64 {
+        match fader {
+            Fader::Band(index) => index as u64,
+            Fader::Out => COLUMNS as u64 - 1,
+        }
+    }
+}
+
+impl Command for Step {
+    fn label(&self) -> String {
+        match self {
+            // The frequency a band stands on belongs to the mode, and a label
+            // has no business reaching into the machine to ask, so a band says
+            // which of the seven it is. The rail itself prints the frequency.
+            Step::Gain { fader, to, .. } => format!(
+                "{} {to:+.1} dB",
+                match fader {
+                    Fader::Out => "OUT".to_string(),
+                    Fader::Band(index) => format!("BAND {}", index + 1),
+                }
+            ),
+            Step::Switch { setting, to, .. } => format!(
+                "{} {}",
+                setting.caption(),
+                setting
+                    .positions()
+                    .get(*to as usize)
+                    .copied()
+                    .unwrap_or("?")
+            ),
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        match self {
+            Step::Gain { fader, .. } => Some((0, Self::column(*fader), 0)),
+            Step::Switch { .. } => None,
+        }
+    }
+
+    fn fold(&mut self, later: &Self) {
+        match (self, later) {
+            (Step::Gain { to, .. }, Step::Gain { to: last, .. }) => *to = *last,
+            (Step::Switch { to, .. }, Step::Switch { to: last, .. }) => *to = *last,
+            _ => {}
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::Gain { from, to, .. } => from == to,
+            Step::Switch { from, to, .. } => from == to,
+        }
     }
 }
 
@@ -703,6 +803,23 @@ pub struct EqUi {
     /// this picture's past.
     rate: f32,
     last_scope: Scope,
+    /// What this window can take back. The stack belongs to the window and not
+    /// to the plugin, because it is the hand at this window's controls that is
+    /// being undone: two instances of this panel on the same parameters each
+    /// undo their own work, and neither is surprised by the other.
+    history: History<Step>,
+    /// The chord this panel's window heard, parked there by the event thread.
+    /// Shared with the window, so a panel rebuilt after a lost device starts
+    /// listening on the box its operator has already been pressing.
+    chords: Arc<Chords>,
+    /// A step an arrow asked for, which waits for the top of a frame like the
+    /// chord does. Both doors only ask; one frame runs one of them.
+    asked: Option<Direction>,
+    /// Whether what is being written right now came out of the history rather
+    /// than out of the operator's hand. Recording is off while it is set, which
+    /// is the whole of what keeps an undo from recording itself and then
+    /// offering the undo of the undo as a step.
+    replaying: bool,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -741,6 +858,10 @@ impl EqUi {
             curve: Vec::new(),
             rate: 0.0,
             last_scope: Scope::Off,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
+            replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -766,6 +887,14 @@ impl EqUi {
     /// below are the truth and carry the writes instead.
     pub fn set_gui_context(&mut self, context: GuiContext) {
         self.context = Some(context);
+    }
+
+    /// Receives the box the window parks its `Ctrl-Z` in. The panel cannot hear
+    /// the chord itself — the events come to the window, and this end only ever
+    /// sees a frame — so the window hands over the mailbox and the panel reads
+    /// it once a frame, at the top.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
     }
 
     fn text(&self, ctx: &mut Context, x: f32, y: f32, text: String, size: f32, color: Color) {
@@ -799,8 +928,12 @@ impl EqUi {
     /// A fader write: clamp through the parameter's own range, ride the host's
     /// automation door when there is one, and always leave the cell saying the
     /// same thing — in a host the next block's mirror confirms it, in
-    /// standalone the cell *is* the sound.
-    fn write_fader(&self, params: &EqParams, fader: Fader, value: f32) {
+    /// standalone the cell *is* the sound. Answers with the value that was
+    /// actually written, because that is the value a step has to be written
+    /// down as: the one the pointer asked for may never have existed on the
+    /// rail, and a step holding it would move the rail somewhere the parameter
+    /// cannot go.
+    fn write_fader(&self, params: &EqParams, fader: Fader, value: f32) -> f32 {
         let param = fader.param(params);
         let t = param.range().normalize(value).clamp(0.0, 1.0);
         let value = param.range().unnormalize(t);
@@ -808,34 +941,92 @@ impl EqUi {
             context.param_setter().set_parameter(param, value);
         }
         fader.cell(&self.shared).store(value);
+        value
     }
 
     fn set_fader(&mut self, params: &EqParams, fader: Fader, value: f32) {
+        let from = self.fader_value(params, fader);
         let param = fader.param(params);
         if let Some(context) = &self.context {
             context.param_setter().begin_set_parameter(param);
         }
-        self.write_fader(params, fader, value);
+        let to = self.write_fader(params, fader, value);
         if let Some(context) = &self.context {
             context.param_setter().end_set_parameter(param);
         }
+        self.record(Step::Gain { fader, from, to });
         self.save_preferences();
+    }
+
+    /// Write a step down, unless it was the history that moved the value: a step
+    /// that recorded itself would leave the operator undoing an undo, and the
+    /// step back they asked for would be the thing that got taken back.
+    fn record(&mut self, step: Step) {
+        if !self.replaying {
+            self.history.record(step);
+        }
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step the
+    /// panel refused has not happened, and a stack that moved anyway would leave
+    /// the operator standing one step away from the picture in front of them.
+    /// Running it means the same two doors the operator's own hand uses — with
+    /// recording off for the duration, so a host hears a write as a write and
+    /// the walk does not write itself down.
+    fn apply_history(&mut self, params: &EqParams, direction: Direction) {
+        let Some(step) = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        }
+        .copied() else {
+            #[cfg(feature = "standalone")]
+            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+                self.message = match direction {
+                    Direction::Undo => "Nothing left to undo".into(),
+                    Direction::Redo => "Nothing to redo".into(),
+                };
+            }
+            return;
+        };
+        self.replaying = true;
+        match (step, direction) {
+            (Step::Gain { fader, from, .. }, Direction::Undo) => {
+                self.set_fader(params, fader, from)
+            }
+            (Step::Gain { fader, to, .. }, Direction::Redo) => self.set_fader(params, fader, to),
+            (Step::Switch { setting, from, .. }, Direction::Undo) => {
+                self.set_setting(params, setting, from)
+            }
+            (Step::Switch { setting, to, .. }, Direction::Redo) => {
+                self.set_setting(params, setting, to)
+            }
+        }
+        self.replaying = false;
+        self.history.commit(direction);
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
     }
 
     /// A switch write: the same door, with the position clamped into the
     /// parameter's own range so a stale cell or a hand-edited file cannot put
     /// the analyser in a position it does not have.
     fn set_setting(&mut self, params: &EqParams, setting: Setting, position: i32) {
-        let param = setting.param(params);
         let (min, max) = setting.bounds(params);
-        let position = position.clamp(min, max);
+        let to = position.clamp(min, max);
+        let from = self.setting_value(params, setting);
+        let param = setting.param(params);
         if let Some(context) = &self.context {
             let setter = context.param_setter();
             setter.begin_set_parameter(param);
-            setter.set_parameter(param, position);
+            setter.set_parameter(param, to);
             setter.end_set_parameter(param);
         }
-        setting.cell(&self.shared).store(position);
+        setting.cell(&self.shared).store(to);
+        self.record(Step::Switch { setting, from, to });
         self.save_preferences();
     }
 
@@ -987,6 +1178,11 @@ impl Process for EqUi {
         }
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) && self.settings_page {
+            // The page owns the panel, including the chord: an ask heard here is
+            // emptied out rather than kept, because a step that walked the
+            // controls while the operator was choosing an audio device would
+            // arrive as news when the page closed.
+            let _ = self.chords.take();
             self.draw_settings_page(ctx);
             return;
         }
@@ -995,6 +1191,16 @@ impl Process for EqUi {
             self.text(ctx, 0.0, 0.0, "NICE EQ".into(), 24.0, MUTED);
             return;
         };
+        // One step, if the operator asked for one — by the chord the window
+        // heard on its event stream, or by a click on the arrows at the panel's
+        // corner.
+        // It runs here, above everything the frame reads, so the picture drawn
+        // below is the picture after the walk, and the newest ask is the one
+        // that wins.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if let Some(direction) = ask {
+            self.apply_history(&params, direction);
+        }
         let view = self.shared.view();
         if view.scope != self.last_scope && matches!(view.scope, Scope::Off) {
             // Switching the analyser off is a promise that nothing is being
@@ -1041,6 +1247,31 @@ impl Process for EqUi {
         }
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0 * fit, y_settings);
+        // The two arrows, so that a step back does not depend on knowing a chord
+        // or on reaching a keyboard: the same pair the rack draws, out of the
+        // same font. They stand at the panel's top-right corner, on the title's
+        // line and on its right margin — the vertical the cog and the analyser's
+        // frame both end on — and not beside the cog, because the settings row is
+        // full: at the smallest window the row leaves thirty-two pixels between
+        // its longest form and the cog's plate, and the two arrows with the boxes
+        // a pointer needs take thirty-eight of them.
+        // `the_settings_row_ends_well_inside_the_panel`
+        // is what found that out, and `the_arrows_stand_at_the_corner_the_panel_has`
+        // keeps the corner honest. The size is fixed rather than scaled, as the
+        // cog's is, so the pair is a twenty-four pixel target wherever the panel
+        // is drawn.
+        let arrows = Pair {
+            at: [cog_x - 26.0, y_title],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink {
+                // Where the chrome of this panel is drawn, so the arrows sit with
+                // the title and not under the plates behind it.
+                z: 1.0,
+                ..Default::default()
+            },
+        };
 
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a
@@ -1073,6 +1304,17 @@ impl Process for EqUi {
         let down = ctx.mouse_button_down(frost::MouseButton::Left);
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        // An arrow gets the first claim on a press: it stands where nothing else
+        // is clickable, and a step taken here must not also grab the rail behind
+        // it if the corner ever grows a neighbour.
+        if pressed
+            && let Some([mx, my]) = mouse
+            && let Some(direction) = arrows.press(&self.history, [mx, my])
+        {
+            // Asked for, not done: the walk runs at the top of the next frame,
+            // through the same door the chord uses.
+            self.asked = Some(direction);
+        }
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
@@ -1151,7 +1393,18 @@ impl Process for EqUi {
             } else {
                 rails.db_at(my)
             };
-            self.write_fader(&params, fader, value);
+            // The frame's write, and the step it is a frame of. `from` is the
+            // value this frame found, not the one the press found: folding only
+            // ever moves `to`, so the step the stack is left holding still runs
+            // from where the hand grabbed — and the frame that walks the rail
+            // back to that number arrives with two different values, folds, and
+            // leaves a void tip for the stack to take out. Spelled from the
+            // grab instead, that last frame would be void on arrival, be
+            // dropped before it could fold, and leave behind a step for a drag
+            // that had changed nothing.
+            let from = self.fader_value(&params, fader);
+            let to = self.write_fader(&params, fader, value);
+            self.record(Step::Gain { fader, from, to });
         }
         // Release closes the gesture the press opened, and a release over what
         // the press armed is a click on it.
@@ -1482,7 +1735,7 @@ impl Process for EqUi {
                 cog_x,
                 cog_y,
                 &self.icon_font,
-                "\u{f6aa}",
+                nice_common::fonts::ICON_SETTINGS,
                 24.0,
                 400.0,
                 if matches!(hover, Some(Hover::Cog)) {
@@ -1493,6 +1746,13 @@ impl Process for EqUi {
                 1.0,
             );
         }
+
+        // The two arrows, last of the chrome and first to answer a press: what
+        // the keyboard does with a chord, this panel also offers to the pointer,
+        // so that a player who dragged a rail too far has a thing to point at.
+        // They stand on the title's line at the panel's right corner; they are
+        // painted here, after everything, so no plate can come over them.
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its two counters: the things a host
         // would otherwise be the player's only channel for. The feed counter is
@@ -1842,6 +2102,31 @@ impl EqUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Walk the stack the one way its own doc asks for: read the tip, run it —
+    /// here, say nothing, since these tests are about the stack and not about
+    /// the parameters — and move the tip only for a step there was.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }
+        .copied();
+        if step.is_some() {
+            history.commit(direction);
+        }
+        step
+    }
+
+    /// A rail gain, spelled shortly, because these tests name a great many of them.
+    fn gain(fader: Fader, from: f32, to: f32) -> Step {
+        Step::Gain { fader, from, to }
+    }
+
+    /// A switch click, likewise.
+    fn click(setting: Setting, from: i32, to: i32) -> Step {
+        Step::Switch { setting, from, to }
+    }
 
     /// A row of rails wide enough to be the default window's.
     fn rails() -> Rails {
@@ -2344,9 +2629,10 @@ mod tests {
         // Five captions and five strips, and one readout — the window's length
         // and the bins it buys, which is the only part of the row that carries a
         // number and therefore the only part that can grow. It must end short of
-        // the cog whatever rate the interface is running at. A test has no font,
-        // so the words are measured with the metric the axis test states: seven
-        // pixels to a glyph, generous to the six-tenths this face sets.
+        // the two arrows and the cog that close the row, whatever rate the
+        // interface is running at. A test has no font, so the words are measured
+        // with the metric the axis test states: seven pixels to a glyph, generous
+        // to the six-tenths this face sets.
         let glyph = 7.0;
         for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
             let Layout { fit, plot, .. } = Layout::new(w, h, dsp::Mode::G7.bands());
@@ -2365,10 +2651,204 @@ mod tests {
             // 48 kHz over 1 024 samples, which is the widest bin the panel can
             // be asked to spell out.
             end += "4k — 46.9 Hz bins".len() as f32 * glyph * fit + 8.0 * fit;
+            // Short of the cog, and short of the two arrows that wanted this
+            // row's last stretch: at the smallest window the longest row this
+            // panel prints ends forty-eight pixels left of the cog's centre, the
+            // plate takes sixteen of them, and what is left — thirty-two pixels —
+            // is less than two arrows and the targets a pointer needs. They stand
+            // on the title's line instead; see
+            // `the_arrows_stand_at_the_corner_the_panel_has`.
             assert!(
                 end < w / 2.0 - 26.0 * fit - 24.0 * fit,
                 "the settings row runs into the cog at {w} x {h}: it ends at {end}"
             );
         }
+    }
+
+    /// The pair as the panel places it, so the test argues about the same numbers
+    /// the drawing does.
+    fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
+        Pair {
+            at: [w / 2.0 - 26.0 * fit - 26.0, y_title],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink::default(),
+        }
+    }
+
+    #[test]
+    fn the_arrows_stand_at_the_corner_the_panel_has() {
+        // Two glyphs the size of a fader's caption, at the corner of a panel that
+        // scales and a pair that does not: the corner has to hold at every size
+        // the window can be resized to, which is what these three are.
+        for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
+            let Layout {
+                fit,
+                y_title,
+                rails,
+                plot,
+                ..
+            } = Layout::new(w, h, dsp::Mode::G7.bands());
+            let arrows = arrows(w, fit, y_title);
+            // On the margin the cog and the analyser's frame end on, so the
+            // corner reads as the panel's own edge rather than as a stray mark.
+            assert_eq!(
+                arrows.redo()[0],
+                plot.right,
+                "the redo stands where the frame ends"
+            );
+            // Inside the window, both ways, with its click box and not just its
+            // ink: a target hanging off the edge is a target the pointer leaves.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= w / 2.0,
+                "the redo's box leaves the window at {w} x {h}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -w / 2.0,
+                "the undo's box leaves the window at {w} x {h}"
+            );
+            // Above the faders' hit strips: the pair answers a pointer aimed at
+            // the corner, and nothing down the panel may answer it too.
+            assert!(
+                arrows.at[1] - arrows.touch > rails.top,
+                "the arrows reach down into the faders at {w} x {h}: their floor is \
+                 {}, the travel starts at {}",
+                arrows.at[1] - arrows.touch,
+                rails.top
+            );
+            // And clear of the title, which is the only other thing on the line.
+            // Measured with the metric the axis test states — seven pixels to a
+            // glyph of twelve — scaled to each size the panel prints them at.
+            let glyph = |size: f32| 7.0 * (size / 12.0) * fit;
+            let end = -w / 2.0
+                + 26.0 * fit
+                + "NICE EQ".len() as f32 * glyph(20.0)
+                + 16.0 * fit
+                + dsp::Mode::G7.label().len() as f32 * glyph(12.0);
+            assert!(
+                arrows.at[0] - arrows.touch > end + 16.0 * fit,
+                "the arrows stand on the title at {w} x {h}: it ends at {end}, the \
+                 undo's box starts at {}",
+                arrows.at[0] - arrows.touch
+            );
+        }
+    }
+
+    #[test]
+    fn one_drag_down_a_rail_is_one_step_back() {
+        // The frames of one drag on the third rail. The panel wrote the rail on
+        // every one of them, because that is what a continuous control means:
+        // the value moved three times and the operator moved the fader once.
+        let mut history = History::default();
+        history.record(gain(Fader::Band(2), 0.0, -1.2));
+        history.record(gain(Fader::Band(2), -1.2, -2.6));
+        history.record(gain(Fader::Band(2), -2.6, -6.0));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gain(Fader::Band(2), 0.0, -6.0)),
+            "one step back, to where the drag picked the rail up"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(gain(Fader::Band(2), 0.0, -6.0)),
+            "and one step on puts it down where the drag left it"
+        );
+
+        // A slip: the pointer went down on a rail, wobbled, and came up on the
+        // value it found. The panel cannot know at the time, so it writes the
+        // write; the stack is what knows it was nothing.
+        history.record(gain(Fader::Band(0), 3.0, 3.0));
+        assert!(
+            history.can_undo(),
+            "and a slip does not eat the step before it"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gain(Fader::Band(2), 0.0, -6.0)),
+            "so Ctrl-Z still takes back the drag, not the wobble"
+        );
+    }
+
+    #[test]
+    fn a_run_of_writes_folds_onto_its_own_rail_and_a_click_stands_alone() {
+        let mut history = History::default();
+        // Two notches of the wheel on the output trim: one act.
+        history.record(gain(Fader::Out, 0.0, -1.0));
+        history.record(gain(Fader::Out, -1.0, -2.0));
+        // A band rail, in between: a different control, so a different act even
+        // though the numbers are the same shape.
+        history.record(gain(Fader::Band(0), 0.0, -2.0));
+        // And back to the trim. The run folded at the tip has ended, so this is
+        // the operator's second act on that rail and takes back on its own.
+        history.record(gain(Fader::Out, -2.0, -4.0));
+        // Two clicks on one switch, which has positions and no travel.
+        history.record(click(Setting::Style, 0, 1));
+        history.record(click(Setting::Style, 1, 0));
+
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(click(Setting::Style, 1, 0)),
+            "the second click first, and not folded into the first"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(click(Setting::Style, 0, 1))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gain(Fader::Out, -2.0, -4.0))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gain(Fader::Band(0), 0.0, -2.0))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(gain(Fader::Out, 0.0, -2.0)),
+            "both trim notches together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            None,
+            "and no further back than that"
+        );
+
+        // A rail pushed up and pulled back down again: the frames were real, and
+        // there is nothing there for Ctrl-Z to take back.
+        let mut home = History::default();
+        home.record(gain(Fader::Band(3), 2.0, 5.5));
+        home.record(gain(Fader::Band(3), 5.5, 2.0));
+        assert!(
+            !home.can_undo(),
+            "a rail walked out and back to itself leaves no step behind"
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_control_and_where_it_left_it() {
+        assert_eq!(gain(Fader::Band(2), 0.0, -3.5).label(), "BAND 3 -3.5 dB");
+        assert_eq!(gain(Fader::Out, -3.5, 0.0).label(), "OUT +0.0 dB");
+        assert_eq!(click(Setting::Tap, 0, 2).label(), "SOURCE Both");
+        // A position the panel does not have — from a settings file, say — is
+        // still a step, and still says which control it belongs to.
+        assert_eq!(click(Setting::Mode, 0, 9).label(), "MODE ?");
+
+        // The number the stack folds on: the rails by their column, the trim
+        // last of them, and no number at all for a switch.
+        assert_eq!(
+            gain(Fader::Band(0), 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(0)
+        );
+        assert_eq!(
+            gain(Fader::Band(6), 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(6)
+        );
+        assert_eq!(
+            gain(Fader::Out, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some((COLUMNS - 1) as u64),
+            "the trim is a column too, so a notch on it never folds onto a band"
+        );
+        assert_eq!(click(Setting::Style, 0, 1).gesture(), None);
     }
 }

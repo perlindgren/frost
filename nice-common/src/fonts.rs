@@ -13,13 +13,25 @@
 //! widgets that take a font as an argument, and the path no longer leaves the
 //! package that embeds it. `cargo xtask bundle` reads the notice out of this
 //! directory and writes it into every bundle the workspace builds.
+//!
+//! The glyphs the family draws are named here too, because a glyph is only a
+//! number: the settings cog alone was written out as `U+F6AA` in eleven files, and
+//! a number at an unrelated call site says neither what it is nor that a
+//! neighbouring panel draws the same one.
 use std::sync::{Arc, OnceLock};
+
+/// The settings cogwheel: `ic_fluent_settings_24_regular`.
+pub const ICON_SETTINGS: char = '\u{f6aa}';
+/// Undo: `ic_fluent_arrow_undo_24_regular`, the glyph the rack draws beside its
+/// cog and every plugin panel draws beside its own.
+pub const ICON_UNDO: char = '\u{f19a}';
+/// Redo: `ic_fluent_arrow_redo_24_regular`.
+pub const ICON_REDO: char = '\u{f16f}';
 
 /// The family's icon font, embedded once: unmodified Fluent System Icons
 /// Regular, shared as `Arc<[u8]>` so every editor hands the same bytes to the
 /// renderer and the shapes behind them are shared too.
 ///
-/// The settings cogwheel is `ic_fluent_settings_24_regular`, U+F6AA.
 /// `assets/fonts/README.md` carries the upstream commit and the hash of these
 /// exact bytes; `assets/fonts/LICENSE-FluentSystemIcons.txt` is the MIT notice
 /// that has to travel with them.
@@ -31,8 +43,13 @@ pub fn icon_font() -> Arc<[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::icon_font;
+    use super::{ICON_REDO, ICON_SETTINGS, ICON_UNDO, icon_font};
     use std::sync::Arc;
+
+    /// The name map that ships beside the font, read by the one test that needs
+    /// it: a glyph constant is a number, and only this file says which glyph the
+    /// number is.
+    const NAMES: &str = include_str!("../assets/fonts/FluentSystemIcons-Regular.json");
 
     /// The four bytes of a table tag in an sfnt table directory.
     fn tag(font: &[u8], at: usize) -> [u8; 4] {
@@ -57,6 +74,42 @@ mod tests {
         let count = u16::from_be_bytes([font[4], font[5]]) as usize;
         assert!(count > 0, "the embedded icon font declares no tables");
         (0..count).map(|i| tag(font, 12 + i * 16)).collect()
+    }
+
+    /// The code point the shipped name map gives a glyph name.
+    ///
+    /// Read by hand rather than with a JSON parser because the map is a flat
+    /// object of `"name": number` pairs, and this is the only thing in the
+    /// workspace that reads it.
+    fn code_point(name: &str) -> u32 {
+        let key = format!("\"{name}\": ");
+        let at = NAMES
+            .find(&key)
+            .unwrap_or_else(|| panic!("the name map has no '{name}'"));
+        NAMES[at + key.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .expect("the name map gives a code point as digits")
+    }
+
+    /// A constant naming the wrong glyph compiles, draws, and shows the operator
+    /// an arrow they did not ask for. The name map is what the font's own upstream
+    /// publishes, so it is the thing to check the constants against.
+    #[test]
+    fn the_named_glyphs_are_the_glyphs_the_font_carries() {
+        for (name, glyph) in [
+            ("ic_fluent_settings_24_regular", ICON_SETTINGS),
+            ("ic_fluent_arrow_undo_24_regular", ICON_UNDO),
+            ("ic_fluent_arrow_redo_24_regular", ICON_REDO),
+        ] {
+            assert_eq!(
+                glyph as u32,
+                code_point(name),
+                "'{name}' is not the glyph this constant names"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,9 @@ use crate::dsp::{VOICES, Voice};
 use crate::{WahParams, WahSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
@@ -69,7 +72,7 @@ const MUTED: Color = rgb(150, 142, 166);
 /// here — value, range and formatting all come off the parameter itself, so
 /// a range change in `lib.rs` cannot leave the view disagreeing with the
 /// DSP.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knob {
     EnvAmount,
     Heel,
@@ -159,6 +162,113 @@ fn format_hz(value: f32) -> String {
     }
 }
 
+/// One thing the operator did to one control, in the two values that describe
+/// it: what the control held before, and what it holds now.
+///
+/// Both are carried, and neither is looked up when the step runs, because the
+/// world a step returns to may have moved on meanwhile — automation may have
+/// touched the same parameter, or a preset been loaded — and a step that had to
+/// ask what used to be there would find out too late that nothing remembers.
+/// That is the rule [`nice_common::history`] is built on; what lives here is
+/// only this panel's vocabulary, and the one difference between its kinds of
+/// act.
+///
+/// A knob and the treadle are continuous: a drag is one act however many frames
+/// the pointer took, and a run of wheel notches is one too, so both name the act
+/// they belong to and let the stack fold the frames of one act into one step. A
+/// voice button has no travel and five parameters, so it is a click: it names
+/// nothing, and it carries all five numbers of both its values, because one
+/// press is one thing the operator did and taking it back a parameter at a time
+/// would walk the filter through the middle of a swap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Knob {
+        knob: Knob,
+        from: f32,
+        to: f32,
+    },
+    Pedal {
+        from: f32,
+        to: f32,
+    },
+    /// Heel, toe, resonance, taper and trim: the five a voice owns, in the
+    /// order [`Voice`] lists them.
+    Voice {
+        voice: usize,
+        from: [f32; 5],
+        to: [f32; 5],
+    },
+}
+
+impl Step {
+    /// Which knob a run of writes belongs to: the number the stack folds a run
+    /// onto, spelled in one place so it cannot drift from the knob it names. A
+    /// knob carries the number the eye meets it at, left to right.
+    ///
+    /// The treadle is not a knob and has a number of its own, [`Step::PEDAL`]; a
+    /// voice click gets no number at all, because `gesture` gives it none. A
+    /// number spelled for a click would name a group nothing may fold into, which
+    /// loses a step instead of saving one.
+    fn column(knob: Knob) -> u64 {
+        match knob {
+            Knob::EnvAmount => 0,
+            Knob::Heel => 1,
+            Knob::Toe => 2,
+            Knob::Resonance => 3,
+            Knob::Taper => 4,
+            Knob::Out => 5,
+        }
+    }
+
+    /// The treadle's number, one past the last knob's, so a run of pedal frames
+    /// can never fold onto a knob's run however the two are interleaved.
+    const PEDAL: u64 = Knob::ALL.len() as u64;
+}
+
+impl Command for Step {
+    /// In the words the panel already prints: a knob's own caption with its own
+    /// readout, the treadle's percentage, a voice's name.
+    fn label(&self) -> String {
+        match self {
+            Step::Knob { knob, to, .. } => format!("{} {}", knob.label(), knob.readout(*to)),
+            Step::Pedal { to, .. } => format!("POSITION {:.0}%", to * 100.0),
+            // An index the panel does not produce is still a step about a voice
+            // button, and still says which control it belongs to.
+            Step::Voice { voice, .. } => format!(
+                "VOICE {}",
+                VOICES.get(*voice).map(|voice| voice.name).unwrap_or("?")
+            ),
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        match self {
+            Step::Knob { knob, .. } => Some((0, Self::column(*knob), 0)),
+            Step::Pedal { .. } => Some((0, Self::PEDAL, 0)),
+            Step::Voice { .. } => None,
+        }
+    }
+
+    fn fold(&mut self, later: &Self) {
+        match (self, later) {
+            (Step::Knob { to, .. }, Step::Knob { to: last, .. }) => *to = *last,
+            (Step::Pedal { to, .. }, Step::Pedal { to: last, .. }) => *to = *last,
+            // No arm for a voice button: `gesture` gives it no number, so the
+            // stack never asks two of them to fold, and an arm here would say
+            // that a second voice click quietly joins the first.
+            _ => {}
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::Knob { from, to, .. } => from == to,
+            Step::Pedal { from, to } => from == to,
+            Step::Voice { from, to, .. } => from == to,
+        }
+    }
+}
+
 /// What the pointer is over, so hovering and tooltips speak one vocabulary.
 #[derive(Clone, Copy, PartialEq)]
 enum Hover {
@@ -199,6 +309,26 @@ pub struct WahUi {
     /// What the current press started on. A release over the same thing is
     /// a click; a release anywhere else was a drag that wandered off.
     armed: Option<Hover>,
+    /// What this window can take back. The stack belongs to the window and
+    /// not to the plugin, because it is the hand at this window's controls
+    /// that is being undone: two instances of this panel on the same
+    /// parameters each undo their own work, and neither is surprised by the
+    /// other.
+    history: History<Step>,
+    /// The chord this panel's window heard, parked there by the event thread.
+    /// Shared with the window, so a panel rebuilt after a lost device starts
+    /// listening on the box its operator has already been pressing.
+    chords: Arc<Chords>,
+    /// A step an arrow asked for, which waits for the top of a frame like the
+    /// chord does. Both doors only ask; one frame runs one of them.
+    asked: Option<Direction>,
+    /// Whether what is being written right now came out of the history rather
+    /// than out of the operator's hand. Recording is off while it is set,
+    /// which is the whole of what keeps an undo from recording itself and then
+    /// offering the undo of the undo as a step. The flag is needed here because
+    /// the walk runs through `set_knob` and `set_position`, and those record:
+    /// they are the doors a wheel notch and a step back share.
+    replaying: bool,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -229,6 +359,10 @@ impl WahUi {
             drag_start: 0.0,
             hovered: None,
             armed: None,
+            history: History::default(),
+            chords: Arc::new(Chords::new()),
+            asked: None,
+            replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -254,6 +388,14 @@ impl WahUi {
     /// below are the truth and carry the writes instead.
     pub fn set_gui_context(&mut self, context: GuiContext) {
         self.context = Some(context);
+    }
+
+    /// Receives the box the window parks its `Ctrl-Z` in. The panel cannot hear
+    /// the chord itself — the events come to the window, and this end only ever
+    /// sees a frame — so the window hands over the mailbox and the panel reads
+    /// it once a frame, at the top.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
     }
 
     fn text(&self, ctx: &mut Context, x: f32, y: f32, text: String, size: f32, color: Color) {
@@ -284,34 +426,181 @@ impl WahUi {
         }
     }
 
-    /// A voice is five parameter writes — that is the whole of it, which is
-    /// why a voice button, a host preset and a hand-edit of the settings
-    /// file all mean the same thing to this plugin.
-    fn apply_voice(&mut self, voice: Voice) {
-        let setter = self.context.as_ref().map(|context| context.param_setter());
-        if let Some(params) = &self.params {
-            let moves: &[(&nice_plug::prelude::FloatParam, f32)] = &[
-                (&params.heel_hz, voice.heel_hz),
-                (&params.toe_hz, voice.toe_hz),
-                (&params.resonance, voice.q),
-                (&params.taper, voice.taper),
-                (&params.out_db, voice.trim_db),
-            ];
-            for (param, value) in moves {
-                if let Some(setter) = &setter {
-                    setter.begin_set_parameter(*param);
-                    setter.set_parameter(*param, *value);
-                    setter.end_set_parameter(*param);
-                }
-            }
-            // The cells take the same writes either way: in a host the next
-            // block's mirror confirms them, in standalone they are the sound.
-            self.shared.heel_hz.store(voice.heel_hz);
-            self.shared.toe_hz.store(voice.toe_hz);
-            self.shared.resonance.store(voice.q);
-            self.shared.taper.store(voice.taper);
-            self.shared.out_db.store(voice.trim_db);
+    /// One write to one parameter: clamp through that parameter's own range,
+    /// ride the host's automation door when there is one, and always leave the
+    /// cell saying the same thing — in a host the next block's mirror confirms
+    /// it, in standalone the cell *is* the sound. Answers with the value that
+    /// was actually written, because that is the value a step has to be written
+    /// down as: the one the pointer asked for may never have existed on the
+    /// knob, and a step holding it would move the filter somewhere the
+    /// parameter cannot go.
+    fn write_param(
+        &self,
+        param: &nice_plug::prelude::FloatParam,
+        cell: &AtomicCell<f32>,
+        value: f32,
+    ) -> f32 {
+        let range = param.range();
+        let value = range.unnormalize(range.normalize(value).clamp(0.0, 1.0));
+        if let Some(context) = &self.context {
+            context.param_setter().set_parameter(param, value);
         }
+        cell.store(value);
+        value
+    }
+
+    /// A knob, moved to `value` and written down: the number it held before
+    /// comes off the control, the number after comes off the door, and both go
+    /// into the step. A drag does not come through here — it measures from where
+    /// the hand grabbed, not from wherever the frame before left the value — but
+    /// a wheel notch and the history both do, which is why a host hears a step
+    /// back as the one gesture it is and the panel has one door for a knob move.
+    fn set_knob(&mut self, params: &WahParams, knob: Knob, value: f32) {
+        let from = self.knob_value(params, knob);
+        let param = knob.param(params);
+        if let Some(context) = &self.context {
+            context.param_setter().begin_set_parameter(param);
+        }
+        let to = self.write_param(param, knob.cell(&self.shared), value);
+        if let Some(context) = &self.context {
+            context.param_setter().end_set_parameter(param);
+        }
+        self.record(Step::Knob { knob, from, to });
+    }
+
+    /// The treadle, moved and written down, with the same shape as a knob's: a
+    /// step back walks the pedal to a number rather than nudging it, so the
+    /// gesture opens and closes around the one write.
+    fn set_position(&mut self, params: &WahParams, value: f32) {
+        let from = self.position_value(params);
+        if let Some(context) = &self.context {
+            context.param_setter().begin_set_parameter(&params.position);
+        }
+        let to = self.write_param(&params.position, &self.shared.position, value);
+        if let Some(context) = &self.context {
+            context.param_setter().end_set_parameter(&params.position);
+        }
+        self.record(Step::Pedal { from, to });
+    }
+
+    /// Write a step down, unless it was the history that moved the value: a step
+    /// that recorded itself would leave the operator undoing an undo, and the
+    /// step back they asked for would be the thing that got taken back.
+    fn record(&mut self, step: Step) {
+        if !self.replaying {
+            self.history.record(step);
+        }
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step the
+    /// panel refused has not happened, and a stack that moved anyway would leave
+    /// the operator standing one step away from the picture in front of them.
+    /// Running it means the doors the operator's own hand uses, with recording
+    /// off for the duration, so a host hears a write as a write and the walk
+    /// does not write itself down.
+    fn apply_history(&mut self, params: &WahParams, direction: Direction) {
+        let Some(step) = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        }
+        .copied() else {
+            #[cfg(feature = "standalone")]
+            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+                self.message = match direction {
+                    Direction::Undo => "Nothing left to undo".into(),
+                    Direction::Redo => "Nothing to redo".into(),
+                };
+            }
+            return;
+        };
+        self.replaying = true;
+        match (step, direction) {
+            (Step::Knob { knob, from, .. }, Direction::Undo) => self.set_knob(params, knob, from),
+            (Step::Knob { knob, to, .. }, Direction::Redo) => self.set_knob(params, knob, to),
+            (Step::Pedal { from, .. }, Direction::Undo) => self.set_position(params, from),
+            (Step::Pedal { to, .. }, Direction::Redo) => self.set_position(params, to),
+            (Step::Voice { from, .. }, Direction::Undo) => self.write_voice(params, &from),
+            (Step::Voice { to, .. }, Direction::Redo) => self.write_voice(params, &to),
+        }
+        self.replaying = false;
+        self.history.commit(direction);
+        // A walk is an act too, and the numbers it leaves the panel on are as
+        // much what the player left this with as the ones their hand left: one
+        // save for the walk, and never one per frame of it.
+        self.save_preferences();
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
+    }
+
+    /// The five numbers a voice owns — heel, toe, resonance, taper and trim, in
+    /// the order [`Voice`] lists them — as the panel holds them now. A voice
+    /// button moves all five at once, so a step back needs all five of what was
+    /// there before, read the way every other number here is read: off the cell
+    /// in standalone, off the parameter in a host.
+    fn voice_values(&self, params: &WahParams) -> [f32; 5] {
+        [
+            self.knob_value(params, Knob::Heel),
+            self.knob_value(params, Knob::Toe),
+            self.knob_value(params, Knob::Resonance),
+            self.knob_value(params, Knob::Taper),
+            self.knob_value(params, Knob::Out),
+        ]
+    }
+
+    /// A voice is five parameter writes — that is the whole of it, which is why
+    /// a voice button, a host preset and a hand-edit of the settings file all
+    /// mean the same thing to this plugin. The five come through this one door,
+    /// whether a button asked for them or the history is putting them back, and
+    /// it records nothing: what a button did is written down by `apply_voice`,
+    /// and what the history did is not a thing the operator did.
+    fn write_voice(&self, params: &WahParams, values: &[f32; 5]) {
+        let setter = self.context.as_ref().map(|context| context.param_setter());
+        for (param, value) in [
+            (&params.heel_hz, values[0]),
+            (&params.toe_hz, values[1]),
+            (&params.resonance, values[2]),
+            (&params.taper, values[3]),
+            (&params.out_db, values[4]),
+        ] {
+            if let Some(setter) = &setter {
+                setter.begin_set_parameter(param);
+                setter.set_parameter(param, value);
+                setter.end_set_parameter(param);
+            }
+        }
+        // The cells take the same writes either way: in a host the next block's
+        // mirror confirms them, in standalone they are the sound.
+        self.shared.heel_hz.store(values[0]);
+        self.shared.toe_hz.store(values[1]);
+        self.shared.resonance.store(values[2]);
+        self.shared.taper.store(values[3]);
+        self.shared.out_db.store(values[4]);
+    }
+
+    /// The voice button: the five writes, one step, one save. The step is what
+    /// makes it a button rather than five knob moves — the five numbers it found
+    /// and the five it left go down together, so Ctrl-Z puts a whole voice back
+    /// at once instead of walking the filter through the middle of the swap.
+    fn apply_voice(&mut self, params: &WahParams, index: usize) {
+        let voice = VOICES[index];
+        let from = self.voice_values(params);
+        let to = [
+            voice.heel_hz,
+            voice.toe_hz,
+            voice.q,
+            voice.taper,
+            voice.trim_db,
+        ];
+        self.write_voice(params, &to);
+        self.record(Step::Voice {
+            voice: index,
+            from,
+            to,
+        });
         self.save_preferences();
     }
 
@@ -446,6 +735,11 @@ impl Process for WahUi {
         }
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) && self.settings_page {
+            // The page owns the panel, including the chord: an ask heard here is
+            // emptied out rather than kept, because a step that walked the
+            // controls while the operator was choosing an audio device would
+            // arrive as news when the page closed.
+            let _ = self.chords.take();
             self.draw_settings_page(ctx);
             return;
         }
@@ -455,6 +749,15 @@ impl Process for WahUi {
             self.text(ctx, 0.0, 0.0, "NICE WAH".into(), 24.0, MUTED);
             return;
         };
+        // One step, if the operator asked for one — by the chord the window
+        // heard on its event stream, or by a click on the arrows at the panel's
+        // corner. It runs here, above everything the frame reads, so the picture
+        // drawn below is the picture after the walk, and the newest ask is the
+        // one that wins.
+        let ask = self.chords.take().or_else(|| self.asked.take());
+        if let Some(direction) = ask {
+            self.apply_history(&params, direction);
+        }
         // Geometry first: every row's position comes from the window, and
         // both the drawing and the hit tests below read these numbers, so
         // what you can click is exactly what you can see.
@@ -491,6 +794,33 @@ impl Process for WahUi {
         // host, so there would be nothing behind the door to open.
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
+        // The two arrows, so that a step back does not depend on knowing a chord
+        // or on reaching a keyboard: the same pair the rack draws, out of the
+        // same font. This panel's top-right corner belongs to the voice buttons —
+        // in the plugin build as much as in the app — and the cog that owns the
+        // bottom one is only drawn where the app owns its audio, so it cannot be
+        // the home of a pair that is drawn every frame either way. They stand on
+        // the title's line instead, counted back from the voices in fixed pixels:
+        // twenty for the redo's own twelve-wide box plus eight of air to the
+        // first plate, and one pitch of twenty-six more for the undo. The row was
+        // laid out from the last voice leftwards, so `voice_x[0]` is the leftmost
+        // plate and `voice_half[0]` is where its click box ends. The size is fixed
+        // rather than scaled, as the cog's is, so the pair is a twenty-pixel target
+        // wherever the panel is drawn. `the_arrows_stand_where_the_voices_leave_room`
+        // keeps the count honest.
+        let arrows = Pair {
+            at: [voice_x[0] - voice_half[0] - 20.0 - 26.0, y_title],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink {
+                // The depth this panel's text and plates are drawn at: the arrows
+                // are the title line's own chrome, and the tooltip — 0.61 — keeps
+                // its place above them when it owns the pointer.
+                z: 0.5,
+                ..Default::default()
+            },
+        };
 
         // Meter values: the audio thread publishes linear readings and
         // stamps the frame it published one; a thread that has gone quiet
@@ -539,6 +869,17 @@ impl Process for WahUi {
         let released = !down && self.was_down;
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
+        // An arrow gets the first claim on a press: it stands where nothing else
+        // is clickable, and a step taken here must not also grab a neighbour if
+        // the title line ever grows one.
+        if pressed
+            && let Some([mx, my]) = mouse
+            && let Some(direction) = arrows.press(&self.history, [mx, my])
+        {
+            // Asked for, not done: the walk runs at the top of the next frame,
+            // through the same door the chord uses.
+            self.asked = Some(direction);
+        }
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
@@ -599,7 +940,6 @@ impl Process for WahUi {
         if let Some(drag) = self.drag
             && let Some([mx, my]) = mouse
         {
-            let setter = self.context.as_ref().map(|context| context.param_setter());
             let (param, cell, value) = match drag {
                 Drag::Knob(knob) => {
                     let param = knob.param(&params);
@@ -607,18 +947,30 @@ impl Process for WahUi {
                     let range = param.range();
                     let t = (range.normalize(self.drag_start) + (my - self.drag_anchor) / travel)
                         .clamp(0.0, 1.0);
-                    (Some(param), knob.cell(&self.shared), range.unnormalize(t))
+                    (param, knob.cell(&self.shared), range.unnormalize(t))
                 }
-                Drag::Pedal => (
-                    Some(&params.position),
-                    &self.shared.position,
-                    pedal.t_at(mx),
-                ),
+                Drag::Pedal => (&params.position, &self.shared.position, pedal.t_at(mx)),
             };
-            if let (Some(setter), Some(param)) = (&setter, param) {
-                setter.set_parameter(param, value);
-            }
-            cell.store(value);
+            // And written down as this frame's share of one act. A frame is not
+            // the act, so `from` is what the control held when this frame wrote
+            // it and not where the hand grabbed: folding only ever moves `to`, so
+            // the tip keeps the number the operator picked the control up from
+            // anyway, and the frame that walks it back to that number arrives
+            // with two different values, folds, and leaves a void tip for the
+            // stack to take out. Spell `from` from the grab instead and the last
+            // frame of a drag that undid itself is void on arrival, gets dropped
+            // before it can fold, and leaves a step for a move that changed
+            // nothing. `to` is what the door says it wrote, which is the only
+            // number the control can actually be put back at.
+            let from = match drag {
+                Drag::Knob(knob) => self.knob_value(&params, knob),
+                Drag::Pedal => self.position_value(&params),
+            };
+            let to = self.write_param(param, cell, value);
+            self.record(match drag {
+                Drag::Knob(knob) => Step::Knob { knob, from, to },
+                Drag::Pedal => Step::Pedal { from, to },
+            });
         }
         // Release closes the gesture the press opened, and a release over
         // what the press armed is a click on it.
@@ -637,7 +989,7 @@ impl Process for WahUi {
             }
             if let Some(click) = self.armed.take().filter(|armed| Some(*armed) == hover) {
                 match click {
-                    Hover::Voice(i) => self.apply_voice(VOICES[i]),
+                    Hover::Voice(i) => self.apply_voice(&params, i),
                     Hover::Cog => {
                         #[cfg(feature = "standalone")]
                         {
@@ -655,18 +1007,13 @@ impl Process for WahUi {
         if wheel != 0.0
             && let Some(Hover::Knob(knob)) = hover
         {
-            let param = knob.param(&params);
-            let range = param.range();
-            let t =
-                (range.normalize(self.knob_value(&params, knob)) + wheel / 100.0).clamp(0.0, 1.0);
-            let value = range.unnormalize(t);
-            if let Some(context) = &self.context {
-                let setter = context.param_setter();
-                setter.begin_set_parameter(param);
-                setter.set_parameter(param, value);
-                setter.end_set_parameter(param);
-            }
-            knob.cell(&self.shared).store(value);
+            let range = knob.param(&params).range();
+            let here = self.knob_value(&params, knob);
+            let t = (range.normalize(here) + wheel / 100.0).clamp(0.0, 1.0);
+            // One notch is one act, and the door that writes it writes it down:
+            // a run of them over one knob folds into one step back by the number
+            // that knob carries, and the save happens once, with the notch.
+            self.set_knob(&params, knob, range.unnormalize(t));
             self.save_preferences();
         }
         self.was_down = down;
@@ -886,6 +1233,14 @@ impl Process for WahUi {
             );
         }
 
+        // The two arrows, last of the chrome: what the keyboard does with a
+        // chord, this panel also offers to the pointer, so that a player who
+        // dragged the treadle past the sweet spot has a thing to point at. They
+        // are painted here, after every plate and every knob, so nothing comes
+        // over them. The tooltip below is the one thing drawn later still, and
+        // rightly: it owns the pointer's pixels when there is one.
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
+
         // The app's one line of news, and its drops counter: the two things
         // a host would otherwise be the player's only channel for.
         #[cfg(feature = "standalone")]
@@ -936,7 +1291,45 @@ impl Process for WahUi {
 /// simply not a button.
 #[cfg(test)]
 mod tests {
-    use super::{Knob, format_hz};
+    use super::{Command, Direction, History, Ink, Knob, Pair, Step, VOICES, format_hz};
+
+    /// Walk the stack the one way its own doc asks for: read the tip, run it —
+    /// here, say nothing, since these tests are about the stack and not about
+    /// the parameters — and move the tip only for a step there was.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }
+        .copied();
+        if step.is_some() {
+            history.commit(direction);
+        }
+        step
+    }
+
+    /// A knob, spelled shortly, because these tests name a great many of them.
+    fn dial(kind: Knob, from: f32, to: f32) -> Step {
+        Step::Knob {
+            knob: kind,
+            from,
+            to,
+        }
+    }
+
+    /// The treadle, likewise.
+    fn treadle(from: f32, to: f32) -> Step {
+        Step::Pedal { from, to }
+    }
+
+    /// A voice button, with the five numbers it found and the five it left.
+    fn voice(index: usize, from: [f32; 5], to: [f32; 5]) -> Step {
+        Step::Voice {
+            voice: index,
+            from,
+            to,
+        }
+    }
 
     #[test]
     fn hz_speaks_like_a_player() {
@@ -972,5 +1365,291 @@ mod tests {
         }
         assert_eq!(bar.t_at(-1e6), 0.0);
         assert_eq!(bar.t_at(1e6), 1.0);
+    }
+
+    /// The voice row's left edge, laid out the way `process` lays it out:
+    /// right-aligned on the title line, each plate its name's width plus the
+    /// eleven pixels of plate the panel pads it with, walked from the last voice
+    /// inwards. The names are measured at seven-tenths of an em to a glyph, which
+    /// is wider than the six this face sets, so the row comes out wider than the
+    /// panel's really is and every clearance below is an understatement.
+    fn voice_left(w: f32, fit: f32) -> f32 {
+        let glyph = 13.0 * fit * 0.7;
+        let mut x = w / 2.0 - 24.0 * fit;
+        for voice in VOICES.iter().rev() {
+            x -= 2.0 * (voice.name.len() as f32 * glyph / 2.0 + 11.0 * fit) + 8.0 * fit;
+        }
+        x + 8.0 * fit
+    }
+
+    /// The pair, placed as `process` places it.
+    fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
+        Pair {
+            at: [voice_left(w, fit) - 20.0 - 26.0, y_title],
+            pitch: 26.0,
+            size: 20.0,
+            touch: 12.0,
+            ink: Ink::default(),
+        }
+    }
+
+    #[test]
+    fn the_arrows_stand_where_the_voices_leave_room() {
+        // Two glyphs of a fixed size on a row that scales, from the smallest
+        // window the panel may be resized to (crate::MIN_SIZE) and up. The corner
+        // they would have stood in belongs to the voice buttons in both builds, so
+        // the claim here is not "the corner is free" but "no control that answers
+        // a pointer is under these boxes, and the pair is inside the window".
+        for (w, h) in [(560.0f32, 380.0), (860.0, 440.0), (1_600.0, 1_000.0)] {
+            let fit = (w / 860.0).clamp(0.45, 1.0);
+            let y_title = h / 2.0 - 30.0 * fit;
+            let arrows = arrows(w, fit, y_title);
+            let left = voice_left(w, fit);
+            // The redo's click box stops short of the first voice plate's own box,
+            // and the undo one pitch back of the redo: the voices keep every pixel
+            // they answer on today. The placement leaves eight; the test asks for
+            // seven, so the last place of a subtraction is not what makes it pass.
+            assert!(
+                arrows.redo()[0] + arrows.touch < left - 7.0,
+                "the arrows reach into the voice buttons at {w} x {h}: the redo's box \
+                 ends at {}, the first plate's box begins at {left}",
+                arrows.redo()[0] + arrows.touch
+            );
+            // And not into each other either: two boxes of twenty-four wide on a
+            // pitch of twenty-six.
+            assert!(
+                arrows.at[0] + arrows.touch < arrows.redo()[0] - arrows.touch,
+                "the two boxes overlap at {w} x {h}"
+            );
+            // On the title's line, which is the line they are counted back along.
+            assert_eq!(arrows.at[1], y_title, "the pair left the title's line");
+            // Inside the window, with its box and not just its ink: a target
+            // hanging off the edge is a target the pointer leaves.
+            assert!(
+                arrows.redo()[0] + arrows.touch < w / 2.0,
+                "the redo's box leaves the window at {w} x {h}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -w / 2.0,
+                "the undo's box leaves the window at {w} x {h}"
+            );
+            // Clear of the title, the only other thing on the line — drawn
+            // centred twenty-four pixels in from the left margin, twenty-one
+            // pixels high, at the generous metric above.
+            let title_end = -w / 2.0 + 24.0 * fit + "NICE WAH".len() as f32 * 21.0 * fit * 0.7;
+            assert!(
+                arrows.at[0] - arrows.touch > title_end + 8.0,
+                "the arrows stand on the title at {w} x {h}: it ends at {title_end}, \
+                 the undo's box begins at {}",
+                arrows.at[0] - arrows.touch
+            );
+            // Above the knobs' hit squares, which reach four pixels beyond the
+            // face's radius because that is what `knob::contains` asks for.
+            let knobs_top = 6.0 * fit + 24.0 * fit + 4.0;
+            assert!(
+                arrows.at[1] - arrows.touch > knobs_top,
+                "the arrows reach down onto the knobs at {w} x {h}: their floor is \
+                 {}, the row's top is {}",
+                arrows.at[1] - arrows.touch,
+                knobs_top
+            );
+            // Above the meter captions, the next row down: they sit sixteen pixels
+            // over the meter centres and reach half their own height above that.
+            let captions_top = h / 2.0 - 92.0 * fit + 16.0 * fit + 13.0 * fit * 0.5;
+            assert!(
+                arrows.at[1] - arrows.touch > captions_top,
+                "the arrows stand on the meter captions at {w} x {h}: their floor is \
+                 {}, the captions reach {}",
+                arrows.at[1] - arrows.touch,
+                captions_top
+            );
+            // And at the panel's other end lie the treadle's hit box and the cog's
+            // plate, so no press aimed at either can answer for an arrow.
+            let pedal_top = -h / 2.0 + 52.0 * fit + 15.0 * fit + 10.0;
+            let cog_top = -h / 2.0 + 24.0 + 16.0;
+            assert!(
+                arrows.at[1] - arrows.touch > pedal_top.max(cog_top),
+                "the arrows reach the treadle or the cog at {w} x {h}: their floor is \
+                 {}, the higher of the two tops is {}",
+                arrows.at[1] - arrows.touch,
+                pedal_top.max(cog_top)
+            );
+        }
+    }
+
+    #[test]
+    fn one_drag_down_a_knob_is_one_step_back() {
+        // The frames of one drag on the TOE knob. The panel wrote the parameter on
+        // every one of them, because that is what a continuous control means, and
+        // each frame names the number it found and the number it left: the fold
+        // carries the first frame's `from` down the run, which is what makes the
+        // three writes one act and puts the step's start where the hand grabbed.
+        let mut history = History::default();
+        history.record(dial(Knob::Toe, 4_000.0, 4_200.0));
+        history.record(dial(Knob::Toe, 4_200.0, 4_600.0));
+        history.record(dial(Knob::Toe, 4_600.0, 5_200.0));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Toe, 4_000.0, 5_200.0)),
+            "one step back, to where the drag picked the knob up"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(dial(Knob::Toe, 4_000.0, 5_200.0)),
+            "and one step on puts it down where the drag left it"
+        );
+
+        // A slip: the pointer went down on a knob, wobbled, and came up on the
+        // value it found. The panel cannot know at the time, so it writes the
+        // write; the stack is what knows it was nothing.
+        history.record(dial(Knob::EnvAmount, 0.5, 0.5));
+        assert!(
+            history.can_undo(),
+            "and a slip does not eat the step before it"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Toe, 4_000.0, 5_200.0)),
+            "so Ctrl-Z still takes back the drag, not the wobble"
+        );
+    }
+
+    #[test]
+    fn a_run_of_writes_folds_onto_its_own_knob_and_a_voice_button_stands_alone() {
+        let mut history = History::default();
+        // Two notches of the wheel on the output trim: one act.
+        history.record(dial(Knob::Out, 0.0, -1.0));
+        history.record(dial(Knob::Out, -1.0, -2.0));
+        // A knob in between: a different control, so a different act even though
+        // the numbers are the same shape.
+        history.record(dial(Knob::Heel, 120.0, 300.0));
+        // And back to the trim. The run folded at the tip has ended, so this is
+        // the operator's second act on that knob and takes back on its own.
+        history.record(dial(Knob::Out, -2.0, -4.0));
+        // Two frames of the treadle, which is not a knob.
+        history.record(treadle(0.2, 0.5));
+        history.record(treadle(0.5, 0.8));
+        // Two clicks on the voice buttons. They have positions and no travel, and
+        // five parameters apiece, so they name no act and have no number to fold
+        // on: however the clicks run together, one click cannot be folded into
+        // another and a step lost.
+        let tox = [350.0, 2_200.0, 2.2, 0.6, -4.0];
+        let sky = [90.0, 4_000.0, 4.0, 0.0, 0.0];
+        let clash = [350.0, 4_500.0, 3.5, -0.4, 3.0];
+        history.record(voice(2, tox, clash));
+        history.record(voice(1, clash, sky));
+
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(voice(1, clash, sky)),
+            "the second click first, and not folded into the first"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(voice(2, tox, clash)),
+            "five parameters moved as one act, and one act per press"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(treadle(0.2, 0.8)),
+            "both pedal frames together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Out, -2.0, -4.0))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Heel, 120.0, 300.0))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::Out, 0.0, -2.0)),
+            "both trim notches together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            None,
+            "and no further back than that"
+        );
+
+        // Pressing the button whose voice is already loaded is nothing at all: the
+        // five numbers it found are the five it left, and the stack drops it
+        // without eating the step that came before.
+        let mut lit = History::default();
+        lit.record(dial(Knob::Toe, 2_200.0, 4_500.0));
+        lit.record(voice(2, clash, clash));
+        assert_eq!(
+            walk(&mut lit, Direction::Undo),
+            Some(dial(Knob::Toe, 2_200.0, 4_500.0)),
+            "the lit voice's press leaves no step, and leaves the knob's alone"
+        );
+
+        // A knob dragged up and pulled back down again: the frames were real, and
+        // there is nothing there for Ctrl-Z to take back.
+        let mut home = History::default();
+        home.record(dial(Knob::Resonance, 2.0, 5.5));
+        home.record(dial(Knob::Resonance, 5.5, 2.0));
+        assert!(
+            !home.can_undo(),
+            "a knob walked out and back to itself leaves no step behind"
+        );
+    }
+
+    #[test]
+    fn a_treadle_never_folds_onto_the_knob_it_follows() {
+        // The number is what the stack folds on, so this pair is only two steps
+        // while the pedal carries a number of its own: were it borrowing a dial's,
+        // the pedal's move would vanish into the knob's and the wrong control
+        // would come back.
+        let mut history = History::default();
+        history.record(dial(Knob::EnvAmount, 0.0, 0.1));
+        history.record(treadle(0.0, 0.5));
+        assert_eq!(walk(&mut history, Direction::Undo), Some(treadle(0.0, 0.5)));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Knob::EnvAmount, 0.0, 0.1))
+        );
+        assert_eq!(walk(&mut history, Direction::Undo), None);
+    }
+
+    #[test]
+    fn a_step_names_the_control_and_where_it_left_it() {
+        assert_eq!(dial(Knob::Heel, 120.0, 320.0).label(), "HEEL 320 Hz");
+        assert_eq!(dial(Knob::Toe, 4_000.0, 4_800.0).label(), "TOE 4.8 kHz");
+        assert_eq!(dial(Knob::EnvAmount, 0.0, 0.45).label(), "ENV 45%");
+        assert_eq!(dial(Knob::Resonance, 2.0, 4.0).label(), "RESO Q 4.0");
+        assert_eq!(dial(Knob::Taper, 0.0, -0.4).label(), "TAPER -0.40");
+        assert_eq!(dial(Knob::Out, 0.0, 1.5).label(), "OUT +1.5 dB");
+        assert_eq!(treadle(0.2, 0.62).label(), "POSITION 62%");
+        let tox = [350.0, 2_200.0, 2.2, 0.6, -4.0];
+        let sky = [90.0, 4_000.0, 4.0, 0.0, 0.0];
+        assert_eq!(
+            voice(1, tox, sky).label(),
+            "VOICE SKY BABY",
+            "the name on the plate, which is what the player pressed"
+        );
+        // An index the panel does not produce is still a step about a voice
+        // button, and still says which control it belongs to.
+        assert_eq!(voice(9, tox, sky).label(), "VOICE ?");
+
+        // The folding numbers: each knob carries its place in the row, so a notch
+        // on one can never fold onto another.
+        for (index, kind) in Knob::ALL.iter().enumerate() {
+            assert_eq!(
+                dial(*kind, 0.0, 1.0).gesture().map(|(_, column, _)| column),
+                Some(index as u64),
+                "{} does not carry a number of its own",
+                kind.label()
+            );
+        }
+        // And the treadle's is past the last dial's, while a voice click has none.
+        assert_eq!(Step::PEDAL, Knob::ALL.len() as u64);
+        assert_eq!(
+            treadle(0.0, 1.0).gesture().map(|(_, column, _)| column),
+            Some(Step::PEDAL),
+            "the pedal is not a knob, and must not be folded as one"
+        );
+        assert_eq!(voice(0, tox, sky).gesture(), None);
     }
 }

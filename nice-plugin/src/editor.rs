@@ -2,6 +2,7 @@
 use baseview::{HandlerError, WindowContext, WindowSettings};
 use frost::{Process, Scene};
 use nice_common::WindowGeom;
+use nice_common::chord::Chords;
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::dpi::{LogicalSize, NativeSize};
 use nice_plug::editor::{HostMethods, ParentWindowHandle, ResizeHint, SpawnedEditor};
@@ -38,7 +39,16 @@ pub struct WindowConfig {
     pub min_size: LogicalSize<f32>,
     pub resize_hint: ResizeHint,
 }
-pub(crate) type Factory<U> = Arc<dyn Fn(Option<GuiContext>) -> (Scene, U) + Send + Sync>;
+/// Builds a panel for one live window.
+///
+/// The second argument is that window's own box for undo requests: the chord is
+/// heard on the event stream, where a frame cannot miss it, and a step can move
+/// audio, so the panel runs it at the top of its next frame instead. It belongs
+/// to the window rather than to the panel, which is why the window hands it over
+/// here rather than the panel making one: two instances of the same plugin in one
+/// process must not undo each other's work.
+pub(crate) type Factory<U> =
+    Arc<dyn Fn(Option<GuiContext>, Arc<Chords>) -> (Scene, U) + Send + Sync>;
 
 pub struct Editor<U: Process + 'static> {
     state: Arc<dyn WindowState>,
@@ -49,7 +59,7 @@ impl<U: Process + 'static> Editor<U> {
     pub fn new(
         state: Arc<dyn WindowState>,
         config: WindowConfig,
-        factory: impl Fn(Option<GuiContext>) -> (Scene, U) + Send + Sync + 'static,
+        factory: impl Fn(Option<GuiContext>, Arc<Chords>) -> (Scene, U) + Send + Sync + 'static,
     ) -> Self {
         Self {
             state,

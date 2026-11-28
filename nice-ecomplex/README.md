@@ -55,6 +55,16 @@ model deliberately does not carry, plus one honest addition:
 | `timbre` "Timbre" | float 0–1 | The tone of the repeats — the low-pass every pass through the loop goes through (A-5). |
 | `echo_volume` "Volume" | float 0–1 | The level of the repeats against the dry, **which is always present**. The machine has no wet/dry crossfade and no dry-kill, and neither has this model (A-7). |
 
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows beside the settings cog do
+the same two things for a pointer, and an arrow is dim when there is nothing
+that way to take. One act is one step: a drag along a dial, however far it
+went, and a run of wheel notches on one dial, are each a single step back to
+where the dial was before you touched it. What the record holds is the panel's
+five dials and nothing else — not the window's size, not which device the app
+is listening to — and it is kept in memory only, so a new window starts with
+nothing to undo.
+
 ### Where the controls sit on a fresh instance
 
 The input reaches the tube stage at unity — there is no trim in front of it,

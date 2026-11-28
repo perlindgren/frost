@@ -572,6 +572,57 @@ What the numerals carry that a stub cannot is the range: ±15 is what these fade
 do, and no mark at twelve says so. The datum prints `0`, without a sign, the way
 the picture prints its own zero.
 
+## Undo, and where its two arrows stand
+
+Ctrl-Z walks the faders, and so does a click on either of the two arrows at the
+panel's top-right corner. Neither the stack nor the chord is this crate's code:
+[`nice_common::history`](../nice-common/src/history.rs) holds the two stacks and
+the folding rule, [`nice_common::chord`](../nice-common/src/chord.rs) turns the
+window's keyboard events into "undo" or "redo", and
+[`nice_common::history::buttons`](../nice-common/src/history/buttons.rs) draws
+the arrows from the stack itself, so a button cannot disagree with the thing it
+stands beside. What lives here is the panel's vocabulary — `Step::Gain` and
+`Step::Switch`, in the two values that describe the act — and the four lines at
+either end: record the write, and run the walk at the top of the frame.
+
+Three rules decide the shape. **A step carries both values**, the value before
+and the value after, because the world it returns to may have moved on: a step
+can be walked a hundred frames later, after automation touched the same
+parameter, and a step that had to ask what used to be there would find out too
+late that nothing remembers. **A rail is one act**, so `Step::Gain` names the
+column it stands in and a drag folds — however many frames the pointer took, and
+however many notches of the wheel — into one step whose `from` is the earliest
+value of the run; a switch has positions and no travel, names nothing, and every
+click takes back on its own. **Reading and moving are apart**: `undo()` says what
+Ctrl-Z would take back, and the stack is told to move only once the write has
+been made, so a step the panel refused has not happened to the history either.
+
+The stack lives in the panel and the chord box in the window, which is the one
+asymmetry worth stating: a standalone window whose audio device goes away
+rebuilds its panel, and the new panel starts with an empty history while the
+box it writes into is the same box the window has always held. Undo is not
+persisted, and never was: it is this sitting-down's doing, not the patch's.
+
+The arrows went beside the cog first, where the rack draws theirs, and the
+smallest window said no. At 640 × 460 the settings row at its longest — five
+captions, five strips, and the widest bin readout there is — ends forty-eight
+pixels left of the cog's centre; the cog's plate takes sixteen of those, and what
+is left, thirty-two pixels, is six less than the pair needs for two glyphs and
+the boxes a pointer aims at. So they stand at the top-right corner instead, on
+the title's line and on the panel's right margin: the same vertical the cog and
+the analyser's frame both end on, which is why the corner reads as the panel's
+own edge and not as a mark dropped on it. Their size is fixed pixels rather than
+scaled with the window's `fit`, as the cog's plate is, so the pair is a
+twenty-four pixel target however large or small the window is drawn.
+`the_arrows_stand_at_the_corner_the_panel_has` holds the corner, and
+`the_settings_row_ends_well_inside_the_panel` keeps the row's numbers true for
+whenever the row grows.
+
+Only parameter writes are on the record. The window's size and place, which
+device the app is listening to, and the analyser's own running state are not
+steps: taking one of those back would move something the operator did not move
+with their hand.
+
 ## Tests as the contract
 
 Response questions are asked acoustically with the house Goertzel probe, in
