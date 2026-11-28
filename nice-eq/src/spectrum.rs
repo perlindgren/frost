@@ -29,7 +29,16 @@ use std::sync::Arc;
 /// The left end of the frequency axis, in hertz. Fixed, whatever the sample
 /// rate: a picture whose axis silently changes meaning when the audio
 /// interface changes rate is worse than one that wastes some width at 44.1 kHz.
-pub const FLO: f32 = 20.0;
+///
+/// It is 50 and not 20 because of what is above it. This ladder's lowest band
+/// is 100 Hz, so an axis from 20 Hz spent nearly a quarter of its width — every
+/// hertz of it below anything these faders can touch — on room nobody reads, and
+/// the decades that carry the useful range got three quarters of the panel to
+/// say themselves in. From 50 the picture keeps an octave of context under the
+/// first band, which is where a low bell's skirt actually lives, and gains a
+/// tenth of the axis for everything above it. The axis therefore starts where
+/// the picture's own lowest mark starts: 50 Hz has a gridline and a name.
+pub const FLO: f32 = 50.0;
 
 /// The right end of the frequency axis. Above Nyquist there is nothing to
 /// draw, and the axis says 20 kHz because that is the top of what the picture
@@ -422,7 +431,7 @@ impl Analyser {
     /// stands at `b · rate / N`, and each column takes the loudest bin inside
     /// its own slice of the log axis — so a narrow bar keeps every partial
     /// instead of averaging the interesting ones away. A column finer than the
-    /// bin spacing (the 20 Hz end of a 32 k window) takes the nearest bin
+    /// bin spacing (the 50 Hz end of a 32 k window) takes the nearest bin
     /// instead of an empty one, which is the difference between a curve and a
     /// comb at the left of the panel.
     pub fn measure(
@@ -754,7 +763,7 @@ mod tests {
     fn the_axis_maps_both_ways_and_stops_at_its_ends() {
         for width in [320.0f32, 600.0, 1400.0] {
             let left = -width / 2.0;
-            for hz in [20.0, 50.0, 440.0, 1_000.0, 6_400.0, 20_000.0] {
+            for hz in [50.0, 100.0, 440.0, 1_000.0, 6_400.0, 20_000.0] {
                 let back = x_to_hz(hz_to_x(hz, left, width), left, width);
                 assert!(
                     (back / hz - 1.0).abs() < 1e-3,

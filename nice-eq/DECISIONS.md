@@ -60,9 +60,11 @@ measured match to the machine.
 
 What the document does *not* contain is the front panel: no slider, no slot, no
 knob outline anywhere in 17 046 stroke segments. So the physical pitch of the
-original's faders is not something this file can testify to. The panel
-layout here — eight equal-spaced vertical faders, seven bands and the trim —
-follows the photographs of the unit that everyone knows, not the schematic.
+original's faders is not something this file can testify to. The row here —
+seven band rails and a trim — takes its x from this panel's own analyser axis
+(A-12), which leaves the schematic and the photographs out of it entirely; an
+octave ladder lands on an even spacing on a log axis in any case, and the trim,
+having no frequency to be placed by, stands at the end of the axis.
 
 Per-band topology is **not** derived from the schematic either: six TL022
 triangles and a wire net do not identify which section is which without
@@ -193,8 +195,10 @@ decision is made on the audio thread, where a boolean is a fact about cost.
 amber are not invented for this picture: they are the two colours every card in
 the set already paints its input bar and output bar with — `nice-echo`,
 `nice-ecomplex` and `nice-pi-face` all draw input green and output amber — so a
-spectrum drawn in the same pair is read as the same sentence, and the fader row's
-own level meters above it agree. Red stays what it has always meant in this set:
+spectrum drawn in the same pair is read as the same sentence. The two bars this
+panel draws sit along its bottom edge, in at the left end and out at the right,
+so the row runs the way the signal does and the analyser's colours arrive under
+the picture they describe. Red stays what it has always meant in this set:
 a reading that is over full scale. It appears in the plot in exactly one place,
 on the 0 dBFS line and its label, and only while the watched tap has peaked above
 it; at rest the line is the boring grey of a gridline, because a permanent red
@@ -222,10 +226,13 @@ adjacent partials more gently than it hides the ones we want to see; a
 rectangular window would put the picket fence back. The scaling is asserted in
 a test with a known tone rather than left to be discovered by eye.
 
-**A-6 — the frequency axis is 20 Hz … 20 kHz logarithmic whatever the sample
-rate, and the dB axis is 0 … −84 dBFS.** Above Nyquist there is nothing to
-draw, and a picture whose x-axis silently changes meaning when the interface
-changes rate is worse than a picture that wastes some width at 44.1 kHz.
+**A-6 — the frequency axis is logarithmic and fixed whatever the sample rate,
+and the dB axis is 0 … −84 dBFS.** Above Nyquist there is nothing to draw, and a
+picture whose x-axis silently changes meaning when the interface changes rate is
+worse than a picture that wastes some width at 44.1 kHz. What has never moved is
+that the two ends are constants rather than functions of the rate. The floor this
+first fixed at 20 Hz has since come up to 50, which is a different question about
+the same pair of numbers and is argued on its own in A-14.
 
 ## The signal path
 
@@ -268,14 +275,14 @@ quietly rewritten.
 ## What the view promises
 
 One mapping function, `hz_to_x`, decides where a frequency is drawn, where its
-gridline stands, which band tick lights up, and what the pointer's tooltip
-says — the nice-tuner rule that what answers a click must move with what is on
-screen. A draft of this file also promised that Escape aborts a drag. It does
-not, and nothing in the editor reads a key: a fader is absolute, so the worst a
-lost pointer can do is leave the band where the pointer last was, which is the
-value that was under it. A promise the code does not keep was deleted rather
-than implemented, because an editor that swallows Escape takes it away from
-whatever else wanted it.
+gridline stands, which band tick lights up, what the pointer's tooltip says, and
+which rail hangs over it: the nice-tuner rule that what answers a click must
+move with what is on screen. A draft of this file also promised that Escape
+aborts a drag. It does not, and nothing in the editor reads a key: a fader is
+absolute, so the worst a lost pointer can do is leave the band where the pointer
+last was, which is the value that was under it. A promise the code does not keep
+was deleted rather than implemented, because an editor that swallows Escape
+takes it away from whatever else wanted it.
 
 **A-9 — a fader is a position, not a relative control.** Pressing a rail moves
 the cap to the pointer and the drag follows the finger along it, because that is
@@ -287,12 +294,166 @@ pixels of pointer travel at the reference window size, roughly 100 pixels per
 decibel. The wheel is the arithmetic route beside it: half a decibel a notch, a
 tenth with Shift, so a band can be parked at exactly 0.0 or exactly −7.5 without
 a pixel being aimed at. One mapping, `rails.db_at`, answers the drag, the drawn
-cap and the readout, so what you grab is what the number says.
+cap and the readout, so what you grab is what the number says. A double-click on
+a rail writes that same exact 0.0 — on the trim as on a band — and it is counted
+out of presses, because this editor is handed presses and never a double-click
+event: two of one rail inside 350 ms, the window the rack gives its trim corners,
+so the set answers one gesture one way. Being absolute, the press that opens a
+pair still puts the cap under the pointer first, and the second press clears it;
+nothing is grabbed on that second press, so a hand that keeps moving after the
+reset leaves the rail where the reset put it. The value goes through the same
+begin, write and end the wheel uses, which is why a host hears a reset as one
+move of one parameter and standalone remembers it across a restart.
 
-Every fader, switch and dropdown writes through the host's parameter API
-bracketed by one begin/end gesture, and mirrors the shared cell so standalone
-— where there is no host and the cells *are* the parameters — behaves exactly
-like the plugin it shares its code with.
+**A-12 — a rail stands over the frequencies it moves.** The row used to be laid
+out on a pitch of its own: eight columns across the window's width, capped at
+96 pixels, so the rail a hand reached for and the bump that hand was aiming at
+were two positions measured on two rulers. At the reference window the 100 Hz
+rail stood over 32 Hz and the 6.4 kHz rail over 3.4 kHz; and because the pitch
+was capped rather than derived, widening the window gave the picture all the new
+room and left the row where it was — at 1 600 pixels wide the whole row still
+stopped a little past the centre of the panel, and its 6.4 kHz rail hung over
+336 Hz, 660 pixels left of the thing it was moving. Now `Layout::new` puts band
+*i* at `plot.x_of(bands[i].hz)`, the same call that puts the curve, the
+gridlines and the band ticks where they are, and it takes the ladder from the
+mode instead of deriving one of its own: the rail, the caption under it and the
+frequency behind it all come off one table, which is the only arrangement in
+which the three cannot drift apart. Since the ladder is octaves and the axis is
+logarithmic, the seven rails come out evenly spaced anyway, so no band moved
+relative to its neighbours — what changed is where the row starts, where it
+ends, and that it scales with the picture instead of against it. Two
+consequences are asserted at three window sizes: a pointer over a rail reads
+back as that rail's own frequency through `plot.hz_at`, and no two columns' hit
+strips can meet, a strip now being sized from the tightest gap between
+neighbours rather than from a pitch that assumed the gap it wanted.
+
+The trim has no frequency, so no axis can place it, and "somewhere at the right"
+had to become a stated home rather than the leftover of a pitch: it stands one
+strip inside the analyser's right frame, where the level it carries comes out of
+the picture. The room that leaves at the left — an eighth of the reference
+window's width since A-14 took the floor up to 50 Hz, and a fifth before that,
+every hertz of it below the lowest thing this ladder can touch — stands empty on
+purpose. The row's ±15 dB scale hung off the first rail rather than off the edge
+of the window, so it came in with the rail; before, its numerals were crowding the
+panel's left edge at 640 × 460, which is the kind of thing an even pitch hides
+until somebody resizes the window. That cure leaned on the axis for its position,
+and A-16 reverses it: the scale is back at the edge, on a margin of its own.
+
+**A-13 — the axis shows every minor and names what it has room for.** The ask
+was numerals at 110, 120, 130 … 190, 200 and on up through the decades, and that
+list cannot be drawn. A decade is 326 pixels of the reference window, and the ask
+wants ten numerals in one; worse, they are not evenly spaced, because the ladder
+is 10 Hz steps, which on a log axis leaves seven and a half pixels between `180`
+and `190` and thirteen and a half between `900` and `990`. No readable
+three-digit numeral fits in thirteen pixels, and one that did would be too small
+to read off a screen from across a desk. What the ask wanted, and what is now
+drawn, is the reason the numbers were wanted: a place to read a frequency off the
+picture without guessing between 100 and 1 k. So the axis marks *every* minor of
+*every* decade it spans — 50 … 90 Hz, 100 … 900, 1 k … 9 k, then 10 k and 20 k,
+where a logarithmic axis has nothing else to show — each as a full-height line,
+and the numerals are printed by fit: `printable` measures each label against the
+axis frame and against its neighbours, and drops any that would touch.
+
+The lines are drawn in the grid's own width, one pixel and a fraction. What was
+wrong in the first version was not the ink at all. `Canvas::rectangle`'s last
+argument is a z — a draw rank, lower painted first — and every ink on this panel
+was opaque; the first version passed 0.13 there, which places a line *under* the
+plot's own ground rectangle at 0.2. Twenty-eight lines were drawn and painted
+over, and the follow-up ask was literally "put faint vertical grid lines at 50,
+60, 70 …". Two lessons, both worth the writing: a feature that is present in the
+code and invisible on the panel has not been made, and an argument that reads
+like an alpha in a house where every other colour is opaque deserves a look at
+the signature before it is trusted. The lines now sit at 0.21, above the ground
+and under the dB grid at 0.22, so where a minor crosses a dB line the dB line
+wins the crossing rather than being chopped by it — the ranks in that picture
+mean something and a gridline should not grab one. How faint a minor is, which
+is the other half of that ask and really *is* an alpha, is A-15.
+
+The decade steps and the top of the axis never yield, so there are four fixed
+points at any size and a minor buys its place only in the space left over. The
+measured consequence, at the width metric the test states: a 640 × 460 window
+names fifteen of the twenty-five marks — 50 70 100 200 300 400 600 1 k 2 k 3 k
+4 k 5 k 7 k 10 k 20 k — the reference window names seventeen, buying `500`,
+`700` and `6 k` and dropping `600`, and a 1 600 × 1 000 window names every mark
+it has. A wider window is not a superset: `600` is printed at 640 and not at
+900, because the rule walks left to right and a minor that has room spends that
+room. The set grows, it does not nest, and nothing in the picture moves when it
+does. A detail the rule owes the reader: the printed set is *not* the requested
+one at the top end. Above 10 k the axis has 20 k and nothing else, because a log
+axis between 10 k and 20 k has no other named minor, so 12 k and 15 k were never
+candidates and no wider window will produce them.
+
+Two things the fit rule found on the way. The first was a bug in the rule
+itself, caught by the test rather than by the eye: a minor looked for the next
+step to its right by comparing the *step's* left edge with the minor's right
+edge plus padding, so `90`, whose centre falls inside the word `100`, concluded
+the next step was `1 k`, measured itself against that, and stole `100`'s numeral
+at 640 × 460. The step is now found by position — the first step whose frequency
+is greater than the minor's — which is what the sentence about "the space up to
+the next step" always meant. The second was pre-existing: the "…Hz bins" readout
+sat on the axis floor, centred 46 pixels inside the right frame, which is about
+where `10 k` lives; it had been colliding with a numeral for as long as it had
+had company there. It moved above the picture first, and it has since left the
+picture altogether for the readout of the strip that chooses the length the
+number is derived from, which is where the player's eye is when the number
+changes.
+
+**A-14 — the axis starts at 50 Hz, not 20.** A-6 fixed the two ends so that
+changing the audio interface could not quietly redraw the picture, and left the
+low end itself to habit: 20 Hz is the bottom of human hearing, so that is where
+an axis "starts". Nothing above it agreed. The lowest band this ladder has is
+100 Hz, so nearly a quarter of the reference window — 198 pixels, every hertz of
+it below anything these seven faders can move — was spent on a region whose only
+effect was to make the useful part of the axis smaller. From 50 Hz the picture
+keeps an octave of context under the first band, which is where a low bell's
+skirt actually lives, and hands the rest back to the part a reader works in: a
+decade is 326 pixels of the reference window where it was 283. The consequence
+is stated rather than left to be noticed. The axis begins mid-decade, so 20, 30
+and 40 Hz are not marks on this panel at all and the decade of tens starts whole
+at its own step; the twenty-eight lines are twenty-five; and every rail in the
+row slid left, which is what A-16 is about.
+
+**A-15 — a faint gridline is the grid's colour at a smaller alpha, not a second
+grey.** The minors first had an ink of their own, chosen by counting off the
+plot's ground: eleven counts over it where a decade step sits fourteen. The next
+ask was "you can use the same color for the minor lines as the usual grid color
+just make the alpha 0.75 instead of 1, so it blends a bit with the background",
+and it is the better rule for a reason worth writing down. Two greys three
+counts apart are two decisions, and they come apart the day either the ground or
+the grid ink is retouched; one colour at two opacities is one grid with a
+hierarchy in it. The faintness therefore lives where opacity lives —
+`Color { a: 0.75, ..GRID }`, the struct-update form, since `rgb()` builds an
+opaque colour and a second constructor would only double the number of places a
+grid has a colour. The blend lands at 36, 32, 48: within a count of the grey it
+replaced, which is the check that the two were one decision expressed twice. It
+was then checked rather than assumed that a rectangle honours the alpha at all —
+`rect_uniform_data` writes the colour's four channels, the fragment shader emits
+`coverage * color.a`, and the scene pipeline alpha-blends — because the first
+version of these very lines lost what was meant as an alpha to an argument about
+a z, and a translucent colour the backend ignores would have been the same
+mistake wearing the right number.
+
+**A-16 — the row's ±15 dB scale stands at the panel's edge, mirrored off the
+trim.** A-12 parked it on the first rail. That was right that a scale belongs
+with what it measures and wrong about how to say so: leaning on a rail means the
+scale moves whenever anything moves the rail, and when A-14 brought the floor up
+to 50 Hz the first rail slid a hundred pixels left at the reference window and
+took the numerals with it, still no fixed distance from anything. What came back
+was a request for the two ends of the row to keep equal margins to the two edges
+of the window, which is the layout's own kind of sense, so the margin is now
+computed rather than inherited: the mirror of the trim's, measured on the trim's
+cap and not on its hit strip, because the strip is invisible and a margin kept
+on nothing is a margin nobody sees. What ties the scale back to the rails is the
+zero line, which runs from the numerals the whole way to the first rail. Zero is
+the one mark of the seven worth that much ink — the middle of the travel, the
+position every fader is parked in when the panel opens, and the datum the other
+six are read against — and the six stay short ticks at the rail, so the scale
+keeps its end of the line instead of drawing a ladder across the empty room. The
+three numerals are right-aligned on one edge for the same reason: numbers that
+measure one travel end where the scale begins. The leader has a floor: a window
+too narrow to reach the rail shortens it to a tick of its own, because a
+rectangle given a negative half-extent draws nothing and a zero line that
+silently vanishes is worse than one that is short.
 
 ## Tests as the contract
 

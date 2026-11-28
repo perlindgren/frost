@@ -3,10 +3,11 @@
 A seven-band graphic equaliser with a spectrum analyser under the faders, as a
 CLAP/VST3 plugin and a standalone application from one codebase. The ladder is
 100, 200, 400, 800, 1.6 k, 3.2 k and 6.4 kHz, ±15 dB each, lowest at the left,
-with ±15 dB of output trim standing apart at the right. The mode selector has
-one position today, **G7**, named for the 1987 BOSS GE-7 — the machine that
-inspired it, named the way every other card here names its source. The name on
-this plugin is ours.
+every rail standing over its own frequency on the analyser's axis below it. The
+±15 dB output trim has no frequency to stand at, so it takes the right end of
+that axis. The mode selector has one position today, **G7**, named for the 1987
+BOSS GE-7 — the machine that inspired it, named the way every other card here
+names its source. The name on this plugin is ours.
 
 The plugin and the standalone application are one codebase: the same
 `Plugin::process` and the same editor run in both. Only the answer to "who owns
@@ -63,7 +64,7 @@ automation stays the authority and the filter still reads one place.
 
 | Parameter | Range | What it is |
 | --- | --- | --- |
-| MODE | G7 | Which band ladder the faders stand on. |
+| MODE | G7 | Which band ladder the faders stand on. One position today, so clicking it changes nothing. |
 | 100 Hz … 6.4 kHz | ±15 dB each | The seven faders, lowest at the left. The top band is a shelf; the other six are bells. |
 | OUTPUT | ±15 dB | Level after the seven bands. The last word, and the one control that is not a filter. |
 | SPECTRUM | Off / Top / All | `Off` computes nothing at all, `Top` draws the selected window, `All` overlays all six at once. |
@@ -79,13 +80,36 @@ their position names, so a host shows `Top` and `Both` rather than 1 and 2.
 A fader is a position: the cap goes to the pointer. Shift makes the same travel
 worth four times less — about 1 600 pixels across the full ±15 dB — and the
 wheel is half a decibel a notch, a tenth with Shift, so a band parks on exactly
-0.0 without a pixel being aimed at.
+0.0 without a pixel being aimed at. A double-click on a rail writes that 0.0 for
+you, on the trim as on a band: the one position on the panel that means "leave it
+alone". It is counted from presses — two of one rail inside 350 ms, the window the
+rack gives its trim corners — and it goes through the same parameter door as a
+drag, so a host records one gesture and remembers it, and a third click starts a
+new pair instead of continuing the one it just closed.
+
+The row stands on the analyser's axis: a rail is at the x its frequency has in
+the picture below it, so the rail a hand reaches for sits over the part of the
+curve it moves, and a window wide enough for both spreads them together. The
+trim, having no frequency, ends the row at the right end of the axis, one column
+inside the frame. The row's own ±15 dB scale stands at the left edge of the
+panel, as far inside it as that trim is inside the right edge, and its zero line
+runs from the numerals to the first rail — the two ends of the row are one
+statement about the window, and the scale does not move when the axis does.
 
 ## The analyser
 
-The picture under the faders is 20 Hz to 20 kHz on a logarithmic axis and 0 to
-−84 dBFS vertically, whatever the sample rate. Bin magnitudes come from a Hann
-window scaled so a full-scale sine reads 0 dBFS, and every pixel column gets the
+The picture under the faders is 50 Hz to 20 kHz on a logarithmic axis and 0 to
+−84 dBFS vertically, whatever the sample rate. Its axis carries every minor of
+every decade it spans — 50 … 90 Hz, 100 … 900, 1 k … 9 k, and 10 k with 20 k at
+the end — as a full-height gridline the same width as the dB grid and in the dB
+grid's own ink, the minors at three quarters of that ink's alpha so they blend
+with the plot instead of sitting on it, and it names the ones there is room for:
+the decade steps (100, 1 k, 10 k) and the top of the axis always carry their
+number, and a minor between them prints only when its own measured width fits.
+Counted with the width metric its test states, the reference window names
+seventeen of those twenty-five marks and a 640 × 460 window fifteen, and neither
+is ever missing 100, 1 k, 10 k or 20 k. Bin magnitudes come from a Hann window
+scaled so a full-scale sine reads 0 dBFS, and every pixel column gets the
 **loudest** bin in it rather than an average, which is what keeps partials
 visible when 16 385 bins arrive for 600 columns. Bars and interpolated are then
 two drawings of that one column array: switching the view changes nothing that
@@ -93,7 +117,10 @@ was measured, and a test asserts exactly that.
 
 The WINDOW settings are transform lengths, and the arithmetic is the honest
 kind: a 4 k transform of 4 096 samples yields 2 049 bins and about 11.7 Hz of
-spacing at 48 kHz, at the price of a window 85 ms long. `All` exists because
+spacing at 48 kHz, at the price of a window 85 ms long. The strip's readout says
+both halves of that — `4k — 11.7 Hz bins` — because a length on its own is not
+yet a resolution, and the number belongs beside the thing that sets it rather
+than out in the picture it describes. `All` exists because
 that trade does not have to be chosen. It transforms all six lengths from one
 snapshot of the same samples, so the agile picture and the resolved one are the
 same instant rather than six different ones, and draws the selected window last
@@ -111,8 +138,9 @@ copy per block for either single end, two for `Both`, none for `Off`.
 `Both` is the default because it is the useful one — the equaliser's own curve
 appears as the gap between the two spectra, with the input behind it as the
 thing that was there first. Green and amber are the set's existing meter
-colours, and the 0 dBFS line turns red only while the watched end has actually
-peaked past it.
+colours, which are also the two bars lying along the bottom edge of the panel —
+input under the left hand end of the picture, output under the right — and the
+0 dBFS line turns red only while the watched end has actually peaked past it.
 
 ## How it sounds, mechanically
 
@@ -162,6 +190,16 @@ a rate change cost the allocator nothing; it deliberately links without
 nice-plug, whose debug allocator and the counter's allocator cannot share a
 binary. The standalone tests need no hardware: the pump moves ring buffers
 through a real plugin instance and the settings file round-trips.
+
+The panel's geometry is read rather than looked at: one derivation gives the
+drawing and the hit tests their positions, and tests assert that every rail
+stands over its own frequency on the analyser's axis, that no two columns can
+overlap, that the ±15 dB scale keeps the same margin to the left edge as the trim
+keeps to the right, and that the row, the picture and the meters all stay inside
+the window at 640 × 460, 900 × 560 and 1 600 × 1 000. The axis's numerals are
+crowded by a rule rather than by eye, and the rule is tested with a stated glyph
+width: a decade step never loses its number to a minor, and no two of them are
+printed on top of each other at any of those sizes.
 
 The host cost is metered rather than estimated: in the rack's live probe, one
 instance of the bundle takes 4.5 µs of a 128-frame block at 48 kHz, 0.17 % of

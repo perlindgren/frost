@@ -44,6 +44,12 @@ const TEXT_WEIGHT: f32 = 700.0;
 /// forever.
 const METER_LIVE_MS: u64 = 250;
 
+/// How close together two presses of one rail have to be to count as one
+/// double-click: long enough for a hand that clicked twice, short enough that a player
+/// who came back to a fader after thinking about it is starting again. The same
+/// window the rack gives its trim corners, for the same gesture.
+const DOUBLE_CLICK_MS: std::time::Duration = std::time::Duration::from_millis(350);
+
 /// Samples the view is willing to work through in one frame after a stall.
 /// More than this and the newest window is what matters, so the head of the
 /// queue is dropped rather than analysed: an equaliser that spends two thirds
@@ -80,6 +86,10 @@ const AMBER: Color = rgb(250, 190, 115);
 const RED: Color = rgb(248, 81, 73);
 const TEXT: Color = rgb(235, 230, 241);
 const MUTED: Color = rgb(150, 142, 166);
+/// The grid's own ink: the dB lines across the analyser, the decade steps of
+/// its frequency axis, and — at three quarters of it, which is all `Color` has
+/// for faintness — the minors between them.
+const GRID: Color = rgb(40, 35, 52);
 
 /// One column of the panel: the seven bands, low on the left, and the output
 /// trim standing apart from them. `BANDS` is the split — everything below it
@@ -127,21 +137,30 @@ impl Fader {
         match self {
             Fader::Out => "OUT".to_string(),
             Fader::Band(index) => {
-                let hz = dsp::Mode::from_param(params.mode.value()).bands()[index].hz;
-                if hz >= 1_000.0 {
-                    format!("{:.1}k", hz / 1_000.0).replace(".0k", "k")
-                } else {
-                    format!("{hz:.0}")
-                }
+                hz_caption(dsp::Mode::from_param(params.mode.value()).bands()[index].hz)
             }
         }
     }
 
     fn tip(self) -> &'static str {
         match self {
-            Fader::Band(_) => "This band's lift or cut — drag the rail, wheel for half dB",
-            Fader::Out => "Output level after the seven bands",
+            Fader::Band(_) => {
+                "This band's gain — drag the rail, wheel for half dB, double-click for zero"
+            }
+            Fader::Out => "Output level after the seven bands — double-click for zero",
         }
+    }
+}
+
+/// What the panel prints for a frequency: the way the machine prints it on its
+/// escutcheon, `1.6k` for a band at 1 600 hertz. One formatter, because the
+/// caption under a rail and the numeral on the axis below it are one frequency
+/// and must not be spelled two ways.
+fn hz_caption(hz: f32) -> String {
+    if hz >= 1_000.0 {
+        format!("{:.1}k", hz / 1_000.0).replace(".0k", "k")
+    } else {
+        format!("{hz:.0}")
     }
 }
 
@@ -278,10 +297,41 @@ enum Drag {
     Fader(Fader),
 }
 
+/// Which rail the last press landed on and when, which is all a double-click can
+/// be made of: this editor is handed presses, never a double-click event, and the
+/// first press of a pair is already busy grabbing the rail. The rack counts its
+/// trim corners' presses the same way and with the same window, so a player who
+/// has reset a gain there meets the same feel here.
+#[derive(Default)]
+struct RailClick {
+    previous: Option<(Fader, std::time::Instant)>,
+}
+
+impl RailClick {
+    /// Take a press on `fader` at `time` and say whether it is the second of a
+    /// pair. A press that completes a pair is not remembered, so a third click
+    /// begins a new pair instead of continuing the one it just closed.
+    fn press(&mut self, fader: Fader, time: std::time::Instant) -> bool {
+        let previous = self.previous.take();
+        if previous.is_some_and(|(last, at)| {
+            last == fader
+                && time
+                    .checked_duration_since(at)
+                    .is_some_and(|elapsed| elapsed <= DOUBLE_CLICK_MS)
+        }) {
+            true
+        } else {
+            self.previous = Some((fader, time));
+            false
+        }
+    }
+}
+
 /// Where one row of faders lives this frame, shared between the drawing and
 /// the hit testing so the two can never drift apart.
 struct Rails {
-    /// Centre x of each column.
+    /// Centre x of each column: the seven bands stand at the x their frequency
+    /// has on the analyser's axis, the last is the output trim at the end of it.
     x: [f32; COLUMNS],
     /// The travel's ends, in window space: the cap's centre stops here at each
     /// end of the range, so the cap never covers the column's caption.
@@ -293,6 +343,10 @@ struct Rails {
     rail_half: f32,
     cap_half_width: f32,
     cap_half_height: f32,
+    /// Where the row's ±15 dB scale begins: the x of its leftmost ink. It is
+    /// the mirror of the output trim's right edge, so the two ends of the row
+    /// keep the window the same margins.
+    legend_left: f32,
 }
 
 impl Rails {
@@ -363,11 +417,99 @@ impl Plot {
     }
 }
 
+/// The frequencies the analyser's axis has something to say about between its
+/// ends: every minor of every decade the frame spans — 50 … 90 Hz, then 100 …
+/// 900, 1 k … 9 k, and 10 k with 20 k at the top of the last one. The second
+/// field marks a decade's own step (100, 1 k, 10 k) and the axis's top: the
+/// reference points every other numeral is read against. Twenty-five of them,
+/// because the axis begins at 50 Hz: the decades of tens start whole, at 100.
+fn axis_minors() -> Vec<(f32, bool)> {
+    let mut out = Vec::with_capacity(25);
+    for decade in 1..=4 {
+        for mantissa in 1..=9u32 {
+            let hz = mantissa as f32 * 10f32.powi(decade);
+            if hz > spectrum::FHI {
+                break;
+            }
+            if hz >= spectrum::FLO {
+                out.push((hz, mantissa == 1 || hz == spectrum::FHI));
+            }
+        }
+    }
+    out
+}
+
+/// Which of the axis's marks get a numeral, and where each one is centred.
+/// A decade step always does; a minor only when its measured width fits in the
+/// room left by the numeral printed before it *and* in the room before the next
+/// decade step, so a minor gives way to a reference point and never the other
+/// way round — which is why the same twenty-five marks carry their own names at
+/// one window size and stand as bare lines at another. `marks` is the axis's own
+/// `(x, width, is a decade step)` left to right, `frame` the plot's edges that no
+/// numeral may hang over, and `pad` the room kept between two numerals. The
+/// widths come from the real text metric when the panel draws and from a stated
+/// one in the test, which is the only way this crowding rule can be tested at
+/// all.
+fn printable(marks: &[(f32, f32, bool)], frame: (f32, f32), pad: f32) -> Vec<(usize, f32)> {
+    // Where a numeral's left edge lands once it has been pulled inside the
+    // frame — 50 Hz and 20 kHz sit on the ends of it, so their words cannot be
+    // centred on their own ticks.
+    let left_of =
+        |m: &(f32, f32, bool)| m.0.clamp(frame.0 + m.1 * 0.5, frame.1 - m.1 * 0.5) - m.1 * 0.5;
+    let steps: Vec<(f32, f32)> = marks
+        .iter()
+        .filter(|m| m.2)
+        .map(|m| (m.0, left_of(m)))
+        .collect();
+    let mut printed = Vec::new();
+    let mut used = f32::MIN;
+    for (index, mark) in marks.iter().enumerate() {
+        let left = left_of(mark);
+        // The next decade step along the axis, found by position rather than by
+        // where the room runs out: a minor pressed up against a step has its own
+        // centre inside that step's word, and measuring from there would hand the
+        // argument to the step a decade away and drop the one being crowded.
+        let next = steps
+            .iter()
+            .find(|(x, _)| *x > mark.0)
+            .map(|(_, edge)| *edge);
+        if left >= used + pad && next.is_none_or(|edge| left + mark.1 + pad <= edge) {
+            printed.push((index, left + mark.1 * 0.5));
+            used = left + mark.1;
+        }
+    }
+    printed
+}
+
+/// The two meters along the bottom edge of the panel, one at each end of it,
+/// so the row reads in the direction the signal travels: what came in under the
+/// left hand, what this panel sends on under the right.
+struct Meters {
+    /// The bar's own y. A `PeakMeter` draws its numerals 34 * `fit` below this
+    /// and its ticks 4 * `fit` above, which is what sets the band it lives in.
+    y: f32,
+    /// Half a bar, the same for both so the pair reads on one scale. Wide on
+    /// purpose: the scale prints a numeral at every 6 dB across the bar, at a
+    /// spacing of a quarter of it, so a bar much under a hundred pixels sets its
+    /// own numbers shoulder to shoulder.
+    half: f32,
+    /// From a label to the bar it labels, from the label's centre to the bar's
+    /// left end. A label stands level with the bar, and the scale's numerals run
+    /// on their own line centred 26 * `fit` below it, so what the gap has to
+    /// clear is the word's own ink, not the numbers.
+    label_gap: f32,
+    /// The centre of each bar.
+    input: f32,
+    output: f32,
+}
+
 /// Where everything goes, derived once from the window size. The drawing, the
 /// hit tests and the tests all read this one derivation, so what can be clicked
 /// is what was drawn and neither can drift from the other: the row gets a fixed
 /// share of what the title leaves and the plot the rest, because seven faders
-/// need a travel and a spectrum needs a decade-and-a-half of axis.
+/// need a travel and a spectrum needs a decade-and-a-half of axis. The rails
+/// take their x from the plot's own axis rather than from a pitch of their own,
+/// which is the one reason the two can never disagree about where 400 Hz is.
 struct Layout {
     fit: f32,
     y_title: f32,
@@ -375,10 +517,15 @@ struct Layout {
     y_settings: f32,
     rails: Rails,
     plot: Plot,
+    meters: Meters,
 }
 
 impl Layout {
-    fn new(w: f32, h: f32) -> Self {
+    /// `bands` is the ladder the mode selects. Nothing here picks a pitch for
+    /// the row: a band's rail stands at the x its frequency has on the
+    /// analyser's axis, so the rail, the caption under it and the bump behind
+    /// it are one claim about one frequency.
+    fn new(w: f32, h: f32, bands: &[dsp::Band; BANDS]) -> Self {
         let fit = (w / 900.0).min(h / 560.0).clamp(0.45, 1.0);
         let title_h = 44.0 * fit;
         let label_h = 20.0 * fit;
@@ -392,34 +539,81 @@ impl Layout {
         let rails_bottom = rails_top - fader_h;
         let y_labels = rails_bottom - label_h * 0.6;
         let y_settings = y_labels - settings_h * 0.7;
-        let margin = 34.0 * fit;
-        // The trim stands apart from the ladder by a gap, so a pointer aiming
-        // at 6.4 k cannot land on the output by accident.
-        let spacer = 26.0 * fit;
-        let pitch = ((w - 2.0 * margin - spacer) / COLUMNS as f32).min(96.0 * fit);
-        let first = -w / 2.0 + margin + pitch * 0.5;
+        // The meters take a band along the bottom edge, and the band comes off
+        // the analyser rather than off the faders: a meter is read at a glance
+        // and a few pixels of axis off a picture is nothing, while a fader's
+        // travel is what the ear aims with. Inside the band the bar sits 20 *
+        // fit below its top — 4 for the ticks it draws above itself and 16 to
+        // stand clear of the plot's floor — which leaves the numerals, 34 * fit
+        // below the bar, standing 12 * fit clear of the window.
+        let meter_band = 66.0 * fit;
+        // Wide, because the scale prints a numeral at every 6 dB across the
+        // bar: a narrower one puts those nine numbers shoulder to shoulder.
+        let meter_half = (w * 0.17).min(240.0 * fit);
+        // Far enough left of its bar that the word is not sitting on it.
+        let meter_label_gap = 20.0 * fit;
+        let plot_top = y_settings - settings_h * 0.6;
+        let plot = Plot {
+            left: -w / 2.0 + 26.0 * fit,
+            right: w / 2.0 - 26.0 * fit,
+            top: plot_top,
+            bottom: (plot_top - plot_h).max(-h / 2.0 + meter_band),
+        };
+        // The rails stand on that axis, which is the whole of the alignment: a
+        // rail sits over the frequencies it moves, and the space to the left of
+        // 100 Hz is empty because nothing here can touch it.
+        let mut x = [0.0; COLUMNS];
+        for (index, band) in bands.iter().enumerate() {
+            x[index] = plot.x_of(band.hz);
+        }
+        // The tightest gap between two neighbouring bands is what sizes a
+        // column's hit strip: a strip reaching past half a gap would answer a
+        // pointer aimed at the column beside it.
+        let octave = (1..BANDS)
+            .map(|index| x[index] - x[index - 1])
+            .fold(f32::MAX, f32::min);
+        let mut strip_half = (octave * 0.42).clamp(10.0 * fit, 40.0 * fit);
+        // The trim has no frequency to stand at, so it takes the right hand end
+        // of the axis its level comes out of, standing one strip inside the
+        // analyser's frame so that the row ends where the picture does.
+        x[BANDS] = plot.right - strip_half;
+        // A band standing near the end of the axis would leave the trim less
+        // room than half an octave, and two overlapping strips are two strips
+        // no pointer can choose between.
+        strip_half = strip_half.min((x[BANDS] - x[BANDS - 1]) * 0.42);
+        // The cap rides inside its own strip and stops growing with it.
+        let cap_half_width = (octave * 0.34).min(16.0 * fit).min(strip_half);
+        // The scale of the row stands at the left hand edge of the panel, as far
+        // inside it as this trim's cap is inside the right hand edge. Mirroring
+        // the cap rather than the strip is the point: the strip is invisible, and
+        // a margin measured on nothing is a margin nobody sees.
+        let legend_left = -(x[BANDS] + cap_half_width);
         Self {
             fit,
             y_title,
             y_labels,
             y_settings,
             rails: Rails {
-                x: std::array::from_fn(|index| {
-                    let extra = if index < BANDS { 0.0 } else { spacer };
-                    first + index as f32 * pitch + extra
-                }),
+                x,
                 top: rails_top - pad,
                 bottom: rails_bottom + pad,
-                strip_half: (pitch * 0.5).min(40.0 * fit),
+                strip_half,
                 rail_half: 2.5 * fit,
-                cap_half_width: (pitch * 0.34).min(16.0 * fit),
+                cap_half_width,
                 cap_half_height: 8.0 * fit,
+                legend_left,
             },
-            plot: Plot {
-                left: -w / 2.0 + 26.0 * fit,
-                right: w / 2.0 - 26.0 * fit,
-                top: y_settings - settings_h * 0.6,
-                bottom: y_settings - settings_h * 0.6 - plot_h,
+            plot,
+            meters: Meters {
+                y: -h / 2.0 + meter_band - 20.0 * fit,
+                half: meter_half,
+                label_gap: meter_label_gap,
+                // The input's label stands a hand's width inside the left edge
+                // and its bar begins a `label_gap` further on; the output's bar
+                // is flush with the plot's right edge, so the two ends of the
+                // row line up with the picture above them.
+                input: -w / 2.0 + 24.0 * fit + meter_label_gap + meter_half,
+                output: w / 2.0 - 26.0 * fit - meter_half,
             },
         }
     }
@@ -448,6 +642,9 @@ pub struct EqUi {
     /// What the current press started on. A release over the same thing is a
     /// click; a release anywhere else was a drag that wandered off.
     armed: Option<Hover>,
+    /// The presses this window has seen on its rails, for the double click that
+    /// puts one back to zero.
+    rail_click: RailClick,
     /// The analyser and its halves of the feed. The consumers are borrowed
     /// from the plugin for as long as this window exists and handed back on
     /// drop, so a closed editor leaves the audio thread a place to write that
@@ -496,6 +693,7 @@ impl EqUi {
             drag_start: 0.0,
             hovered: None,
             armed: None,
+            rail_click: RailClick::default(),
             analyser: Analyser::new(),
             feed,
             sizes: [FftSize::DEFAULT; 6],
@@ -766,7 +964,10 @@ impl Process for EqUi {
         self.last_scope = view.scope;
         self.drain();
 
-        // Geometry first, from the one derivation everything else reads.
+        // Geometry first, from the one derivation everything else reads. The
+        // mode's ladder comes first of all, because the rails stand on the
+        // frequencies it names.
+        let ladder = dsp::Mode::from_param(self.setting_value(&params, Setting::Mode));
         let Layout {
             fit,
             y_title,
@@ -774,8 +975,8 @@ impl Process for EqUi {
             y_settings,
             rails,
             plot,
-            ..
-        } = Layout::new(w, h);
+            meters,
+        } = Layout::new(w, h, ladder.bands());
         // The settings row, measured rather than guessed: each group is its
         // caption and its segments, and the whole row is laid out from the
         // left of the plot so it reads as the plot's own controls.
@@ -873,14 +1074,24 @@ impl Process for EqUi {
             && let Some([_, my]) = mouse
             && let Some(Hover::Fader(fader)) = hover
         {
-            if let Some(context) = &self.context {
-                context
-                    .param_setter()
-                    .begin_set_parameter(fader.param(&params));
+            if self.rail_click.press(fader, std::time::Instant::now()) {
+                // The second press of a pair on one rail: back to zero, the one
+                // position on this panel that means "leave it alone". It goes
+                // through the same door as the wheel, so a host records one
+                // gesture and standalone remembers it over a restart. Nothing is
+                // grabbed, so the release that follows closes nothing, and the
+                // rail stays where it was put even if the hand keeps moving.
+                self.set_fader(&params, fader, 0.0);
+            } else {
+                if let Some(context) = &self.context {
+                    context
+                        .param_setter()
+                        .begin_set_parameter(fader.param(&params));
+                }
+                self.drag = Some(Drag::Fader(fader));
+                self.drag_anchor = my;
+                self.drag_start = self.fader_value(&params, fader);
             }
-            self.drag = Some(Drag::Fader(fader));
-            self.drag_anchor = my;
-            self.drag_start = self.fader_value(&params, fader);
         }
         // Move. A fader is a position: the cap goes to the pointer, which is
         // what the machine's own faders do. Where there is a host, values ride
@@ -979,7 +1190,7 @@ impl Process for EqUi {
             title_size,
             TEXT,
         );
-        let mode = dsp::Mode::from_param(self.setting_value(&params, Setting::Mode)).label();
+        let mode = ladder.label();
         let mode_size = 12.0 * fit;
         self.text(
             ctx,
@@ -993,52 +1204,52 @@ impl Process for EqUi {
             mode_size,
             MUTED,
         );
-        let meter_half = (w * 0.12).min(150.0 * fit);
-        let out_x = w / 2.0 - 26.0 * fit - meter_half;
-        let in_x = out_x - 2.0 * meter_half - 34.0 * fit;
-        self.text(
-            ctx,
-            in_x - meter_half - 16.0 * fit,
-            y_title,
-            "IN".into(),
-            11.0 * fit,
-            MUTED,
-        );
-        self.input_meter
-            .draw(ctx, &self.font, [in_x, y_title], meter_half, fit, GREEN);
-        self.text(
-            ctx,
-            out_x - meter_half - 22.0 * fit,
-            y_title,
-            "OUT".into(),
-            11.0 * fit,
-            MUTED,
-        );
-        self.output_meter
-            .draw(ctx, &self.font, [out_x, y_title], meter_half, fit, AMBER);
 
         // The scale, once for the whole row: the marks a fader's travel has,
-        // with the middle one longer because zero is the only position on this
-        // panel that means "leave it alone".
+        // standing at the panel's left hand edge by the same margin the output
+        // trim keeps at its right — the two ends of the row then say the same
+        // thing about the window, which is what a scale parked on the first rail
+        // could not do: it moved every time the axis or the ladder moved. The
+        // numerals are right-aligned on one edge, because three numbers that
+        // measure one travel end where the scale begins. From that edge the zero
+        // line runs to the first rail, the only mark of the seven with somewhere
+        // to point: zero is both the middle of the travel and the one position on
+        // this panel that means "leave it alone". The other six are short ticks at
+        // the rail itself, so the scale keeps its own end of the line and does not
+        // draw a ladder across the empty room.
+        let scale_size = 10.0 * fit;
+        let edge = rails.legend_left + self.text_width(ctx, &format!("{MAX_DB:+.0}"), scale_size);
+        let rail_edge = rails.x[0] - rails.rail_half;
+        // The leader's other end: the first rail when there is room to reach it,
+        // and otherwise a tick of its own, because a rectangle with a negative
+        // half-extent draws nothing and a silent zero line is worse than a short
+        // one. Every window this panel is laid out for has the room; the test says
+        // so.
+        let zero_from = (edge + 5.0 * fit).min(rail_edge - 22.0 * fit);
         for mark in [-MAX_DB, -10.0, -5.0, 0.0, 5.0, 10.0, MAX_DB] {
-            let y = rails.y_of(mark);
-            let long = mark == 0.0;
+            let (from, to) = if mark == 0.0 {
+                (zero_from, rail_edge)
+            } else {
+                (rail_edge - 7.0 * fit, rail_edge)
+            };
             ctx.rectangle(
-                rails.x[0] - rails.strip_half - (if long { 11.0 } else { 7.0 }) * fit,
-                y,
-                (if long { 11.0 } else { 7.0 }) * fit,
+                (from + to) * 0.5,
+                rails.y_of(mark),
+                (to - from) * 0.5,
                 0.8 * fit,
-                if long { MUTED } else { BORE },
+                if mark == 0.0 { MUTED } else { BORE },
                 0.32,
             );
         }
         for value in [MAX_DB, 0.0, -MAX_DB] {
+            let label = format!("{value:+.0}");
+            let words = self.text_width(ctx, &label, scale_size);
             self.text(
                 ctx,
-                rails.x[0] - rails.strip_half - 26.0 * fit,
+                edge - words * 0.5,
                 rails.y_of(value),
-                format!("{value:+.0}"),
-                10.0 * fit,
+                label,
+                scale_size,
                 MUTED,
             );
         }
@@ -1138,7 +1349,18 @@ impl Process for EqUi {
                 );
             }
             if setting.positions().len() > 3 {
-                let readout = setting.readout(&params, value);
+                let mut readout = setting.readout(&params, value);
+                // The window's resolution, spelled out next to the length it
+                // comes from: a transform of N samples at this rate answers in
+                // bins `rate / N` hertz wide, which is the finest thing the
+                // picture can show however it is drawn. Only the window's strip
+                // has a number of its own to say, and only here does the rate
+                // belong in the sentence — the position's name alone answers
+                // "how long", and this is the half that answers "so what".
+                if matches!(setting, Setting::Size) && self.rate > 0.0 {
+                    let bins = self.rate / FftSize::from_param(value).len() as f32;
+                    readout.push_str(&format!(" — {bins:.1} Hz bins"));
+                }
                 let w_read = self.text_width(ctx, &readout, 11.0 * fit);
                 self.text(
                     ctx,
@@ -1152,6 +1374,45 @@ impl Process for EqUi {
         }
 
         self.draw_spectrum(ctx, &plot, &params, fit);
+
+        // The meters, at the bottom of the panel and at either end of it: the
+        // green bar under the left end is what came in, the amber bar under the
+        // right end is what this panel is sending on, and the middle of the row
+        // is left empty for the app's own counter. Each label stands to the left
+        // of its bar and level with it, while the scale's own numbers run on the
+        // line below, so the row reads left to right as the signal does.
+        self.text(
+            ctx,
+            meters.input - meters.half - meters.label_gap,
+            meters.y,
+            "IN".into(),
+            11.0 * fit,
+            MUTED,
+        );
+        self.input_meter.draw(
+            ctx,
+            &self.font,
+            [meters.input, meters.y],
+            meters.half,
+            fit,
+            GREEN,
+        );
+        self.text(
+            ctx,
+            meters.output - meters.half - meters.label_gap,
+            meters.y,
+            "OUT".into(),
+            11.0 * fit,
+            MUTED,
+        );
+        self.output_meter.draw(
+            ctx,
+            &self.font,
+            [meters.output, meters.y],
+            meters.half,
+            fit,
+            AMBER,
+        );
 
         // The cog, last of the chrome: a plate, an icon, and — the one door the
         // plugin build does not have — the app's own audio.
@@ -1191,10 +1452,12 @@ impl Process for EqUi {
             }
             let drops = self.shared.dropped.load(Ordering::Relaxed);
             if drops > 0 {
+                // The middle of the meter row, which is the one stretch of the
+                // panel no control claims.
                 self.text(
                     ctx,
-                    plot.right - 40.0 * fit,
-                    plot.bottom - 12.0 * fit,
+                    0.0,
+                    meters.y,
                     format!("DROPS {drops}"),
                     10.0 * fit,
                     MUTED,
@@ -1288,7 +1551,7 @@ impl EqUi {
                 if full {
                     if hot { RED } else { BORE }
                 } else {
-                    rgb(40, 35, 52)
+                    GRID
                 },
                 0.22,
             );
@@ -1301,23 +1564,65 @@ impl EqUi {
                 if full && hot { RED } else { MUTED },
             );
         }
-        for (hz, label) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
+        // The minors of the axis, every decade the frame spans: a line for each
+        // one, and a numeral for the ones there is room for. A logarithmic
+        // decade spends most of its width on its first few steps, so at the
+        // reference window 100 to 200 Hz is 98 pixels of axis while 800 to 900
+        // is 17, and "900" is twenty of them wide. The lines are what the
+        // dense part of the axis is read by, the numerals what the open part is.
+        let axis_size = 9.0 * fit;
+        // `rectangle`'s last argument is a z, not an alpha, and faintness on this
+        // panel therefore comes from `Color.a` and nowhere else: a gridline's
+        // faintness is its ink and its rank is its z. That is what was wrong here.
+        // These lines were drawn at z = 0.13, under the plot's own ground — a solid
+        // rectangle at z = 0.2 — so twenty-eight lines went up and none of them
+        // arrived, and the ask came back as "put faint vertical grid lines at 50,
+        // 60, 70 …". They now sit at 0.21, above that ground and under the dB grid
+        // at 0.22, so a dB line wins every crossing instead of being chopped by it.
+        // The width is the dB grid's own — `rectangle` takes half-extents, so
+        // 0.6 * fit is the same 1.2 pixels that draws −24 and −48 — and so is the
+        // ink: a decade step is `GRID`, and a minor is the same colour at three
+        // quarters of it, which over this ground composites to a line eleven counts
+        // over it against the step's fourteen. Two inks picked by eye would have
+        // been two kinds of line; one ink at two opacities is one grid with a
+        // hierarchy, and the alpha is the only thing between them.
+        let line = 0.6 * fit;
+        let mut marks = Vec::with_capacity(25);
+        let mut captions = Vec::with_capacity(25);
+        for (hz, step) in axis_minors() {
+            let caption = hz_caption(hz);
             let x = plot.x_of(hz);
+            let width = self.text_width(ctx, &caption, axis_size);
             ctx.rectangle(
                 x,
                 (plot.top + plot.bottom) * 0.5,
-                0.6 * fit,
+                line,
                 height * 0.5,
-                rgb(40, 35, 52),
-                0.22,
+                if step {
+                    GRID
+                } else {
+                    Color { a: 0.75, ..GRID }
+                },
+                0.21,
             );
+            marks.push((x, width, step));
+            captions.push(caption);
+        }
+        for (index, centre) in printable(&marks, (plot.left, plot.right), 6.0 * fit) {
             self.text(
                 ctx,
-                x,
+                centre,
                 plot.bottom + 8.0 * fit,
-                label.into(),
-                9.0 * fit,
-                MUTED,
+                captions[index].clone(),
+                axis_size,
+                // The decade steps keep the axis's own ink and the minors take
+                // three quarters of it, so the numbers a reading is taken against
+                // stay the brightest things on the line.
+                if marks[index].2 {
+                    MUTED
+                } else {
+                    rgb(112, 106, 128)
+                },
             );
         }
 
@@ -1411,18 +1716,10 @@ impl EqUi {
                 AMBER,
             );
         }
-        // The window's own resolution, at the right of the axis it describes.
-        if rate > 0.0 {
-            let bins = rate / size.len() as f32;
-            self.text(
-                ctx,
-                plot.right - 46.0 * fit,
-                plot.bottom + 8.0 * fit,
-                format!("{:.1} Hz bins", bins),
-                9.0 * fit,
-                MUTED,
-            );
-        }
+        // The window's own resolution is not drawn here. It stood at the right
+        // hand corner of this picture for as long as the picture had room for it,
+        // and it reads better beside the selector that sets it: the number is
+        // `rate / length`, and the length is what the player just clicked.
     }
 
     /// One measured curve, drawn either way. Both renderings read the same
@@ -1477,13 +1774,16 @@ mod tests {
 
     /// A row of rails wide enough to be the default window's.
     fn rails() -> Rails {
+        let x = std::array::from_fn(|index| -300.0 + index as f32 * 90.0);
         Rails {
-            x: std::array::from_fn(|index| -300.0 + index as f32 * 90.0),
+            cap_half_width: 16.0,
+            // The mirror of this row's own trim, as `Layout` would have made it.
+            legend_left: -(x[BANDS] + 16.0),
+            x,
             top: 100.0,
             bottom: -100.0,
             strip_half: 40.0,
             rail_half: 2.5,
-            cap_half_width: 16.0,
             cap_half_height: 8.0,
         }
     }
@@ -1498,35 +1798,78 @@ mod tests {
     }
 
     #[test]
-    fn the_faders_run_low_to_high_and_the_trim_stands_apart() {
-        // The request put 100 Hz on the left, so the ladder's order is part of
-        // the promise, and the output trim is not one more band — it has to
-        // read as separate at a glance.
-        let w = 900.0;
-        let fit = 1.0f32;
-        let margin = 34.0 * fit;
-        let spacer = 26.0 * fit;
-        let pitch = ((w - 2.0 * margin - spacer) / COLUMNS as f32).min(96.0 * fit);
-        let first = -w / 2.0 + margin + pitch * 0.5;
-        let x: Vec<f32> = (0..COLUMNS)
-            .map(|index| {
-                let extra = if index < BANDS { 0.0 } else { spacer };
-                first + index as f32 * pitch + extra
-            })
-            .collect();
-        for pair in x.windows(2) {
-            assert!(pair[1] > pair[0], "the row runs right to left");
+    fn every_rail_stands_over_its_own_frequency() {
+        // A fader and the analyser below it are read together: the rail is the
+        // hand on a frequency and the picture is what that frequency is doing,
+        // so a rail standing anywhere else points at the wrong part of the
+        // curve. The row's order comes with it for free — 100 Hz is the leftmost
+        // thing on the axis this ladder reaches.
+        for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
+            let bands = dsp::Mode::G7.bands();
+            let Layout {
+                fit, rails, plot, ..
+            } = Layout::new(w, h, bands);
+            for (index, band) in bands.iter().enumerate() {
+                assert!(
+                    (rails.x[index] - plot.x_of(band.hz)).abs() < 1e-3,
+                    "a rail stands at {}, not over {}",
+                    rails.x[index],
+                    band.hz
+                );
+                // Asked the other way round, which is what a pointer does.
+                let hz = plot.hz_at(rails.x[index]);
+                assert!(
+                    (hz - band.hz).abs() / band.hz < 0.01,
+                    "the rail at {} reads as {} Hz, not {}",
+                    rails.x[index],
+                    hz,
+                    band.hz
+                );
+            }
+            // The trim has no frequency to be placed by, so it takes the end of
+            // the axis: last in the row, inside the frame the row ends at.
+            assert!(rails.x[BANDS] > rails.x[BANDS - 1], "the trim left the row");
+            assert!(
+                rails.x[BANDS] + rails.strip_half <= plot.right + 0.5,
+                "the trim's strip stands outside the analyser's frame"
+            );
+            assert!(
+                rails.x[0] - rails.strip_half > -w / 2.0,
+                "a rail left the panel"
+            );
+            // Columns are what a pointer chooses between, so no two of them may
+            // meet, however the window is sized.
+            for pair in rails.x.windows(2) {
+                assert!(
+                    pair[1] - pair[0] > 2.0 * rails.strip_half,
+                    "two columns overlap: {} apart against a strip of {}",
+                    pair[1] - pair[0],
+                    2.0 * rails.strip_half
+                );
+            }
+            // The scale of the row stands at the panel's left hand edge by the
+            // same margin the output trim keeps at its right: a number on each
+            // edge of the window, and the row reads as a bracket round it. The
+            // margin is measured on the trim's cap and not on its hit strip,
+            // because the strip is invisible and a margin kept on nothing is a
+            // margin nobody sees.
+            let trim = w / 2.0 - (rails.x[BANDS] + rails.cap_half_width);
+            assert!(
+                (rails.legend_left - (-w / 2.0 + trim)).abs() < 1e-3,
+                "the scale keeps {} of the left edge and the trim {} of the right",
+                rails.legend_left + w / 2.0,
+                trim
+            );
+            // And the room between that edge and the first rail holds what is
+            // drawn in it: three numerals — three glyphs each, at the same seven
+            // pixels to a glyph the axis test states, which is generous to a face
+            // whose advance is six-tenths of its body — the gap, and the zero line
+            // that runs from them to the rail.
+            assert!(
+                rails.legend_left + 3.0 * 7.0 * fit + 5.0 * fit < rails.x[0] - rails.rail_half,
+                "the decibel scale has no room between the edge and the first rail"
+            );
         }
-        let band_gap = x[1] - x[0];
-        let trim_gap = x[BANDS] - x[BANDS - 1];
-        assert!(
-            trim_gap > band_gap * 1.2,
-            "the trim sits in the row, not beside it: {trim_gap} vs {band_gap}"
-        );
-        assert!(
-            x[0] > -w / 2.0 && x[COLUMNS - 1] < w / 2.0,
-            "a fader left the window"
-        );
     }
 
     #[test]
@@ -1545,7 +1888,7 @@ mod tests {
     #[test]
     fn the_plot_maps_its_axis_back_and_forth() {
         let plot = plot();
-        for hz in [20.0, 100.0, 1_000.0, 6_400.0, 20_000.0] {
+        for hz in [50.0, 100.0, 1_000.0, 6_400.0, 20_000.0] {
             let x = plot.x_of(hz);
             assert!((plot.hz_at(x) - hz).abs() / hz < 0.01, "{hz} Hz");
         }
@@ -1565,6 +1908,118 @@ mod tests {
         assert_eq!(plot.y_of(0.0), plot.top);
         assert_eq!(plot.y_of(FLOOR_DB), plot.bottom);
         assert!(plot.y_of(-40.0) > plot.y_of(-80.0));
+    }
+
+    #[test]
+    fn the_axis_labels_every_minor_it_has_room_for_without_overlapping() {
+        // The reference points of a log axis are its decade steps, so those
+        // always print and the minors between them print when they fit. Two
+        // claims are load-bearing here and neither can be checked by eye: that a
+        // numeral is never dropped to make room for a minor, and that no two of
+        // them are printed on top of each other at any window size.
+        //
+        // A test has no font, so the widths come from a stated metric — seven
+        // pixels to a glyph of the caption the panel actually prints. That is
+        // generous to a nine-pixel numeral, so what the rule prints here is a
+        // floor: a real window shows at least these marks, and the assertions are
+        // about the rule rather than about the set.
+        let width = |hz: f32| hz_caption(hz).len() as f32 * 7.0;
+        let minors = axis_minors();
+        assert!(
+            minors
+                .iter()
+                .all(|(hz, _)| *hz >= spectrum::FLO && *hz <= spectrum::FHI),
+            "a minor stands outside the axis it labels"
+        );
+        for pair in minors.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "the minors are not in order");
+        }
+        let steps: Vec<f32> = minors
+            .iter()
+            .filter(|(_, step)| *step)
+            .map(|(hz, _)| *hz)
+            .collect();
+        assert_eq!(steps, [100.0, 1_000.0, 10_000.0, 20_000.0]);
+        // The list the ask named — 50 … 90, 200 … 900, 2 k … 9 k and 20 k — every
+        // one of them stands on the axis, together with the decade steps the list
+        // took as given and the decades' own first minors. Nothing draws a line
+        // here that this does not, so this is the whole promise.
+        let lined: Vec<f32> = minors.iter().map(|(hz, _)| *hz).collect();
+        for hz in [50.0, 60.0, 70.0, 80.0, 90.0]
+            .into_iter()
+            .chain((2..=9).map(|mantissa| mantissa as f32 * 100.0))
+            .chain((2..=9).map(|mantissa| mantissa as f32 * 1_000.0))
+            .chain([20_000.0])
+        {
+            assert!(lined.contains(&hz), "{hz} Hz has no line on the axis");
+        }
+        // And the axis stops where it stops. The floor came up to 50 Hz, so the
+        // tens under it are not marks on this panel at all, and the decade of
+        // tens begins whole, at its own step.
+        for hz in [20.0, 30.0, 40.0] {
+            assert!(
+                !lined.contains(&hz),
+                "{hz} Hz is lined on an axis that starts at 50 Hz"
+            );
+        }
+        let mut fewest = usize::MAX;
+        let mut most = 0usize;
+        for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
+            let Layout { plot, .. } = Layout::new(w, h, dsp::Mode::G7.bands());
+            let marks: Vec<(f32, f32, bool)> = minors
+                .iter()
+                .map(|(hz, step)| (plot.x_of(*hz), width(*hz), *step))
+                .collect();
+            let printed = printable(&marks, (plot.left, plot.right), 6.0);
+            for (index, mark) in marks.iter().enumerate() {
+                if mark.2 {
+                    assert!(
+                        printed.iter().any(|(at, _)| *at == index),
+                        "a decade step lost its numeral at x {}",
+                        mark.0
+                    );
+                }
+            }
+            for pair in printed.windows(2) {
+                let needed = (marks[pair[0].0].1 + marks[pair[1].0].1) * 0.5;
+                assert!(
+                    pair[1].1 - pair[0].1 > needed,
+                    "two numerals overlap: {} apart, {} needed",
+                    pair[1].1 - pair[0].1,
+                    needed
+                );
+            }
+            for (index, centre) in &printed {
+                let half = marks[*index].1 * 0.5;
+                assert!(
+                    *centre - half >= plot.left - 0.5 && *centre + half <= plot.right + 0.5,
+                    "a numeral hangs over the frame at x {}",
+                    marks[*index].0
+                );
+            }
+            assert!(
+                printed.len() > 4,
+                "the axis carries {} numerals, fewer than the three it used to",
+                printed.len()
+            );
+            fewest = fewest.min(printed.len());
+            most = most.max(printed.len());
+        }
+        assert!(
+            most > fewest,
+            "the rule ignores the room it is given: {fewest} numerals and {most}"
+        );
+        // Why the rule exists at all: a decade's own minors crowd as the
+        // mantissa climbs, so "label every one" is a promise the axis cannot
+        // keep at its top.
+        let plot = plot();
+        let gap = |a: f32, b: f32| plot.x_of(b) - plot.x_of(a);
+        assert!(
+            gap(100.0, 200.0) > 3.0 * gap(800.0, 900.0),
+            "{} against {}",
+            gap(100.0, 200.0),
+            gap(800.0, 900.0)
+        );
     }
 
     #[test]
@@ -1637,7 +2092,7 @@ mod tests {
                 plot,
                 y_settings,
                 ..
-            } = Layout::new(w, h);
+            } = Layout::new(w, h, dsp::Mode::G7.bands());
             assert!(plot.top < rails.bottom, "the plot is beside the faders");
             assert!(
                 y_settings < rails.bottom,
@@ -1660,6 +2115,145 @@ mod tests {
             let left = rails.x[0] - rails.strip_half;
             let right = rails.x[COLUMNS - 1] + rails.strip_half;
             assert!(left > -w / 2.0 && right < w / 2.0, "a fader left the panel");
+        }
+    }
+
+    #[test]
+    fn two_presses_of_one_rail_are_a_double_click_and_a_third_starts_again() {
+        // The panel has no double-click event to be handed, only presses, so the
+        // pair is counted here — and what the press does with it is write zero,
+        // the position the whole ladder is measured from.
+        let base = std::time::Instant::now();
+        let at = |ms: u64| {
+            base.checked_add(std::time::Duration::from_millis(ms))
+                .expect("a clock this way past")
+        };
+        let mut click = RailClick::default();
+        assert!(
+            !click.press(Fader::Band(0), at(0)),
+            "the first press of a pair is only a press"
+        );
+        assert!(
+            click.press(Fader::Band(0), at(200)),
+            "the same rail again inside the window is the second of a pair"
+        );
+        assert!(
+            !click.press(Fader::Band(0), at(300)),
+            "a third press begins again rather than continuing"
+        );
+        assert!(
+            !click.press(Fader::Band(1), at(320)),
+            "another rail is another pair"
+        );
+        assert!(
+            click.press(Fader::Band(1), at(400)),
+            "and it pairs like the first"
+        );
+        let mut slow = RailClick::default();
+        assert!(!slow.press(Fader::Out, at(0)));
+        assert!(
+            !slow.press(Fader::Out, at(DOUBLE_CLICK_MS.as_millis() as u64 + 50)),
+            "a slow second press is two separate clicks"
+        );
+    }
+
+    #[test]
+    fn the_meters_lie_under_the_plot_at_either_end_of_the_panel() {
+        // The two meters are the ends of the signal this panel sits between, so
+        // the row belongs under the analyser — in under the left end, out under
+        // the right — rather than beside the title, and the faders keep their
+        // travel to the band it takes. A `PeakMeter` draws its numerals 34 * fit
+        // below its bar and its ticks 4 * fit above, so both edges are what has
+        // to clear the plot's floor and the window's own bottom.
+        for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
+            let Layout {
+                fit, plot, meters, ..
+            } = Layout::new(w, h, dsp::Mode::G7.bands());
+            assert!(
+                meters.y + 4.0 * fit < plot.bottom,
+                "a meter is behind the spectrum: {} against {}",
+                meters.y + 4.0 * fit,
+                plot.bottom
+            );
+            assert!(
+                plot.bottom - (meters.y + 4.0 * fit) > 10.0 * fit,
+                "the spectrum is sitting on the meters: {} of clearance",
+                plot.bottom - (meters.y + 4.0 * fit)
+            );
+            assert!(
+                meters.y - 34.0 * fit > -h / 2.0,
+                "a meter's numerals left the window: {} of {}",
+                meters.y - 34.0 * fit,
+                -h / 2.0
+            );
+            assert!(
+                meters.input - meters.half > plot.left,
+                "the input bar is not under the plot"
+            );
+            assert!(
+                meters.output + meters.half <= plot.right,
+                "the output bar overruns the frame"
+            );
+            assert!(
+                meters.input - meters.half - meters.label_gap - 10.0 * fit > -w / 2.0,
+                "the IN label left the panel"
+            );
+            assert!(
+                meters.input + meters.half < meters.output - meters.half,
+                "the two meters overlap"
+            );
+            // The scale prints nine numerals across a bar, one to each quarter
+            // of it, and "−48" drawn at 16 * fit is some twenty of them wide:
+            // below this width the numbers of the scale start to touch.
+            assert!(
+                meters.half / 4.0 > 20.0 * fit,
+                "the scale's numerals have no room: {} for a digit",
+                meters.half / 4.0
+            );
+            // The drop counter the standalone build prints stands at the centre
+            // of the panel, so both ends of the row have to stay out of the
+            // middle of it.
+            assert!(
+                meters.input + meters.half < 0.0,
+                "the input bar reaches the drop counter"
+            );
+            assert!(
+                meters.output - meters.half - meters.label_gap > 0.0,
+                "the OUT label stands where the drop counter goes"
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_row_ends_well_inside_the_panel() {
+        // Five captions and five strips, and one readout — the window's length
+        // and the bins it buys, which is the only part of the row that carries a
+        // number and therefore the only part that can grow. It must end short of
+        // the cog whatever rate the interface is running at. A test has no font,
+        // so the words are measured with the metric the axis test states: seven
+        // pixels to a glyph, generous to the six-tenths this face sets.
+        let glyph = 7.0;
+        for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
+            let Layout { fit, plot, .. } = Layout::new(w, h, dsp::Mode::G7.bands());
+            let segment = 17.0 * fit;
+            let gap = 3.0 * fit;
+            let mut end = plot.left;
+            for setting in Setting::ALL {
+                let positions = setting.positions().len();
+                end += setting.caption().len() as f32 * glyph * fit
+                    + 8.0 * fit
+                    + positions as f32 * segment
+                    + (positions - 1) as f32 * gap
+                    + 22.0 * fit;
+            }
+            // The longest readout there is: the longest window's name, and
+            // 48 kHz over 1 024 samples, which is the widest bin the panel can
+            // be asked to spell out.
+            end += "4k — 46.9 Hz bins".len() as f32 * glyph * fit + 8.0 * fit;
+            assert!(
+                end < w / 2.0 - 26.0 * fit - 24.0 * fit,
+                "the settings row runs into the cog at {w} x {h}: it ends at {end}"
+            );
         }
     }
 }
