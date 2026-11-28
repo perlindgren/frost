@@ -111,6 +111,13 @@ const VIEW_FLOOR_DB: f32 = -72.0;
 /// margin at its right hand end, and the row's ±15 scale stands in this column
 /// too, which is what keeps it off the first fader at every window size.
 const GUTTER: f32 = 34.0;
+/// The marks every slider is read against, in decibels, drawn beside its rail.
+/// Zero first among them in weight — the datum of the whole row — with two steps
+/// either side, and every mark strictly inside the travel's ends so that none of
+/// them stands where the ±15 numerals already do. Six decibels because it is a
+/// step a player reads a gain by and a third of the way to the top of the range;
+/// twelve because it is two of them and still not the end.
+const RULER_DB: [f32; 5] = [-12.0, -6.0, 0.0, 6.0, 12.0];
 
 /// One column of the panel: the seven bands, low on the left, and the output
 /// trim standing apart from them. `BANDS` is the split — everything below it
@@ -1239,50 +1246,56 @@ impl Process for EqUi {
             MUTED,
         );
 
-        // The scale of the row, once for the whole row: the marks a fader's
-        // travel has, standing in the panel's own column of numerals — the one
-        // the picture's dBFS scale is printed in — and right-aligned on the same
-        // edge. It used to keep the same margin to the left edge as the trim
-        // keeps to the right, which is a tidy statement and a bad place to put a
-        // number: the margin was fixed and the first rail was not, so as the axis
-        // floor came down to 50 Hz and the rails slid left, the numerals stayed
-        // and the 100 Hz fader arrived on top of them. Here the numerals end at a
-        // fixed x outside the picture's frame and the first rail is always an
-        // octave's worth of axis further right than that, a distance that grows
-        // with the window: the test says so in inches of arithmetic. The three
-        // numerals are right-aligned because numbers that measure one travel end
-        // where the scale begins. From that edge the zero line runs to the first
-        // rail, the only mark of the seven with somewhere to point: zero is both
-        // the middle of the travel and the one position on this panel that means
-        // "leave it alone". The other six are short ticks at the rail itself, so
-        // the scale keeps its own end of the line and does not draw a ladder
-        // across the empty room.
+        // The scale of the row: the marks a fader's travel has, drawn beside
+        // every rail now rather than at one of them. It used to be one column of
+        // numerals at the panel's left with a line from its zero the whole way to
+        // the first rail, and what the player saw explains why that went: the line
+        // was the longest and brightest mark in the empty room, so it read as a
+        // horizontal slider, and the six marks that went with it were dark notches
+        // on the face of one rail out of eight — a ruler one fader could see and
+        // seven could not. The numerals stay where they are, in the panel's own
+        // column of type and right-aligned on the edge the picture's dBFS scale
+        // ends on, because they carry the ends of the travel and its middle: that
+        // is the range the faders have, which no stub can say. The marks beside
+        // each rail are the steps a gain is read by, and they carry no numerals of
+        // their own — eight columns times five numbers is a wall of type, and one
+        // column of numbers at the left says the same thing for a sixth of the
+        // ink. Six decibels is the step to mark a ±15 travel with: the doubling of
+        // voltage, and twice it fits under the end of the travel with three
+        // decibels to spare. A ladder of fives ends at fifteen, which is the end of
+        // the travel, and a stub there is a second claim on the pixel the ±15
+        // numeral already occupies.
         let scale_size = NUMERAL_SIZE * fit;
         let edge = plot.scale_x;
-        let rail_edge = rails.x[0] - rails.rail_half;
-        // The leader's other end: the first rail when there is room to reach it,
-        // and otherwise a tick of its own, because a rectangle with a negative
-        // half-extent draws nothing and a silent zero line is worse than a short
-        // one. Every window this panel is laid out for has the room; the test says
-        // so.
-        let zero_from = (edge + 5.0 * fit).min(rail_edge - 22.0 * fit);
-        for mark in [-MAX_DB, -10.0, -5.0, 0.0, 5.0, 10.0, MAX_DB] {
-            let (from, to) = if mark == 0.0 {
-                (zero_from, rail_edge)
-            } else {
-                (rail_edge - 7.0 * fit, rail_edge)
-            };
-            ctx.rectangle(
-                (from + to) * 0.5,
-                rails.y_of(mark),
-                (to - from) * 0.5,
-                0.8 * fit,
-                if mark == 0.0 { MUTED } else { BORE },
-                0.32,
-            );
+        // Beside the rail, not across it: the old ticks were the rail's own dark
+        // ink drawn on the rail's face, which is a scratch rather than a mark, and
+        // the panel's language for "this ink, quieter" is its alpha. So the steps
+        // are the datum's colour at half strength and the datum is the colour
+        // itself, at every column — the one position on this panel that means
+        // "leave it alone" is the longest mark wherever it is.
+        let step = Color { a: 0.5, ..MUTED };
+        for x in rails.x {
+            let rail_edge = x - rails.rail_half;
+            for mark in RULER_DB {
+                let half = if mark == 0.0 { 5.0 * fit } else { 3.0 * fit };
+                ctx.rectangle(
+                    rail_edge - half,
+                    rails.y_of(mark),
+                    half,
+                    0.8 * fit,
+                    if mark == 0.0 { MUTED } else { step },
+                    0.32,
+                );
+            }
         }
         for value in [MAX_DB, 0.0, -MAX_DB] {
-            let label = format!("{value:+.0}");
+            // A sign on the datum is not information, and the picture's own scale
+            // prints its zero bare: the panel says 0 one way, not two.
+            let label = if value == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{value:+.0}")
+            };
             let words = self.text_width(ctx, &label, scale_size);
             self.text(
                 ctx,
@@ -1943,6 +1956,26 @@ mod tests {
         // A drag that leaves the rail is expected to stop at the end of it.
         assert_eq!(rails.db_at(1e5), MAX_DB);
         assert_eq!(rails.db_at(-1e5), -MAX_DB);
+        // The ruler drawn beside every rail: ordered, in pairs either side of the
+        // datum, and every mark inside the travel rather than on an end of it —
+        // the ends belong to the ±15 numerals, and a stub on one would be two
+        // claims about the same pixel.
+        assert!(
+            RULER_DB.windows(2).all(|pair| pair[1] > pair[0]),
+            "the ruler is not ordered: {RULER_DB:?}"
+        );
+        for mark in RULER_DB {
+            let y = rails.y_of(mark);
+            assert!(
+                y > rails.bottom && y < rails.top,
+                "the {mark} dB stub is not on the travel"
+            );
+            assert!(
+                (rails.y_of(-mark) + y).abs() < 1e-4,
+                "{mark} dB and {} dB are not level with each other about flat",
+                -mark
+            );
+        }
     }
 
     #[test]

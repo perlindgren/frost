@@ -471,9 +471,11 @@ rectangle given a negative half-extent draws nothing and a zero line that
 silently vanishes is worse than one that is short.
 
 The mirroring itself has since been reversed, and A-17 says what replaced it.
-What is argued here about the leader, the six short ticks and the right-alignment
-stands; what did not survive is the idea that the left hand margin should be read
-off the trim. A margin mirrored from the trim is a distance measured from the
+What is argued here about the right-alignment stands; the leader and the six
+marks at one rail have gone the same way as the mirror, and A-18 says what
+replaced them. What did not survive either idea is the assumption behind both:
+that the left hand margin should be read off the trim. A margin mirrored from the
+trim is a distance measured from the
 window's right edge, and the thing the scale has to keep clear of — the first
 band's hit strip — is placed by the axis, at the left. The two move at different
 rates, so the clearance between them is whatever is left over, and the ask that
@@ -524,13 +526,51 @@ window. So the column is tied to the frame instead: the picture begins
 edge six pixels further left, and the clearance to the first strip is then a
 property of the axis — 44.9 pixels at 640 × 460, 63.2 at the reference window —
 asserted in both directions, since the numerals also have to stay on the panel.
-The leader still runs to the first rail: A-16's argument about zero was never
-about the margin, and the scale keeps its end of the line by reaching the thing
-it measures. What the change cost is the row's throw, twenty-six pixels of it:
+The leader that ran from the numerals to the first rail outlived the margin for
+one round and then went too, and every rail got marks of its own; that is A-18.
+What the change cost is the row's throw, twenty-six pixels of it:
 the band under the picture comes off the faders' share, and a fader's travel at
 the reference window went from 217 pixels to 191. The picture itself paid
 nothing — it is the same 154 pixels of spectrum it was, both edges moved up by
 the band and the height untouched.
+
+**A-18 — every slider carries its own ruler, at six decibels, and the datum is
+printed bare.** The evidence was a screenshot of the left hand end of the row at
+a window bigger than the reference one, and it said three things at once. The
+leader from the scale's zero to the first rail was the longest and brightest mark
+in that part of the panel, and a bright horizontal rule ending on a vertical
+groove reads as a slider lying on its side. The six marks that came with the
+leader were `BORE` drawn on the face of the rail, which is `BORE`'s own colour,
+so they were scratches rather than marks — and they were on one rail out of
+eight, which is a ruler placed where one fader can see it and seven cannot. And
+the middle of the scale read `+0`, an explicit sign on the one value the sign is
+about, while the picture's own scale a hand lower printed `0`: the panel said
+zero two ways.
+
+The ask was to take the line away, put a stub at 0 on every slider, and step the
+marks at six and twelve decibels, and all of it is better than what it replaced.
+`RULER_DB` is now `-12 -6 0 6 12`, drawn beside every rail: the datum ten pixels
+of it long and full `MUTED`, the four steps six and at half that colour's alpha,
+which is A-15's rule — one ink, two opacities — spent on a colour that is not the
+grid's. Beside the rail rather than across it, because a mark drawn on the face
+of the thing it measures is hidden by whatever rides on that face, and here what
+rides on it is a cap the eye is already tracking.
+
+Six rather than five is not only the number asked for, and it is worth saying
+why it holds up. Six decibels is the doubling of voltage, so the step is one the
+ear and the meter both agree on; twice it fits inside a ±15 travel with three
+decibels to spare, which is what keeps every stub off the ends of the travel. A
+ladder of fives cannot do that: five, ten, fifteen ends *on* the end of the
+travel, at the pixel the ±15 numeral already claims, and two marks claiming one
+pixel is one mark too many.
+
+The numerals stayed at the left, and they kept `+15`, `0` and `−15`. Every stub
+could have been numbered — eight sliders, five numbers each — and the result
+would be forty numerals saying what three say once, in a panel whose whole
+typographic argument so far is that one size and one column of numbers is enough.
+What the numerals carry that a stub cannot is the range: ±15 is what these faders
+do, and no mark at twelve says so. The datum prints `0`, without a sign, the way
+the picture prints its own zero.
 
 ## Tests as the contract
 

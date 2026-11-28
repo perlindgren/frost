@@ -91,15 +91,23 @@ The row stands on the analyser's axis: a rail is at the x its frequency has in
 the picture below it, so the rail a hand reaches for sits over the part of the
 curve it moves, and a window wide enough for both spreads them together. The
 trim, having no frequency, ends the row at the right end of the axis, one column
-inside the frame. The row's own ±15 dB scale stands in the panel's column of
-numerals — the one the picture's decibels are printed in, right-aligned on the
-same edge — and its zero line runs from there to the first rail, so the scale
-names the travel without standing on any fader. It used to mirror the trim's
-margin off the right edge of the window instead, which is a tidy statement and a
-bad place for a number: the margin stood still and the rails did not, and the
-100 Hz slider arrived on top of the numerals when the axis floor came down to
-50 Hz. Here the numerals end at a fixed x outside the frame and the first rail is
-always an octave of axis further right, a distance that grows with the window.
+inside the frame. Each slider carries its own ruler beside the rail: a stub at
+0 and one at ±6 and ±12 dB, and the datum the longest of the five. Six decibels
+is the doubling of voltage, and twice it fits inside the ±15 travel with three
+decibels to spare, so no stub stands on an end of the travel where a numeral
+already does. The numbers stay at the left, in the panel's column of numerals —
+the one the picture's decibels are printed in, right-aligned on the same edge —
+and they name the two ends of the travel and its middle, which is what no stub
+can say; there are eight sliders, and eight columns of five numerals would be a
+wall of type to say what three lines say once. The scale used to be marks at one
+rail with a line from its zero all the way across the empty room to reach it,
+which read as a horizontal slider and put the ruler where one fader of eight
+could see it; before that the column mirrored the trim's margin off the right
+edge of the window, a tidy statement and a bad place for a number, since the
+margin stood still and the rails did not, and the 100 Hz slider arrived on top of
+the numerals when the axis floor came down to 50 Hz. Here the numerals end at a
+fixed x outside the frame and the first rail is always an octave of axis further
+right, a distance that grows with the window.
 
 ## The analyser
 
@@ -209,8 +217,10 @@ The panel's geometry is read rather than looked at: one derivation gives the
 drawing and the hit tests their positions, and tests assert that every rail
 stands over its own frequency on the analyser's axis, that no two columns can
 overlap, that the column of numerals down the panel's left edge clears the first
-fader's hit strip and stays inside the window, that the frequency numerals sit
-between the picture's floor and the meters' ticks rather than on either, and that
+fader's hit strip and stays inside the window, that the ruler drawn beside every
+rail is ordered, stands level in pairs about flat and never on an end of the
+travel, that the frequency numerals sit between the picture's floor and the
+meters' ticks rather than on either, and that
 the row, the picture and the meters all stay inside the window at 640 × 460,
 900 × 560 and 1 600 × 1 000. The axis's numerals are crowded by a rule rather
 than by eye, and the rule is tested with a stated glyph width, eight pixels above
