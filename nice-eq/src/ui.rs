@@ -18,7 +18,7 @@
 //! nothing was computed, and A-4 records why the picture is drawn from maxima
 //! rather than from an average.
 use crate::dsp::{self, BANDS, MAX_DB, Scope, Tap};
-use crate::spectrum::{self, Analyser, FLOOR_DB, FftSize, Slot, Style};
+use crate::spectrum::{self, Analyser, FftSize, Slot, Style};
 use crate::{EqParams, EqSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
@@ -87,9 +87,30 @@ const RED: Color = rgb(248, 81, 73);
 const TEXT: Color = rgb(235, 230, 241);
 const MUTED: Color = rgb(150, 142, 166);
 /// The grid's own ink: the dB lines across the analyser, the decade steps of
-/// its frequency axis, and — at three quarters of it, which is all `Color` has
-/// for faintness — the minors between them.
+/// its frequency axis, and — at half of it, which is all `Color` has for
+/// faintness — the minors between them.
 const GRID: Color = rgb(40, 35, 52);
+/// The body size every numeral on this panel is set in: the sliders' own
+/// captions, the picture's dBFS column, the frequencies under the picture, and
+/// the row's ±15 scale. One numeral size down the panel is the reason the two
+/// scales on its left hand edge read as one column instead of two arguments.
+/// A fader's live level above its cap is the one number set smaller, because
+/// it is a reading rather than a place.
+const NUMERAL_SIZE: f32 = 12.0;
+/// The bottom of the picture, which is not the bottom of the measurement.
+/// The analyser's own floor is `spectrum::FLOOR_DB`, twelve decibels lower, and
+/// stays there: it is a statement about what the transform can resolve. This is
+/// a statement about the frame, and it is where the dB grid ends. Until now the
+/// frame ran a seventh of its height below its own lowest named line, so the
+/// last part of the picture had neither a line nor a number and could not be
+/// read against anything.
+const VIEW_FLOOR_DB: f32 = -72.0;
+/// The column the picture's dBFS numerals stand in, measured from the window's
+/// left edge to the picture's frame. Three numerals of [`NUMERAL_SIZE`], a pad
+/// to the frame and a pad to the window: the frequency axis gives up the same
+/// margin at its right hand end, and the row's ±15 scale stands in this column
+/// too, which is what keeps it off the first fader at every window size.
+const GUTTER: f32 = 34.0;
 
 /// One column of the panel: the seven bands, low on the left, and the output
 /// trim standing apart from them. `BANDS` is the split — everything below it
@@ -343,10 +364,6 @@ struct Rails {
     rail_half: f32,
     cap_half_width: f32,
     cap_half_height: f32,
-    /// Where the row's ±15 dB scale begins: the x of its leftmost ink. It is
-    /// the mirror of the output trim's right edge, so the two ends of the row
-    /// keep the window the same margins.
-    legend_left: f32,
 }
 
 impl Rails {
@@ -380,6 +397,11 @@ struct Plot {
     right: f32,
     top: f32,
     bottom: f32,
+    /// The x that the picture's dBFS numerals end on, right-aligned, and with
+    /// them the row's ±15 scale: one column of numbers down the panel's left
+    /// hand side, a pad outside the frame. Both scales are drawn from here, so
+    /// they cannot drift into two columns.
+    scale_x: f32,
 }
 
 impl Plot {
@@ -398,10 +420,12 @@ impl Plot {
     }
 
     /// The y for a level in dBFS: the top of the frame is full scale and the
-    /// bottom is the analyser's floor, so the picture and the numbers on it
-    /// cannot disagree about where silence was declared.
+    /// bottom is the picture's own floor, [`VIEW_FLOOR_DB`]. Anything under it
+    /// is drawn on the floor line, which is what a capped view means: the
+    /// analyser still measures twelve decibels deeper, and the picture says so
+    /// by having no room for it.
     fn y_of(&self, db: f32) -> f32 {
-        let t = (db - FLOOR_DB) / (0.0 - FLOOR_DB);
+        let t = (db - VIEW_FLOOR_DB) / (0.0 - VIEW_FLOOR_DB);
         self.bottom + t.clamp(0.0, 1.0) * (self.top - self.bottom)
     }
 
@@ -533,7 +557,15 @@ impl Layout {
         let pad = 14.0 * fit;
         let y_title = h / 2.0 - 26.0 * fit;
         let available = (h - title_h - label_h - settings_h - 2.0 * pad).max(120.0 * fit);
-        let fader_h = available * 0.56;
+        // The frequency numerals stand under the picture now rather than inside
+        // it, so the band they need comes off the faders' share and not off the
+        // picture's. A fader's travel is a proportion the hand reads off the caps
+        // and the panel's own marks are 5 dB apart, so twenty-six pixels of it is
+        // four fifths of one mark; twenty-six pixels off the picture would be a
+        // sixth of its decibel range, which is the difference between a shorter
+        // throw and a scale that cannot be printed.
+        let axis_band = 26.0 * fit;
+        let fader_h = available * 0.56 - axis_band;
         let plot_h = available - fader_h;
         let rails_top = h / 2.0 - title_h;
         let rails_bottom = rails_top - fader_h;
@@ -543,9 +575,11 @@ impl Layout {
         // the analyser rather than off the faders: a meter is read at a glance
         // and a few pixels of axis off a picture is nothing, while a fader's
         // travel is what the ear aims with. Inside the band the bar sits 20 *
-        // fit below its top — 4 for the ticks it draws above itself and 16 to
-        // stand clear of the plot's floor — which leaves the numerals, 34 * fit
-        // below the bar, standing 12 * fit clear of the window.
+        // fit below its top, which is the 4 * fit of ticks it draws above itself
+        // and nothing else; the numerals, 34 * fit below the bar, then stand 12 *
+        // fit clear of the bottom edge. The axis's own numerals take the band
+        // above this one, so the picture's floor is `axis_band` clear of the
+        // meters' ticks and the two lines of small type never share a row.
         let meter_band = 66.0 * fit;
         // Wide, because the scale prints a numeral at every 6 dB across the
         // bar: a narrower one puts those nine numbers shoulder to shoulder.
@@ -553,11 +587,17 @@ impl Layout {
         // Far enough left of its bar that the word is not sitting on it.
         let meter_label_gap = 20.0 * fit;
         let plot_top = y_settings - settings_h * 0.6;
+        // The frame begins inside the gutter, because the decibels are printed
+        // outside it now. The right hand inset is what it always was: the trim
+        // stands one strip inside the frame and the output meter is flush with
+        // it, so the row and the picture still end at one place.
+        let left = -w / 2.0 + GUTTER * fit;
         let plot = Plot {
-            left: -w / 2.0 + 26.0 * fit,
+            left,
             right: w / 2.0 - 26.0 * fit,
             top: plot_top,
-            bottom: (plot_top - plot_h).max(-h / 2.0 + meter_band),
+            bottom: (plot_top - plot_h).max(-h / 2.0 + meter_band + axis_band),
+            scale_x: left - 6.0 * fit,
         };
         // The rails stand on that axis, which is the whole of the alignment: a
         // rail sits over the frequencies it moves, and the space to the left of
@@ -583,11 +623,6 @@ impl Layout {
         strip_half = strip_half.min((x[BANDS] - x[BANDS - 1]) * 0.42);
         // The cap rides inside its own strip and stops growing with it.
         let cap_half_width = (octave * 0.34).min(16.0 * fit).min(strip_half);
-        // The scale of the row stands at the left hand edge of the panel, as far
-        // inside it as this trim's cap is inside the right hand edge. Mirroring
-        // the cap rather than the strip is the point: the strip is invisible, and
-        // a margin measured on nothing is a margin nobody sees.
-        let legend_left = -(x[BANDS] + cap_half_width);
         Self {
             fit,
             y_title,
@@ -601,7 +636,6 @@ impl Layout {
                 rail_half: 2.5 * fit,
                 cap_half_width,
                 cap_half_height: 8.0 * fit,
-                legend_left,
             },
             plot,
             meters: Meters {
@@ -1205,20 +1239,26 @@ impl Process for EqUi {
             MUTED,
         );
 
-        // The scale, once for the whole row: the marks a fader's travel has,
-        // standing at the panel's left hand edge by the same margin the output
-        // trim keeps at its right — the two ends of the row then say the same
-        // thing about the window, which is what a scale parked on the first rail
-        // could not do: it moved every time the axis or the ladder moved. The
-        // numerals are right-aligned on one edge, because three numbers that
-        // measure one travel end where the scale begins. From that edge the zero
-        // line runs to the first rail, the only mark of the seven with somewhere
-        // to point: zero is both the middle of the travel and the one position on
-        // this panel that means "leave it alone". The other six are short ticks at
-        // the rail itself, so the scale keeps its own end of the line and does not
-        // draw a ladder across the empty room.
-        let scale_size = 10.0 * fit;
-        let edge = rails.legend_left + self.text_width(ctx, &format!("{MAX_DB:+.0}"), scale_size);
+        // The scale of the row, once for the whole row: the marks a fader's
+        // travel has, standing in the panel's own column of numerals — the one
+        // the picture's dBFS scale is printed in — and right-aligned on the same
+        // edge. It used to keep the same margin to the left edge as the trim
+        // keeps to the right, which is a tidy statement and a bad place to put a
+        // number: the margin was fixed and the first rail was not, so as the axis
+        // floor came down to 50 Hz and the rails slid left, the numerals stayed
+        // and the 100 Hz fader arrived on top of them. Here the numerals end at a
+        // fixed x outside the picture's frame and the first rail is always an
+        // octave's worth of axis further right than that, a distance that grows
+        // with the window: the test says so in inches of arithmetic. The three
+        // numerals are right-aligned because numbers that measure one travel end
+        // where the scale begins. From that edge the zero line runs to the first
+        // rail, the only mark of the seven with somewhere to point: zero is both
+        // the middle of the travel and the one position on this panel that means
+        // "leave it alone". The other six are short ticks at the rail itself, so
+        // the scale keeps its own end of the line and does not draw a ladder
+        // across the empty room.
+        let scale_size = NUMERAL_SIZE * fit;
+        let edge = plot.scale_x;
         let rail_edge = rails.x[0] - rails.rail_half;
         // The leader's other end: the first rail when there is room to reach it,
         // and otherwise a tick of its own, because a rectangle with a negative
@@ -1304,7 +1344,14 @@ impl Process for EqUi {
                 },
                 0.52,
             );
-            self.text(ctx, x, y_labels, fader.label(&params), 12.0 * fit, TEXT);
+            self.text(
+                ctx,
+                x,
+                y_labels,
+                fader.label(&params),
+                NUMERAL_SIZE * fit,
+                TEXT,
+            );
             self.text(
                 ctx,
                 x,
@@ -1529,7 +1576,12 @@ impl EqUi {
             && ((tap.wants_input() && self.shared.input_peak.load() > 1.0)
                 || (tap.wants_output() && self.shared.output_peak.load() > 1.0));
 
-        // The frame and the grid first: a picture with no axis is a shape.
+        // The frame and the grid first: a picture with no axis is a shape. The
+        // decibels are printed outside the frame, in the panel's own column of
+        // numerals and on the edge that column is right-aligned on: inside the
+        // picture they were the only ink in the corner they stood in, at a size
+        // chosen to fit there, and a scale that has to fit inside what it measures
+        // is a scale drawn at two sizes instead of one.
         let width = plot.width();
         let height = (plot.top - plot.bottom).max(1.0);
         ctx.rectangle(
@@ -1540,6 +1592,7 @@ impl EqUi {
             rgb(26, 22, 36),
             0.2,
         );
+        let scale_size = NUMERAL_SIZE * fit;
         for level in [0.0, -24.0, -48.0, -72.0] {
             let y = plot.y_of(level);
             let full = level == 0.0;
@@ -1555,22 +1608,27 @@ impl EqUi {
                 },
                 0.22,
             );
+            let words = self.text_width(ctx, &format!("{level:.0}"), scale_size);
             self.text(
                 ctx,
-                plot.left + 16.0 * fit,
+                plot.scale_x - words * 0.5,
                 y,
                 format!("{level:.0}"),
-                9.0 * fit,
+                scale_size,
                 if full && hot { RED } else { MUTED },
             );
         }
         // The minors of the axis, every decade the frame spans: a line for each
         // one, and a numeral for the ones there is room for. A logarithmic
         // decade spends most of its width on its first few steps, so at the
-        // reference window 100 to 200 Hz is 98 pixels of axis while 800 to 900
-        // is 17, and "900" is twenty of them wide. The lines are what the
-        // dense part of the axis is read by, the numerals what the open part is.
-        let axis_size = 9.0 * fit;
+        // reference window 100 to 200 Hz is 97 pixels of axis while 800 to 900 is
+        // 16, and "900" is twenty-two of them wide at the size this panel sets its
+        // numerals. The lines are what the dense part of the axis is read by, the
+        // numerals what the open part is. The numerals stand under the frame now,
+        // in the band the layout bought for them, rather than on the floor line
+        // inside it: inside, the bottom row of the picture and its own lowest
+        // numerals were the same pixels, and a curve running down to the floor
+        // arrived on top of the numbers that say how far down it ran.
         // `rectangle`'s last argument is a z, not an alpha, and faintness on this
         // panel therefore comes from `Color.a` and nowhere else: a gridline's
         // faintness is its ink and its rank is its z. That is what was wrong here.
@@ -1581,28 +1639,24 @@ impl EqUi {
         // at 0.22, so a dB line wins every crossing instead of being chopped by it.
         // The width is the dB grid's own — `rectangle` takes half-extents, so
         // 0.6 * fit is the same 1.2 pixels that draws −24 and −48 — and so is the
-        // ink: a decade step is `GRID`, and a minor is the same colour at three
-        // quarters of it, which over this ground composites to a line eleven counts
-        // over it against the step's fourteen. Two inks picked by eye would have
-        // been two kinds of line; one ink at two opacities is one grid with a
-        // hierarchy, and the alpha is the only thing between them.
+        // ink: a decade step is `GRID`, and a minor is the same colour at half its
+        // alpha, which over this ground composites to some seven counts above it
+        // against the step's fourteen. Two inks picked by eye would have been two
+        // kinds of line; one ink at two opacities is one grid with a hierarchy, and
+        // the alpha is the only thing between them.
         let line = 0.6 * fit;
         let mut marks = Vec::with_capacity(25);
         let mut captions = Vec::with_capacity(25);
         for (hz, step) in axis_minors() {
             let caption = hz_caption(hz);
             let x = plot.x_of(hz);
-            let width = self.text_width(ctx, &caption, axis_size);
+            let width = self.text_width(ctx, &caption, scale_size);
             ctx.rectangle(
                 x,
                 (plot.top + plot.bottom) * 0.5,
                 line,
                 height * 0.5,
-                if step {
-                    GRID
-                } else {
-                    Color { a: 0.75, ..GRID }
-                },
+                if step { GRID } else { Color { a: 0.5, ..GRID } },
                 0.21,
             );
             marks.push((x, width, step));
@@ -1612,12 +1666,12 @@ impl EqUi {
             self.text(
                 ctx,
                 centre,
-                plot.bottom + 8.0 * fit,
+                plot.bottom - 13.0 * fit,
                 captions[index].clone(),
-                axis_size,
+                scale_size,
                 // The decade steps keep the axis's own ink and the minors take
-                // three quarters of it, so the numbers a reading is taken against
-                // stay the brightest things on the line.
+                // half of it, so the numbers a reading is taken against stay the
+                // brightest things on the line.
                 if marks[index].2 {
                     MUTED
                 } else {
@@ -1738,7 +1792,11 @@ impl EqUi {
         match style {
             Style::Bars => {
                 for (index, &level) in self.curve.iter().enumerate().take(columns) {
-                    if level <= FLOOR_DB {
+                    // A column at or under the picture's floor has no height
+                    // inside it to draw. The analyser measured it — its own floor
+                    // is twelve decibels lower than this frame's — and the frame
+                    // says so by having no room for it.
+                    if level <= VIEW_FLOOR_DB {
                         continue;
                     }
                     let x = plot.left + (index as f32 + 0.5) * step;
@@ -1777,8 +1835,6 @@ mod tests {
         let x = std::array::from_fn(|index| -300.0 + index as f32 * 90.0);
         Rails {
             cap_half_width: 16.0,
-            // The mirror of this row's own trim, as `Layout` would have made it.
-            legend_left: -(x[BANDS] + 16.0),
             x,
             top: 100.0,
             bottom: -100.0,
@@ -1794,6 +1850,7 @@ mod tests {
             right: 400.0,
             top: 0.0,
             bottom: -160.0,
+            scale_x: -406.0,
         }
     }
 
@@ -1847,27 +1904,30 @@ mod tests {
                     2.0 * rails.strip_half
                 );
             }
-            // The scale of the row stands at the panel's left hand edge by the
-            // same margin the output trim keeps at its right: a number on each
-            // edge of the window, and the row reads as a bracket round it. The
-            // margin is measured on the trim's cap and not on its hit strip,
-            // because the strip is invisible and a margin kept on nothing is a
-            // margin nobody sees.
-            let trim = w / 2.0 - (rails.x[BANDS] + rails.cap_half_width);
+            // The panel's left hand column of numbers — the picture's dBFS scale
+            // and the row's ±15 scale, right-aligned on `scale_x` — has to stand
+            // clear of the first column's hit strip, or the scale is sitting on
+            // the 100 Hz fader. It used to be placed by mirroring the trim's
+            // margin off the right edge, and that was a number that stood still
+            // while the rails moved: the strip arrived on top of the numerals as
+            // soon as the axis floor came down to 50 Hz and slid them left. Here
+            // the numerals end at a fixed x outside the frame, and the first rail
+            // is always a tenth of the axis to its right, which grows with the
+            // window: so the clearance is this, and not luck.
             assert!(
-                (rails.legend_left - (-w / 2.0 + trim)).abs() < 1e-3,
-                "the scale keeps {} of the left edge and the trim {} of the right",
-                rails.legend_left + w / 2.0,
-                trim
+                plot.scale_x + 4.0 * fit <= rails.x[0] - rails.strip_half,
+                "the decibel scale is under the first fader: {} against {}",
+                plot.scale_x,
+                rails.x[0] - rails.strip_half,
             );
-            // And the room between that edge and the first rail holds what is
-            // drawn in it: three numerals — three glyphs each, at the same seven
-            // pixels to a glyph the axis test states, which is generous to a face
-            // whose advance is six-tenths of its body — the gap, and the zero line
-            // that runs from them to the rail.
+            // And its numerals, three glyphs at the eight pixels to a glyph the
+            // axis test states — above the six-tenths this face sets at its
+            // largest size — are inside the gutter and so inside the window.
             assert!(
-                rails.legend_left + 3.0 * 7.0 * fit + 5.0 * fit < rails.x[0] - rails.rail_half,
-                "the decibel scale has no room between the edge and the first rail"
+                plot.scale_x - 3.0 * 8.0 * fit > -w / 2.0,
+                "the scale's numerals left the panel at {w} x {h}: {} against {}",
+                plot.scale_x - 3.0 * 8.0 * fit,
+                -w / 2.0,
             );
         }
     }
@@ -1906,8 +1966,12 @@ mod tests {
         assert_eq!(plot.x_of(5.0), plot.left);
         assert_eq!(plot.x_of(90_000.0), plot.right);
         assert_eq!(plot.y_of(0.0), plot.top);
-        assert_eq!(plot.y_of(FLOOR_DB), plot.bottom);
-        assert!(plot.y_of(-40.0) > plot.y_of(-80.0));
+        assert_eq!(plot.y_of(VIEW_FLOOR_DB), plot.bottom);
+        assert!(plot.y_of(-40.0) > plot.y_of(-70.0));
+        // The cap: the analyser measures below the frame, and the frame gives it
+        // the floor line and no more.
+        assert_eq!(plot.y_of(-80.0), plot.bottom);
+        assert_eq!(plot.y_of(-400.0), plot.bottom);
     }
 
     #[test]
@@ -1918,12 +1982,14 @@ mod tests {
         // numeral is never dropped to make room for a minor, and that no two of
         // them are printed on top of each other at any window size.
         //
-        // A test has no font, so the widths come from a stated metric — seven
-        // pixels to a glyph of the caption the panel actually prints. That is
-        // generous to a nine-pixel numeral, so what the rule prints here is a
-        // floor: a real window shows at least these marks, and the assertions are
-        // about the rule rather than about the set.
-        let width = |hz: f32| hz_caption(hz).len() as f32 * 7.0;
+        // A test has no font, so the widths come from a stated metric — eight
+        // pixels to a glyph of the caption the panel actually prints. The face
+        // sets six-tenths of its body as an advance and these numerals are twelve
+        // of them at the largest `fit` the panel allows, so seven point two pixels
+        // is the widest a glyph here is ever drawn. Eight is above it at every
+        // window size, which is what makes the set this test prints a floor rather
+        // than a guess; the assertions are about the rule either way.
+        let width = |hz: f32| hz_caption(hz).len() as f32 * 8.0;
         let minors = axis_minors();
         assert!(
             minors
@@ -2179,6 +2245,22 @@ mod tests {
                 plot.bottom - (meters.y + 4.0 * fit) > 10.0 * fit,
                 "the spectrum is sitting on the meters: {} of clearance",
                 plot.bottom - (meters.y + 4.0 * fit)
+            );
+            // The axis's own numerals are drawn on the line 13 * fit below the
+            // picture's floor, between it and these ticks, so the two lines of
+            // small type in this part of the panel have to clear each other. Half
+            // the body size is the ink allowance, which is the same kind of stated
+            // metric the widths are measured with.
+            let axis_line = plot.bottom - 13.0 * fit;
+            assert!(
+                axis_line - 6.0 * fit > meters.y + 4.0 * fit,
+                "the frequency numerals are on the meters' ticks: {} against {}",
+                axis_line - 6.0 * fit,
+                meters.y + 4.0 * fit
+            );
+            assert!(
+                axis_line + 6.0 * fit < plot.bottom,
+                "the frequency numerals are inside the picture they name"
             );
             assert!(
                 meters.y - 34.0 * fit > -h / 2.0,

@@ -91,29 +91,43 @@ The row stands on the analyser's axis: a rail is at the x its frequency has in
 the picture below it, so the rail a hand reaches for sits over the part of the
 curve it moves, and a window wide enough for both spreads them together. The
 trim, having no frequency, ends the row at the right end of the axis, one column
-inside the frame. The row's own ±15 dB scale stands at the left edge of the
-panel, as far inside it as that trim is inside the right edge, and its zero line
-runs from the numerals to the first rail — the two ends of the row are one
-statement about the window, and the scale does not move when the axis does.
+inside the frame. The row's own ±15 dB scale stands in the panel's column of
+numerals — the one the picture's decibels are printed in, right-aligned on the
+same edge — and its zero line runs from there to the first rail, so the scale
+names the travel without standing on any fader. It used to mirror the trim's
+margin off the right edge of the window instead, which is a tidy statement and a
+bad place for a number: the margin stood still and the rails did not, and the
+100 Hz slider arrived on top of the numerals when the axis floor came down to
+50 Hz. Here the numerals end at a fixed x outside the frame and the first rail is
+always an octave of axis further right, a distance that grows with the window.
 
 ## The analyser
 
 The picture under the faders is 50 Hz to 20 kHz on a logarithmic axis and 0 to
-−84 dBFS vertically, whatever the sample rate. Its axis carries every minor of
-every decade it spans — 50 … 90 Hz, 100 … 900, 1 k … 9 k, and 10 k with 20 k at
-the end — as a full-height gridline the same width as the dB grid and in the dB
-grid's own ink, the minors at three quarters of that ink's alpha so they blend
-with the plot instead of sitting on it, and it names the ones there is room for:
-the decade steps (100, 1 k, 10 k) and the top of the axis always carry their
-number, and a minor between them prints only when its own measured width fits.
-Counted with the width metric its test states, the reference window names
-seventeen of those twenty-five marks and a 640 × 460 window fifteen, and neither
-is ever missing 100, 1 k, 10 k or 20 k. Bin magnitudes come from a Hann window
-scaled so a full-scale sine reads 0 dBFS, and every pixel column gets the
-**loudest** bin in it rather than an average, which is what keeps partials
-visible when 16 385 bins arrive for 600 columns. Bars and interpolated are then
-two drawings of that one column array: switching the view changes nothing that
-was measured, and a test asserts exactly that.
+−72 dBFS vertically, whatever the sample rate. The analyser measures twelve
+decibels deeper than the frame — its own floor is −84 dBFS — and the frame says
+so by having no room for anything below −72, which is where the dB grid has
+always ended: a frame running a seventh of its height under its own lowest named
+line spent that part of the picture on a strip with neither a line nor a number.
+Its axis carries every minor of every decade it spans — 50 … 90 Hz, 100 … 900,
+1 k … 9 k, and 10 k with 20 k at the end — as a full-height gridline the same
+width as the dB grid and in the dB grid's own ink, the minors at half that ink's
+alpha so they blend with the plot instead of sitting on it, and it names the ones
+there is room for: the decade steps (100, 1 k, 10 k) and the top of the axis
+always carry their number, and a minor between them prints only when its own
+measured width fits. The two scales are printed outside the picture now — the
+frequencies under it, in a band the layout buys out of the faders' travel, and
+the decibels down its left edge — at one size for every numeral on the panel,
+the size the sliders' own captions are set in. Inside, the numerals had been the
+bottom row of the picture, so a curve running down to the floor arrived on top of
+the numbers that say how far down it ran. Counted with the width metric its test
+states, the reference window names seventeen of those twenty-five marks and a
+640 × 460 window fifteen, and neither is ever missing 100, 1 k, 10 k or 20 k. Bin
+magnitudes come from a Hann window scaled so a full-scale sine reads 0 dBFS, and
+every pixel column gets the **loudest** bin in it rather than an average, which
+is what keeps partials visible when 16 385 bins arrive for 600 columns. Bars and
+interpolated are then two drawings of that one column array: switching the view
+changes nothing that was measured, and a test asserts exactly that.
 
 The WINDOW settings are transform lengths, and the arithmetic is the honest
 kind: a 4 k transform of 4 096 samples yields 2 049 bins and about 11.7 Hz of
@@ -194,12 +208,15 @@ through a real plugin instance and the settings file round-trips.
 The panel's geometry is read rather than looked at: one derivation gives the
 drawing and the hit tests their positions, and tests assert that every rail
 stands over its own frequency on the analyser's axis, that no two columns can
-overlap, that the ±15 dB scale keeps the same margin to the left edge as the trim
-keeps to the right, and that the row, the picture and the meters all stay inside
-the window at 640 × 460, 900 × 560 and 1 600 × 1 000. The axis's numerals are
-crowded by a rule rather than by eye, and the rule is tested with a stated glyph
-width: a decade step never loses its number to a minor, and no two of them are
-printed on top of each other at any of those sizes.
+overlap, that the column of numerals down the panel's left edge clears the first
+fader's hit strip and stays inside the window, that the frequency numerals sit
+between the picture's floor and the meters' ticks rather than on either, and that
+the row, the picture and the meters all stay inside the window at 640 × 460,
+900 × 560 and 1 600 × 1 000. The axis's numerals are crowded by a rule rather
+than by eye, and the rule is tested with a stated glyph width, eight pixels above
+the widest a numeral here is ever drawn: a decade step never loses its number to
+a minor, and no two of them are printed on top of each other at any of those
+sizes.
 
 The host cost is metered rather than estimated: in the rack's live probe, one
 instance of the bundle takes 4.5 µs of a 128-frame block at 48 kHz, 0.17 % of

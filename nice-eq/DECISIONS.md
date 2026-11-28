@@ -227,12 +227,14 @@ rectangular window would put the picket fence back. The scaling is asserted in
 a test with a known tone rather than left to be discovered by eye.
 
 **A-6 — the frequency axis is logarithmic and fixed whatever the sample rate,
-and the dB axis is 0 … −84 dBFS.** Above Nyquist there is nothing to draw, and a
+and the dB axis is 0 … −72 dBFS.** Above Nyquist there is nothing to draw, and a
 picture whose x-axis silently changes meaning when the interface changes rate is
 worse than a picture that wastes some width at 44.1 kHz. What has never moved is
 that the two ends are constants rather than functions of the rate. The floor this
 first fixed at 20 Hz has since come up to 50, which is a different question about
-the same pair of numbers and is argued on its own in A-14.
+the same pair of numbers and is argued on its own in A-14. The dB end has moved
+too, down to −84 in the analyser and back up to −72 in the frame, and those two
+numbers are not the same thing; A-17 keeps them apart.
 
 ## The signal path
 
@@ -341,7 +343,7 @@ and A-16 reverses it: the scale is back at the edge, on a margin of its own.
 
 **A-13 — the axis shows every minor and names what it has room for.** The ask
 was numerals at 110, 120, 130 … 190, 200 and on up through the decades, and that
-list cannot be drawn. A decade is 326 pixels of the reference window, and the ask
+list cannot be drawn. A decade is 323 pixels of the reference window, and the ask
 wants ten numerals in one; worse, they are not evenly spaced, because the ladder
 is 10 Hz steps, which on a log axis leaves seven and a half pixels between `180`
 and `190` and thirteen and a half between `900` and `990`. No readable
@@ -352,7 +354,10 @@ picture without guessing between 100 and 1 k. So the axis marks *every* minor of
 *every* decade it spans — 50 … 90 Hz, 100 … 900, 1 k … 9 k, then 10 k and 20 k,
 where a logarithmic axis has nothing else to show — each as a full-height line,
 and the numerals are printed by fit: `printable` measures each label against the
-axis frame and against its neighbours, and drops any that would touch.
+axis frame and against its neighbours, and drops any that would touch. Where
+that row of numerals stands is a separate question, answered under the frame
+rather than inside it; A-17 says what moved them and what they share the row with
+now.
 
 The lines are drawn in the grid's own width, one pixel and a fraction. What was
 wrong in the first version was not the ink at all. `Canvas::rectangle`'s last
@@ -371,17 +376,19 @@ is the other half of that ask and really *is* an alpha, is A-15.
 
 The decade steps and the top of the axis never yield, so there are four fixed
 points at any size and a minor buys its place only in the space left over. The
-measured consequence, at the width metric the test states: a 640 × 460 window
-names fifteen of the twenty-five marks — 50 70 100 200 300 400 600 1 k 2 k 3 k
-4 k 5 k 7 k 10 k 20 k — the reference window names seventeen, buying `500`,
-`700` and `6 k` and dropping `600`, and a 1 600 × 1 000 window names every mark
-it has. A wider window is not a superset: `600` is printed at 640 and not at
-900, because the rule walks left to right and a minor that has room spends that
-room. The set grows, it does not nest, and nothing in the picture moves when it
-does. A detail the rule owes the reader: the printed set is *not* the requested
-one at the top end. Above 10 k the axis has 20 k and nothing else, because a log
-axis between 10 k and 20 k has no other named minor, so 12 k and 15 k were never
-candidates and no wider window will produce them.
+measured consequence, at the width metric the test states — eight pixels a glyph,
+against the seven and a fifth the numerals actually advance at the largest size
+the panel is drawn at, so the counts below are a floor and a roomier window can
+only add marks: a 640 × 460 window names fifteen of the twenty-five — 50 70 100
+200 300 500 700 1 k 2 k 3 k 4 k 5 k 7 k 10 k 20 k — the reference window names
+seventeen, buying `400`, `6 k` and `8 k` and losing `7 k`, and a 1 600 × 1 000
+window names every mark it has. A wider window is not a superset: `7 k` is
+printed at 640 and not at 900, because the rule walks left to right and a minor
+that has room spends that room. The set grows, it does not nest, and nothing in
+the picture moves when it does. A detail the rule owes the reader: the printed
+set is *not* the requested one at the top end. Above 10 k the axis has 20 k and
+nothing else, because a log axis between 10 k and 20 k has no other named minor,
+so 12 k and 15 k were never candidates and no wider window will produce them.
 
 Two things the fit rule found on the way. The first was a bug in the rule
 itself, caught by the test rather than by the eye: a minor looked for the next
@@ -402,12 +409,13 @@ changes.
 changing the audio interface could not quietly redraw the picture, and left the
 low end itself to habit: 20 Hz is the bottom of human hearing, so that is where
 an axis "starts". Nothing above it agreed. The lowest band this ladder has is
-100 Hz, so nearly a quarter of the reference window — 198 pixels, every hertz of
-it below anything these seven faders can move — was spent on a region whose only
-effect was to make the useful part of the axis smaller. From 50 Hz the picture
-keeps an octave of context under the first band, which is where a low bell's
-skirt actually lives, and hands the rest back to the part a reader works in: a
-decade is 326 pixels of the reference window where it was 283. The consequence
+100 Hz, so the frame spent its 20 … 50 stretch — two fifths of a decade, 112
+pixels of the reference window as the frame is drawn now, every hertz of it below
+anything these seven faders can move — on a region whose only effect was to make
+the useful part of the axis smaller. From 50 Hz the picture keeps an octave of
+context under the first band, which is where a low bell's skirt actually lives,
+and hands the rest back to the part a reader works in: the same frame that gives
+a decade 280 pixels from 20 Hz gives it 323 from 50. The consequence
 is stated rather than left to be noticed. The axis begins mid-decade, so 20, 30
 and 40 Hz are not marks on this panel at all and the decade of tens starts whole
 at its own step; the twenty-eight lines are twenty-five; and every rail in the
@@ -422,15 +430,22 @@ and it is the better rule for a reason worth writing down. Two greys three
 counts apart are two decisions, and they come apart the day either the ground or
 the grid ink is retouched; one colour at two opacities is one grid with a
 hierarchy in it. The faintness therefore lives where opacity lives —
-`Color { a: 0.75, ..GRID }`, the struct-update form, since `rgb()` builds an
+`Color { a: 0.5, ..GRID }`, the struct-update form, since `rgb()` builds an
 opaque colour and a second constructor would only double the number of places a
-grid has a colour. The blend lands at 36, 32, 48: within a count of the grey it
-replaced, which is the check that the two were one decision expressed twice. It
-was then checked rather than assumed that a rectangle honours the alpha at all —
-`rect_uniform_data` writes the colour's four channels, the fragment shader emits
-`coverage * color.a`, and the scene pipeline alpha-blends — because the first
-version of these very lines lost what was meant as an alpha to an argument about
-a z, and a translucent colour the backend ignores would have been the same
+grid has a colour. The first number was 0.75, chosen so that the blend landed at
+36, 32, 48: within a count of the grey it replaced, which is the check that the
+two were one decision expressed twice. The next look asked for 0.5 instead, so
+that the minors recede, and half has a meaning here that 0.75 never had. Over a
+ground `g`, an ink `c` at alpha `a` lands at `g + a(c − g)`, so an alpha of a
+half puts a minor exactly midway between the plot's ground and a decade step:
+33, 29, 44 against the ground's 26, 22, 36 and the step's 40, 35, 52, that is
+seven counts of lift where a step has fourteen. The minors are half as loud as
+the grid by arithmetic rather than by a second grey someone had to keep in mind.
+It was then checked rather than assumed that a rectangle honours the alpha at
+all: `rect_uniform_data` writes the colour's four channels, the fragment shader
+emits `coverage * color.a`, and the scene pipeline alpha-blends — because the
+first version of these very lines lost what was meant as an alpha to an argument
+about a z, and a translucent colour the backend ignores would have been the same
 mistake wearing the right number.
 
 **A-16 — the row's ±15 dB scale stands at the panel's edge, mirrored off the
@@ -454,6 +469,68 @@ measure one travel end where the scale begins. The leader has a floor: a window
 too narrow to reach the rail shortens it to a tick of its own, because a
 rectangle given a negative half-extent draws nothing and a zero line that
 silently vanishes is worse than one that is short.
+
+The mirroring itself has since been reversed, and A-17 says what replaced it.
+What is argued here about the leader, the six short ticks and the right-alignment
+stands; what did not survive is the idea that the left hand margin should be read
+off the trim. A margin mirrored from the trim is a distance measured from the
+window's right edge, and the thing the scale has to keep clear of — the first
+band's hit strip — is placed by the axis, at the left. The two move at different
+rates, so the clearance between them is whatever is left over, and the ask that
+reversed the mirror was this panel telling the reader so.
+
+**A-17 — the picture is capped at −72 dBFS, both its scales print outside it, and
+the column of numerals at its left stands in a gutter of its own.** Three asks
+came in together and all three did the same thing to the picture: they took
+something that was drawn inside it and put it outside.
+
+*The cap.* The frame now spans 0 … −72 dBFS. The analyser's own floor is −84 and
+has not moved, and the two numbers answer different questions — how low the
+measurement goes, which is a property of the analyser and of what the meters
+print, and how low this frame has room for, which is a property of the layout —
+so there are two constants, `spectrum::FLOOR_DB` and `ui::VIEW_FLOOR_DB`, and
+reading one as the other is the mistake this paragraph exists to prevent. The cap
+is not an arbitrary round number cut into the middle of the grid: the picture's
+dB lines are drawn at 0, −24, −48 and −72, so the floor of the frame is now the
+lowest line it prints rather than twelve decibels of nothing below it, and a bar
+that runs to the bottom edge stops at a number. Measured against the same 154
+pixels of height, the picture gained a seventh of a scale per decibel. A column
+at or under the view floor is not drawn: the analyser did measure something down
+there, and the frame says so by having no room for it, which is truer than a bar
+pinned to the floor line and read as a bump.
+
+*The two scales.* The dBFS numerals and the frequency numerals are both printed
+outside the frame now, at one size, `NUMERAL_SIZE` — the size the band captions
+and the row's ±15 scale are set in, so the panel has one size of type for
+everything that measures something. The only smaller numeral left is the live
+`+x.x` above the fader being moved, which is a readout and not a scale. The
+frequencies left because the cap made the frame's bottom edge its own floor line:
+the numerals had been standing just inside it, so the bottom row of the picture
+and its own lowest numbers were the same pixels, and a curve running down to the
+floor arrived on top of the digits that say how far down it ran. They now stand
+under the frame, in a band the layout buys for them, between the picture and the
+meters' ticks; a test holds both distances, and one test holds the band's bottom
+off the ticks by half the size the numerals are drawn at.
+
+*The gutter.* The scale's column of numerals used to stand at the mirror of the
+trim's margin, which A-16 argued for and this entry reverses. Computed from that
+margin as it stood, and at the size those numerals were then set in, their right
+edge landed sixteen pixels off the first band's hit strip at the reference window
+and ten at 640 × 460 — and the ask was to set those numerals larger, in the
+panel's own numeral size, and to add a second column of them. A clearance that
+small is not a margin, it is a coincidence about the
+window. So the column is tied to the frame instead: the picture begins
+`GUTTER · fit` inside the panel's left edge, the numerals are right-aligned on an
+edge six pixels further left, and the clearance to the first strip is then a
+property of the axis — 44.9 pixels at 640 × 460, 63.2 at the reference window —
+asserted in both directions, since the numerals also have to stay on the panel.
+The leader still runs to the first rail: A-16's argument about zero was never
+about the margin, and the scale keeps its end of the line by reaching the thing
+it measures. What the change cost is the row's throw, twenty-six pixels of it:
+the band under the picture comes off the faders' share, and a fader's travel at
+the reference window went from 217 pixels to 191. The picture itself paid
+nothing — it is the same 154 pixels of spectrum it was, both edges moved up by
+the band and the height untouched.
 
 ## Tests as the contract
 
