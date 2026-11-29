@@ -9,8 +9,8 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ('nice-tuner', 'nice-nam', 'nice-dist', 'nice-phase', 'nice-clone',
-            'nice-echo', 'nice-ecomplex', 'nice-wah', 'nice-pi-face', 'nice-eq',
+PACKAGES = ('nice-tuner', 'nice-nam', 'nice-dist', 'nice-phase',
+            'nice-echo', 'nice-wah', 'nice-pi-face', 'nice-eq',
             'nice-rack')
 FLAGS = {
     'aarch64-apple-darwin': '-Ctarget-cpu=apple-m1',
@@ -121,9 +121,9 @@ def main():
         else:
             continue
         count += 1
-    # Ten plugins in two formats, plus eleven standalone executables.
-    if count != 31:
-        raise RuntimeError(f'Expected 31 native binaries, inspected {count}')
+    # Eight plugins in two formats, plus nine standalone executables.
+    if count != 25:
+        raise RuntimeError(f'Expected 25 native binaries, inspected {count}')
     print('\n'.join(report), flush=True)
     check_windows_binaries(windows_binaries)
     archive = output / f'frost-nice-{target}.tar.gz'

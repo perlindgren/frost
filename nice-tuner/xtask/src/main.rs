@@ -308,7 +308,7 @@ fn bundle_args(args: &[String]) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         }
     }
     if packages.is_empty() {
-        bail!("specify a package: cargo xtask bundle nice-clone [--release]");
+        bail!("specify a package: cargo xtask bundle nice-dist [--release]");
     }
     Ok((packages, build_args))
 }
@@ -376,13 +376,13 @@ mod tests {
     fn package_selection_keeps_cargo_build_options_intact() {
         let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            bundle_args(&args(&["nice-clone", "--release", "--offline"])).unwrap(),
-            (args(&["nice-clone"]), args(&["--release", "--offline"]))
+            bundle_args(&args(&["nice-dist", "--release", "--offline"])).unwrap(),
+            (args(&["nice-dist"]), args(&["--release", "--offline"]))
         );
         assert_eq!(
             bundle_args(&args(&[
                 "-p",
-                "nice-clone",
+                "nice-dist",
                 "-p",
                 "nice-wah",
                 "--features",
@@ -390,7 +390,7 @@ mod tests {
             ]))
             .unwrap(),
             (
-                args(&["nice-clone", "nice-wah"]),
+                args(&["nice-dist", "nice-wah"]),
                 args(&["--features", "standalone"])
             )
         );

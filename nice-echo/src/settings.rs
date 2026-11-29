@@ -1,7 +1,7 @@
-//! Standalone Nice Brain Lag Multi preferences, kept in the same file as the audio
+//! Standalone Nice Echo preferences, kept in the same file as the audio
 //! settings.
 //!
-//! The nine controls are what the standalone remembers between runs. Each is
+//! Both models' controls are remembered independently between runs. Each is
 //! an `Option`: `None` means the control was never moved and the parameter's
 //! own default answers, so the file records the player's moves rather than a
 //! second copy of the plugin that could drift from the first. Same arrangement
@@ -18,6 +18,20 @@ pub type Settings = nice_common::Settings<EchoPreferences>;
 #[serde(default)]
 pub struct EchoPreferences {
     pub mode: Option<i32>,
+    pub echo_type: Option<i32>,
+    pub drum_input: Option<f32>,
+    pub drum_swell: Option<f32>,
+    pub drum_volume: Option<f32>,
+    pub drum_tone: Option<f32>,
+    pub drum_tempo: Option<f32>,
+    pub drum_division: Option<i32>,
+    pub drum_tap_gain_db: Option<[f32; 4]>,
+    pub drum_tap_positions: Option<[f32; 3]>,
+    pub drum_selector: Option<i32>,
+    pub drum_heads: Option<i32>,
+    pub drum_oversampling: Option<u32>,
+    pub drum_input_model: Option<i32>,
+
     pub repeat_rate: Option<f32>,
     pub intensity: Option<f32>,
     pub echo_volume: Option<f32>,
@@ -33,7 +47,20 @@ impl nice_common::Preferences for EchoPreferences {
     const APP_NAME: &'static str = "nice-echo";
 
     fn is_blank(&self) -> bool {
-        self.mode.is_none()
+        self.drum_input_model.is_none()
+            && self.drum_oversampling.is_none()
+            && self.drum_input.is_none()
+            && self.drum_swell.is_none()
+            && self.drum_volume.is_none()
+            && self.drum_tone.is_none()
+            && self.drum_tempo.is_none()
+            && self.drum_division.is_none()
+            && self.drum_tap_gain_db.is_none()
+            && self.drum_tap_positions.is_none()
+            && self.drum_selector.is_none()
+            && self.drum_heads.is_none()
+            && self.echo_type.is_none()
+            && self.mode.is_none()
             && self.repeat_rate.is_none()
             && self.intensity.is_none()
             && self.echo_volume.is_none()
@@ -60,6 +87,19 @@ mod tests {
             backend: Some("core-audio".into()),
             preferences: EchoPreferences {
                 mode: Some(11),
+                echo_type: Some(1),
+                drum_heads: Some(9),
+                drum_selector: Some(2),
+                drum_input: Some(0.7),
+                drum_swell: Some(0.6),
+                drum_volume: Some(0.4),
+                drum_tone: Some(0.3),
+                drum_tempo: Some(100.0),
+                drum_division: Some(3),
+                drum_tap_gain_db: Some([-6.0, 0.0, 3.0, 6.0]),
+                drum_tap_positions: Some([0.2, 0.5, 0.8]),
+                drum_oversampling: Some(8),
+                drum_input_model: Some(2),
                 intensity: Some(0.8),
                 echo_switch: Some(1),
                 ..Default::default()

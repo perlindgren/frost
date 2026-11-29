@@ -3,7 +3,7 @@ name = "nice-echo"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "A Roland RE-201 Space Echo model — three heads on a free-running tape loop and a spring tank behind a twelve-position mode selector — as a CLAP/VST3 plugin with a frost editor"
+description = "Tape and magnetic-drum echo models inspired by the RE-201 and Echorec, with a frost editor"
 license.workspace = true
 publish = false
 

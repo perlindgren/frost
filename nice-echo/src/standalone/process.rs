@@ -55,18 +55,18 @@ mod tests {
         // frame down to the box's one input, so an anti-phase pair here
         // would cancel at that fold and only hide the audio this test is
         // looking for.
-        for index in 0..4 {
+        for index in 0..64 {
             capture
-                .push([0.25 * index as f32, 0.25 * index as f32])
+                .push([0.25 * (index % 4) as f32, 0.25 * (index % 4) as f32])
                 .unwrap();
         }
         let mut buffer = plugin_buffer::PlanarBuffer::<{ BLOCK }>::new(1, BLOCK);
         let mut context = Context::new(48_000.0);
         assert_eq!(
             pump_once(&mut buffer, &mut context, &plugin, &shared, &mut io),
-            4
+            64
         );
-        assert_eq!(drain.slots(), 4);
+        assert_eq!(drain.slots(), 64);
         let mut loudest = 0.0f32;
         while let Ok(frame) = drain.pop() {
             let [left, right] = frame.0;
@@ -79,17 +79,21 @@ mod tests {
                 "the box answers once and the host duplicates it"
             );
         }
-        // A ramp up to three quarters of full scale, the dry path is a
+        // After the fixed 32-sample latency, the repeated ramp reaches three
+        // quarters of full scale. The dry path is a
         // passthrough at this setting, so anything this quiet means the trip
         // through the two rings lost the signal rather than coloured it.
         assert!(loudest > 0.1, "the standalone muted the audio: {loudest}");
         assert_eq!(
             shared.buffer_frames.load(Ordering::Relaxed),
-            4,
+            64,
             "the panel should be able to read the running block size"
         );
         // The meters are the audio thread's, even with no host to run it.
-        assert_eq!(shared.input_peak.load(), 0.75);
+        assert!(
+            shared.input_peak.load() >= 0.75,
+            "true peak must include the sample peak"
+        );
     }
 
     #[test]

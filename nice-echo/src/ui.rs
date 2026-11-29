@@ -1,10 +1,10 @@
-//! The Nice Brain Lag Multi editor view.
+//! The Nice Echo editor view.
 //!
 //! **This is the family's face, worn by this machine.** It gives every control
 //! a place on screen and a readout, so the plugin, its parameters, the host's
 //! automation and the standalone settings page can all be exercised. The tape
-//! path it drives is the real one — three heads, wow and flutter, the saturating
-//! record loop, the spring tank — and what this layout shows of the machine is
+//! path is selected by Type: Tape has three heads and a spring; Drum has four
+//! heads on a magnetic-drum approximation. What this layout shows is
 //! honest: the Mode knob points at the panel position the DSP is actually
 //! using and names in words what that position routes, and every readout is
 //! the parameter's own value, read back each frame. The
@@ -29,6 +29,7 @@ use nice_plug::prelude::{FloatParam, IntParam};
 use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "standalone")]
 use crate::settings::{EchoPreferences, Settings};
@@ -81,6 +82,14 @@ const BG: Color = rgb(32, 28, 44);
 /// cannot leave the view disagreeing with the DSP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dial {
+    DrumInput,
+    DrumSwell,
+    DrumVolume,
+    DrumTone,
+    Tempo,
+    TapGain(usize),
+    TapPosition(usize),
+
     RepeatRate,
     Intensity,
     EchoVolume,
@@ -90,7 +99,19 @@ enum Dial {
 }
 
 impl Dial {
-    const ALL: [Dial; 6] = [
+    const ALL: [Dial; 18] = [
+        Dial::DrumInput,
+        Dial::DrumSwell,
+        Dial::DrumVolume,
+        Dial::DrumTone,
+        Dial::Tempo,
+        Dial::TapGain(0),
+        Dial::TapGain(1),
+        Dial::TapGain(2),
+        Dial::TapGain(3),
+        Dial::TapPosition(0),
+        Dial::TapPosition(1),
+        Dial::TapPosition(2),
         Dial::RepeatRate,
         Dial::Intensity,
         Dial::EchoVolume,
@@ -99,19 +120,48 @@ impl Dial {
         Dial::ReverbVolume,
     ];
 
+    fn is_drum(self) -> bool {
+        matches!(
+            self,
+            Self::DrumInput
+                | Self::DrumSwell
+                | Self::DrumVolume
+                | Self::DrumTone
+                | Self::Tempo
+                | Self::TapGain(_)
+                | Self::TapPosition(_)
+        )
+    }
+
     fn label(self) -> &'static str {
         match self {
+            Dial::DrumInput => "INPUT CONTROL",
+            Dial::DrumSwell => "LENGTH OF SWELL",
+            Dial::DrumVolume => "VOLUME",
+            Dial::DrumTone => "BASS / TREBLE",
+            Dial::Tempo => "TEMPO",
+            Dial::TapGain(_) => "TAP GAIN",
+            Dial::TapPosition(_) => "TAP TIMING",
             Dial::RepeatRate => "REPEAT RATE",
             Dial::Intensity => "INTENSITY",
             Dial::EchoVolume => "ECHO VOLUME",
             Dial::Treble => "TREBLE",
             Dial::Bass => "BASS",
-            Dial::ReverbVolume => "REVERB VOL",
+            Dial::ReverbVolume => "REVERB VOLUME",
         }
     }
 
     fn tip(self) -> &'static str {
         match self {
+            Dial::DrumInput => "Input Control: gain into the valve preamp",
+            Dial::DrumSwell => "Length of Swell: repeat feedback; Echo mode has no feedback",
+            Dial::DrumVolume => "Volume Echo: delayed signal mixed with the dry signal",
+            Dial::DrumTone => "Bass/Treble: one tone balance on the delayed signal",
+            Dial::Tempo => "Tempo in BPM; the rhythm is a fraction of a 4/4 bar",
+            Dial::TapGain(_) => {
+                "Vertical drag: gain; double-click: reset gain/timing; right-click: on/off"
+            }
+            Dial::TapPosition(_) => "Horizontal drag: timing within the timeline",
             Dial::RepeatRate => "Tape speed — slow tape stretches the delay, fast tape shortens it",
             Dial::Intensity => {
                 "How much of the echo returns to the record head; past about three quarters the loop feeds itself and howls"
@@ -127,6 +177,13 @@ impl Dial {
 
     fn param<'a>(&self, params: &'a EchoParams) -> &'a FloatParam {
         match self {
+            Dial::DrumInput => &params.drum_input,
+            Dial::DrumSwell => &params.drum_swell,
+            Dial::DrumVolume => &params.drum_volume,
+            Dial::DrumTone => &params.drum_tone,
+            Dial::Tempo => &params.drum_tempo,
+            Dial::TapGain(i) => params.drum_gains()[*i],
+            Dial::TapPosition(i) => params.drum_positions()[*i],
             Dial::RepeatRate => &params.repeat_rate,
             Dial::Intensity => &params.intensity,
             Dial::EchoVolume => &params.echo_volume,
@@ -138,6 +195,13 @@ impl Dial {
 
     fn cell<'a>(&self, shared: &'a EchoSharedState) -> &'a AtomicCell<f32> {
         match self {
+            Dial::DrumInput => &shared.drum_input,
+            Dial::DrumSwell => &shared.drum_swell,
+            Dial::DrumVolume => &shared.drum_volume,
+            Dial::DrumTone => &shared.drum_tone,
+            Dial::Tempo => &shared.drum_tempo,
+            Dial::TapGain(i) => &shared.drum_tap_gain_db[*i],
+            Dial::TapPosition(i) => &shared.drum_tap_positions[*i],
             Dial::RepeatRate => &shared.repeat_rate,
             Dial::Intensity => &shared.intensity,
             Dial::EchoVolume => &shared.echo_volume,
@@ -152,6 +216,9 @@ impl Dial {
             // The far playback head in milliseconds: the number the machine's
             // own delay time is quoted as (A-1 puts it at about 340 ms at the
             // slowest speed), so the knob reads in the unit the talk is in.
+            Dial::Tempo => format!("{value:.1} BPM"),
+            Dial::TapGain(_) => format!("{value:+.1} dB"),
+            Dial::TapPosition(_) => format!("{:.1}%", value * 100.0),
             Dial::RepeatRate => format!("{:.0} ms", crate::dsp::tap_seconds(value, 2) * 1000.0),
             _ => format!("{:.0}%", value * 100.0),
         }
@@ -166,24 +233,74 @@ impl Dial {
 /// twelve positions the way the panel switch does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Switch {
+    Division,
+    Oversampling,
+    InputModel,
+    Heads,
+    Selector,
+    Type,
     Mode,
     Echo,
     OutputLevel,
 }
 
 impl Switch {
-    const ALL: [Switch; 3] = [Switch::Mode, Switch::Echo, Switch::OutputLevel];
+    const ALL: [Switch; 9] = [
+        Switch::Division,
+        Switch::Oversampling,
+        Switch::InputModel,
+        Switch::Heads,
+        Switch::Selector,
+        Switch::Mode,
+        Switch::Echo,
+        Switch::OutputLevel,
+        Switch::Type,
+    ];
+
+    fn visible(self, drum: bool) -> bool {
+        match self {
+            Self::Type => true,
+            Self::Heads
+            | Self::Selector
+            | Self::Oversampling
+            | Self::Division
+            | Self::InputModel => drum,
+            _ => !drum,
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
-            Switch::Mode => "MODE",
-            Switch::Echo => "ECHO SWITCH",
+            Switch::Division => "RHYTHM",
+            Switch::Oversampling => "OVERSAMPLING",
+            Switch::InputModel => "INPUT TUBE",
+            Switch::Type => "TYPE",
+            Switch::Heads => "SELECTOR SWITCH",
+            Switch::Selector => "SELECTOR",
+            Switch::Mode => "MODE SELECTOR",
+            Switch::Echo => "ECHO/NORMAL",
             Switch::OutputLevel => "OUTPUT LEVEL",
         }
     }
 
     fn tip(self) -> &'static str {
         match self {
+            Switch::InputModel => {
+                "Simple: zero-grid bias; Grid-leak: dynamic bias; Full: measured plate/grid laws"
+            }
+            Switch::Division => "Fraction of a 4/4 bar; dot: dotted, t: triplet",
+            Switch::Oversampling => {
+                "Drum nonlinear processing rate; 32-sample host latency at every setting"
+            }
+            Switch::Type => {
+                "Tape: RE-201-inspired tape and spring; Drum: Echorec-inspired four-head magnetic drum"
+            }
+            Switch::Heads => {
+                "Switch: head combinations; faders also allow combinations between dial positions"
+            }
+            Switch::Selector => {
+                "Echo: one repeat; Repeat: feedback; Swell: adds all-head diffusion, without a spring"
+            }
             Switch::Mode => {
                 "Which playback heads and whether the spring reach the output, on the panel's own twelve positions"
             }
@@ -195,6 +312,12 @@ impl Switch {
     /// The names on the positions, in the order the parameter's integers run.
     fn positions(self) -> &'static [&'static str] {
         match self {
+            Switch::Division => &crate::dsp::DRUM_DIVISION_LABELS,
+            Switch::Oversampling => &["Off", "2×", "4×", "8×"],
+            Switch::InputModel => &["Simple", "Grid-leak", "Full"],
+            Switch::Type => &["Tape", "Drum"],
+            Switch::Heads => &crate::DRUM_HEAD_LABELS,
+            Switch::Selector => &["Echo", "Repeat", "Swell"],
             Switch::Mode => &crate::MODE_LABELS[..],
             Switch::Echo => &crate::ECHO_SWITCH_LABELS[..],
             Switch::OutputLevel => &crate::OUTPUT_LEVEL_LABELS[..],
@@ -203,6 +326,12 @@ impl Switch {
 
     fn param<'a>(&self, params: &'a EchoParams) -> &'a IntParam {
         match self {
+            Switch::Division => &params.drum_division,
+            Switch::Oversampling => &params.drum_oversampling,
+            Switch::InputModel => &params.drum_input_model,
+            Switch::Type => &params.echo_type,
+            Switch::Heads => &params.drum_heads,
+            Switch::Selector => &params.drum_selector,
             Switch::Mode => &params.mode,
             Switch::Echo => &params.echo_switch,
             Switch::OutputLevel => &params.output_level,
@@ -211,6 +340,12 @@ impl Switch {
 
     fn cell<'a>(&self, shared: &'a EchoSharedState) -> &'a AtomicCell<i32> {
         match self {
+            Switch::Division => &shared.drum_division,
+            Switch::Oversampling => &shared.drum_oversampling,
+            Switch::InputModel => &shared.drum_input_model,
+            Switch::Type => &shared.echo_type,
+            Switch::Heads => &shared.drum_heads,
+            Switch::Selector => &shared.drum_selector,
             Switch::Mode => &shared.mode,
             Switch::Echo => &shared.echo_switch,
             Switch::OutputLevel => &shared.output_level,
@@ -247,6 +382,10 @@ fn mode_detent(travel: f32, delta_px: f32, start: f32) -> usize {
     ((t * last).round() as usize).min(crate::dsp::MODES - 1)
 }
 
+fn selector_detent(travel: f32, delta: f32, start: f32) -> usize {
+    ((start + delta / travel).clamp(0.0, 1.0) * 2.0).round() as usize
+}
+
 /// One thing the operator did to one control, in the two values that describe
 /// it: what the control held before, and what it holds now.
 ///
@@ -264,8 +403,25 @@ fn mode_detent(travel: f32, delta_px: f32, start: f32) -> usize {
 /// click stands alone, and a step back walks one position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
-    Dial { dial: Dial, from: f32, to: f32 },
-    Switch { switch: Switch, from: i32, to: i32 },
+    Tap4Reset {
+        from: TapValue,
+        division: i32,
+    },
+    Dial {
+        dial: Dial,
+        from: f32,
+        to: f32,
+    },
+    Switch {
+        switch: Switch,
+        from: i32,
+        to: i32,
+    },
+    Tap {
+        head: usize,
+        from: TapValue,
+        to: TapValue,
+    },
 }
 
 impl Step {
@@ -276,9 +432,11 @@ impl Step {
     /// in one place cannot drift from the control it names.
     fn column(self) -> u64 {
         match self {
+            Step::Tap4Reset { .. } => 104,
             Step::Dial { dial, .. } => {
                 Dial::ALL.iter().position(|one| *one == dial).unwrap_or(0) as u64
             }
+            Step::Tap { head, .. } => 100 + head as u64,
             Step::Switch { switch, .. } => {
                 Dial::ALL.len() as u64
                     + Switch::ALL
@@ -296,6 +454,8 @@ impl Command for Step {
             // The panel's own caption and the panel's own readout, joined: the
             // words the control prints next to itself, which are the words the
             // operator just watched move.
+            Step::Tap4Reset { .. } => "Tap 4: 0 dB / 300 ms".into(),
+            Step::Tap { head, to, .. } => format!("Tap {} {:+.1} dB", head + 1, to.gain),
             Step::Dial { dial, to, .. } => format!("{} {}", dial.label(), dial.readout(*to)),
             Step::Switch { switch, to, .. } => format!(
                 "{} {}",
@@ -311,17 +471,19 @@ impl Command for Step {
 
     fn gesture(&self) -> Option<(u8, u64, u64)> {
         match self {
-            Step::Dial { .. }
+            Step::Tap { .. }
+            | Step::Dial { .. }
             | Step::Switch {
-                switch: Switch::Mode,
+                switch: Switch::Mode | Switch::Heads | Switch::Selector,
                 ..
             } => Some((0, self.column(), 0)),
-            Step::Switch { .. } => None,
+            Step::Switch { .. } | Step::Tap4Reset { .. } => None,
         }
     }
 
     fn fold(&mut self, later: &Self) {
         match (self, later) {
+            (Step::Tap { to, .. }, Step::Tap { to: last, .. }) => *to = *last,
             (Step::Dial { to, .. }, Step::Dial { to: last, .. }) => *to = *last,
             (Step::Switch { to, .. }, Step::Switch { to: last, .. }) => *to = *last,
             _ => {}
@@ -330,6 +492,10 @@ impl Command for Step {
 
     fn is_void(&self) -> bool {
         match self {
+            Step::Tap4Reset { from, division } => {
+                from.gain == 0.0 && from.time == 100.0 && *division == 3
+            }
+            Step::Tap { from, to, .. } => from == to,
             Step::Dial { from, to, .. } => from == to,
             Step::Switch { from, to, .. } => from == to,
         }
@@ -342,6 +508,8 @@ impl Command for Step {
 enum Hit {
     Dial(Dial),
     Switch(Switch),
+    Tap(usize),
+    Tempo,
     Cog,
 }
 
@@ -357,6 +525,11 @@ trait Placement {
 impl Placement for Dial {
     fn slot(&self) -> Option<(usize, usize)> {
         match self {
+            Dial::DrumInput => Some((0, 0)),
+            Dial::DrumSwell => Some((0, 1)),
+            Dial::DrumVolume => Some((0, 2)),
+            Dial::DrumTone => Some((1, 0)),
+            Dial::Tempo | Dial::TapGain(_) | Dial::TapPosition(_) => None,
             Dial::RepeatRate => Some((0, 0)),
             Dial::Intensity => Some((0, 1)),
             Dial::EchoVolume => Some((0, 2)),
@@ -370,7 +543,10 @@ impl Placement for Dial {
 impl Placement for Switch {
     fn slot(&self) -> Option<(usize, usize)> {
         match self {
-            Switch::Mode => None,
+            Switch::Type | Switch::Mode | Switch::Heads | Switch::Division => None,
+            Switch::Selector => Some((2, 0)),
+            Switch::Oversampling => Some((1, 2)),
+            Switch::InputModel => Some((0, 3)),
             Switch::Echo => Some((2, 1)),
             Switch::OutputLevel => Some((2, 2)),
         }
@@ -395,15 +571,51 @@ struct Row {
     hit: Hit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TapValue {
+    gain: f32,
+    time: f32,
+}
+
+fn tap_ink(gain: f32, active: bool) -> Color {
+    if !active {
+        MUTED
+    } else if gain > 0.0 {
+        GREEN
+    } else if gain < 0.0 {
+        AMBER
+    } else {
+        TEXT
+    }
+}
+
+/// A diagonal gesture edits gain and timing as one undoable act. Tap four's
+/// time is tempo; the other three carry their fraction of the timeline.
+fn moved_tap(head: usize, start: TapValue, delta: [f32; 2], span: f32, half: f32) -> TapValue {
+    TapValue {
+        gain: (start.gain + delta[1] * 6.0 / half).clamp(-6.0, 6.0),
+        time: if head == 3 {
+            (start.time / (1.0 + delta[0] / span).max(0.01)).clamp(20.0, 400.0)
+        } else {
+            (start.time + delta[0] / span).clamp(0.01, 0.99)
+        },
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Drag {
+    Tap {
+        head: usize,
+        start: TapValue,
+        anchor: [f32; 2],
+    },
     Dial(Dial),
     /// The Mode rotary: a drag winds through the twelve detents, and every
     /// detent it crosses is written as it is crossed — the way turning a
     /// panel switch makes the machine change as your hand moves. The position
     /// the press found rides along with it, because that, and not the previous
     /// detent, is where the one step the turn leaves in the history starts.
-    Mode(i32),
+    Mode(Switch, i32),
 }
 
 pub struct EchoUi {
@@ -415,6 +627,15 @@ pub struct EchoUi {
     input_meter: PeakMeter,
     output_meter: PeakMeter,
     was_down: bool,
+    type_open: bool,
+    division_open: bool,
+    emulation_open: Option<Switch>,
+    tempo_input: frost::TextInput,
+    was_right: bool,
+    tap_dragged: bool,
+    last_tap_press: Option<(usize, Instant, [f32; 2])>,
+    type_scroll: f32,
+    type_dragging: bool,
     replay_pointer: nice_common::chord::ReplayPointer,
     drag: Option<Drag>,
     /// The pointer coordinate and the dial's own value at the moment a drag
@@ -466,6 +687,15 @@ impl EchoUi {
             input_meter: PeakMeter::new(crate::now_ms()),
             output_meter: PeakMeter::new(crate::now_ms()),
             was_down: false,
+            type_open: false,
+            division_open: false,
+            emulation_open: None,
+            tempo_input: frost::TextInput::default(),
+            was_right: false,
+            tap_dragged: false,
+            last_tap_press: None,
+            type_scroll: 0.0,
+            type_dragging: false,
             replay_pointer: Default::default(),
             drag: None,
             drag_anchor: 0.0,
@@ -613,8 +843,12 @@ impl EchoUi {
             && let Some(context) = &self.context
         {
             match drag {
+                Drag::Tap { head, .. } => {
+                    controls::end(Some(context), Dial::TapGain(head).param(params));
+                    controls::end(Some(context), Self::tap_time_dial(head).param(params));
+                }
                 Drag::Dial(dial) => controls::end(Some(context), dial.param(params)),
-                Drag::Mode(_) => controls::end(Some(context), Switch::Mode.param(params)),
+                Drag::Mode(switch, _) => controls::end(Some(context), switch.param(params)),
             }
         }
         self.armed = None;
@@ -656,6 +890,19 @@ impl EchoUi {
         }
         self.replaying = true;
         match (step, direction) {
+            (Step::Tap4Reset { from, division }, Direction::Undo) => {
+                self.restore_tap4(params, from, division)
+            }
+            (Step::Tap4Reset { .. }, Direction::Redo) => self.restore_tap4(
+                params,
+                TapValue {
+                    gain: 0.0,
+                    time: 100.0,
+                },
+                3,
+            ),
+            (Step::Tap { head, from, .. }, Direction::Undo) => self.set_tap(params, head, from),
+            (Step::Tap { head, to, .. }, Direction::Redo) => self.set_tap(params, head, to),
             (Step::Dial { dial, from, .. }, Direction::Undo) => self.set_dial(params, dial, from),
             (Step::Dial { dial, to, .. }, Direction::Redo) => self.set_dial(params, dial, to),
             (Step::Switch { switch, from, .. }, Direction::Undo) => {
@@ -678,6 +925,25 @@ impl EchoUi {
             let shared = &self.shared;
             let mut settings = Settings::load().0;
             settings.mode = Some(shared.mode.load());
+            settings.echo_type = Some(shared.echo_type.load());
+            settings.drum_input = Some(shared.drum_input.load());
+            settings.drum_swell = Some(shared.drum_swell.load());
+            settings.drum_volume = Some(shared.drum_volume.load());
+            settings.drum_tone = Some(shared.drum_tone.load());
+            settings.drum_tempo = Some(shared.drum_tempo.load());
+            settings.drum_division = Some(shared.drum_division.load());
+            settings.drum_tap_gain_db =
+                Some(std::array::from_fn(|i| shared.drum_tap_gain_db[i].load()));
+            settings.drum_tap_positions =
+                Some(std::array::from_fn(|i| shared.drum_tap_positions[i].load()));
+            settings.drum_selector = Some(shared.drum_selector.load());
+            settings.drum_input_model = Some(shared.drum_input_model.load());
+            settings.drum_heads = Some(shared.drum_heads.load());
+            settings.drum_oversampling = Some(
+                nice_common::oversample::Oversampling::from_index(shared.drum_oversampling.load())
+                    .factor() as u32,
+            );
+
             settings.repeat_rate = Some(shared.repeat_rate.load());
             settings.intensity = Some(shared.intensity.load());
             settings.echo_volume = Some(shared.echo_volume.load());
@@ -704,9 +970,43 @@ impl EchoUi {
     /// the window, each a caption and its controls. Built once and read by both
     /// the hit tests and the drawing, so the two cannot drift apart. The Mode
     /// knob is not in here — it has no slot, and gets its own geometry.
-    fn rows(&self, params: &EchoParams, layout: &Layout) -> Vec<Row> {
+    fn rows(&self, params: &EchoParams, layout: &Layout, drum: bool) -> Vec<Row> {
         let mut rows: Vec<Row> = Vec::new();
-        for dial in Dial::ALL {
+        if drum {
+            for (slot, dial) in [
+                (0, Dial::DrumInput),
+                (1, Dial::DrumSwell),
+                (2, Dial::DrumVolume),
+                (4, Dial::DrumTone),
+            ] {
+                let value = self.dial_value(params, dial);
+                rows.push(Row {
+                    label: dial.label(),
+                    readout: dial.readout(value),
+                    x: layout.drum_x(slot),
+                    y: layout.drum_y(),
+                    half: layout.drum_radius(),
+                    fill: dial.param(params).range().normalize(value).clamp(0.0, 1.0),
+                    positions: None,
+                    active: 0,
+                    hit: Hit::Dial(dial),
+                });
+            }
+            let value = self.switch_value(params, Switch::Selector).clamp(0, 2);
+            rows.push(Row {
+                label: "ECHO / REP / SWELL",
+                readout: ["ECHO", "REP", "SWELL"][value as usize].into(),
+                x: layout.drum_x(5),
+                y: layout.drum_y(),
+                half: layout.drum_radius(),
+                fill: value as f32 / 2.0,
+                positions: Some(3),
+                active: value as usize,
+                hit: Hit::Switch(Switch::Selector),
+            });
+            return rows;
+        }
+        for dial in Dial::ALL.into_iter().filter(|dial| dial.is_drum() == drum) {
             let Some((column, index)) = dial.slot() else {
                 continue;
             };
@@ -724,7 +1024,10 @@ impl EchoUi {
                 hit: Hit::Dial(dial),
             });
         }
-        for switch in Switch::ALL {
+        for switch in Switch::ALL
+            .into_iter()
+            .filter(|switch| switch.visible(drum))
+        {
             let Some((column, index)) = switch.slot() else {
                 continue;
             };
@@ -751,6 +1054,353 @@ impl EchoUi {
                 .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
         });
         rows
+    }
+
+    fn draw_function_dial(&self, ctx: &mut Context, row: &Row, hot: bool, fit: f32) {
+        let r = row.half;
+        for i in 0..3 {
+            let a = (i as f32 * 135.0 - 135.0).to_radians();
+            let color = if i == row.active { GREEN } else { MUTED };
+            ctx.line(
+                row.x + a.sin() * r * 1.06,
+                row.y + a.cos() * r * 1.06,
+                row.x + a.sin() * r * 1.22,
+                row.y + a.cos() * r * 1.22,
+                color,
+                2.0 * fit,
+                0.45,
+            );
+        }
+        ctx.circle(row.x, row.y, r, PANEL, 0.5);
+        ctx.circle(row.x, row.y, r * 0.66, BORE, 0.52);
+        let a = (row.active as f32 * 135.0 - 135.0).to_radians();
+        ctx.line(
+            row.x,
+            row.y,
+            row.x + a.sin() * r * 0.9,
+            row.y + a.cos() * r * 0.9,
+            if hot { AMBER } else { TEXT },
+            3.0 * fit,
+            0.55,
+        );
+        self.text(
+            ctx,
+            row.x,
+            row.y - r - 14.0 * fit,
+            row.label.into(),
+            9.0 * fit,
+            MUTED,
+        );
+        self.text(
+            ctx,
+            row.x,
+            row.y - r - 30.0 * fit,
+            row.readout.clone(),
+            14.0 * fit,
+            TEXT,
+        );
+    }
+
+    fn draw_timeline(&self, ctx: &mut Context, params: &EchoParams, line: Timeline) {
+        let fit = line.fit;
+        let seconds = crate::dsp::drum_seconds(
+            self.dial_value(params, Dial::Tempo),
+            self.switch_value(params, Switch::Division),
+        );
+        let mask = self.switch_value(params, Switch::Heads);
+        ctx.line(line.left, line.y, line.right, line.y, MUTED, fit, 0.35);
+        ctx.line(
+            line.left,
+            line.y - 4.0 * fit,
+            line.left,
+            line.y + 4.0 * fit,
+            MUTED,
+            fit,
+            0.36,
+        );
+        self.text(
+            ctx,
+            line.left,
+            line.y - 48.0 * fit,
+            "0".into(),
+            11.0 * fit,
+            MUTED,
+        );
+        // Fixed reference ticks stay put when a head is dragged away.
+        for head in 0..3 {
+            let x = line.x((head + 1) as f32 * 0.25);
+            ctx.line(
+                x,
+                line.y - 5.0 * fit,
+                x,
+                line.y + 5.0 * fit,
+                MUTED,
+                fit,
+                0.37,
+            );
+        }
+        for head in 0..4 {
+            let gain = self.dial_value(params, Dial::TapGain(head));
+            let position = if head == 3 {
+                1.0
+            } else {
+                self.dial_value(params, Dial::TapPosition(head))
+            };
+            let x = line.x(position);
+            let active = mask & (1 << head) != 0;
+            let hot = self.hovered == Some(Hit::Tap(head))
+                || matches!(self.drag, Some(Drag::Tap { head: h, .. }) if h == head);
+            let ink = tap_ink(gain, active);
+            ctx.line(
+                x,
+                line.y - line.half,
+                x,
+                line.y + line.half,
+                if hot { MUTED } else { BORE },
+                3.0 * fit,
+                0.4,
+            );
+            for step in [-1.0, 0.0, 1.0] {
+                let y = line.y + step * line.half;
+                ctx.line(x - 4.0 * fit, y, x + 4.0 * fit, y, MUTED, fit, 0.41);
+            }
+            let y = line.y + gain / 6.0 * line.half;
+            if active {
+                ctx.line(x, line.y, x, y, ink, 3.0 * fit, 0.43);
+            }
+            ctx.rectangle(
+                x,
+                y,
+                if active { 8.0 } else { 6.0 } * fit,
+                3.5 * fit,
+                ink,
+                0.45,
+            );
+            self.text(
+                ctx,
+                x,
+                line.y + line.half + 13.0 * fit,
+                format!("{gain:+.1} dB"),
+                10.0 * fit,
+                ink,
+            );
+            self.text(
+                ctx,
+                x,
+                line.y - line.half - 13.0 * fit,
+                (head + 1).to_string(),
+                11.0 * fit,
+                ink,
+            );
+            self.text(
+                ctx,
+                x,
+                line.y - line.half - 27.0 * fit,
+                format!("{:.0} ms", seconds * position * 1000.0),
+                10.0 * fit,
+                ink,
+            );
+        }
+        let (tempo, half) = line.tempo();
+        ctx.rectangle(tempo[0], tempo[1], half[0], half[1], PANEL, 0.4);
+        let focused = self.tempo_input.focused();
+        let draft = if focused {
+            self.tempo_input.buffer().chars().take(8).collect()
+        } else {
+            format!("{:.1}", self.dial_value(params, Dial::Tempo))
+        };
+        self.text(
+            ctx,
+            tempo[0],
+            tempo[1],
+            draft,
+            14.0 * fit,
+            if focused { AMBER } else { TEXT },
+        );
+        if focused {
+            let shown: String = self.tempo_input.buffer().chars().take(8).collect();
+            let left = tempo[0] - self.text_width(ctx, &shown, 14.0 * fit) / 2.0;
+            let columns: [f32; 9] = std::array::from_fn(|index| {
+                left + self.text_width(
+                    ctx,
+                    &shown.chars().take(index).collect::<String>(),
+                    14.0 * fit,
+                )
+            });
+            let column = |index: usize| columns[index.min(8)];
+            if let Some((start, end)) = self.tempo_input.selection_range() {
+                let a = column(start);
+                let b = column(end);
+                ctx.rectangle(
+                    (a + b) / 2.0,
+                    tempo[1],
+                    (b - a) / 2.0,
+                    9.0 * fit,
+                    Color { a: 0.2, ..AMBER },
+                    0.46,
+                );
+            }
+            if self.tempo_input.blink_on() {
+                let x = column(self.tempo_input.cursor_column());
+                ctx.line(
+                    x,
+                    tempo[1] - 8.0 * fit,
+                    x,
+                    tempo[1] + 8.0 * fit,
+                    AMBER,
+                    fit,
+                    0.5,
+                );
+            }
+        }
+        self.text(
+            ctx,
+            tempo[0],
+            tempo[1] + 18.0 * fit,
+            "BPM".into(),
+            9.0 * fit,
+            MUTED,
+        );
+        if focused {
+            ctx.line(
+                tempo[0] - half[0],
+                tempo[1] - half[1],
+                tempo[0] + half[0],
+                tempo[1] - half[1],
+                AMBER,
+                2.0 * fit,
+                0.5,
+            );
+        }
+        let (at, half) = line.division();
+        ctx.rectangle(at[0], at[1], half[0], half[1], PANEL, 0.4);
+        self.text(
+            ctx,
+            at[0] - 5.0 * fit,
+            at[1],
+            Switch::Division.readout(params, self.switch_value(params, Switch::Division)),
+            12.0 * fit,
+            TEXT,
+        );
+        let x = at[0] + half[0] - 9.0 * fit;
+        ctx.line(
+            x - 3.0 * fit,
+            at[1] + 2.0 * fit,
+            x,
+            at[1] - 2.0 * fit,
+            MUTED,
+            fit,
+            0.5,
+        );
+        ctx.line(
+            x,
+            at[1] - 2.0 * fit,
+            x + 3.0 * fit,
+            at[1] + 2.0 * fit,
+            MUTED,
+            fit,
+            0.5,
+        );
+        self.text(
+            ctx,
+            at[0],
+            at[1] + 18.0 * fit,
+            "RHYTHM".into(),
+            9.0 * fit,
+            MUTED,
+        );
+    }
+
+    fn tap_time_dial(head: usize) -> Dial {
+        if head == 3 {
+            Dial::Tempo
+        } else {
+            Dial::TapPosition(head)
+        }
+    }
+
+    fn tap_value(&self, params: &EchoParams, head: usize) -> TapValue {
+        TapValue {
+            gain: self.dial_value(params, Dial::TapGain(head)),
+            time: self.dial_value(params, Self::tap_time_dial(head)),
+        }
+    }
+
+    fn write_tap(&self, params: &EchoParams, head: usize, value: TapValue) -> TapValue {
+        TapValue {
+            gain: self.write_dial(params, Dial::TapGain(head), value.gain),
+            time: self.write_dial(params, Self::tap_time_dial(head), value.time),
+        }
+    }
+
+    fn set_tap(&mut self, params: &EchoParams, head: usize, value: TapValue) {
+        for dial in [Dial::TapGain(head), Self::tap_time_dial(head)] {
+            controls::begin(self.context.as_ref(), dial.param(params));
+        }
+        let from = self.tap_value(params, head);
+        let to = self.write_tap(params, head, value);
+        for dial in [Dial::TapGain(head), Self::tap_time_dial(head)] {
+            controls::end(self.context.as_ref(), dial.param(params));
+        }
+        self.record(Step::Tap { head, from, to });
+        self.save_preferences();
+    }
+
+    fn toggle_head(&mut self, params: &EchoParams, head: usize) {
+        let mask = self.switch_value(params, Switch::Heads);
+        self.set_switch(params, Switch::Heads, mask ^ (1 << head));
+    }
+
+    fn reset_tap(&mut self, params: &EchoParams, head: usize) {
+        if head < 3 {
+            self.set_tap(
+                params,
+                head,
+                TapValue {
+                    gain: 0.0,
+                    time: (head + 1) as f32 * 0.25,
+                },
+            );
+        } else {
+            // Reset the global timing pair too: preserving an arbitrary
+            // division could put the tempo needed for 300ms outside its range.
+            let from = self.tap_value(params, 3);
+            let division = self.switch_value(params, Switch::Division);
+            self.restore_tap4(
+                params,
+                TapValue {
+                    gain: 0.0,
+                    time: 100.0,
+                },
+                3,
+            );
+            self.record(Step::Tap4Reset { from, division });
+        }
+    }
+
+    fn restore_tap4(&mut self, params: &EchoParams, value: TapValue, division: i32) {
+        for dial in [Dial::TapGain(3), Dial::Tempo] {
+            controls::begin(self.context.as_ref(), dial.param(params));
+        }
+        controls::begin(self.context.as_ref(), Switch::Division.param(params));
+        self.write_tap(params, 3, value);
+        self.write_switch(params, Switch::Division, division);
+        for dial in [Dial::TapGain(3), Dial::Tempo] {
+            controls::end(self.context.as_ref(), dial.param(params));
+        }
+        controls::end(self.context.as_ref(), Switch::Division.param(params));
+        self.save_preferences();
+    }
+
+    fn commit_tempo(&mut self, params: &EchoParams) {
+        if let Ok(value) = self.tempo_input.buffer().trim().parse::<f32>()
+            && value.is_finite()
+        {
+            controls::begin(self.context.as_ref(), Dial::Tempo.param(params));
+            self.set_dial(params, Dial::Tempo, value);
+            controls::end(self.context.as_ref(), Dial::Tempo.param(params));
+        }
+        self.tempo_input.set_focus(false);
     }
 
     /// The shared audio-settings page: the same panel nice-nam, nice-tuner,
@@ -807,6 +1457,7 @@ impl EchoUi {
 /// The frame's geometry, computed once so the drawing and the hit tests cannot
 /// drift apart.
 struct Layout {
+    title_y: f32,
     width: f32,
     fit: f32,
     y_head: f32,
@@ -824,14 +1475,72 @@ impl Layout {
         let fit = (width / 900.0).clamp(0.45, 1.0);
         let span = width / 2.0 - 22.0 * fit;
         Self {
+            title_y: height / 2.0 - 26.0 * fit,
             width,
             fit,
             y_head: height / 2.0 - 150.0 * fit,
             column_half: span / GROUPS.len() as f32 - 10.0 * fit,
             bar_half: (span / GROUPS.len() as f32 - 10.0 * fit) * 0.42,
             mode_radius: 34.0 * fit,
-            mode_y: -height / 2.0 + 120.0 * fit,
+            mode_y: -height / 2.0 + 190.0 * fit,
         }
+    }
+
+    fn meter_y(&self, height: f32) -> f32 {
+        -height / 2.0 + 45.0 * self.fit
+    }
+
+    fn timeline(&self) -> Timeline {
+        Timeline {
+            left: self.drum_x(0),
+            right: self.drum_x(6),
+            y: self.mode_y - self.mode_radius - 44.0 * self.fit,
+            tempo_field: self.header_field(2, self.title_y),
+            division_field: self.header_field(3, self.title_y),
+            half: 20.0 * self.fit,
+            fit: self.fit,
+        }
+    }
+
+    fn drum_x(&self, slot: usize) -> f32 {
+        let pitch = (self.width - 40.0 * self.fit) / 7.0;
+        (slot as f32 - 3.0) * pitch
+    }
+    fn drum_y(&self) -> f32 {
+        78.0 * self.fit
+    }
+    fn drum_radius(&self) -> f32 {
+        30.0 * self.fit
+    }
+    /// Compact header fields after Type, with room for the fixed-size toolbar
+    /// even at the minimum window width. Shared by drawing, popup and hits.
+    fn header_field(&self, slot: usize, title_y: f32) -> ([f32; 2], [f32; 2]) {
+        let halves = [50.0, 32.0, 30.0, 32.0];
+        let mut left = -self.width / 2.0 + 286.0 * self.fit;
+        for half in &halves[..slot] {
+            left += (2.0 * half + 8.0) * self.fit;
+        }
+        (
+            [left + halves[slot] * self.fit, title_y],
+            [halves[slot] * self.fit, 12.0 * self.fit],
+        )
+    }
+    fn emulation(&self, switch: Switch, title_y: f32) -> ([f32; 2], [f32; 2]) {
+        self.header_field(
+            match switch {
+                Switch::InputModel => 0,
+                Switch::Oversampling => 1,
+                _ => unreachable!("only emulation settings live in these dropdowns"),
+            },
+            title_y,
+        )
+    }
+
+    fn type_selector(&self, title_y: f32) -> ([f32; 2], [f32; 2]) {
+        (
+            [-self.width / 2.0 + 220.0 * self.fit, title_y],
+            [58.0 * self.fit, 12.0 * self.fit],
+        )
     }
 
     fn column_x(&self, index: usize) -> f32 {
@@ -876,6 +1585,31 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Timeline {
+    left: f32,
+    right: f32,
+    y: f32,
+    tempo_field: ([f32; 2], [f32; 2]),
+    division_field: ([f32; 2], [f32; 2]),
+    half: f32,
+    fit: f32,
+}
+impl Timeline {
+    fn span(self) -> f32 {
+        self.right - self.left
+    }
+    fn x(self, position: f32) -> f32 {
+        self.left + self.span() * position
+    }
+    fn tempo(self) -> ([f32; 2], [f32; 2]) {
+        self.tempo_field
+    }
+    fn division(self) -> ([f32; 2], [f32; 2]) {
+        self.division_field
+    }
+}
+
 /// The meter row's four places, both bars the same length by construction. A
 /// bar's scale reaches `numeral` past its end — the width the caller handed to
 /// [`Layout::meter_row`], which is what it draws there.
@@ -901,7 +1635,7 @@ pub fn static_scene() -> Scene {
 }
 
 impl Process for EchoUi {
-    fn process(&mut self, ctx: &mut Context, _dt: f32) {
+    fn process(&mut self, ctx: &mut Context, dt: f32) {
         // A refusal from the audio owner arrives in a slot the panel wrote
         // nothing to; it belongs to the view until the view shows it.
         #[cfg(feature = "standalone")]
@@ -921,14 +1655,19 @@ impl Process for EchoUi {
             return;
         }
         let Some(params) = self.params.clone() else {
-            self.text(ctx, 0.0, 0.0, "NICE BRAIN LAG MULTI".into(), 24.0, MUTED);
+            self.text(ctx, 0.0, 0.0, "NICE ECHO".into(), 24.0, MUTED);
             return;
         };
         // One step, if the operator asked for one — by the chord the window heard
         // on its event stream, or by a click on the arrows at the panel's right
         // hand end. It runs here, above everything the frame reads, so the picture
         // drawn below is the picture after the walk. Requests are handled in event order.
-        let ask = self.chords.take();
+        let ask = if self.tempo_input.focused() {
+            self.chords.clear();
+            None
+        } else {
+            self.chords.take()
+        };
         let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
@@ -938,43 +1677,51 @@ impl Process for EchoUi {
         let fit = layout.fit;
 
         // ---- geometry, once, shared by drawing and hit testing ----
-        let y_title = h / 2.0 - 26.0 * fit;
-        let y_meter = h / 2.0 - 78.0 * fit;
+        let y_title = layout.title_y;
+        let y_meter = layout.meter_y(h);
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let cog_x = w / 2.0 - 26.0 * fit;
-        let mode_x = 0.0;
-        let mode_y = layout.mode_y;
-        let mode_radius = layout.mode_radius;
+        let drum = self.switch_value(&params, Switch::Type) == 1;
+        let mode_x = if drum { layout.drum_x(6) } else { 0.0 };
+        let mode_y = if drum { layout.drum_y() } else { layout.mode_y };
+        let mode_radius = if drum {
+            layout.drum_radius()
+        } else {
+            layout.mode_radius
+        };
 
-        // The two arrows, so that a step back does not depend on knowing a chord or
-        // on reaching a keyboard: the same pair the rack draws, out of the same
-        // font. This panel's top-right corner belongs to the cog — the cog stands
-        // on the title's line, and it is the one control here that only exists in a
-        // standalone build — so a pair painted in every build counts back from its
-        // plate instead of standing on it: the cog's own sixteen pixels, the twelve
-        // of a touch box, the twenty-six between the arrows, and four of air.
-        // `the_arrows_stand_beside_the_cog_the_panel_has` holds that at every size
-        // the window can be resized to. The size is fixed rather than scaled, as
-        // the cog's is, so the pair is a twenty-four pixel target wherever the
-        // panel is drawn.
-        let arrows = Pair {
-            at: [cog_x - 58.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [cog_x - 84.0, y_title],
+            Ink {
                 // Where this panel's chrome — the cog's plate above all — is drawn,
                 // so the arrows sit with it rather than under it.
                 z: 1.0,
                 ..Default::default()
             },
-        };
+        );
 
-        let rows = self.rows(&params, &layout);
+        let rows = self.rows(&params, &layout, drum);
+        let rotary = if drum { Switch::Heads } else { Switch::Mode };
+        let rotary_value = self.switch_value(&params, rotary);
+        let mode_index = if drum {
+            crate::dsp::drum_mode(rotary_value)
+        } else {
+            Some(rotary_value.clamp(0, 11) as usize)
+        };
+        let (type_at, type_half) = layout.type_selector(y_title);
+        let popup_was_open = self.type_open || self.division_open || self.emulation_open.is_some();
+        let timeline = layout.timeline();
+        let (tempo_at, tempo_half) = timeline.tempo();
+        let (division_at, division_half) = timeline.division();
 
         // ---- pointer bookkeeping: an edge on press, a delta against this
         // frame's position for drags, hover straight from containment ----
-        let mouse = ctx.mouse_position();
+        let mouse = if popup_was_open {
+            None
+        } else {
+            ctx.mouse_position()
+        };
         let down = self
             .replay_pointer
             .down(ctx.mouse_button_down(frost::MouseButton::Left));
@@ -1001,46 +1748,203 @@ impl Process for EchoUi {
         let mut hover = None;
         if let Some([mx, my]) = mouse {
             for row in &rows {
-                if (mx - row.x).abs() <= layout.column_half && (my - row.y).abs() <= 11.0 * fit {
+                if if drum {
+                    knob::contains([row.x, row.y], row.half, [mx, my])
+                } else {
+                    (mx - row.x).abs() <= layout.column_half && (my - row.y).abs() <= 11.0 * fit
+                } {
                     hover = Some(row.hit);
                 }
             }
             if hover.is_none() && knob::contains([mode_x, mode_y], mode_radius, [mx, my]) {
-                hover = Some(Hit::Switch(Switch::Mode));
+                hover = Some(Hit::Switch(rotary));
             }
             if cog && hover.is_none() && (mx - cog_x).abs() <= 16.0 && (my - y_title).abs() <= 16.0
             {
                 hover = Some(Hit::Cog);
             }
         }
+        if !popup_was_open
+            && mouse.is_some_and(|[mx, my]| {
+                (mx - type_at[0]).abs() <= type_half[0] && (my - type_at[1]).abs() <= type_half[1]
+            })
+        {
+            hover = Some(Hit::Switch(Switch::Type));
+        }
+        if drum && !popup_was_open {
+            for switch in [Switch::InputModel, Switch::Oversampling] {
+                let (at, half) = layout.emulation(switch, y_title);
+                if mouse.is_some_and(|[x, y]| {
+                    (x - at[0]).abs() <= half[0] && (y - at[1]).abs() <= half[1]
+                }) {
+                    hover = Some(Hit::Switch(switch));
+                }
+            }
+        }
+        if drum
+            && !popup_was_open
+            && let Some([x, y]) = mouse
+        {
+            for head in 0..4 {
+                let position = if head == 3 {
+                    1.0
+                } else {
+                    self.dial_value(&params, Dial::TapPosition(head))
+                };
+                if (x - timeline.x(position)).abs() <= 12.0 * fit
+                    && y <= timeline.y + timeline.half + 7.0 * fit
+                    && y >= timeline.y - timeline.half - 22.0 * fit
+                {
+                    hover = Some(Hit::Tap(head));
+                }
+            }
+            if (x - tempo_at[0]).abs() <= tempo_half[0] && (y - tempo_at[1]).abs() <= tempo_half[1]
+            {
+                hover = Some(Hit::Tempo);
+            }
+            if (x - division_at[0]).abs() <= division_half[0]
+                && (y - division_at[1]).abs() <= division_half[1]
+            {
+                hover = Some(Hit::Switch(Switch::Division));
+            }
+        }
         self.hovered = hover;
+        let right = ctx.mouse_button_down(frost::MouseButton::Right);
+        if right
+            && !self.was_right
+            && !popup_was_open
+            && self.drag.is_none()
+            && let Some(Hit::Tap(head)) = hover
+        {
+            self.toggle_head(&params, head);
+            self.last_tap_press = None;
+        }
+        self.was_right = right;
+        if pressed && self.tempo_input.focused() && hover != Some(Hit::Tempo) {
+            self.commit_tempo(&params);
+        }
+        if pressed && hover == Some(Hit::Tempo) {
+            self.tempo_input
+                .adopt(format!("{:.1}", self.dial_value(&params, Dial::Tempo)));
+            for _ in 0..self.tempo_input.buffer().chars().count() {
+                self.tempo_input.select_left();
+            }
+            self.tempo_input.set_focus(true);
+        }
+        if !drum {
+            self.tempo_input.set_focus(false);
+            self.division_open = false;
+            self.emulation_open = None;
+        }
+        if self.tempo_input.focused() {
+            if ctx.key_down(frost::KeyCode::Escape) {
+                self.tempo_input.set_focus(false);
+            } else if self.tempo_input.process_keys(ctx, dt) {
+                self.commit_tempo(&params);
+            }
+        }
 
+        if pressed && hover == Some(Hit::Switch(Switch::Division)) {
+            self.division_open = true;
+        }
+        if pressed
+            && let Some(Hit::Switch(switch @ (Switch::InputModel | Switch::Oversampling))) = hover
+        {
+            self.emulation_open = Some(switch);
+        }
+        if pressed && hover == Some(Hit::Switch(Switch::Type)) {
+            self.type_open = true;
+        }
         if pressed {
-            self.armed = hover;
+            if !matches!(hover, Some(Hit::Tap(_))) {
+                self.last_tap_press = None;
+            }
+            self.armed = hover.filter(|hit| {
+                !matches!(
+                    hit,
+                    Hit::Switch(
+                        Switch::Type | Switch::Division | Switch::InputModel | Switch::Oversampling
+                    ) | Hit::Tap(_)
+                        | Hit::Tempo
+                )
+            });
             self.drag_anchor = mouse.map(|[mx, _]| mx).unwrap_or(0.0);
-            if let Some(Hit::Dial(dial)) = hover {
+            if let Some(Hit::Tap(head)) = hover
+                && let Some(at) = mouse
+            {
+                let double = self.last_tap_press.is_some_and(|(previous, when, point)| {
+                    previous == head
+                        && when.elapsed() < Duration::from_millis(350)
+                        && (point[0] - at[0]).abs() < 4.0 * fit
+                        && (point[1] - at[1]).abs() < 4.0 * fit
+                });
+                if double {
+                    // The first click already toggled this head; the second
+                    // restores its enable state before resetting gain/timing.
+                    self.toggle_head(&params, head);
+                    self.reset_tap(&params, head);
+                    self.last_tap_press = None;
+                } else {
+                    self.last_tap_press = Some((head, Instant::now(), at));
+                    self.tap_dragged = false;
+                    self.drag = Some(Drag::Tap {
+                        head,
+                        start: self.tap_value(&params, head),
+                        anchor: at,
+                    });
+                    for dial in [Dial::TapGain(head), Self::tap_time_dial(head)] {
+                        controls::begin(self.context.as_ref(), dial.param(&params));
+                    }
+                }
+            } else if let Some(Hit::Dial(dial)) = hover {
                 self.drag_start = self.dial_value(&params, dial);
                 self.drag = Some(Drag::Dial(dial));
                 controls::begin(self.context.as_ref(), dial.param(&params));
-            } else if hover == Some(Hit::Switch(Switch::Mode)) {
-                // The knob is grabbed where it points: the drag is a delta from
-                // this detent, exactly as a dial's is from its value — and the
-                // detent itself rides along in the grab, because it is where the
-                // one step this turn leaves behind starts.
-                let last = crate::dsp::MODES as i32 - 1;
-                let detent = self.switch_value(&params, Switch::Mode).clamp(0, last);
-                self.drag = Some(Drag::Mode(detent));
-                controls::begin(self.context.as_ref(), &params.mode);
+            } else if let Some(Hit::Switch(switch)) = hover
+                && (switch == rotary || (drum && switch == Switch::Selector))
+            {
+                let last = if switch == Switch::Selector {
+                    2
+                } else {
+                    crate::dsp::MODES as i32 - 1
+                };
+                let detent = if switch == Switch::Selector {
+                    self.switch_value(&params, switch)
+                } else {
+                    mode_index.unwrap_or(0) as i32
+                };
+                self.drag = Some(Drag::Mode(switch, detent.clamp(0, last)));
+                controls::begin(self.context.as_ref(), switch.param(&params));
             }
         }
         // A drag is a delta from where the press started, in normalised space,
         // so the number under the pointer never jumps however the control was
         // last set.
         if let Some(dragged) = self.drag
-            && let Some([mx, _]) = mouse
+            && let Some([mx, my]) = mouse
         {
             let travel = if fine { DIAL_TRAVEL_FINE } else { DIAL_TRAVEL } * fit;
             match dragged {
+                Drag::Tap {
+                    head,
+                    start,
+                    anchor,
+                } => {
+                    let from = self.tap_value(&params, head);
+                    let delta = [mx - anchor[0], my - anchor[1]];
+                    if delta[0].abs().max(delta[1].abs()) > 3.0 * fit {
+                        self.tap_dragged = true;
+                        self.last_tap_press = None;
+                    }
+                    if self.tap_dragged {
+                        let to = self.write_tap(
+                            &params,
+                            head,
+                            moved_tap(head, start, delta, timeline.span(), timeline.half),
+                        );
+                        self.record(Step::Tap { head, from, to });
+                    }
+                }
                 Drag::Dial(dial) => {
                     let param = dial.param(&params);
                     let t = (param.range().normalize(self.drag_start)
@@ -1061,20 +1965,36 @@ impl Process for EchoUi {
                     let to = self.write_dial(&params, dial, value);
                     self.record(Step::Dial { dial, from, to });
                 }
-                Drag::Mode(from) => {
+                Drag::Mode(switch, from) => {
                     // Every detent the hand crosses is written as it is
                     // crossed; the sound follows the knob mid-turn. The step is
                     // written once for the turn, because the frames of a turn are
                     // one act. Record the preceding detent, so returning to
                     // the starting value can fold the step back to nothing.
-                    let last = crate::dsp::MODES as i32 - 1;
-                    let detent =
-                        mode_detent(travel, mx - self.drag_anchor, from as f32 / last as f32);
-                    let previous = self.switch_value(&params, Switch::Mode);
-                    if detent as i32 != previous {
-                        let to = self.write_switch(&params, Switch::Mode, detent as i32);
+                    let last = if switch == Switch::Selector {
+                        2
+                    } else {
+                        crate::dsp::MODES as i32 - 1
+                    };
+                    let detent = if switch == Switch::Selector {
+                        selector_detent(travel, mx - self.drag_anchor, from as f32 / last as f32)
+                    } else {
+                        mode_detent(travel, mx - self.drag_anchor, from as f32 / last as f32)
+                    };
+                    let previous = self.switch_value(&params, switch);
+                    let value = if switch == Switch::Heads {
+                        crate::dsp::drum_mask(detent as i32)
+                    } else {
+                        detent as i32
+                    };
+                    if value != previous
+                        && (switch != Switch::Heads
+                            || mode_index.is_some()
+                            || (mx - self.drag_anchor).abs() > 2.0 * fit)
+                    {
+                        let to = self.write_switch(&params, switch, value);
                         self.record(Step::Switch {
-                            switch: Switch::Mode,
+                            switch,
                             from: previous,
                             to,
                         });
@@ -1087,8 +2007,21 @@ impl Process for EchoUi {
             if let Some(dragged) = self.drag.take() {
                 if let Some(context) = &self.context {
                     match dragged {
+                        Drag::Tap { head, .. } => {
+                            controls::end(Some(context), Dial::TapGain(head).param(&params));
+                            controls::end(Some(context), Self::tap_time_dial(head).param(&params));
+                        }
                         Drag::Dial(dial) => controls::end(Some(context), dial.param(&params)),
-                        Drag::Mode(_) => controls::end(Some(context), &params.mode),
+                        Drag::Mode(switch, _) => {
+                            controls::end(Some(context), switch.param(&params))
+                        }
+                    }
+                }
+                if let Drag::Tap { head, .. } = dragged {
+                    if !self.tap_dragged && hover == Some(Hit::Tap(head)) {
+                        self.toggle_head(&params, head);
+                    } else {
+                        self.last_tap_press = None;
                     }
                 }
                 self.save_preferences();
@@ -1109,13 +2042,13 @@ impl Process for EchoUi {
                         // crossed was written while the drag was still
                         // moving. The column switches cycle, the way a
                         // small switch under a thumb does.
-                        if switch != Switch::Mode {
+                        if !matches!(switch, Switch::Mode | Switch::Heads | Switch::Selector) {
                             let current = self.switch_value(&params, switch);
                             let position = Self::step_position(&params, switch, current, 1);
                             self.set_switch(&params, switch, position);
                         }
                     }
-                    Hit::Dial(_) => {}
+                    Hit::Dial(_) | Hit::Tap(_) | Hit::Tempo => {}
                 }
             }
             self.history.break_gesture();
@@ -1123,7 +2056,16 @@ impl Process for EchoUi {
         // Wheel: one percentile of the range per line for a dial, the same
         // delta a mouse's notch is worth everywhere else; for the mode knob,
         // one detent per line, wrapping.
-        let wheel = if replayed { 0.0 } else { ctx.mouse_wheel() };
+        let wheel = if replayed
+            || self.type_open
+            || self.division_open
+            || self.emulation_open.is_some()
+            || self.tempo_input.focused()
+        {
+            0.0
+        } else {
+            ctx.mouse_wheel()
+        };
         if wheel != 0.0 {
             match hover {
                 Some(Hit::Dial(dial)) => {
@@ -1137,17 +2079,30 @@ impl Process for EchoUi {
                 Some(Hit::Switch(switch)) => {
                     let current = self.switch_value(&params, switch);
                     let step = if wheel > 0.0 { 1 } else { -1 };
-                    let next = Self::step_position(&params, switch, current, step);
+                    let next = if switch == Switch::Heads {
+                        crate::dsp::drum_mask(
+                            (crate::dsp::drum_mode(current).unwrap_or(0) as i32 + step)
+                                .rem_euclid(12),
+                        )
+                    } else {
+                        Self::step_position(&params, switch, current, step)
+                    };
                     self.set_switch(&params, switch, next);
                 }
-                Some(Hit::Cog) | None => {}
+                Some(Hit::Tempo) => {
+                    let value = self.dial_value(&params, Dial::Tempo) + wheel;
+                    controls::begin(self.context.as_ref(), Dial::Tempo.param(&params));
+                    self.set_dial(&params, Dial::Tempo, value);
+                    controls::end(self.context.as_ref(), Dial::Tempo.param(&params));
+                }
+                Some(Hit::Tap(_)) | Some(Hit::Cog) | None => {}
             }
         }
         self.was_down = down;
 
         // ---- drawing, back to front ----
         let title_size = 21.0 * fit;
-        let title = "NICE BRAIN LAG MULTI";
+        let title = "NICE ECHO";
         let title_w = self.text_width(ctx, title, title_size);
         self.text(
             ctx,
@@ -1157,7 +2112,11 @@ impl Process for EchoUi {
             title_size,
             TEXT,
         );
-        let subtitle = "MODELLED ON THE ROLAND RE-201 SPACE ECHO";
+        let subtitle = if drum {
+            "INSPIRED BY THE BINSON ECHOREC"
+        } else {
+            "INSPIRED BY THE ROLAND RE-201 SPACE ECHO"
+        };
         let subtitle_w = self.text_width(ctx, subtitle, 12.0 * fit);
         self.text(
             ctx,
@@ -1167,6 +2126,65 @@ impl Process for EchoUi {
             12.0 * fit,
             MUTED,
         );
+
+        ctx.rectangle(
+            type_at[0],
+            type_at[1],
+            type_half[0],
+            type_half[1],
+            PANEL,
+            0.4,
+        );
+        self.text(
+            ctx,
+            type_at[0],
+            type_at[1],
+            format!("{} ▾", if drum { "Drum" } else { "Tape" }),
+            16.0 * fit,
+            TEXT,
+        );
+
+        if drum {
+            for switch in [Switch::InputModel, Switch::Oversampling] {
+                let (at, half) = layout.emulation(switch, y_title);
+                ctx.rectangle(at[0], at[1], half[0], half[1], PANEL, 0.4);
+                self.text(
+                    ctx,
+                    at[0] - 5.0 * fit,
+                    at[1],
+                    switch.readout(&params, self.switch_value(&params, switch)),
+                    13.0 * fit,
+                    TEXT,
+                );
+                self.text(
+                    ctx,
+                    at[0],
+                    at[1] + 18.0 * fit,
+                    switch.label().into(),
+                    9.0 * fit,
+                    MUTED,
+                );
+                let x = at[0] + half[0] - 9.0 * fit;
+                ctx.line(
+                    x - 3.0 * fit,
+                    at[1] + 2.0 * fit,
+                    x,
+                    at[1] - 2.0 * fit,
+                    MUTED,
+                    fit,
+                    0.5,
+                );
+                ctx.line(
+                    x,
+                    at[1] - 2.0 * fit,
+                    x + 3.0 * fit,
+                    at[1] + 2.0 * fit,
+                    MUTED,
+                    fit,
+                    0.5,
+                );
+            }
+        }
 
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a suspended
@@ -1217,18 +2235,41 @@ impl Process for EchoUi {
             AMBER,
         );
 
-        for (index, head) in GROUPS.iter().enumerate() {
-            let head_w = self.text_width(ctx, head, 13.0 * fit);
-            self.text(
-                ctx,
-                layout.column_x(index) - layout.column_half + head_w / 2.0,
-                layout.y_head,
-                (*head).into(),
-                13.0 * fit,
-                MUTED,
-            );
+        if !drum {
+            for (index, head) in GROUPS.iter().enumerate() {
+                let head_w = self.text_width(ctx, head, 13.0 * fit);
+                self.text(
+                    ctx,
+                    layout.column_x(index) - layout.column_half + head_w / 2.0,
+                    layout.y_head,
+                    (*head).into(),
+                    13.0 * fit,
+                    MUTED,
+                );
+            }
         }
         for row in &rows {
+            if drum {
+                let hot = self.hovered == Some(row.hit)
+                    || matches!(self.drag,Some(Drag::Dial(dial)) if row.hit==Hit::Dial(dial))
+                    || matches!(self.drag,Some(Drag::Mode(Switch::Selector,_)) if row.hit==Hit::Switch(Switch::Selector));
+                if row.hit == Hit::Switch(Switch::Selector) {
+                    self.draw_function_dial(ctx, row, hot, fit);
+                } else {
+                    knob::draw(
+                        ctx,
+                        &self.font,
+                        [row.x, row.y],
+                        row.half,
+                        row.fill,
+                        hot,
+                        row.label,
+                        row.readout.clone(),
+                        fit,
+                    );
+                }
+                continue;
+            }
             let held = matches!(self.drag, Some(Drag::Dial(dial)) if row.hit == Hit::Dial(dial));
             let hot = held || self.hovered == Some(row.hit);
             let lw = self.text_width(ctx, row.label, 13.0 * fit);
@@ -1286,22 +2327,76 @@ impl Process for EchoUi {
             );
         }
 
+        if drum {
+            self.draw_timeline(ctx, &params, timeline);
+            let level = if live {
+                self.shared.drum_level.load().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let x = layout.drum_x(3);
+            let y = layout.drum_y();
+            for layer in (1..=8).rev() {
+                let spread = layer as f32 / 8.0;
+                ctx.circle(
+                    x,
+                    y,
+                    (25.0 + 12.0 * spread) * fit,
+                    Color {
+                        r: 0.1,
+                        g: 1.0,
+                        b: 0.3,
+                        a: level * 0.035 * (1.0 - spread * 0.6),
+                    },
+                    0.35,
+                );
+            }
+            ctx.circle(x, y, 26.0 * fit, PANEL, 0.4);
+            ctx.circle(x, y, 23.0 * fit, rgb(4, 22, 12), 0.41);
+            let shadow = (1.0 - level) * 2.4;
+            let phosphor = Color {
+                r: 0.12 + 0.2 * level,
+                g: 0.35 + 0.65 * level,
+                b: 0.17 + 0.2 * level,
+                a: 1.0,
+            };
+            for ray in 0..=64 {
+                let angle = -2.8 + 5.6 * ray as f32 / 64.0;
+                if angle.abs() >= shadow {
+                    let (sx, sy) = angle.sin_cos();
+                    ctx.line(
+                        x + sx * 5.0 * fit,
+                        y + sy * 5.0 * fit,
+                        x + sx * 21.0 * fit,
+                        y + sy * 21.0 * fit,
+                        phosphor,
+                        1.5 * fit,
+                        0.43,
+                    );
+                }
+            }
+            ctx.circle(x, y, 5.0 * fit, BORE, 0.44);
+            self.text(ctx, x, y - 44.0 * fit, "LEVEL".into(), 13.0 * fit, MUTED);
+        }
+
         // The Mode knob, bottom centre, because twelve positions belong to
         // no one group. The pointer and the lit detent both mark the
         // position the DSP is using — knob and sound read the same cell —
         // and the two lines under it name the position and say, in words
         // the mode table itself writes, what that position routes.
-        let mode_hot = self.hovered == Some(Hit::Switch(Switch::Mode))
-            || matches!(self.drag, Some(Drag::Mode(_)));
-        let mode_value = self
-            .switch_value(&params, Switch::Mode)
-            .clamp(0, crate::dsp::MODES as i32 - 1) as usize;
+        let mode_hot = self.hovered == Some(Hit::Switch(rotary))
+            || matches!(self.drag, Some(Drag::Mode(switch, _)) if switch == rotary);
+        let mode_value = mode_index.unwrap_or(0);
         let mode_angle = |t: f32| (t * 270.0 - 135.0).to_radians();
         self.text(
             ctx,
             mode_x,
-            mode_y + mode_radius + 14.0 * fit,
-            Switch::Mode.label().into(),
+            if drum {
+                mode_y - mode_radius - 14.0 * fit
+            } else {
+                mode_y + mode_radius + 14.0 * fit
+            },
+            rotary.label().into(),
             13.0 * fit,
             if mode_hot { AMBER } else { MUTED },
         );
@@ -1309,7 +2404,7 @@ impl Process for EchoUi {
         // one lit the way the panel's own switch clicks into a notch.
         for position in 0..crate::dsp::MODES {
             let a = mode_angle(position as f32 / (crate::dsp::MODES - 1) as f32);
-            let on = position == mode_value;
+            let on = Some(position) == mode_index;
             ctx.line(
                 mode_x + a.sin() * mode_radius * 1.06,
                 mode_y + a.cos() * mode_radius * 1.06,
@@ -1326,33 +2421,59 @@ impl Process for EchoUi {
         }
         ctx.circle(mode_x, mode_y, mode_radius, PANEL, 0.5);
         ctx.circle(mode_x, mode_y, mode_radius * 0.66, BORE, 0.52);
-        let a = mode_angle(mode_value as f32 / (crate::dsp::MODES - 1) as f32);
-        ctx.line(
-            mode_x,
-            mode_y,
-            mode_x + a.sin() * mode_radius * 0.9,
-            mode_y + a.cos() * mode_radius * 0.9,
-            if mode_hot { AMBER } else { TEXT },
-            3.0 * fit,
-            0.55,
-        );
+        if mode_index.is_some() {
+            let a = mode_angle(mode_value as f32 / (crate::dsp::MODES - 1) as f32);
+            ctx.line(
+                mode_x,
+                mode_y,
+                mode_x + a.sin() * mode_radius * 0.9,
+                mode_y + a.cos() * mode_radius * 0.9,
+                if mode_hot { AMBER } else { TEXT },
+                3.0 * fit,
+                0.55,
+            );
+        }
         // The panel number, then what the position routes — the caption
         // built from the mask the mixer itself reads, so label and sound
         // cannot disagree.
         self.text(
             ctx,
             mode_x,
-            mode_y - mode_radius - 18.0 * fit,
-            Switch::Mode.readout(&params, mode_value as i32),
+            if drum {
+                mode_y - mode_radius - 30.0 * fit
+            } else {
+                mode_y - mode_radius - 18.0 * fit
+            },
+            if drum {
+                mode_index
+                    .map(|value| (value + 1).to_string())
+                    .unwrap_or_else(|| {
+                        if rotary_value == 0 {
+                            "Off".into()
+                        } else {
+                            "Custom".into()
+                        }
+                    })
+            } else {
+                Switch::Mode.readout(&params, mode_value as i32)
+            },
             16.0 * fit,
             if mode_hot { AMBER } else { TEXT },
         );
         self.text(
             ctx,
             mode_x,
-            mode_y - mode_radius - 36.0 * fit,
-            crate::dsp::mode_caption(mode_value as i32),
-            12.0 * fit,
+            if drum {
+                mode_y - mode_radius - 47.0 * fit
+            } else {
+                mode_y - mode_radius - 36.0 * fit
+            },
+            if drum {
+                crate::dsp::drum_caption(rotary_value).replace("Heads ", "")
+            } else {
+                crate::dsp::mode_caption(mode_value as i32)
+            },
+            if drum { 10.0 } else { 12.0 } * fit,
             if mode_hot { AMBER } else { MUTED },
         );
 
@@ -1365,7 +2486,7 @@ impl Process for EchoUi {
                 y_title,
                 &self.icon_font,
                 "\u{f6aa}",
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if hover == Some(Hit::Cog) {
                     AMBER
@@ -1381,6 +2502,7 @@ impl Process for EchoUi {
         // that a player who wound the Intensity into a howl has a thing to point
         // at. They stand on the title's line beside the cog, and they are painted
         // here, after every plate, so nothing comes over them.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things a
@@ -1392,7 +2514,7 @@ impl Process for EchoUi {
                 self.text(
                     ctx,
                     cog_x - 140.0 * fit,
-                    -h / 2.0 + 46.0 * fit,
+                    h / 2.0 - 85.0 * fit,
                     message,
                     12.0 * fit,
                     AMBER,
@@ -1403,7 +2525,7 @@ impl Process for EchoUi {
                 self.text(
                     ctx,
                     cog_x,
-                    -h / 2.0 + 10.0 * fit,
+                    h / 2.0 - 105.0 * fit,
                     format!("DROPS {drops}"),
                     10.0 * fit,
                     MUTED,
@@ -1413,7 +2535,12 @@ impl Process for EchoUi {
 
         // A tooltip last, above everything, for whatever the pointer rests on
         // while nothing is being dragged.
-        if self.drag.is_none() {
+        if self.drag.is_none()
+            && !self.type_open
+            && !self.division_open
+            && self.emulation_open.is_none()
+            && !self.tempo_input.focused()
+        {
             let tip = match hover {
                 Some(Hit::Dial(dial)) => Some(format!(
                     "{}: {}",
@@ -1434,11 +2561,111 @@ impl Process for EchoUi {
                     switch.tip(),
                     switch.readout(&params, self.switch_value(&params, switch))
                 )),
+                Some(Hit::Tap(head)) => Some(format!(
+                    "Tap {}: click on/off; drag gain/timing; double-click resets; right-click also toggles",
+                    head + 1
+                )),
+                Some(Hit::Tempo) => {
+                    Some("Click to type tempo in BPM; wheel adjusts by 1 BPM".into())
+                }
                 Some(Hit::Cog) => Some("Audio settings — devices, rates and buffers".into()),
                 None => None,
             };
             if let Some(tip) = tip {
                 nice_common::tooltip::draw(ctx, &self.font, &tip, fit);
+            }
+        }
+        if self.division_open {
+            let choices: Vec<_> = crate::dsp::DRUM_DIVISION_LABELS
+                .iter()
+                .map(|name| (name.to_string(), name.to_string()))
+                .collect();
+            let response = nice_common::dropdown::draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                // The compact field is narrower than a menu row: leave room
+                // for five-character rhythms (1/16t), padding and scrollbar.
+                nice_common::dropdown::Placement::Row(division_at, [64.0 * fit, division_half[1]]),
+                0.95,
+                pressed && popup_was_open,
+                &choices,
+                self.switch_value(&params, Switch::Division) as usize,
+                "",
+                "Rhythm",
+                false,
+                &mut self.type_scroll,
+                &mut self.type_dragging,
+            );
+            if let Some(index) = response.picked {
+                self.set_switch(&params, Switch::Division, index as i32);
+                self.division_open = false;
+            } else if (pressed && popup_was_open && !response.consumed)
+                || ctx.key_down(frost::KeyCode::Escape)
+            {
+                self.division_open = false;
+            }
+        }
+        if let Some(switch) = self.emulation_open {
+            let (at, half) = layout.emulation(switch, y_title);
+            let choices: Vec<_> = switch
+                .positions()
+                .iter()
+                .map(|name| (name.to_string(), name.to_string()))
+                .collect();
+            let response = nice_common::dropdown::draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                nice_common::dropdown::Placement::Row(at, [80.0 * fit, half[1]]),
+                0.95,
+                pressed && popup_was_open,
+                &choices,
+                self.switch_value(&params, switch) as usize,
+                "",
+                switch.label(),
+                false,
+                &mut self.type_scroll,
+                &mut self.type_dragging,
+            );
+            if let Some(index) = response.picked {
+                self.set_switch(&params, switch, index as i32);
+                self.emulation_open = None;
+            } else if (pressed && popup_was_open && !response.consumed)
+                || ctx.key_down(frost::KeyCode::Escape)
+            {
+                self.emulation_open = None;
+            }
+        }
+        if self.type_open {
+            let response = nice_common::dropdown::draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                nice_common::dropdown::Placement::Row(type_at, type_half),
+                0.95,
+                pressed && popup_was_open,
+                &[
+                    ("Tape".into(), "Tape".into()),
+                    ("Drum".into(), "Drum".into()),
+                ],
+                self.switch_value(&params, Switch::Type) as usize,
+                "",
+                "Type",
+                false,
+                &mut self.type_scroll,
+                &mut self.type_dragging,
+            );
+            if let Some(index) = response.picked {
+                self.set_switch(&params, Switch::Type, index as i32);
+                self.type_open = false;
+            } else if (pressed && popup_was_open && !response.consumed)
+                || ctx.key_down(frost::KeyCode::Escape)
+            {
+                self.type_open = false;
             }
         }
     }
@@ -1451,6 +2678,149 @@ mod tests {
     use super::{
         Command, Dial, Direction, History, Ink, Layout, Pair, Placement, Step, Switch, mode_detent,
     };
+
+    #[test]
+    fn fader_lane_fits_below_the_dial_and_above_the_bottom_meters() {
+        for (w, h) in [(620.0, 400.0), (900.0, 520.0), (1400.0, 800.0)] {
+            let layout = Layout::new(w, h);
+            let line = layout.timeline();
+            assert!(
+                line.y + line.half + 19.0 * layout.fit
+                    < layout.drum_y() - layout.drum_radius() - 35.0 * layout.fit
+            );
+            assert!(line.y - line.half - 33.0 * layout.fit > layout.meter_y(h) + 10.0 * layout.fit);
+            assert!(
+                layout.drum_x(3) - 37.0 * layout.fit
+                    > layout.drum_x(2) + layout.drum_radius() * 1.3
+            );
+            assert!(
+                layout.drum_x(3) + 37.0 * layout.fit
+                    < layout.drum_x(4) - layout.drum_radius() * 1.3
+            );
+        }
+    }
+
+    #[test]
+    fn original_drum_row_and_emulation_dropdowns_fit_resized_windows() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        for (w, h) in [
+            (620.0, 400.0),
+            (900.0, 400.0),
+            (900.0, 520.0),
+            (1400.0, 800.0),
+        ] {
+            let l = Layout::new(w, h);
+            let f = l.fit;
+            let rows = ui.rows(&plugin.params, &l, true);
+            let expected = [
+                (0, Hit::Dial(Dial::DrumInput)),
+                (1, Hit::Dial(Dial::DrumSwell)),
+                (2, Hit::Dial(Dial::DrumVolume)),
+                (4, Hit::Dial(Dial::DrumTone)),
+                (5, Hit::Switch(Switch::Selector)),
+            ];
+            assert_eq!(rows.len(), expected.len());
+            for (row, (slot, hit)) in rows.iter().zip(expected) {
+                assert_eq!(row.x, l.drum_x(slot));
+                assert!(row.hit == hit);
+                assert_eq!(row.y, l.drum_y());
+            }
+            for slot in 0..7 {
+                assert!(l.drum_x(slot).abs() + l.drum_radius() * 1.3 < w / 2.0);
+                if slot < 6 {
+                    assert!(
+                        l.drum_x(slot) + l.drum_radius() * 1.3
+                            < l.drum_x(slot + 1) - l.drum_radius() * 1.3
+                    );
+                }
+            }
+            let y = h / 2.0 - 26.0 * f;
+            let (ty, th) = l.type_selector(y);
+            let (input, ih) = l.emulation(Switch::InputModel, y);
+            let (os, oh) = l.emulation(Switch::Oversampling, y);
+            assert!(ty[0] + th[0] + 4.0 * f < input[0] - ih[0]);
+            assert!(input[0] + ih[0] + 4.0 * f < os[0] - oh[0]);
+            let pair = arrows(w, f, y);
+            let load_left = nice_common::presets::positions(&pair)[0][0] - pair.touch;
+            let (bpm, bh) = l.header_field(2, y);
+            let (rhythm, rh) = l.header_field(3, y);
+            assert!(os[0] + oh[0] + 4.0 * f < bpm[0] - bh[0]);
+            assert!(bpm[0] + bh[0] + 4.0 * f < rhythm[0] - rh[0]);
+            assert!(rhythm[0] + rh[0] + 4.0 * f < load_left);
+            assert!(y + 22.5 * f < h / 2.0);
+            assert!(l.drum_y() + l.drum_radius() * 1.3 < y - 30.0 * f);
+            assert!(bpm[1] - bh[1] > l.drum_y() + l.drum_radius() * 1.3 + 10.0 * f);
+        }
+    }
+    #[test]
+    fn function_dial_has_three_detents_and_its_drag_is_one_undo_step() {
+        use super::*;
+        assert_eq!(selector_detent(200.0, 0.0, 0.5), 1);
+        assert_eq!(selector_detent(200.0, 49.0, 0.0), 0);
+        assert_eq!(selector_detent(200.0, 51.0, 0.0), 1);
+        assert_eq!(selector_detent(200.0, 151.0, 0.0), 2);
+        assert_eq!(selector_detent(200.0, -500.0, 1.0), 0);
+        assert_eq!(selector_detent(200.0, 500.0, 0.0), 2);
+        let mut history = History::default();
+        history.record_control(
+            Step::Switch {
+                switch: Switch::Selector,
+                from: 0,
+                to: 1,
+            },
+            true,
+        );
+        history.record_control(
+            Step::Switch {
+                switch: Switch::Selector,
+                from: 1,
+                to: 2,
+            },
+            true,
+        );
+        assert!(matches!(
+            history.undo(),
+            Some(Step::Switch {
+                switch: Switch::Selector,
+                from: 0,
+                to: 2
+            })
+        ));
+        history.commit(Direction::Undo);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn type_selector_fits_between_title_and_preset_toolbar() {
+        for (w, h) in [(620.0, 400.0), (900.0, 520.0), (1400.0, 800.0)] {
+            let layout = Layout::new(w, h);
+            let y = h / 2.0 - 26.0 * layout.fit;
+            let (at, half) = layout.type_selector(y);
+            let title_end = -w / 2.0
+                + 22.0 * layout.fit
+                + "NICE ECHO".len() as f32 * 7.0 * 21.0 / 12.0 * layout.fit;
+            let pair = arrows(w, layout.fit, y);
+            let load_left = nice_common::presets::positions(&pair)[0][0] - pair.touch;
+            assert!(at[0] - half[0] > title_end + 8.0 * layout.fit);
+            assert!(at[0] + half[0] < load_left - 8.0 * layout.fit);
+            assert!(at[1] + half[1] < h / 2.0);
+        }
+    }
+
+    #[test]
+    fn changing_type_is_undoable_and_drives_the_standalone_cell() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.set_switch(&plugin.params, Switch::Type, 1);
+        assert_eq!(plugin.shared.echo_type.load(), 1);
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert_eq!(plugin.shared.echo_type.load(), 0);
+        ui.apply_history(&plugin.params, Direction::Redo);
+        assert_eq!(plugin.shared.echo_type.load(), 1);
+    }
 
     #[test]
     fn undo_cancels_the_active_drag_until_the_pointer_is_released() {
@@ -1491,15 +2861,23 @@ mod tests {
         // The layout is the controls' own choice of column and row. Two claiming
         // one slot would draw one over the other, and a player would spend the
         // rest of the session dragging a control they cannot see.
-        let mut slots: Vec<(usize, usize)> = Dial::ALL
-            .iter()
-            .filter_map(|dial| dial.slot())
-            .chain(Switch::ALL.iter().filter_map(|switch| switch.slot()))
-            .collect();
-        let count = slots.len();
-        slots.sort_unstable();
-        slots.dedup();
-        assert_eq!(slots.len(), count, "two controls were given the same slot");
+        for drum in [false, true] {
+            let mut slots: Vec<(usize, usize)> = Dial::ALL
+                .iter()
+                .filter(|dial| dial.is_drum() == drum)
+                .filter_map(|dial| dial.slot())
+                .chain(
+                    Switch::ALL
+                        .iter()
+                        .filter(|switch| switch.visible(drum))
+                        .filter_map(|switch| switch.slot()),
+                )
+                .collect();
+            let count = slots.len();
+            slots.sort_unstable();
+            slots.dedup();
+            assert_eq!(slots.len(), count, "overlapping controls in drum={drum}");
+        }
         // The Mode knob is the one control outside the grid, and it is drawn
         // by name — so exactly one control may opt out.
         let outside = Dial::ALL
@@ -1510,7 +2888,7 @@ mod tests {
                 .iter()
                 .filter(|switch| switch.slot().is_none())
                 .count();
-        assert_eq!(outside, 1);
+        assert_eq!(outside, 12);
     }
 
     #[test]
@@ -1847,9 +3225,9 @@ mod tests {
         // The words the control prints beside itself, which are the words the
         // operator just watched move.
         assert_eq!(dial(Dial::Intensity, 0.0, 0.42).label(), "INTENSITY 42%");
-        assert_eq!(click(Switch::Echo, 0, 1).label(), "ECHO SWITCH Echo");
+        assert_eq!(click(Switch::Echo, 0, 1).label(), "ECHO/NORMAL Echo");
         assert_eq!(click(Switch::OutputLevel, 2, 0).label(), "OUTPUT LEVEL H");
-        assert_eq!(turn(0, 6).label(), "MODE 7");
+        assert_eq!(turn(0, 6).label(), "MODE SELECTOR 7");
         // The repeat rate is the one dial whose readout is not a percentage, and
         // its label is the same caption with the milliseconds the panel prints.
         assert_eq!(
@@ -1859,28 +3237,20 @@ mod tests {
         // A position the panel does not have — from a settings file, say, at
         // either end of the integers — is still a step, and still says which
         // control it belongs to.
-        assert_eq!(turn(0, 40).label(), "MODE ?");
-        assert_eq!(click(Switch::Echo, 0, -2).label(), "ECHO SWITCH ?");
+        assert_eq!(turn(0, 40).label(), "MODE SELECTOR ?");
+        assert_eq!(click(Switch::Echo, 0, -2).label(), "ECHO/NORMAL ?");
 
-        // The number the stack folds on: the dials as they are declared, the
-        // switches counted after them, and no number at all for a click.
-        assert_eq!(
-            dial(Dial::RepeatRate, 0.0, 1.0)
-                .gesture()
-                .map(|(_, c, _)| c),
-            Some(0)
-        );
-        assert_eq!(
-            dial(Dial::ReverbVolume, 0.0, 1.0)
-                .gesture()
-                .map(|(_, c, _)| c),
-            Some((Dial::ALL.len() - 1) as u64)
-        );
-        assert_eq!(
-            turn(0, 1).gesture().map(|(_, c, _)| c),
-            Some(Dial::ALL.len() as u64),
-            "the Mode knob stands after every dial, so a turn never folds onto one"
-        );
+        // Every drag target needs its own history key, across both models.
+        let mut keys: Vec<_> = Dial::ALL
+            .iter()
+            .map(|control| dial(*control, 0.0, 1.0).gesture().unwrap().1)
+            .collect();
+        keys.push(turn(0, 1).gesture().unwrap().1);
+        keys.push(click(Switch::Heads, 1, 2).gesture().unwrap().1);
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), count, "two distinct controls share a drag key");
         assert_eq!(
             click(Switch::Echo, 0, 1).gesture(),
             None,
@@ -1892,13 +3262,7 @@ mod tests {
     /// The pair as the panel places it, so the test argues about the same numbers
     /// the drawing does.
     fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
-        Pair {
-            at: [w / 2.0 - 26.0 * fit - 58.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar([w / 2.0 - 26.0 * fit - 84.0, y_title], Ink::default())
     }
 
     #[test]
@@ -1952,7 +3316,7 @@ mod tests {
             // each of them is printed at.
             let glyph = |size: f32| 7.0 * (size / 12.0) * fit;
             let margin = -width / 2.0 + 22.0 * fit;
-            let title = margin + "NICE BRAIN LAG MULTI".len() as f32 * glyph(21.0);
+            let title = margin + "NICE ECHO".len() as f32 * glyph(21.0);
             let subtitle =
                 margin + "MODELLED ON THE ROLAND RE-201 SPACE ECHO".len() as f32 * glyph(12.0);
             assert!(
@@ -1962,5 +3326,223 @@ mod tests {
                 arrows.at[0] - arrows.touch
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn diagonal_drag_changes_gain_and_timing_without_jumping() {
+        let initial = TapValue {
+            gain: 0.0,
+            time: 0.5,
+        };
+        assert_eq!(moved_tap(1, initial, [0.0, 0.0], 200.0, 32.0), initial);
+        assert_eq!(
+            moved_tap(1, initial, [50.0, 16.0], 200.0, 32.0),
+            TapValue {
+                gain: 3.0,
+                time: 0.75
+            }
+        );
+        assert_eq!(
+            moved_tap(1, initial, [-500.0, -100.0], 200.0, 32.0),
+            TapValue {
+                gain: -6.0,
+                time: 0.01
+            }
+        );
+        assert_eq!(
+            moved_tap(1, initial, [500.0, 100.0], 200.0, 32.0),
+            TapValue {
+                gain: 6.0,
+                time: 0.99
+            }
+        );
+    }
+
+    #[test]
+    fn fourth_tap_stretches_global_duration_without_changing_head_ratios() {
+        let initial = TapValue {
+            gain: 0.0,
+            time: 100.0,
+        };
+        let moved = moved_tap(3, initial, [200.0, 0.0], 200.0, 32.0);
+        assert_eq!(moved.time, 50.0);
+        let old = crate::dsp::drum_seconds(initial.time, 3);
+        let new = crate::dsp::drum_seconds(moved.time, 3);
+        assert!((old - 0.3).abs() < 1e-6);
+        assert!((new - 0.6).abs() < 1e-6);
+        assert!((new * 0.25 - 0.15).abs() < 1e-6);
+        assert_eq!(
+            moved_tap(3, initial, [-1000.0, 0.0], 200.0, 32.0).time,
+            400.0
+        );
+        assert_eq!(
+            moved_tap(3, initial, [10000.0, 0.0], 200.0, 32.0).time,
+            20.0
+        );
+    }
+
+    #[test]
+    fn timeline_spans_the_outer_knob_centers_and_timing_fields_join_the_header() {
+        for (w, h) in [(620.0, 400.0), (900.0, 520.0), (1400.0, 800.0)] {
+            let layout = Layout::new(w, h);
+            let line = layout.timeline();
+            let (tempo, tempo_half) = line.tempo();
+            let (rhythm, rhythm_half) = line.division();
+            assert!(line.left > -w / 2.0);
+            assert!(line.span() > 120.0 * layout.fit);
+            assert!(tempo[0] - tempo_half[0] > -w / 2.0 + 20.0 * layout.fit);
+            assert_eq!(line.left, layout.drum_x(0));
+            assert_eq!(line.right, layout.drum_x(6));
+            let title_y = h / 2.0 - 26.0 * layout.fit;
+            assert_eq!(tempo[1], title_y);
+            assert_eq!(rhythm[1], title_y);
+            let (os, oh) = layout.emulation(Switch::Oversampling, title_y);
+            assert!(tempo[0] - tempo_half[0] > os[0] + oh[0]);
+            assert!(
+                layout.drum_x(6) - layout.drum_radius()
+                    > layout.drum_x(5) + layout.drum_radius() * 1.3
+            );
+            assert!(rhythm[0] - rhythm_half[0] > tempo[0] + tempo_half[0]);
+            assert!(rhythm[0] + rhythm_half[0] < w / 2.0 - 20.0 * layout.fit);
+            assert!(
+                line.y + line.half + 20.0 * layout.fit
+                    < layout.drum_y() - layout.drum_radius() - 53.0 * layout.fit
+            );
+            assert!(line.y - line.half - 34.0 * layout.fit > layout.meter_y(h) + 10.0 * layout.fit);
+        }
+    }
+
+    #[test]
+    fn a_diagonal_drag_is_one_undo_step_for_both_parameters() {
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let initial = TapValue {
+            gain: 0.0,
+            time: 0.5,
+        };
+        ui.drag = Some(Drag::Tap {
+            head: 1,
+            start: initial,
+            anchor: [0.0, 0.0],
+        });
+        for to in [
+            TapValue {
+                gain: 1.0,
+                time: 0.55,
+            },
+            TapValue {
+                gain: 3.0,
+                time: 0.75,
+            },
+        ] {
+            let from = TapValue {
+                gain: plugin.shared.drum_tap_gain_db[1].load(),
+                time: plugin.shared.drum_tap_positions[1].load(),
+            };
+            let actual = ui.write_tap(&plugin.params, 1, to);
+            ui.record(Step::Tap {
+                head: 1,
+                from,
+                to: actual,
+            });
+        }
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!((plugin.shared.drum_tap_gain_db[1].load() - initial.gain).abs() < 1e-6);
+        assert!((plugin.shared.drum_tap_positions[1].load() - initial.time).abs() < 1e-6);
+        assert!(!ui.history.can_undo());
+        ui.apply_history(&plugin.params, Direction::Redo);
+        assert!((plugin.shared.drum_tap_gain_db[1].load() - 3.0).abs() < 1e-6);
+        assert!((plugin.shared.drum_tap_positions[1].load() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn last_tap_reset_is_300_ms_from_any_rhythm_and_undo_restores_all_three_values() {
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let old = TapValue {
+            gain: 4.0,
+            time: 140.0,
+        };
+        for division in 0..15 {
+            ui.restore_tap4(&plugin.params, old, division);
+            ui.reset_tap(&plugin.params, 3);
+            assert_eq!(plugin.shared.drum_tap_gain_db[3].load(), 0.0);
+            assert!(
+                (crate::dsp::drum_seconds(
+                    plugin.shared.drum_tempo.load(),
+                    plugin.shared.drum_division.load()
+                ) - 0.3)
+                    .abs()
+                    < 1e-6
+            );
+        }
+        ui.history = History::default();
+        ui.record(Step::Tap4Reset {
+            from: old,
+            division: 8,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert_eq!(plugin.shared.drum_tap_gain_db[3].load(), 4.0);
+        assert_eq!(plugin.shared.drum_tempo.load(), 140.0);
+        assert_eq!(plugin.shared.drum_division.load(), 8);
+        assert!(!ui.history.can_undo());
+        ui.apply_history(&plugin.params, Direction::Redo);
+        assert_eq!(plugin.shared.drum_tap_gain_db[3].load(), 0.0);
+        assert_eq!(plugin.shared.drum_tempo.load(), 100.0);
+        assert_eq!(plugin.shared.drum_division.load(), 3);
+    }
+
+    #[test]
+    fn reset_restores_nominal_timing_and_gain_and_rhythm_has_all_requested_variants() {
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let value = TapValue {
+            gain: 4.0,
+            time: 0.7,
+        };
+        for head in 0..3 {
+            ui.write_tap(&plugin.params, head, value);
+            ui.reset_tap(&plugin.params, head);
+            assert_eq!(plugin.shared.drum_tap_gain_db[head].load(), 0.0);
+            assert_eq!(
+                plugin.shared.drum_tap_positions[head].load(),
+                (head + 1) as f32 * 0.25
+            );
+        }
+        ui.write_tap(
+            &plugin.params,
+            3,
+            TapValue {
+                gain: 4.0,
+                time: 140.0,
+            },
+        );
+        ui.reset_tap(&plugin.params, 3);
+        assert_eq!(plugin.shared.drum_tap_gain_db[3].load(), 0.0);
+        assert_eq!(plugin.shared.drum_tempo.load(), 100.0);
+        assert_eq!(plugin.shared.drum_division.load(), 3);
+        assert!(
+            (crate::dsp::drum_seconds(
+                plugin.shared.drum_tempo.load(),
+                plugin.shared.drum_division.load()
+            ) - 0.3)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(Switch::Division.positions().len(), 15);
+        assert_eq!(Switch::Division.positions()[3], "1/8");
+        assert_eq!(Switch::Division.positions()[8], "1/8.");
+        assert_eq!(Switch::Division.positions()[13], "1/8t");
+        ui.tempo_input.adopt("200".into());
+        ui.commit_tempo(&plugin.params);
+        assert!((plugin.shared.drum_tempo.load() - 200.0).abs() < 1e-4);
+        ui.tempo_input.adopt("NaN".into());
+        ui.commit_tempo(&plugin.params);
+        assert!((plugin.shared.drum_tempo.load() - 200.0).abs() < 1e-4);
     }
 }

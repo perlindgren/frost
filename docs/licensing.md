@@ -202,7 +202,7 @@ applications and rack, with one shared notice set:
 
 ```sh
 cargo xtask package-release -p nice-tuner -p nice-nam -p nice-dist -p nice-phase \
-  -p nice-clone -p nice-echo -p nice-ecomplex -p nice-wah -p nice-pi-face \
+  -p nice-echo -p nice-wah -p nice-pi-face \
   -p nice-eq -p nice-rack --release --target aarch64-apple-darwin --locked
 ```
 

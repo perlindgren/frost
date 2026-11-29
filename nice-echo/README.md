@@ -1,11 +1,127 @@
-# Nice Brain Lag Multi
+# Nice Echo
+
+The top-row **Type** dropdown selects **Tape** (RE-201-inspired three-head
+tape delay with spring reverb) or **Drum** (Echorec-inspired four-head magnetic
+drum). Both use the same mono CLAP/VST3 plugin and standalone application.
+These are independent approximations, with no manufacturer affiliation.
+
+Tape retains all existing parameter IDs and defaults. The new `echo_type`
+parameter is 0 for Tape (including older sessions) and 1 for Drum. Standalone
+saves it as `echo_type` in `nice-echo-settings.ron`. Switching type clears the
+previous tail without allocating; mode changes within a type keep the tail.
+Nice Ecomplex and the separate Nice Clone plugin are retired. Their saved plugin
+instances are not automatically migrated; Clone remains a Nice Dist model.
+
+## Drum model
+
+The reference is the Echorec T7E. The [Effectrode technical article](https://www.effectrode.com/knowledge-base/binson-echorec-schematic/)
+identifies the valve input/record path, cathode-follower output, head-switch
+combinations, and level-indicator circuitry. It is a linked reference only:
+no article text, diagrams, scans or artwork are included in this repository or
+its releases. The code and explanatory text here are independently written.
+The model is schematic-informed, not a calibrated circuit simulation.
+The [Binson Echorec manual (PDF, hosted by Effectrode)](https://www.effectrode.com/wp-content/uploads/2018/08/binson_echorec_manual.pdf)
+is an additional operating/control reference; the PDF is linked, not bundled.
+
+The Drum main row follows the original control order, left to right:
+**Input Control**, **Length of Swell**, **Volume**, the tube **Level** indicator,
+**Bass / Treble**, a three-position **Echo / Rep / Swell** dial, and the
+twelve-position **Selector Switch**. Continuous controls are dials rather than
+slider rows. The function dial uses three detents; the head selector uses twelve.
+Drag or wheel either rotary to select its position; a drag is one undo step.
+Echo disables repeat feedback, Repeat enables it, and Swell blends selected
+heads with all-head diffusion.
+
+The digital emulation choices **Input Tube** and **Oversampling** are compact
+dropdowns on the top row. Their values still use the same host parameters,
+standalone settings and undo path as before.
+There is no spring reverb or spring-volume control in Drum. The timeline to
+below Switch is an extension to the fixed-speed vintage reference. Its
+default **100 BPM / 1/8** gives a 300 ms last tap: the four heads initially read
+at **75, 150, 225 and 300 ms**. Rhythm values are fractions of a 4/4 bar, with
+straight, dotted (`.`) and triplet (`t`) variants from 1/1 through 1/16.
+
+Drag a tap vertically to set its gain (±6 dB), horizontally to move its timing.
+Tap four instead stretches the complete timeline by changing tempo; the other
+heads retain their relative positions. Fixed ticks mark the nominal 25%, 50% and 75% positions. Double-click
+resets a tap to 0 dB and its nominal position; tap four restores **300 ms**
+by resetting tempo to **100 BPM** and rhythm to **1/8** as one undo step.
+The other heads retain their relative timing positions.
+Clicking a fader (or its number) toggles its head; right-click also toggles.
+Dragging does not toggle. Positive gain is green, negative gain amber, and
+0 dB is neutral; disabled heads are dim. The tempo field accepts a typed BPM or
+mouse-wheel adjustment; the adjacent dropdown selects the rhythm. Both sit on the top row, immediately to the right of Oversampling. The time
+lane spans from the center of Input Control to the center of Selector Switch. Edits use
+host parameters in plugins and are persisted immediately in standalone, with
+one undo step for a complete two-dimensional drag.
+
+The original three channel buttons enable the shared effect for the corresponding
+physical input/output socket pairs; an unselected channel passes dry (manual,
+operating instructions 5 and 13). They are separate from playback-head selection.
+Our mono plugin models one such effect path rather than three hardware I/O pairs.
+
+The faders replace the separate head-enable buttons.
+The rotary pointer follows any matching switch position. An unmatched mask
+shows **Custom**, with neither pointer nor lit detent; all-off shows **Off**.
+In Swell mode the extra diffuse component still includes all heads independently
+of Switch. The four-bit mask is the sole stored head selection, so the faders,
+host automation, undo and restored state agree.
+
+Drum uses its own saved parameters: `drum_input`, `drum_swell`, `drum_volume`,
+`drum_tone`, `drum_tempo`, `drum_division`, `drum_gain_1` through
+`drum_gain_4`, `drum_position_1` through `drum_position_3`,
+`drum_selector` (Echo 0 / Repeat 1 / Swell 2), and
+`drum_heads` (bits 0–3 enable heads 1–4), and `drum_oversampling`
+(standalone factors 1/2/4/8, with 8x default). Tape parameters keep their existing IDs;
+switching type does not overwrite the other model's control positions. Standalone
+stores the tap arrays as `drum_tap_gain_db` and `drum_tap_positions`.
+
+The input and cathode-follower output stages now use reduced-order ECC83
+load-line models, with physical RC coupling and explicit voltage calibration.
+The record stage remains a valve-style approximation; magnetic saturation is
+not implemented. Input grid-leak bias and coupling-capacitor charging use a published measured
+grid-current law. The chosen representative tube predicts about -0.359 V at
+the input grid and 67.8 V at its plate; it is not calibrated to a particular
+original unit. The output DC annotation conflicts with the drawn circuit. See the [amplifier model, assumptions,
+measurements and plot commands](docs/drum-amplifiers.md).
+
+**Input Tube** selects three stages (also available to automation and saved as
+`drum_input_model` in standalone settings):
+
+- **Simple (0):** earlier zero-grid-bias plate law and linear input coupling.
+- **Grid-leak (1, default):** the same plate law with measured grid current,
+  calculated bias and dynamic input-capacitor charging.
+- **Full (2):** measured RSD-1 plate and grid characteristics together, plus
+  the same dynamic coupling. This is a characteristic model, not a complete
+  parasitic/full-unit simulation.
+
+All retain normalized small-signal gain for comparison. Changes crossfade
+input paths without clearing the echo tail or changing latency. The output
+and record stages are shared and unaffected by this selector.
+
+**Oversampling** offers Off, 2x, 4x and 8x using the same FIR resampler as Nice
+Dist. Drum's complete processing loop runs at the elevated rate; allocation-free
+factor changes fade and clear the old tail. Both Tape and Drum report a fixed
+32-host-sample latency, including Off, to keep host compensation stable.
+Internal samples may exceed ±1; use output headroom before the final device.
+
+The green **Level** eye monitors the input mixer (new input plus feedback),
+before the record amplifier, its filtering, wet Volume and final dry/wet sum.
+This matches the reference mixer-to-T3/3B detector connection. It uses an 8 ms
+attack and 250 ms release. Its glow and fan closure saturate monotonically as
+level rises. This is an original drawing inspired by an EM81 indicator, not
+copied artwork. Its calibration is a display choice; it is not a dBFS meter or
+a measured reproduction of a particular unit's detector/trimmer setting.
+Input/output dBFS meters sit at the bottom for both models.
+
+## Tape model
 
 An independent tape delay inspired by the **Roland RE-201 Space Echo** as a CLAP/VST3 plugin: a tape
 loop with one record head and three playback heads, a spring reverb tank
 riding beside it, and the machine's twelve-position mode selector that
 decides which heads and whether the spring reach the output. Wow and
 flutter live in the transport, saturation lives in the record path, and the
-tone stack shapes what comes back. *Nice Brain Lag Multi* is this crate's own name;
+tone stack shapes what comes back. *Nice Echo* is this crate's own name;
 "Roland RE-201 Space Echo" is the name of the machine being modelled, used
 here only to say what the subject is — the repository rule is that brand
 names never become our product names.
@@ -269,7 +385,7 @@ The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone
 activation follows the shared activate/reset sequence.
 
-The displayed product name is **Nice Brain Lag Multi**. The `nice-echo` package, plugin
+The displayed product name is **Nice Echo**. The `nice-echo` package, plugin
 IDs, settings filename and legacy `Nice Echo` bundle filename remain stable
 so existing projects and rack paths still resolve.
 

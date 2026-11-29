@@ -2010,22 +2010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nice-clone"
-version = "0.1.0"
-dependencies = [
- "allocation-counter",
- "crossbeam",
- "frost",
- "nice-common",
- "nice-plug",
- "nice-plugin",
- "plugin-buffer",
- "ron",
- "rtrb 0.4.1",
- "serde",
-]
-
-[[package]]
 name = "nice-common"
 version = "0.1.0"
 dependencies = [
@@ -2059,22 +2043,6 @@ dependencies = [
 
 [[package]]
 name = "nice-echo"
-version = "0.1.0"
-dependencies = [
- "allocation-counter",
- "crossbeam",
- "frost",
- "nice-common",
- "nice-plug",
- "nice-plugin",
- "plugin-buffer",
- "ron",
- "rtrb 0.4.1",
- "serde",
-]
-
-[[package]]
-name = "nice-ecomplex"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",

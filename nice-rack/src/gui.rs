@@ -3632,13 +3632,9 @@ impl Process for RackUi {
         // and answers the same way: dim while its own half of the stack is
         // empty, since a button that would only say "nothing to undo" is a
         // message, not a button.
-        let arrows = nice_common::history::buttons::Pair {
-            at: [gx - 84.0, gy],
-            pitch: 42.0,
-            size: 28.0,
-            touch: 18.0,
-            ink: Default::default(),
-        };
+        let arrows =
+            nice_common::history::buttons::Pair::toolbar([gx - 84.0, gy], Default::default());
+        nice_common::presets::draw_pending(ctx, &self.icons, &arrows);
         arrows.draw(ctx, &self.icons, &self.history, mouse);
         if clicked
             && self.choosing.is_none()
@@ -3656,7 +3652,7 @@ impl Process for RackUi {
             gy,
             &self.icons,
             nice_common::fonts::ICON_SETTINGS,
-            28.0,
+            nice_common::fonts::TOOLBAR_ICON_SIZE,
             400.0,
             if cog {
                 rgb(232, 163, 61)

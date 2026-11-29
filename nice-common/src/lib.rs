@@ -38,6 +38,8 @@ pub mod fonts;
 pub mod knob;
 pub mod meter;
 pub mod oversample;
+#[cfg(feature = "widgets")]
+pub mod presets;
 pub mod timing;
 #[cfg(feature = "widgets")]
 pub mod tooltip;

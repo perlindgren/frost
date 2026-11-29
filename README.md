@@ -27,15 +27,16 @@ $env:RUST_LOG="info"; cargo run --example gizmos
 
 ## Plugins and the rack
 
-Ten cards live in this workspace — `nice-tuner`, `nice-nam`, `nice-wah`,
-`nice-phase`, `nice-pi-face`, `nice-echo`, `nice-ecomplex`, `nice-clone`,
+Eight cards live in this workspace — `nice-tuner`, `nice-nam`, `nice-wah`,
+`nice-phase`, `nice-pi-face`, `nice-echo`,
 `nice-dist` and `nice-eq` — and each one is a single editor and `process`
 implementation in two shapes: a plugin, built from the crate's `cdylib`, and a
 standalone application, built from its `src/main.rs`.
 
 `nice-dist` combines TS808, TS9, OD-1, SD-1, RAT and Nice Clone models.
-The separate `nice-clone` plugin remains available; both share its Centaur DSP
-implementation in `nice-common`. `nice-eq` is the graphic equaliser: seven
+The Clone circuit lives in `nice-common::clone_drive`; its separate plugin is retired.
+Nice Echo now contains Tape and Drum models; the separate nice-ecomplex plugin is retired.
+`nice-eq` is the graphic equaliser: seven
 faders on an octave ladder from 100 Hz to 6.4 kHz, ±15 dB each, with a spectrum
 analyser drawn under them.
 
@@ -75,8 +76,8 @@ Several at once takes `-p` per package, there being no `all`:
 ```shell
 RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo xtask bundle \
   -p nice-tuner -p nice-nam -p nice-wah -p nice-phase \
-  -p nice-pi-face -p nice-echo -p nice-ecomplex \
-  -p nice-clone -p nice-dist -p nice-eq --release
+  -p nice-pi-face -p nice-echo \
+  -p nice-dist -p nice-eq --release
 ```
 
 Bundles land in `target/bundled/` under the display name from

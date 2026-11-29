@@ -25,7 +25,7 @@ The host receives a constant 32-sample latency in every mode (0.667 ms at 48 kHz
 Off adds an explicit 32-sample delay; the linear-phase up/down FIRs contribute
 that delay at 2x/4x/8x. This keeps parallel rack branches aligned when quality
 changes without requiring host latency renegotiation. The FIR implementation is
-shared with nice-clone in `nice-common::oversample`; Clone retains its own
+provided by `nice-common::oversample`; Clone retains its own
 existing latency/switching policy.
 
 Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
@@ -267,18 +267,17 @@ Its bundles are Nice Dist.clap / Nice Dist.vst3; settings are now
 `nice-dist-settings.ron`. Provisional Lube Screecher host states and settings files
 are not automatically migrated to this renamed plugin.
 
-The Nice Clone model uses the same project-owned Centaur circuit as the separate
-Nice Clone plugin, extracted into `nice-common::clone_drive`. There is one circuit
+The Nice Clone model uses the project-owned Centaur circuit in `nice-common::clone_drive`. There is one circuit
 implementation, not a copied model or a nested plugin. Its Gain / Treble / Output
 controls map to the existing drive / tone / level parameter IDs. Existing Nice Dist
 model numbers remain unchanged; Clone is host index 5 / settings number 6.
 The family engine provides smoothing, switching and oversampling once. Nice Dist
 retains fixed 32-sample latency, including an explicit delay with oversampling Off;
-separate Nice Clone retains its existing zero latency in Off mode. A regression
+the original standalone Clone had zero latency in Off mode. A regression
 checks identical fixed-control samples against the existing Clone DSP after that
-latency alignment. See [Nice Clone's circuit documentation](../nice-clone/README.md)
+latency alignment. See [Nice Clone's circuit documentation](docs/clone-circuit.md)
 for component values, reference measurements and modelling limitations.
-The separate Nice Clone package, plugin IDs and preferences remain available.
+The separate Nice Clone package is retired; Clone remains model 5 in Nice Dist.
 Historical timing tables above predate this sixth model.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).

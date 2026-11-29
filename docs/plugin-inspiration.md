@@ -18,24 +18,19 @@ we link to drawings/manuals rather than package their images or scans.
 | Nice Dist / SH-1 | BOSS SD-1 | 2 |
 | Nice Dist / OH-1 | BOSS OD-1 | 3 |
 | Nice Dist / CAT | Pro Co RAT / RAT2 circuit literature | 4 |
-| Nice Dist / Nice Clone; Nice Clone | Klon Centaur circuit literature; Behringer Centaur control descriptions | 5 in Nice Dist |
-| Nice Brain Lag Multi | Roland RE-201 Space Echo descriptions and service literature | unchanged |
+| Nice Dist / Nice Clone | Klon Centaur circuit literature; Behringer Centaur control descriptions | 5 in Nice Dist |
+| Nice Echo / Tape | Roland RE-201 Space Echo descriptions and service literature | echo_type 0 (default) |
+| Nice Echo / Drum | Binson Echorec magnetic-drum/four-head architecture; timings and coloration are independent approximations | echo_type 1 |
 | Nice Pi Face | Mu-Tron Bi-Phase manual and service-document notes | unchanged |
 | Nice Phase | MXR Phase 90/45 family and Phase 95 switching descriptions | unchanged |
 | Nice Wah | General wah/filter methods and documented voice approximations | unchanged |
 | Nice Eq | BOSS GE-7 graphic equaliser (1987): control layout, band ladder and range | unchanged |
-| Nice Brain Lag Tube | Original single-head tape-delay approximation; hardware attribution withdrawn | unchanged |
 
-Display names, Rust model identifiers and descriptions changed; DSP equations,
-parameter IDs, numeric model indices, CLAP IDs and VST3 class IDs did not.
-Legacy TS808/TS9/SD-1/OD-1/RAT text input remains accepted by Nice Dist. Package
-names, settings filenames and bundle filenames remain stable: Nice Brain Lag Multi
-still builds from `nice-echo` into `Nice Echo.clap` / `Nice Echo.vst3`, and Nice
-Pi Face from `nice-pi-face` into `Nice Pi-Fase.clap` / `Nice Pi-Fase.vst3`.
-Brain Lag Tube retains the `nice-ecomplex` package and `Nice Ecomplex` bundle filenames.
-This preserves installed paths referenced by existing rack documents. The old
-names in historical benchmark rows and technical references identify the
-original source or earlier measurements, not additional branded products.
+Nice Echo retains its CLAP/VST3 identities, existing Tape parameter IDs and
+bundle filenames. `echo_type` adds Tape (0, the default for old sessions) and
+Drum (1). Nice Ecomplex and the separate Nice Clone plugin are retired; old
+instances are not automatically migrated. Clone remains model 5 in Nice Dist.
+The retired source and historical measurements remain in Git history.
 
 ## Distortion family and Nice Clone
 
@@ -66,7 +61,7 @@ These links were already cited by the implementation READMEs:
 The per-plugin READMEs retain component choices, assumptions and historical
 benchmarks. No physical-unit calibration or exact sonic match is asserted.
 
-## Brain Lag Multi
+## Nice Echo
 
 The `nice-echo` implementation already cited:
 
@@ -155,25 +150,22 @@ No artwork, logo, panel graphics or trade dress of any manufacturer is copied or
 reproduced; the fader row's arrangement follows the widely seen photographs of
 such units rather than any drawing.
 
-## Brain Lag Tube (nice-ecomplex)
+## Nice Echo / Drum
 
-Brain Lag Tube is an original tube-style saturator/delay approximation with
-A-1..A-7 design assumptions and unchanged DSP. No hardware schematic or measured
-unit response establishes a particular commercial counterpart. It is not a
-Binson model.
+Drum is an independently written approximation of an Echorec-style valve/drum
+signal path. References: [Effectrode's T7E technical explanation](https://www.effectrode.com/knowledge-base/binson-echorec-schematic/),
+the [Binson Echorec manual (PDF, hosted by Effectrode)](https://www.effectrode.com/wp-content/uploads/2018/08/binson_echorec_manual.pdf),
+and [T-Rex's Echorec description](https://www.t-rex-effects.com/binson-echorec).
+These links are references, not licences to reproduce their contents.
+No Effectrode article text, schematic images, scans, photographs, page layout
+or code is redistributed. Our source and documentation describe our own model.
 
-## Early related work: Binson Echorec
-
-The **Binson Echorec** belongs to the historical background of electromechanical
-echo. It used a magnetic drum rather than a tape loop. The current
-[T-Rex Binson Echorec description](https://www.t-rex-effects.com/binson-echorec)
-provides a public account of that architecture and its recreation. This link is
-historical context added during documentation review, not a claim that it was
-used to derive our DSP.
-
-Neither Brain Lag Multi nor Brain Lag Tube replicates the Echorec's magnetic
-drum, head arrangement or measured response. Binson is mentioned only as early
-related work, not as a model name, implemented counterpart or endorsement.
+The model uses four equally spaced taps, independent head selection, reduced-order
+ECC83 input/output load-line models, an approximate record valve and an original green level-eye drawing. The speed extension,
+tube-law fit, voltage calibration, component equivalents and display calibration are declared
+choices in `nice-echo/README.md`; they are not claims of measured circuit or
+hardware equivalence. Echorec is the drum reference, not an Echoplex tape unit.
+The retired Ecomplex single-head delay was not an Echorec model.
 
 ## Distribution
 

@@ -97,7 +97,7 @@ especially on Windows, where loaded DLLs cannot be replaced.
 From the repository root, on macOS:
 
 ```sh
-for plugin in nice-tuner nice-nam nice-dist nice-phase nice-clone nice-echo nice-ecomplex nice-wah nice-pi-face nice-eq; do
+for plugin in nice-tuner nice-nam nice-dist nice-phase nice-echo nice-wah nice-pi-face nice-eq; do
     cargo xtask bundle "$plugin" --release || break
 done
 cargo build -p nice-rack-standalone --release
@@ -108,7 +108,7 @@ On Windows, use a Visual Studio Developer PowerShell (with MSVC on PATH):
 
 ```powershell
 $env:RUSTFLAGS = '-Ctarget-cpu=x86-64-v3 -Ctarget-feature=+crt-static'
-foreach ($plugin in @('nice-tuner', 'nice-nam', 'nice-dist', 'nice-phase', 'nice-clone', 'nice-echo', 'nice-ecomplex', 'nice-wah', 'nice-pi-face', 'nice-eq')) {
+foreach ($plugin in @('nice-tuner', 'nice-nam', 'nice-dist', 'nice-phase', 'nice-echo', 'nice-wah', 'nice-pi-face', 'nice-eq')) {
     cargo xtask bundle $plugin --release
     if ($LASTEXITCODE -ne 0) { throw "Bundle failed: $plugin" }
 }

@@ -780,7 +780,7 @@ impl Process for NamUi {
                 gy,
                 &self.icon_font,
                 "\u{f6aa}",
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if cog_hover {
                     rgb(250, 190, 115)
@@ -790,33 +790,16 @@ impl Process for NamUi {
                 1.0,
             );
         }
-        // The two arrows, so that a step back does not depend on knowing a
-        // chord or on reaching a keyboard: the same pair the rack draws, out of
-        // the same font. They stand on the cog's own line at the panel's
-        // top-right corner, counted back from the cog's grab in fixed pixels:
-        // `at[0] = gx − 16 − 26 − 12 − 4`, the grab's reach, the redo's offset,
-        // the touch box, four of air. The cog's plate stands there in the
-        // standalone build only, but the corner and its line are the panel's in
-        // both builds, and the pair is drawn unconditionally. Its sizes are
-        // fixed rather than scaled, as the cog's are, so it stays a
-        // twenty-four-pixel target however big the window is.
-        // `the_arrows_stand_on_the_cogs_line_clear_of_everything` is what
-        // proved the place at the smallest window: the redo's box ends at
-        // gx − 20 where the grab begins at gx − 16, the floor clears the
-        // topmost row's press band by fifty-three pixels, and the centred
-        // selector reaches nowhere near the corner.
-        let arrows = Pair {
-            at: [gx - 16.0 - 26.0 - 12.0 - 4.0, gy],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [gx - 16.0 - 42.0 - 18.0 - 8.0, gy],
+            Ink {
                 // Where the chrome of this panel is drawn, so the arrows sit
                 // with the title and not under the plates behind it.
                 z: 1.0,
                 ..Default::default()
             },
-        };
+        );
         let hover = ctx.mouse_position().and_then(|[x, y]| {
             if self.gate_open {
                 return None;
@@ -948,6 +931,7 @@ impl Process for NamUi {
         // a hosted build — the dim arrow is the whole answer for a direction
         // with nothing to take.
         let mouse = ctx.mouse_position();
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
         #[cfg(feature = "diag")]
         self.diag.process(ctx, _dt);
@@ -1126,13 +1110,7 @@ mod tests {
     /// fixed count back from it.
     fn arrows(w: f32, h: f32) -> Pair {
         let (gx, gy) = (w / 2.0 - 26.0, h / 2.0 - 22.0);
-        Pair {
-            at: [gx - 16.0 - 26.0 - 12.0 - 4.0, gy],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar([gx - 16.0 - 42.0 - 18.0 - 8.0, gy], Ink::default())
     }
 
     #[test]

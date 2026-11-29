@@ -77,6 +77,17 @@ pub struct Pair {
 }
 
 impl Pair {
+    /// Standard rack-sized toolbar icons, with room for their pointer targets.
+    pub fn toolbar(at: [f32; 2], ink: Ink) -> Self {
+        Self {
+            at,
+            pitch: crate::fonts::TOOLBAR_ICON_PITCH,
+            size: crate::fonts::TOOLBAR_ICON_SIZE,
+            touch: crate::fonts::TOOLBAR_ICON_TOUCH,
+            ink,
+        }
+    }
+
     /// The redo arrow, beside the undo one.
     pub fn redo(&self) -> [f32; 2] {
         [self.at[0] + self.pitch, self.at[1]]

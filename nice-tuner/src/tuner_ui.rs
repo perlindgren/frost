@@ -654,8 +654,8 @@ impl Process for TunerUi {
         }
         {
             // The corner: the settings cog, and the two arrows beside its plate.
-            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - 22.0 * fit];
-            let cog_grab = 16.0 * fit;
+            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - (22.0 * fit).max(24.0)];
+            let cog_grab = (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH);
             let arrows = Self::arrows(cog, cog_grab);
             if clicked
                 && self.open_dropdown.is_none()
@@ -681,7 +681,7 @@ impl Process for TunerUi {
                 cog[1],
                 &self.icon_font,
                 nice_common::fonts::ICON_SETTINGS, // with the two arrows beside it
-                24.0 * fit,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if hov { AMBER } else { DIM },
                 0.41,
@@ -690,6 +690,7 @@ impl Process for TunerUi {
             // at the end of the frame because this frame returns early in more
             // than one place below — a click on the mute caption must not blank
             // the corner for a frame.
+            nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
             arrows.draw(ctx, &self.icon_font, &self.history, ctx.mouse_position());
             if hov && clicked {
                 self.open_settings_page();
@@ -698,7 +699,9 @@ impl Process for TunerUi {
         }
         if self.is_hosted() {
             let summary = self.host_audio_summary();
-            let size = 16.2 * fit;
+            let base_size = 16.2 * fit;
+            let width = ctx.text_width(&self.font, &summary, base_size, 550.0);
+            let size = base_size * (Self::summary_room(w, fit) / width.max(1.0)).min(1.0);
             let half_width = ctx.text_width(&self.font, &summary, size, 550.0) / 2.0;
             ctx.text(
                 -w / 2.0 + 16.0 * fit + half_width,
@@ -3107,30 +3110,28 @@ impl TunerUi {
         self.write_parameter(HostParameter::Mute, if muted { 1.0 } else { 0.0 });
     }
 
-    /// The two arrows, on the cog's line and counted back from its grab in fixed
-    /// pixels: `at[0] = cog_x − cog_grab − pitch − touch − air`, with a pitch of
-    /// 26, a click box of 12 about each glyph and eight pixels of air — so the
-    /// right-hand arrow's box ends eight pixels short of where the cog's grab
-    /// begins. The cog owns this corner in a host build as much as in the
-    /// standalone app, and moving it is not this pair's to do, so the pair stands
-    /// on its line rather than over it. The size stays in fixed pixels, as the
-    /// rack and nice-eq keep it, so the pair is a twenty-four pixel target
-    /// however big the window is;
-    /// `the_arrows_stand_where_the_cogs_line_has_room` says the numbers and fails
-    /// if the corner is ever taken back.
+    /// Space before Load, including clearance for all four toolbar buttons.
+    fn summary_room(width: f32, fit: f32) -> f32 {
+        let cog = [width / 2.0 - 26.0 * fit, 0.0];
+        let pair = Self::arrows(
+            cog,
+            (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH),
+        );
+        let left = nice_common::presets::positions(&pair)[0][0] - pair.touch;
+        (left - 8.0 - (-width / 2.0 + 16.0 * fit)).max(1.0)
+    }
+
+    /// Rack-sized toolbar placed before the cog, with eight pixels of clearance.
     fn arrows(cog: [f32; 2], cog_grab: f32) -> Pair {
-        Pair {
-            at: [cog[0] - cog_grab - 26.0 - 12.0 - 8.0, cog[1]],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        Pair::toolbar(
+            [cog[0] - cog_grab - 42.0 - 18.0 - 8.0, cog[1]],
+            Ink {
                 // The depth this corner's plate and glyph are drawn at, so the
                 // arrows belong to the chrome they stand in.
                 z: 0.4,
                 ..Default::default()
             },
-        }
+        )
     }
 }
 
@@ -4016,8 +4017,8 @@ mod tests {
             (1_600.0f32, 1_000.0),
         ] {
             let fit = (w / 640.0).min(h / 400.0).max(0.35);
-            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - 22.0 * fit];
-            let cog_grab = 16.0 * fit;
+            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - (22.0 * fit).max(24.0)];
+            let cog_grab = (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH);
             let arrows = TunerUi::arrows(cog, cog_grab);
             // Clear of the cog's grab by the eight pixels of air the placement
             // counts, so no press can ever answer for both controls.
@@ -4052,9 +4053,11 @@ mod tests {
             // corner stays the arrows' in a host build too.
             let summary = "4294967295 in · 4294967295 out · rate unavailable";
             let glyph = 7.0 * (16.2 * fit / 12.0);
-            let end = -w / 2.0 + 16.0 * fit + summary.chars().count() as f32 * glyph;
+            let nominal = summary.chars().count() as f32 * glyph;
+            let room = TunerUi::summary_room(w, fit);
+            let end = -w / 2.0 + 16.0 * fit + nominal * (room / nominal).min(1.0);
             assert!(
-                arrows.at[0] - arrows.touch > end,
+                nice_common::presets::positions(&arrows)[0][0] - arrows.touch > end,
                 "the pair stands on the hosted summary at {w} x {h}: it ends at \
                  {end}, the undo's box begins at {}",
                 arrows.at[0] - arrows.touch

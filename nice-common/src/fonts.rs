@@ -25,8 +25,17 @@ pub const ICON_SETTINGS: char = '\u{f6aa}';
 /// Undo: `ic_fluent_arrow_undo_24_regular`, the glyph the rack draws beside its
 /// cog and every plugin panel draws beside its own.
 pub const ICON_UNDO: char = '\u{f19a}';
+/// Load presets: `ic_fluent_folder_open_24_regular`.
+pub const ICON_PRESET_LOAD: char = '\u{f42f}';
+/// Save presets: `ic_fluent_save_24_regular`.
+pub const ICON_PRESET_SAVE: char = '\u{f680}';
 /// Redo: `ic_fluent_arrow_redo_24_regular`.
 pub const ICON_REDO: char = '\u{f16f}';
+
+/// Toolbar dimensions shared by Nice Rack and every plugin editor, in logical pixels.
+pub const TOOLBAR_ICON_SIZE: f32 = 28.0;
+pub const TOOLBAR_ICON_PITCH: f32 = 42.0;
+pub const TOOLBAR_ICON_TOUCH: f32 = 18.0;
 
 /// The family's icon font, embedded once: unmodified Fluent System Icons
 /// Regular, shared as `Arc<[u8]>` so every editor hands the same bytes to the
@@ -43,7 +52,9 @@ pub fn icon_font() -> Arc<[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ICON_REDO, ICON_SETTINGS, ICON_UNDO, icon_font};
+    use super::{
+        ICON_PRESET_LOAD, ICON_PRESET_SAVE, ICON_REDO, ICON_SETTINGS, ICON_UNDO, icon_font,
+    };
     use std::sync::Arc;
 
     /// The name map that ships beside the font, read by the one test that needs
@@ -103,6 +114,8 @@ mod tests {
             ("ic_fluent_settings_24_regular", ICON_SETTINGS),
             ("ic_fluent_arrow_undo_24_regular", ICON_UNDO),
             ("ic_fluent_arrow_redo_24_regular", ICON_REDO),
+            ("ic_fluent_folder_open_24_regular", ICON_PRESET_LOAD),
+            ("ic_fluent_save_24_regular", ICON_PRESET_SAVE),
         ] {
             assert_eq!(
                 glyph as u32,

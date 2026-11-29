@@ -1,10 +1,8 @@
-# nice-clone
+# Clone circuit reference
 
-An independent component-based overdrive inspired by the Klon Centaur, with CLAP/VST3 exports and the same
-frost editor, nice-common knobs, meters, audio settings, and standalone transport
-as the other pedals. Gain, Treble, and Output are normalized physical knob
-positions, not generic gain/EQ/mix controls. Existing parameter IDs and saved
-settings remain compatible with the scaffold.
+The standalone Nice Clone plugin is retired. This document describes the
+project-owned circuit retained as the Clone model in Nice Dist. Historical
+measurements below refer to the original implementation.
 
 ## Circuit basis and accuracy
 
@@ -76,35 +74,6 @@ convention determines clipping onset. Match the recording interface's voltage
 calibration with host input gain when comparing recordings to a physical pedal.
 The output is not normalized or limited to digital full scale.
 
-The standalone remembers knob positions in `nice-clone-settings.ron`, alongside
-shared audio and window settings. Drag vertically or use the mouse wheel; Shift
-provides finer movement. The settings cog opens nice-common's audio panel.
-
-Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
-the Command key answers for Control. The two arrows beside the settings cog do
-the same two things for a pointer, and an arrow is dim when there is nothing
-that way to take. One act is one step: a drag across a dial, however far it
-went, and a run of wheel notches on one dial, are each a single step back to
-where the dial was before you touched it, while every pick from the
-oversampling list is a step of its own. What the record holds is the panel's
-three dials and the oversampling rate and nothing else — not the window's size,
-not which device the app is listening to — and it is kept in memory only, so a
-new window starts with nothing to undo.
-
-```sh
-cargo check -p nice-clone
-cargo run -p nice-clone --features standalone --bin nice-clone-standalone
-cargo xtask bundle nice-clone --release
-cargo test -p nice-clone --features standalone
-cargo clippy -p nice-clone --features standalone --all-targets -- -D warnings
-```
-
-The bundle lands in `target/bundled/` as `Nice Clone.clap` and
-`Nice Clone.vst3` — the display name comes from
-[`bundler.toml`](../bundler.toml), and the crate exports both entry points, so
-the same build serves a CLAP host, a VST3 host, and `nice-rack`, which takes
-the CLAP by drag and drop.
-
 ## Validation
 
 The checked-in reference generators use only Python's standard library. They
@@ -151,12 +120,7 @@ needed to establish and refine a match to a particular Behringer pedal.
   or trained model is incorporated.
 
 The project-owned DSP implementation lives in `nice-common/src/clone_drive.rs`
-and is shared with Nice Dist's Nice Clone model. `nice-clone/src/dsp.rs` re-exports
-the existing DSP API; the separate plugin identity, settings and behavior remain.
-
-The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
-Plugin-specific view construction lives in `src/editor.rs`; standalone
-activation follows the shared activate/reset sequence.
+and powers Nice Dist's Clone model. The separate plugin is retired; Nice Dist retains the circuit and its tests.
 
 ## Inspiration and non-affiliation
 
@@ -165,8 +129,8 @@ endorsed by the manufacturers or authors of referenced equipment. Third-party
 names identify sources and inspiration only; trademarks belong to their
 respective owners. An "inspired by" description does not claim an exact circuit,
 measured sonic match, or trademark clearance. See the shared
-[inspiration and reference notes](../docs/plugin-inspiration.md).
+[inspiration and reference notes](../../docs/plugin-inspiration.md).
 
 Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
-the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+the [shared history policy](../../nice-common/README.md#undo-and-redo). Separate drags
 remain separate steps; wheel runs expire after 350 ms without another notch.

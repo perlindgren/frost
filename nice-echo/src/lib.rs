@@ -1,9 +1,10 @@
-//! Nice Brain Lag Multi: an independent tape delay inspired by the Roland RE-201 Space Echo as a CLAP/VST3
-//! plugin, with a frost editor. *Nice Brain Lag Multi* is this crate's own name; the
-//! Roland RE-201 Space Echo is named only as the machine it models, and
-//! `dsp`'s module documentation records which facts about that machine came
-//! from the sources and which — A-1 through A-10 — are this model's named
-//! assumptions.
+//! Nice Echo: Tape and Drum delay models with a frost editor, exported as
+//! CLAP/VST3 and as a standalone application. Tape is inspired by the Roland
+//! RE-201 Space Echo; Drum is inspired by the Binson Echorec's magnetic drum
+//! and four playback heads. These are independent approximations, with no
+//! manufacturer affiliation or claim of measured hardware equivalence.
+//! `dsp` documents Tape assumptions; `dsp/drum` is implemented in `drum.rs`
+//! and documents the Drum design choices. The README links the references.
 //!
 //! This file is the interface to the host: the parameters a host can automate,
 //! a shared view of the metering for the editor, the two plugin-API identities,
@@ -12,14 +13,11 @@
 //! snapshot, so what a host can say and what the tape is doing never meet in
 //! the middle of a block.
 //!
-//! The control set is the machine's own, as the retained sources describe it:
-//! Repeat Rate, Intensity, Echo Volume, Reverb Volume, Treble, Bass, the
-//! twelve-position Mode dial (three tape heads and the spring tank in the
-//! combinations A-4), the Echo/Normal switch, and the output-level selector.
-//! The mode dial carries the machine's panel numbering — positions "1" to
-//! "12" — while the integers below it, the parameter ids, and
-//! [`dsp::mode_mask`] all run from zero; panel position is internal integer
-//! plus one, and a test pins that relation.
+//! Tape retains its existing controls and parameter IDs. Drum has separate
+//! Input Control, Length of Swell, Volume Echo, Bass/Treble, Selector and head
+//! enable parameters, plus an explicitly added tap timeline. Its rotary
+//! head-switch position is derived from the four-bit head selection, so custom
+//! combinations are represented without inventing a physical switch detent.
 #![deny(unsafe_code)]
 
 mod dsp;
@@ -74,6 +72,7 @@ pub struct EchoSharedState {
     /// above 1.0 is a finding, not an overflow.
     pub input_peak: AtomicCell<f32>,
     pub output_rms: AtomicCell<f32>,
+    pub drum_level: AtomicCell<f32>,
     /// As the input peak, of what the plugin sent out.
     pub output_peak: AtomicCell<f32>,
     pub meter_updated: AtomicU64,
@@ -84,6 +83,20 @@ pub struct EchoSharedState {
     /// setter, so a hostless app has no other door to write through, and the
     /// view writes these cells directly.
     pub mode: AtomicCell<i32>,
+    pub echo_type: AtomicCell<i32>,
+    pub drum_input: AtomicCell<f32>,
+    pub drum_swell: AtomicCell<f32>,
+    pub drum_volume: AtomicCell<f32>,
+    pub drum_tone: AtomicCell<f32>,
+    pub drum_tempo: AtomicCell<f32>,
+    pub drum_division: AtomicCell<i32>,
+    pub drum_tap_gain_db: [AtomicCell<f32>; 4],
+    pub drum_tap_positions: [AtomicCell<f32>; 3],
+    pub drum_selector: AtomicCell<i32>,
+    pub drum_heads: AtomicCell<i32>,
+    pub drum_oversampling: AtomicCell<i32>,
+    pub drum_input_model: AtomicCell<i32>,
+
     pub repeat_rate: AtomicCell<f32>,
     pub intensity: AtomicCell<f32>,
     pub echo_volume: AtomicCell<f32>,
@@ -128,6 +141,21 @@ impl EchoSharedState {
     fn controls(&self) -> dsp::Controls {
         dsp::Controls {
             mode: self.mode.load(),
+            echo_type: self.echo_type.load(),
+            drum: dsp::DrumControls {
+                input: self.drum_input.load(),
+                swell: self.drum_swell.load(),
+                volume: self.drum_volume.load(),
+                tone: self.drum_tone.load(),
+                tempo: self.drum_tempo.load(),
+                division: self.drum_division.load(),
+                tap_gain_db: std::array::from_fn(|i| self.drum_tap_gain_db[i].load()),
+                tap_positions: std::array::from_fn(|i| self.drum_tap_positions[i].load()),
+                selector: self.drum_selector.load(),
+                heads: self.drum_heads.load(),
+                oversampling: self.drum_oversampling.load(),
+                input_model: self.drum_input_model.load(),
+            },
             repeat_rate: self.repeat_rate.load(),
             intensity: self.intensity.load(),
             echo_volume: self.echo_volume.load(),
@@ -143,6 +171,28 @@ impl EchoSharedState {
     /// cells agree with what the transport is about to run on.
     fn publish(&self, controls: &dsp::Controls) {
         self.mode.store(controls.mode);
+        self.echo_type.store(controls.echo_type);
+        self.drum_input.store(controls.drum.input);
+        self.drum_swell.store(controls.drum.swell);
+        self.drum_volume.store(controls.drum.volume);
+        self.drum_tone.store(controls.drum.tone);
+        self.drum_tempo.store(controls.drum.tempo);
+        self.drum_division.store(controls.drum.division);
+        for (cell, value) in self.drum_tap_gain_db.iter().zip(controls.drum.tap_gain_db) {
+            cell.store(value);
+        }
+        for (cell, value) in self
+            .drum_tap_positions
+            .iter()
+            .zip(controls.drum.tap_positions)
+        {
+            cell.store(value);
+        }
+        self.drum_selector.store(controls.drum.selector);
+        self.drum_heads.store(controls.drum.heads);
+        self.drum_oversampling.store(controls.drum.oversampling);
+        self.drum_input_model.store(controls.drum.input_model);
+
         self.repeat_rate.store(controls.repeat_rate);
         self.intensity.store(controls.intensity);
         self.echo_volume.store(controls.echo_volume);
@@ -213,6 +263,10 @@ const MODE_LABELS: [&str; dsp::MODES] = [
 /// The Echo/Normal toggle. NORMAL runs dry and echo together; ECHO is the
 /// 100 %-echo position the RBMA walk-through describes. **A-7** records which
 /// integer means which.
+const DRUM_HEAD_LABELS: [&str; 16] = [
+    "Off", "1", "2", "1+2", "3", "1+3", "2+3", "1+2+3", "4", "1+4", "2+4", "1+2+4", "3+4", "1+3+4",
+    "2+3+4", "1+2+3+4",
+];
 const ECHO_SWITCH_LABELS: [&str; 2] = ["Normal", "Echo"];
 /// The output-level selector, named for the machine's three output jacks.
 /// The service manual states the level each jack is trimmed for;
@@ -224,6 +278,45 @@ const OUTPUT_LEVEL_LABELS: [&str; 3] = ["H", "M", "L"];
 /// rotary and toggle switches.
 #[derive(Params)]
 pub struct EchoParams {
+    /// Transport model: Tape (0) or Drum (1). Existing sessions default to Tape.
+    #[id = "echo_type"]
+    pub echo_type: IntParam,
+    #[id = "drum_input"]
+    pub drum_input: FloatParam,
+    #[id = "drum_swell"]
+    pub drum_swell: FloatParam,
+    #[id = "drum_volume"]
+    pub drum_volume: FloatParam,
+    #[id = "drum_tone"]
+    pub drum_tone: FloatParam,
+    #[id = "drum_tempo"]
+    pub drum_tempo: FloatParam,
+    #[id = "drum_division"]
+    pub drum_division: IntParam,
+    #[id = "drum_gain_1"]
+    pub drum_gain_1: FloatParam,
+    #[id = "drum_gain_2"]
+    pub drum_gain_2: FloatParam,
+    #[id = "drum_gain_3"]
+    pub drum_gain_3: FloatParam,
+    #[id = "drum_gain_4"]
+    pub drum_gain_4: FloatParam,
+    #[id = "drum_position_1"]
+    pub drum_position_1: FloatParam,
+    #[id = "drum_position_2"]
+    pub drum_position_2: FloatParam,
+    #[id = "drum_position_3"]
+    pub drum_position_3: FloatParam,
+
+    #[id = "drum_selector"]
+    pub drum_selector: IntParam,
+    #[id = "drum_heads"]
+    pub drum_heads: IntParam,
+    #[id = "drum_oversampling"]
+    pub drum_oversampling: IntParam,
+    #[id = "drum_input_model"]
+    pub drum_input_model: IntParam,
+
     /// The Mode dial: which heads and the spring [`dsp::mode_mask`] selects.
     /// Integer 0 is panel position "1".
     #[id = "mode"]
@@ -280,26 +373,141 @@ impl Default for EchoParams {
         let knob =
             |name, value| FloatParam::new(name, value, FloatRange::Linear { min: 0.0, max: 1.0 });
         Self {
-            mode: stepped("Mode", 0, 10, &MODE_LABELS),
+            echo_type: stepped("Type", 0, 0, &["Tape", "Drum"]),
+            drum_input: knob("Drum Input Control", 0.5),
+            drum_swell: knob("Drum Length of Swell", 0.4),
+            drum_volume: knob("Drum Volume Echo", 0.5),
+            drum_tone: knob("Drum Bass/Treble", 0.5),
+            drum_tempo: FloatParam::new(
+                "Drum Tempo",
+                100.0,
+                FloatRange::Linear {
+                    min: 20.0,
+                    max: 400.0,
+                },
+            ),
+            drum_division: stepped("Drum Rhythm", 0, 3, &dsp::DRUM_DIVISION_LABELS),
+            drum_gain_1: FloatParam::new(
+                "Drum Tap 1 Gain",
+                0.0,
+                FloatRange::Linear {
+                    min: -6.0,
+                    max: 6.0,
+                },
+            ),
+            drum_gain_2: FloatParam::new(
+                "Drum Tap 2 Gain",
+                0.0,
+                FloatRange::Linear {
+                    min: -6.0,
+                    max: 6.0,
+                },
+            ),
+            drum_gain_3: FloatParam::new(
+                "Drum Tap 3 Gain",
+                0.0,
+                FloatRange::Linear {
+                    min: -6.0,
+                    max: 6.0,
+                },
+            ),
+            drum_gain_4: FloatParam::new(
+                "Drum Tap 4 Gain",
+                0.0,
+                FloatRange::Linear {
+                    min: -6.0,
+                    max: 6.0,
+                },
+            ),
+            drum_position_1: FloatParam::new(
+                "Drum Tap 1 Position",
+                1.0 / 4.0,
+                FloatRange::Linear {
+                    min: 0.01,
+                    max: 0.99,
+                },
+            ),
+            drum_position_2: FloatParam::new(
+                "Drum Tap 2 Position",
+                2.0 / 4.0,
+                FloatRange::Linear {
+                    min: 0.01,
+                    max: 0.99,
+                },
+            ),
+            drum_position_3: FloatParam::new(
+                "Drum Tap 3 Position",
+                3.0 / 4.0,
+                FloatRange::Linear {
+                    min: 0.01,
+                    max: 0.99,
+                },
+            ),
+
+            drum_selector: stepped("Drum Selector", 0, 1, &["Echo", "Repeat", "Swell"]),
+            drum_heads: stepped("Drum Switch (Heads)", 0, 15, &DRUM_HEAD_LABELS),
+            drum_input_model: stepped("Drum Input Tube", 0, 1, &["Simple", "Grid-leak", "Full"]),
+            drum_oversampling: stepped("Drum Oversampling", 0, 3, &["Off", "2×", "4×", "8×"]),
+            mode: stepped("Mode Selector", 0, 10, &MODE_LABELS),
             repeat_rate: knob("Repeat Rate", 0.45),
             intensity: knob("Intensity", 0.4),
             echo_volume: knob("Echo Volume", 0.5),
             reverb_volume: knob("Reverb Volume", 0.3),
             treble: knob("Treble", 0.5),
             bass: knob("Bass", 0.5),
-            echo_switch: stepped("Echo Switch", 0, 0, &ECHO_SWITCH_LABELS),
+            echo_switch: stepped("Echo/Normal", 0, 0, &ECHO_SWITCH_LABELS),
             output_level: stepped("Output Level", 0, 0, &OUTPUT_LEVEL_LABELS),
         }
     }
 }
 
 impl EchoParams {
+    pub(crate) fn drum_gains(&self) -> [&FloatParam; 4] {
+        [
+            &self.drum_gain_1,
+            &self.drum_gain_2,
+            &self.drum_gain_3,
+            &self.drum_gain_4,
+        ]
+    }
+    pub(crate) fn drum_positions(&self) -> [&FloatParam; 3] {
+        [
+            &self.drum_position_1,
+            &self.drum_position_2,
+            &self.drum_position_3,
+        ]
+    }
+
     /// The DSP's reading of the parameter set. Called at the top of each
     /// block: parameter reads are atomic loads, and taking the whole set at
     /// once is what lets the transport's sample loop touch no atomics at all.
     fn controls(&self) -> dsp::Controls {
         dsp::Controls {
             mode: self.mode.value(),
+            echo_type: self.echo_type.value(),
+            drum: dsp::DrumControls {
+                input: self.drum_input.value(),
+                swell: self.drum_swell.value(),
+                volume: self.drum_volume.value(),
+                tone: self.drum_tone.value(),
+                tempo: self.drum_tempo.value(),
+                division: self.drum_division.value(),
+                tap_gain_db: [
+                    self.drum_gain_1.value(),
+                    self.drum_gain_2.value(),
+                    self.drum_gain_3.value(),
+                    self.drum_gain_4.value(),
+                ],
+                tap_positions: [
+                    self.drum_position_1.value(),
+                    self.drum_position_2.value(),
+                    self.drum_position_3.value(),
+                ],
+                selector: self.drum_selector.value(),
+                heads: self.drum_heads.value(),
+                oversampling: self.drum_oversampling.value(),
+                input_model: self.drum_input_model.value(),
+            },
             repeat_rate: self.repeat_rate.value(),
             intensity: self.intensity.value(),
             echo_volume: self.echo_volume.value(),
@@ -335,7 +543,7 @@ pub(crate) fn seed_standalone_params(
     prefs: &settings::EchoPreferences,
 ) {
     let seed = |cell: &AtomicCell<f32>, param: &FloatParam, saved: Option<f32>| {
-        if let Some(value) = saved {
+        if let Some(value) = saved.filter(|value| value.is_finite()) {
             // The normalize round-trip is the clamp the host would have
             // applied, on whatever curve the parameter uses.
             let t = param.range().normalize(value).clamp(0.0, 1.0);
@@ -350,7 +558,50 @@ pub(crate) fn seed_standalone_params(
             cell.store(value.clamp(min, max));
         }
     };
+    seed(&shared.drum_input, &params.drum_input, prefs.drum_input);
+    seed(&shared.drum_swell, &params.drum_swell, prefs.drum_swell);
+    seed(&shared.drum_volume, &params.drum_volume, prefs.drum_volume);
+    seed(&shared.drum_tone, &params.drum_tone, prefs.drum_tone);
+    seed(&shared.drum_tempo, &params.drum_tempo, prefs.drum_tempo);
+    seed_stepped(
+        &shared.drum_division,
+        &params.drum_division,
+        prefs.drum_division,
+    );
+    for (i, param) in params.drum_gains().into_iter().enumerate() {
+        seed(
+            &shared.drum_tap_gain_db[i],
+            param,
+            prefs.drum_tap_gain_db.map(|values| values[i]),
+        );
+    }
+    for (i, param) in params.drum_positions().into_iter().enumerate() {
+        seed(
+            &shared.drum_tap_positions[i],
+            param,
+            prefs.drum_tap_positions.map(|values| values[i]),
+        );
+    }
+    seed_stepped(
+        &shared.drum_selector,
+        &params.drum_selector,
+        prefs.drum_selector,
+    );
+    seed_stepped(&shared.drum_heads, &params.drum_heads, prefs.drum_heads);
+    seed_stepped(
+        &shared.drum_oversampling,
+        &params.drum_oversampling,
+        prefs
+            .drum_oversampling
+            .map(|factor| nice_common::oversample::Oversampling::from_factor(factor).index()),
+    );
+    seed_stepped(
+        &shared.drum_input_model,
+        &params.drum_input_model,
+        prefs.drum_input_model,
+    );
     seed_stepped(&shared.mode, &params.mode, prefs.mode);
+    seed_stepped(&shared.echo_type, &params.echo_type, prefs.echo_type);
     seed(&shared.repeat_rate, &params.repeat_rate, prefs.repeat_rate);
     seed(&shared.intensity, &params.intensity, prefs.intensity);
     seed(&shared.echo_volume, &params.echo_volume, prefs.echo_volume);
@@ -376,9 +627,28 @@ impl Default for EchoPlugin {
             input_rms: AtomicCell::new(0.0),
             input_peak: AtomicCell::new(0.0),
             output_rms: AtomicCell::new(0.0),
+            drum_level: AtomicCell::new(0.0),
             output_peak: AtomicCell::new(0.0),
             meter_updated: AtomicU64::new(0),
             mode: AtomicCell::new(params.mode.value()),
+            echo_type: AtomicCell::new(params.echo_type.value()),
+            drum_input: AtomicCell::new(params.drum_input.value()),
+            drum_swell: AtomicCell::new(params.drum_swell.value()),
+            drum_volume: AtomicCell::new(params.drum_volume.value()),
+            drum_tone: AtomicCell::new(params.drum_tone.value()),
+            drum_tempo: AtomicCell::new(params.drum_tempo.value()),
+            drum_division: AtomicCell::new(params.drum_division.value()),
+            drum_tap_gain_db: std::array::from_fn(|i| {
+                AtomicCell::new(params.drum_gains()[i].value())
+            }),
+            drum_tap_positions: std::array::from_fn(|i| {
+                AtomicCell::new(params.drum_positions()[i].value())
+            }),
+            drum_selector: AtomicCell::new(params.drum_selector.value()),
+            drum_heads: AtomicCell::new(params.drum_heads.value()),
+            drum_oversampling: AtomicCell::new(params.drum_oversampling.value()),
+            drum_input_model: AtomicCell::new(params.drum_input_model.value()),
+
             repeat_rate: AtomicCell::new(params.repeat_rate.value()),
             intensity: AtomicCell::new(params.intensity.value()),
             echo_volume: AtomicCell::new(params.echo_volume.value()),
@@ -422,7 +692,7 @@ impl Default for EchoPlugin {
 }
 
 impl Plugin for EchoPlugin {
-    const NAME: &'static str = "Nice Brain Lag Multi";
+    const NAME: &'static str = "Nice Echo";
     const VENDOR: &'static str = "frost developers";
     const URL: &'static str = "https://github.com/perlindgren/frost";
     const EMAIL: &'static str = "";
@@ -458,9 +728,10 @@ impl Plugin for EchoPlugin {
         &mut self,
         _: &AudioIOLayout,
         config: &BufferConfig,
-        _: &mut impl ActivateContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.echo.set_rate(config.sample_rate);
+        context.set_latency_samples(32);
         true
     }
 
@@ -520,6 +791,7 @@ impl Plugin for EchoPlugin {
                 out.copy_from_slice(&output[channel][..n]);
             }
         }
+        self.shared.drum_level.store(self.echo.drum_level());
         if count > 0 {
             // The metering is the same pass the transport just ran: energy
             // accumulated as f64 so a long block at low level still reports a
@@ -542,7 +814,7 @@ impl Plugin for EchoPlugin {
 impl ClapPlugin for EchoPlugin {
     const CLAP_ID: &'static str = "com.frost.nice-echo";
     const CLAP_DESCRIPTION: Option<&'static str> = Some(
-        "Tape echo with a spring tank, inspired by the Roland RE-201 Space Echo; independent and unaffiliated",
+        "Tape and magnetic-drum echoes inspired by the Roland RE-201 and Binson Echorec; independent and unaffiliated",
     );
     const CLAP_MANUAL_URL: Option<&'static str> =
         Some("https://github.com/perlindgren/frost/blob/main/docs/plugin-inspiration.md");
@@ -586,6 +858,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn echo_type_is_automatable_and_published_without_changing_legacy_defaults() {
+        let plugin = EchoPlugin::default();
+        assert_eq!(plugin.params.echo_type.value(), 0);
+        assert_eq!(plugin.params.echo_type.to_string(), "Tape");
+        assert_eq!(
+            plugin.params.echo_type.string_to_normalized_value("Drum"),
+            Some(1.0)
+        );
+        let controls = dsp::Controls {
+            echo_type: 1,
+            ..Default::default()
+        };
+        plugin.shared.publish(&controls);
+        assert_eq!(plugin.shared.controls(), controls);
+    }
+
+    #[test]
     fn the_host_sees_exactly_the_parameters_we_promised() {
         // The parameter ids are the wire format of every automation a host
         // will ever write; renaming one silently orphans a session. This
@@ -600,7 +889,25 @@ mod tests {
             ids,
             [
                 "bass",
+                "drum_division",
+                "drum_gain_1",
+                "drum_gain_2",
+                "drum_gain_3",
+                "drum_gain_4",
+                "drum_heads",
+                "drum_input",
+                "drum_input_model",
+                "drum_oversampling",
+                "drum_position_1",
+                "drum_position_2",
+                "drum_position_3",
+                "drum_selector",
+                "drum_swell",
+                "drum_tempo",
+                "drum_tone",
+                "drum_volume",
                 "echo_switch",
+                "echo_type",
                 "echo_volume",
                 "intensity",
                 "mode",
@@ -791,6 +1098,44 @@ mod tests {
         // the mode table actually has.
         assert_eq!(plugin.shared.mode.load(), dsp::MODES as i32 - 1);
         assert_eq!(plugin.shared.output_level.load(), 2);
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn saved_timeline_clamps_all_controls_and_ignores_nonfinite_values() {
+        let plugin = EchoPlugin::default();
+        seed_standalone_params(
+            &plugin.shared,
+            &plugin.params,
+            &settings::EchoPreferences {
+                drum_tempo: Some(900.0),
+                drum_division: Some(99),
+                drum_tap_gain_db: Some([-20.0, 20.0, f32::NAN, 2.5]),
+                drum_tap_positions: Some([-1.0, 2.0, 0.6]),
+                ..Default::default()
+            },
+        );
+        let controls = plugin.shared.controls();
+        assert_eq!(controls.drum.tempo, 400.0);
+        assert_eq!(controls.drum.division, 14);
+        assert_eq!(controls.drum.tap_gain_db, [-6.0, 6.0, 0.0, 2.5]);
+        for (actual, expected) in controls
+            .drum
+            .tap_positions
+            .into_iter()
+            .zip([0.01, 0.99, 0.6])
+        {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        seed_standalone_params(
+            &plugin.shared,
+            &plugin.params,
+            &settings::EchoPreferences {
+                drum_tempo: Some(f32::INFINITY),
+                ..Default::default()
+            },
+        );
+        assert_eq!(plugin.shared.drum_tempo.load(), 400.0);
     }
 
     /// The shape that once crashed a sibling's metering inside a real host:

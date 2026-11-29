@@ -645,7 +645,7 @@ impl Process for PhaseUi {
         let rail = Rail::new(
             -w / 2.0 + 84.0 * fit,
             w / 2.0 - 84.0 * fit - 84.0 * fit,
-            -h / 2.0 + 52.0 * fit,
+            -h / 2.0 + (52.0 * fit).max(64.0),
             7.0 * fit,
             &mode,
         );
@@ -670,29 +670,16 @@ impl Process for PhaseUi {
         // host, so there would be nothing behind the door to open.
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
-        // The two arrows, at the panel's bottom-right corner beside the cog:
-        // what the keyboard does with a chord, this panel also offers to the
-        // pointer, so an operator who swept SPEED too far has a thing to point
-        // at. The corner is where the cog already lives; the title row's right
-        // end is not, because the mode names are right-aligned on it. The size
-        // is fixed pixels rather than scaled, as the cog's plate is, so the pair
-        // is a twenty-four pixel target however big the window is drawn. The
-        // redo stands thirty-two pixels left of the cog's centre, which at the
-        // smallest window this panel resizes to keeps its box four pixels clear
-        // of the cog's own hover box and clear of the rail above it —
-        // `the_arrows_stand_in_the_corner_beside_the_cog` holds that line.
-        let arrows = Pair {
-            at: [cog_x - 58.0, cog_y],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [cog_x - 84.0, cog_y],
+            Ink {
                 // With the cog's glyph and not under the plates: this panel
                 // draws its chrome at 0.5 and its icons at 1.0.
                 z: 1.0,
                 ..Default::default()
             },
-        };
+        );
 
         // Meter values: the audio thread publishes linear readings and
         // stamps the frame it published one; a thread that has gone quiet
@@ -1100,7 +1087,7 @@ impl Process for PhaseUi {
                 cog_y,
                 &self.icon_font,
                 nice_common::fonts::ICON_SETTINGS,
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if matches!(hover, Some(Hover::Cog)) {
                     AMBER
@@ -1114,6 +1101,7 @@ impl Process for PhaseUi {
         // so that the line of news the app prints along the bottom — which
         // reaches this far, and is painted under both — cannot come between the
         // pointer and a step.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things
@@ -1418,13 +1406,7 @@ mod tests {
     /// The pair as the panel places it, so the test argues about the numbers the
     /// drawing uses rather than about a copy of the idea.
     fn arrows(w: f32, h: f32) -> Pair {
-        Pair {
-            at: [w / 2.0 - 26.0 - 58.0, -h / 2.0 + 24.0],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar([w / 2.0 - 26.0 - 84.0, -h / 2.0 + 24.0], Ink::default())
     }
 
     #[test]
@@ -1456,13 +1438,14 @@ mod tests {
             let rail = Rail::new(
                 -w / 2.0 + 84.0 * fit,
                 w / 2.0 - 168.0 * fit,
-                -h / 2.0 + 52.0 * fit,
+                -h / 2.0 + (52.0 * fit).max(64.0),
                 7.0 * fit,
                 mode,
             );
             let printed = rail.x_left + 2.0 * rail.half + 58.0 * fit;
             assert!(
-                arrows.at[0] - arrows.touch > printed,
+                (arrows.at[0] - 2.0 * arrows.pitch - arrows.touch > printed)
+                    || (rail.y - 13.0 * fit > arrows.at[1] + arrows.touch),
                 "the undo's box reaches the rail at {w} x {h}: it begins at {}, the \
                  rail and its label end at {}",
                 arrows.at[0] - arrows.touch,

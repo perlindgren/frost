@@ -938,30 +938,16 @@ impl Process for PiFaceUi {
         let y_meter = h / 2.0 - 78.0 * fit;
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let cog_x = w / 2.0 - 26.0 * fit;
-        // The two arrows, so that a step back does not depend on knowing a
-        // chord or on reaching a keyboard: the same pair the rack and nice-eq
-        // draw, out of the same font. In the app the corner of this panel
-        // belongs to the cog — plate and grab box are fixed pixels there —
-        // and the pair stands on the cog's row instead of crowding it,
-        // counting back from the cog's own edge: grab box, the redo's click
-        // box, the pitch, and four pixels of air. The anchor does not move
-        // between builds; a plugin window shows the pair at the same mark
-        // with no cog beside it, and a player who has learned one corner
-        // learns both. The size is fixed rather than scaled, as the cog's
-        // is, so the pair is a twenty-four pixel target wherever the panel
-        // is drawn.
-        let arrows = Pair {
-            at: [cog_x - 58.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [cog_x - 84.0, y_title],
+            Ink {
                 // Where the chrome of this panel is drawn, so the arrows sit
                 // with the title and the cog and not under the plates behind.
                 z: 1.0,
                 ..Default::default()
             },
-        };
+        );
         let pedal_x = 0.0;
         let pedal_y = -h / 2.0 + 66.0 * fit;
         let pedal_half = w / 2.0 - 120.0 * fit;
@@ -1276,7 +1262,7 @@ impl Process for PiFaceUi {
                 y_title,
                 &self.icon_font,
                 "\u{f6aa}",
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if hover == Some(Hit::Cog) {
                     AMBER
@@ -1290,6 +1276,7 @@ impl Process for PiFaceUi {
         // The two arrows, last of the chrome and first to answer a press:
         // what the chord does for the keyboard these do for the pointer, and
         // an arrow is dim when there is nothing that way to take back.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things a
@@ -1560,13 +1547,7 @@ mod tests {
     /// The pair as the panel places it, so the test argues about the same
     /// numbers the drawing does.
     fn arrows(cog_x: f32, y_title: f32) -> Pair {
-        Pair {
-            at: [cog_x - 58.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar([cog_x - 84.0, y_title], Ink::default())
     }
 
     #[test]

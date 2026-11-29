@@ -5,9 +5,9 @@ use nice_rack_engine::{Channels, Connection, NodeId, NodeKind, RackGraph};
 use std::collections::BTreeMap;
 
 #[test]
-#[ignore = "requires NICE_CLONE_TEST_CLAP pointing to a freshly built nice-clone CLAP"]
-fn clone_oversampling_is_visible_editable_and_saved_through_clap() {
-    let path = std::env::var_os("NICE_CLONE_TEST_CLAP").expect("set NICE_CLONE_TEST_CLAP");
+#[ignore = "requires NICE_DIST_TEST_CLAP pointing to a freshly built nice-dist CLAP"]
+fn dist_oversampling_is_visible_editable_and_saved_through_clap() {
+    let path = std::env::var_os("NICE_DIST_TEST_CLAP").expect("set NICE_DIST_TEST_CLAP");
     // SAFETY: this opt-in test loads only the explicitly supplied local build.
     let entry = unsafe { Entry::load(std::path::Path::new(&path)).unwrap() };
     let graph = RackGraph {
@@ -39,7 +39,7 @@ fn clone_oversampling_is_visible_editable_and_saved_through_clap() {
         NodeId(1),
         Binding {
             entry,
-            class: "com.frost.nice-clone".into(),
+            class: "com.frost.nice-dist".into(),
         },
     )]
     .into();

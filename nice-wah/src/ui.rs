@@ -796,33 +796,17 @@ impl Process for WahUi {
         // host, so there would be nothing behind the door to open.
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
-        // The two arrows, so that a step back does not depend on knowing a chord
-        // or on reaching a keyboard: the same pair the rack draws, out of the
-        // same font. This panel's top-right corner belongs to the voice buttons —
-        // in the plugin build as much as in the app — and the cog that owns the
-        // bottom one is only drawn where the app owns its audio, so it cannot be
-        // the home of a pair that is drawn every frame either way. They stand on
-        // the title's line instead, counted back from the voices in fixed pixels:
-        // twenty for the redo's own twelve-wide box plus eight of air to the
-        // first plate, and one pitch of twenty-six more for the undo. The row was
-        // laid out from the last voice leftwards, so `voice_x[0]` is the leftmost
-        // plate and `voice_half[0]` is where its click box ends. The size is fixed
-        // rather than scaled, as the cog's is, so the pair is a twenty-pixel target
-        // wherever the panel is drawn. `the_arrows_stand_where_the_voices_leave_room`
-        // keeps the count honest.
-        let arrows = Pair {
-            at: [voice_x[0] - voice_half[0] - 20.0 - 26.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [voice_x[0] - voice_half[0] - 18.0 - 8.0 - 42.0, y_title],
+            Ink {
                 // The depth this panel's text and plates are drawn at: the arrows
                 // are the title line's own chrome, and the tooltip — 0.61 — keeps
                 // its place above them when it owns the pointer.
                 z: 0.5,
                 ..Default::default()
             },
-        };
+        );
 
         // Meter values: the audio thread publishes linear readings and
         // stamps the frame it published one; a thread that has gone quiet
@@ -1229,7 +1213,7 @@ impl Process for WahUi {
                 cog_y,
                 &self.icon_font,
                 "\u{f6aa}",
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if matches!(hover, Some(Hover::Cog)) {
                     AMBER
@@ -1246,6 +1230,7 @@ impl Process for WahUi {
         // are painted here, after every plate and every knob, so nothing comes
         // over them. The tooltip below is the one thing drawn later still, and
         // rightly: it owns the pointer's pixels when there is one.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things
@@ -1455,13 +1440,10 @@ mod tests {
 
     /// The pair, placed as `process` places it.
     fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
-        Pair {
-            at: [voice_left(w, fit) - 20.0 - 26.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar(
+            [voice_left(w, fit) - 18.0 - 8.0 - 42.0, y_title],
+            Ink::default(),
+        )
     }
 
     #[test]

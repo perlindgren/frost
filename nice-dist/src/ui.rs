@@ -634,33 +634,17 @@ impl Process for DistUi {
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
         let variant_at = [80.0 * fit, h / 2.0 - 85.0 * fit];
         let variant_half = [60.0 * fit, 15.0 * fit];
-        // The two arrows, so that a step back does not depend on knowing a chord
-        // or on reaching a keyboard: the shared pair, drawn out of the same icon
-        // font as the cog beside it. They stand on the cog's line, to its left,
-        // and not over the top-right corner above it, because that corner is the
-        // cog's and the cog is not going anywhere: its plate answers a pointer
-        // twenty of fit to either side of its own centre, and the pair would have
-        // to stand somewhere inside that to be at the corner. Beside the cog there
-        // is room — the pair's click box ends four pixels short of that target,
-        // its floor clears the knobs and the row of pills below, and the title,
-        // centred on the panel's axis, runs out long before the undo's box begins.
-        // `the_arrows_stand_beside_the_cog_the_panel_has` says all of that in
-        // numbers, at the smallest window there is, the one it opens at, and one
-        // past the ceiling `fit` clamps at. The pair is fixed rather than scaled,
-        // so the two stay a twenty-four pixel target wherever the panel is drawn.
-        let arrows = Pair {
-            at: [cog_at[0] - 20.0 * fit - 42.0, cog_at[1]],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [cog_at[0] - 20.0 * fit - 42.0 - 18.0 - 8.0, cog_at[1]],
+            Ink {
                 // Where the chrome of this panel is drawn, so the arrows sit
                 // with the cog and the captions rather than under the plates
                 // behind them.
                 z: 0.5,
                 ..Default::default()
             },
-        };
+        );
         let menu_was_open = self.variant_open;
         let mouse = ctx.mouse_position();
         let down = self
@@ -819,7 +803,7 @@ impl Process for DistUi {
                 cog_at[1],
                 &self.icon_font,
                 "\u{f6aa}",
-                20.0 * fit,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 TEXT_WEIGHT,
                 TEXT,
                 0.5,
@@ -990,6 +974,7 @@ impl Process for DistUi {
         // far has a thing to point at. While the model menu is up the selector
         // has the pointer, so the pair is drawn unlit — a thing that would only
         // answer nothing is a message, not a button.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(
             ctx,
             &self.icon_font,
@@ -1196,13 +1181,10 @@ mod tests {
     /// the drawing does.
     fn arrows(w: f32, h: f32, fit: f32) -> Pair {
         let cog = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
-        Pair {
-            at: [cog[0] - 20.0 * fit - 42.0, cog[1]],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar(
+            [cog[0] - 20.0 * fit - 42.0 - 18.0 - 8.0, cog[1]],
+            Ink::default(),
+        )
     }
 
     #[test]

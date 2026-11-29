@@ -1285,31 +1285,16 @@ impl Process for EqUi {
         }
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0 * fit, y_settings);
-        // The two arrows, so that a step back does not depend on knowing a chord
-        // or on reaching a keyboard: the same pair the rack draws, out of the
-        // same font. They stand at the panel's top-right corner, on the title's
-        // line and on its right margin — the vertical the cog and the analyser's
-        // frame both end on — and not beside the cog, because the settings row is
-        // full: at the smallest window the row leaves thirty-two pixels between
-        // its longest form and the cog's plate, and the two arrows with the boxes
-        // a pointer needs take thirty-eight of them.
-        // `the_settings_row_ends_well_inside_the_panel`
-        // is what found that out, and `the_arrows_stand_at_the_corner_the_panel_has`
-        // keeps the corner honest. The size is fixed rather than scaled, as the
-        // cog's is, so the pair is a twenty-four pixel target wherever the panel
-        // is drawn.
-        let arrows = Pair {
-            at: [cog_x - 26.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink {
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [cog_x - 42.0, y_title],
+            Ink {
                 // Where the chrome of this panel is drawn, so the arrows sit with
                 // the title and not under the plates behind it.
                 z: 1.0,
                 ..Default::default()
             },
-        };
+        );
 
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a
@@ -1772,7 +1757,7 @@ impl Process for EqUi {
                 cog_y,
                 &self.icon_font,
                 nice_common::fonts::ICON_SETTINGS,
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if matches!(hover, Some(Hover::Cog)) {
                     AMBER
@@ -1788,6 +1773,7 @@ impl Process for EqUi {
         // so that a player who dragged a rail too far has a thing to point at.
         // They stand on the title's line at the panel's right corner; they are
         // painted here, after everything, so no plate can come over them.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its two counters: the things a host
@@ -2783,13 +2769,7 @@ mod tests {
     /// The pair as the panel places it, so the test argues about the same numbers
     /// the drawing does.
     fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
-        Pair {
-            at: [w / 2.0 - 26.0 * fit - 26.0, y_title],
-            pitch: 26.0,
-            size: 20.0,
-            touch: 12.0,
-            ink: Ink::default(),
-        }
+        Pair::toolbar([w / 2.0 - 26.0 * fit - 42.0, y_title], Ink::default())
     }
 
     #[test]
