@@ -53,9 +53,21 @@ use std::sync::Mutex;
 /// the question "who owns the numbers" changes.
 pub static STANDALONE_MODE: AtomicBool = AtomicBool::new(false);
 
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(620.0, 400.0);
-const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 520.0);
-const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_SIZE);
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(620.0, 264.0);
+const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 900.0 * 264.0 / 620.0);
+const RESIZE_HINT: ResizeHint = ResizeHint {
+    preserve_aspect_ratio: true,
+    ..ResizeHint::resizable()
+        .with_min_logical_size(MIN_SIZE)
+        .with_aspect_ratio(620, 264)
+};
+
+/// Keep the saved width while fitting the compact editor proportions.
+#[cfg(feature = "standalone")]
+fn restored_editor_size(width: f32, _height: f32) -> LogicalSize<f32> {
+    let width = width.max(MIN_SIZE.width);
+    LogicalSize::new(width, width * 264.0 / 620.0)
+}
 
 use nice_plug::prelude::*;
 
@@ -1098,6 +1110,22 @@ mod tests {
         // the mode table actually has.
         assert_eq!(plugin.shared.mode.load(), dsp::MODES as i32 - 1);
         assert_eq!(plugin.shared.output_level.load(), 2);
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn restored_geometry_preserves_width_and_compact_aspect_ratio() {
+        for (width, height) in [
+            (900.0, 520.0),
+            (1100.0, 600.0),
+            (620.0, 400.0),
+            (500.0, 200.0),
+        ] {
+            let size = restored_editor_size(width, height);
+            assert_eq!(size.width, width.max(620.0));
+            assert!((size.height / size.width - 264.0 / 620.0).abs() < 1e-6);
+        }
+        const { assert!(RESIZE_HINT.preserve_aspect_ratio) };
     }
 
     #[cfg(feature = "standalone")]

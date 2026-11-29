@@ -2,19 +2,17 @@
 pub mod control;
 #[cfg(test)]
 mod process;
-use crate::{EchoPlugin, MIN_SIZE, settings::Settings};
+use crate::{EchoPlugin, restored_editor_size, settings::Settings};
 use std::sync::{Arc, atomic::Ordering};
 
-pub fn run(settings: Settings) -> Result<(), String> {
+pub fn run(mut settings: Settings) -> Result<(), String> {
     let plugin = EchoPlugin::default();
-    if let Some(window) = settings.window {
-        plugin
-            .shared
-            .logical_size
-            .store(nice_plug::editor::dpi::LogicalSize::new(
-                window.width.max(MIN_SIZE.width),
-                window.height.max(MIN_SIZE.height),
-            ));
+    if let Some(mut window) = settings.window {
+        let size = restored_editor_size(window.width, window.height);
+        plugin.shared.logical_size.store(size);
+        window.width = size.width;
+        window.height = size.height;
+        settings.window = Some(window);
         // Size rides in through `logical_size`, which baseview understands.
         // Position does not exist in baseview at all, so it queues here and
         // the window handler applies it once, or centres the window when the

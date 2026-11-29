@@ -112,7 +112,15 @@ attack and 250 ms release. Its glow and fan closure saturate monotonically as
 level rises. This is an original drawing inspired by an EM81 indicator, not
 copied artwork. Its calibration is a display choice; it is not a dBFS meter or
 a measured reproduction of a particular unit's detector/trimmer setting.
-Input/output dBFS meters sit at the bottom for both models.
+Input/output dBFS meters sit directly below the taps in Drum and at the bottom
+in Tape. The editor preserves the compact 620:264 aspect ratio, with a default
+width of 900. Standalone restores saved widths and adjusts height to match.
+Minimum size is 620×264; the main
+view scales with height as well as width so a short window remains usable.
+Control geometry and meter-label measurements are cached until the window size
+or Tape/Drum model changes; parameter readouts and meters remain live.
+Hosts such as Nice Rack restore their own editor sizes: resize a previously
+saved tall editor once after reloading the plugin; the host remembers it.
 
 ## Tape model
 

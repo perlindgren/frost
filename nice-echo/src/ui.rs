@@ -556,6 +556,7 @@ impl Placement for Switch {
 /// One control as it sits on screen this frame: where it is, what it says, and
 /// what owns it. Drawing and hit testing read the same list, so what can be
 /// clicked is what can be seen.
+#[derive(Clone)]
 struct Row {
     label: &'static str,
     readout: String,
@@ -622,6 +623,8 @@ pub struct EchoUi {
     shared: Arc<EchoSharedState>,
     icon_font: Arc<[u8]>,
     font: Arc<[u8]>,
+    geometry: Option<GeometryCache>,
+    meter_geometry: Option<MeterRow>,
     params: Option<Arc<EchoParams>>,
     context: Option<GuiContext>,
     input_meter: PeakMeter,
@@ -682,6 +685,8 @@ impl EchoUi {
             shared,
             icon_font: nice_common::fonts::icon_font(),
             font,
+            geometry: None,
+            meter_geometry: None,
             params: None,
             context: None,
             input_meter: PeakMeter::new(crate::now_ms()),
@@ -966,7 +971,7 @@ impl EchoUi {
         min + (current.clamp(min, max) - min + step).rem_euclid(span)
     }
 
-    /// This frame's rows, read from the controls' own slots: three groups across
+    /// Initial rows, read from the controls' own slots: three groups across
     /// the window, each a caption and its controls. Built once and read by both
     /// the hit tests and the drawing, so the two cannot drift apart. The Mode
     /// knob is not in here — it has no slot, and gets its own geometry.
@@ -1054,6 +1059,62 @@ impl EchoUi {
                 .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
         });
         rows
+    }
+
+    fn cached_geometry(
+        &mut self,
+        params: &EchoParams,
+        width: f32,
+        height: f32,
+        drum: bool,
+    ) -> (Layout, Timeline, Arc<Vec<Row>>) {
+        if self.geometry.as_ref().is_none_or(|cache| {
+            cache.layout.width != width || cache.layout.height != height || cache.drum != drum
+        }) {
+            let layout = Layout::new(width, height);
+            self.geometry = Some(GeometryCache {
+                rows: Arc::new(self.rows(params, &layout, drum)),
+                timeline: layout.timeline(),
+                layout,
+                drum,
+            });
+            self.meter_geometry = None;
+        }
+        let standalone = crate::STANDALONE_MODE.load(Ordering::Relaxed);
+        let cache = self.geometry.as_mut().unwrap();
+        for row in Arc::make_mut(&mut cache.rows) {
+            match row.hit {
+                Hit::Dial(dial) => {
+                    let value = controls::value(dial.param(params), standalone, || {
+                        dial.cell(&self.shared).load()
+                    });
+                    let fill = dial.param(params).range().normalize(value).clamp(0.0, 1.0);
+                    if row.fill != fill {
+                        row.fill = fill;
+                        row.readout = dial.readout(value);
+                    }
+                }
+                Hit::Switch(switch) => {
+                    let (min, max) = switch.bounds(params);
+                    let value = controls::value(switch.param(params), standalone, || {
+                        switch.cell(&self.shared).load()
+                    })
+                    .clamp(min, max);
+                    let active = (value - min) as usize;
+                    if row.active != active {
+                        row.active = active;
+                        row.fill = (value - min) as f32 / (max - min).max(1) as f32;
+                        row.readout = if drum && switch == Switch::Selector {
+                            ["ECHO", "REP", "SWELL"][active].into()
+                        } else {
+                            switch.readout(params, value)
+                        };
+                    }
+                }
+                _ => unreachable!("rows contain only dials and switches"),
+            }
+        }
+        (cache.layout, cache.timeline, Arc::clone(&cache.rows))
     }
 
     fn draw_function_dial(&self, ctx: &mut Context, row: &Row, hot: bool, fit: f32) {
@@ -1454,11 +1515,20 @@ impl EchoUi {
     }
 }
 
-/// The frame's geometry, computed once so the drawing and the hit tests cannot
-/// drift apart.
+/// Geometry lives for the window size and model, independent of animation.
+struct GeometryCache {
+    layout: Layout,
+    drum: bool,
+    rows: Arc<Vec<Row>>,
+    timeline: Timeline,
+}
+
+/// Shared geometry for drawing and hit testing.
+#[derive(Clone, Copy)]
 struct Layout {
     title_y: f32,
     width: f32,
+    height: f32,
     fit: f32,
     y_head: f32,
     column_half: f32,
@@ -1472,17 +1542,19 @@ struct Layout {
 
 impl Layout {
     fn new(width: f32, height: f32) -> Self {
-        let fit = (width / 900.0).clamp(0.45, 1.0);
+        let fit = (width / 900.0).min(height / 400.0).clamp(0.45, 1.0);
         let span = width / 2.0 - 22.0 * fit;
         Self {
             title_y: height / 2.0 - 26.0 * fit,
             width,
+            height,
             fit,
             y_head: height / 2.0 - 150.0 * fit,
             column_half: span / GROUPS.len() as f32 - 10.0 * fit,
             bar_half: (span / GROUPS.len() as f32 - 10.0 * fit) * 0.42,
             mode_radius: 34.0 * fit,
-            mode_y: -height / 2.0 + 190.0 * fit,
+            // Tape's mode dial must still clear its grid in the shorter window.
+            mode_y: (-height / 2.0 + 190.0 * fit).min(height / 2.0 - 312.0 * fit),
         }
     }
 
@@ -1490,11 +1562,16 @@ impl Layout {
         -height / 2.0 + 45.0 * self.fit
     }
 
+    fn drum_meter_y(&self) -> f32 {
+        // Tap times extend 52px below the lane; leave 14px to the meter ticks.
+        self.timeline().y - 70.0 * self.fit
+    }
+
     fn timeline(&self) -> Timeline {
         Timeline {
             left: self.drum_x(0),
             right: self.drum_x(6),
-            y: self.mode_y - self.mode_radius - 44.0 * self.fit,
+            y: self.drum_y() - 140.0 * self.fit,
             tempo_field: self.header_field(2, self.title_y),
             division_field: self.header_field(3, self.title_y),
             half: 20.0 * self.fit,
@@ -1507,7 +1584,9 @@ impl Layout {
         (slot as f32 - 3.0) * pitch
     }
     fn drum_y(&self) -> f32 {
-        78.0 * self.fit
+        // Keep the analog row close to the header; the tap lane follows it
+        // rather than opening an expanding gap across the middle of the view.
+        self.title_y - 100.0 * self.fit
     }
     fn drum_radius(&self) -> f32 {
         30.0 * self.fit
@@ -1539,7 +1618,7 @@ impl Layout {
     fn type_selector(&self, title_y: f32) -> ([f32; 2], [f32; 2]) {
         (
             [-self.width / 2.0 + 220.0 * self.fit, title_y],
-            [58.0 * self.fit, 12.0 * self.fit],
+            [32.0 * self.fit, 12.0 * self.fit],
         )
     }
 
@@ -1613,6 +1692,7 @@ impl Timeline {
 /// The meter row's four places, both bars the same length by construction. A
 /// bar's scale reaches `numeral` past its end — the width the caller handed to
 /// [`Layout::meter_row`], which is what it draws there.
+#[derive(Clone, Copy)]
 struct MeterRow {
     /// Half the length of either bar.
     half: f32,
@@ -1673,15 +1753,19 @@ impl Process for EchoUi {
             self.apply_history(&params, direction);
         }
         let (w, h) = ctx.size();
-        let layout = Layout::new(w, h);
+        let drum = self.switch_value(&params, Switch::Type) == 1;
+        let (layout, timeline, rows) = self.cached_geometry(&params, w, h, drum);
         let fit = layout.fit;
 
         // ---- geometry, once, shared by drawing and hit testing ----
         let y_title = layout.title_y;
-        let y_meter = layout.meter_y(h);
+        let y_meter = if drum {
+            layout.drum_meter_y()
+        } else {
+            layout.meter_y(h)
+        };
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let cog_x = w / 2.0 - 26.0 * fit;
-        let drum = self.switch_value(&params, Switch::Type) == 1;
         let mode_x = if drum { layout.drum_x(6) } else { 0.0 };
         let mode_y = if drum { layout.drum_y() } else { layout.mode_y };
         let mode_radius = if drum {
@@ -1701,7 +1785,6 @@ impl Process for EchoUi {
             },
         );
 
-        let rows = self.rows(&params, &layout, drum);
         let rotary = if drum { Switch::Heads } else { Switch::Mode };
         let rotary_value = self.switch_value(&params, rotary);
         let mode_index = if drum {
@@ -1711,7 +1794,6 @@ impl Process for EchoUi {
         };
         let (type_at, type_half) = layout.type_selector(y_title);
         let popup_was_open = self.type_open || self.division_open || self.emulation_open.is_some();
-        let timeline = layout.timeline();
         let (tempo_at, tempo_half) = timeline.tempo();
         let (division_at, division_half) = timeline.division();
 
@@ -1747,7 +1829,7 @@ impl Process for EchoUi {
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
-            for row in &rows {
+            for row in rows.iter() {
                 if if drum {
                     knob::contains([row.x, row.y], row.half, [mx, my])
                 } else {
@@ -2137,11 +2219,39 @@ impl Process for EchoUi {
         );
         self.text(
             ctx,
-            type_at[0],
+            type_at[0] - 5.0 * fit,
             type_at[1],
-            format!("{} ▾", if drum { "Drum" } else { "Tape" }),
+            if drum { "Drum" } else { "Tape" }.into(),
             16.0 * fit,
             TEXT,
+        );
+
+        self.text(
+            ctx,
+            type_at[0],
+            type_at[1] + 18.0 * fit,
+            "MODEL".into(),
+            9.0 * fit,
+            MUTED,
+        );
+        let caret_x = type_at[0] + type_half[0] - 9.0 * fit;
+        ctx.line(
+            caret_x - 3.0 * fit,
+            type_at[1] + 2.0 * fit,
+            caret_x,
+            type_at[1] - 2.0 * fit,
+            MUTED,
+            fit,
+            0.5,
+        );
+        ctx.line(
+            caret_x,
+            type_at[1] - 2.0 * fit,
+            caret_x + 3.0 * fit,
+            type_at[1] + 2.0 * fit,
+            MUTED,
+            fit,
+            0.5,
         );
 
         if drum {
@@ -2217,11 +2327,17 @@ impl Process for EchoUi {
         // from the same shaping is what the row subtracts at each end.
         let (in_label, out_label) = ("IN", "OUT");
         let scale = 12.0 * fit;
-        let row = layout.meter_row(
-            self.text_width(ctx, in_label, scale),
-            self.text_width(ctx, out_label, scale),
-            self.text_width(ctx, "-48", 16.0 * fit) / 2.0,
-        );
+        let row = if let Some(row) = self.meter_geometry {
+            row
+        } else {
+            let row = layout.meter_row(
+                self.text_width(ctx, in_label, scale),
+                self.text_width(ctx, out_label, scale),
+                self.text_width(ctx, "-48", 16.0 * fit) / 2.0,
+            );
+            self.meter_geometry = Some(row);
+            row
+        };
         self.text(ctx, row.in_label, y_meter, in_label.into(), scale, MUTED);
         self.input_meter
             .draw(ctx, &self.font, [row.in_bar, y_meter], row.half, fit, GREEN);
@@ -2248,7 +2364,7 @@ impl Process for EchoUi {
                 );
             }
         }
-        for row in &rows {
+        for row in rows.iter() {
             if drum {
                 let hot = self.hovered == Some(row.hit)
                     || matches!(self.drag,Some(Drag::Dial(dial)) if row.hit==Hit::Dial(dial))
@@ -2688,7 +2804,9 @@ mod tests {
                 line.y + line.half + 19.0 * layout.fit
                     < layout.drum_y() - layout.drum_radius() - 35.0 * layout.fit
             );
-            assert!(line.y - line.half - 33.0 * layout.fit > layout.meter_y(h) + 10.0 * layout.fit);
+            assert!(
+                line.y - line.half - 33.0 * layout.fit > layout.drum_meter_y() + 10.0 * layout.fit
+            );
             assert!(
                 layout.drum_x(3) - 37.0 * layout.fit
                     > layout.drum_x(2) + layout.drum_radius() * 1.3
@@ -2701,11 +2819,33 @@ mod tests {
     }
 
     #[test]
+    fn drum_meter_tracks_the_taps_with_a_small_gap_and_fits_the_compact_window() {
+        for (w, h) in [
+            (620.0, 264.0),
+            (900.0, 264.0),
+            (620.0, 400.0),
+            (900.0, 400.0),
+            (900.0, 520.0),
+            (1400.0, 800.0),
+        ] {
+            let l = Layout::new(w, h);
+            let lane = l.timeline();
+            let tap_bottom = lane.y - lane.half - 32.0 * l.fit;
+            let meter_top = l.drum_meter_y() + 4.0 * l.fit;
+            let gap = tap_bottom - meter_top;
+            assert!((10.0 * l.fit..20.0 * l.fit).contains(&gap));
+            assert!(l.drum_meter_y() - 34.0 * l.fit > -h / 2.0 + 8.0 * l.fit);
+        }
+    }
+
+    #[test]
     fn original_drum_row_and_emulation_dropdowns_fit_resized_windows() {
         use super::*;
         let plugin = crate::EchoPlugin::default();
         let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
         for (w, h) in [
+            (620.0, 264.0),
+            (900.0, 264.0),
             (620.0, 400.0),
             (900.0, 400.0),
             (900.0, 520.0),
@@ -2751,6 +2891,12 @@ mod tests {
             assert!(rhythm[0] + rh[0] + 4.0 * f < load_left);
             assert!(y + 22.5 * f < h / 2.0);
             assert!(l.drum_y() + l.drum_radius() * 1.3 < y - 30.0 * f);
+            let header_gap = y - (l.drum_y() + l.drum_radius() * 1.3);
+            assert!((20.0 * f..65.0 * f).contains(&header_gap));
+            let lane = l.timeline();
+            let tap_gap =
+                (l.drum_y() - l.drum_radius() - 53.0 * f) - (lane.y + lane.half + 19.0 * f);
+            assert!((8.0 * f..35.0 * f).contains(&tap_gap));
             assert!(bpm[1] - bh[1] > l.drum_y() + l.drum_radius() * 1.3 + 10.0 * f);
         }
     }
@@ -2790,6 +2936,69 @@ mod tests {
         ));
         history.commit(Direction::Undo);
         assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn geometry_cache_reuses_rows_and_invalidates_on_resize_or_model_change() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let (_, _, rows) = ui.cached_geometry(&plugin.params, 900.0, 400.0, true);
+        let original = Arc::as_ptr(&rows);
+        drop(rows);
+        let (_, _, rows) = ui.cached_geometry(&plugin.params, 900.0, 400.0, true);
+        assert_eq!(original, Arc::as_ptr(&rows));
+        let old_x = rows[0].x;
+        let (_, _, resized) = ui.cached_geometry(&plugin.params, 620.0, 264.0, true);
+        assert_ne!(rows[0].x, resized[0].x);
+        assert_ne!(old_x, resized[0].x);
+        let (_, _, tape) = ui.cached_geometry(&plugin.params, 620.0, 264.0, false);
+        assert!(
+            tape.iter()
+                .all(|row| !matches!(row.hit, Hit::Dial(dial) if dial.is_drum()))
+        );
+        assert!(
+            resized
+                .iter()
+                .any(|row| row.hit == Hit::Dial(Dial::DrumInput))
+        );
+    }
+
+    #[test]
+    fn cached_rows_follow_parameter_changes_without_moving_controls() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let (layout, _, before) = ui.cached_geometry(&plugin.params, 900.0, 400.0, true);
+        let changed = EchoParams {
+            drum_input: FloatParam::new(
+                "Drum Input Control",
+                0.8,
+                nice_plug::prelude::FloatRange::Linear { min: 0.0, max: 1.0 },
+            ),
+            ..EchoParams::default()
+        };
+        let (_, _, after) = ui.cached_geometry(&changed, 900.0, 400.0, true);
+        let fresh = ui.rows(&changed, &layout, true);
+        assert_ne!(before[0].fill, after[0].fill);
+        for (cached, fresh) in after.iter().zip(fresh) {
+            assert_eq!(
+                (cached.x, cached.y, cached.half),
+                (fresh.x, fresh.y, fresh.half)
+            );
+            assert_eq!(cached.readout, fresh.readout);
+            assert_eq!(cached.fill, fresh.fill);
+            assert_eq!(cached.active, fresh.active);
+        }
+    }
+
+    #[test]
+    fn model_field_fits_four_letter_names_and_caret() {
+        let layout = Layout::new(900.0, 400.0);
+        let (_, half) = layout.type_selector(layout.title_y);
+        // Four monospaced letters at 16px, plus a caret and padding.
+        assert!(2.0 * half[0] >= (4.0 * 10.0 + 20.0) * layout.fit);
+        assert!(half[0] < 40.0 * layout.fit);
     }
 
     #[test]
@@ -2929,7 +3138,14 @@ mod tests {
         // its caption below, and the grid's last row it must not crowd. The
         // margins are the drawn extents, not guesses — `ctx.text` centres a
         // block on its anchor, so half a cap height reaches past each one.
-        for (width, height) in [(620.0, 400.0), (900.0, 520.0), (2_000.0, 1_200.0)] {
+        for (width, height) in [
+            (620.0, 264.0),
+            (900.0, 264.0),
+            (620.0, 400.0),
+            (900.0, 400.0),
+            (900.0, 520.0),
+            (2_000.0, 1_200.0),
+        ] {
             let layout = Layout::new(width, height);
             let fit = layout.fit;
             // MODE label: anchored a label's gap above the rim, half a 13 px
@@ -3008,7 +3224,14 @@ mod tests {
         // These rows are absolute coordinates scaled by `fit`; a small window
         // must still land them inside itself, or the first thing a player meets
         // is controls they cannot reach.
-        for (width, height) in [(620.0, 400.0), (900.0, 520.0), (2_000.0, 1_200.0)] {
+        for (width, height) in [
+            (620.0, 264.0),
+            (900.0, 264.0),
+            (620.0, 400.0),
+            (900.0, 400.0),
+            (900.0, 520.0),
+            (2_000.0, 1_200.0),
+        ] {
             let layout = Layout::new(width, height);
             for column in 0..super::GROUPS.len() {
                 let left = layout.column_x(column) - layout.column_half;
@@ -3033,6 +3256,8 @@ mod tests {
         // that must shorten the bars rather than cross the border.
         for (width, height) in [
             (405.0, 400.0),
+            (620.0, 264.0),
+            (900.0, 264.0),
             (620.0, 400.0),
             (900.0, 520.0),
             (2_000.0, 1_200.0),
@@ -3413,7 +3638,9 @@ mod timeline_tests {
                 line.y + line.half + 20.0 * layout.fit
                     < layout.drum_y() - layout.drum_radius() - 53.0 * layout.fit
             );
-            assert!(line.y - line.half - 34.0 * layout.fit > layout.meter_y(h) + 10.0 * layout.fit);
+            assert!(
+                line.y - line.half - 34.0 * layout.fit > layout.drum_meter_y() + 10.0 * layout.fit
+            );
         }
     }
 

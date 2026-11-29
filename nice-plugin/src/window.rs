@@ -156,6 +156,29 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     }
 
     fn resized(&self, new_size: baseview::WindowSize) -> Result<(), HandlerError> {
+        // Hosts negotiate plugin sizes through ResizeHint. Standalone windows
+        // have no host, so apply an opted-in aspect ratio here as well.
+        let hint = self.frame.config.resize_hint;
+        if self.standalone && hint.preserve_aspect_ratio {
+            let ratio = hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64;
+            let previous = self.state.logical_size();
+            let width_changed = (new_size.logical.width - f64::from(previous.width)).abs() > 0.5;
+            let width = if width_changed {
+                new_size.logical.width
+            } else {
+                new_size.logical.height * ratio
+            }
+            .max(f64::from(self.frame.config.min_size.width))
+            .max(f64::from(self.frame.config.min_size.height) * ratio);
+            let height = width / ratio;
+            if (new_size.logical.width - width).abs() > 1.0
+                || (new_size.logical.height - height).abs() > 1.0
+            {
+                self.window
+                    .resize(nice_plug::editor::dpi::LogicalSize::new(width, height))?;
+                return Ok(());
+            }
+        }
         self.state.resized(new_size);
         self.persist_geometry();
         #[cfg(target_os = "macos")]
