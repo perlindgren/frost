@@ -27,6 +27,7 @@ use nice_common::knob::{self, AMBER, BORE, GREEN, MUTED, PANEL, TEXT};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::FloatParam;
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -398,11 +399,11 @@ impl EcomplexUi {
     /// public setter; the host's parameter everywhere else, where automation
     /// writes it and a paused host would leave a mirrored cell stale.
     fn dial_value(&self, params: &EcomplexParams, dial: Dial) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            dial.cell(&self.shared).load()
-        } else {
-            dial.param(params).value()
-        }
+        controls::value(
+            dial.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || dial.cell(&self.shared).load(),
+        )
     }
 
     /// A dial write: clamp through the parameter's own range, ride the host's
@@ -414,14 +415,9 @@ impl EcomplexUi {
     /// a step holding it would move the dial somewhere the parameter cannot
     /// go.
     fn write_dial(&self, params: &EcomplexParams, dial: Dial, value: f32) -> f32 {
-        let param = dial.param(params);
-        let t = param.range().normalize(value).clamp(0.0, 1.0);
-        let value = param.range().unnormalize(t);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, value);
-        }
-        dial.cell(&self.shared).store(value);
-        value
+        controls::write(self.context.as_ref(), dial.param(params), value, |value| {
+            dial.cell(&self.shared).store(value)
+        })
     }
 
     /// The funnel every one-shot write goes through — the wheel's notch and
@@ -431,14 +427,9 @@ impl EcomplexUi {
     /// value the press found.
     fn set_dial(&mut self, params: &EcomplexParams, dial: Dial, value: f32) {
         let from = self.dial_value(params, dial);
-        let param = dial.param(params);
-        if let Some(context) = &self.context {
-            context.param_setter().begin_set_parameter(param);
-        }
-        let to = self.write_dial(params, dial, value);
-        if let Some(context) = &self.context {
-            context.param_setter().end_set_parameter(param);
-        }
+        let to = controls::set(self.context.as_ref(), dial.param(params), value, |value| {
+            dial.cell(&self.shared).store(value)
+        });
         self.record(Step::Dial { dial, from, to });
     }
 
@@ -459,7 +450,7 @@ impl EcomplexUi {
             && let Some(context) = &self.context
         {
             match drag {
-                Drag::Dial(dial) => context.param_setter().end_set_parameter(dial.param(params)),
+                Drag::Dial(dial) => controls::end(Some(context), dial.param(params)),
             }
         }
         self.armed = None;
@@ -821,11 +812,7 @@ impl Process for EcomplexUi {
                     .range()
                     .normalize(self.dial_value(&params, dial));
                 self.drag = Some(Drag::Dial(dial));
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(dial.param(&params));
-                }
+                controls::begin(self.context.as_ref(), dial.param(&params));
             }
         }
         // A drag is a delta from where the press started, in normalised space,
@@ -861,9 +848,8 @@ impl Process for EcomplexUi {
             self.history.break_gesture();
             if let Some(dragged) = self.drag.take() {
                 if let Some(context) = &self.context {
-                    let setter = context.param_setter();
                     match dragged {
-                        Drag::Dial(dial) => setter.end_set_parameter(dial.param(&params)),
+                        Drag::Dial(dial) => controls::end(Some(context), dial.param(&params)),
                     }
                 }
                 self.save_preferences();

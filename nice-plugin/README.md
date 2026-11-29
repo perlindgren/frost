@@ -63,3 +63,25 @@ Undo/redo uses the [shared history and input policy](../nice-common/README.md#un
 The editor factory receives a window-owned `Arc<Chords>`; both event-driven
 shortcuts and panel arrows use that ordered request queue. Each panel keeps its
 own history and cancels active automation gestures before replay.
+
+## Parameter editing
+
+`controls` is the common safe parameter-access layer used by Clone, Dist, Echo,
+Ecomplex, Eq, Phase, Pi Face and Wah. It chooses the standalone cell or hosted
+(modulated) parameter value, constrains float/integer writes, and provides
+begin/write/end operations for drags plus complete one-shot gestures. One-shot
+gestures close on unwind as well. A safe `Automation` interface lets tests check
+callback order without implementing unsafe dependency interfaces.
+
+Float constraints retain the previous continuous range arithmetic, without
+adding step-size snapping. `write_plain`/`set_plain` preserve controls with their
+own conversion, such as Phase's float mode selector. Integer limits are unwrapped
+from the parameter range in one place. Publication callbacks keep AtomicCell and
+application settings types out of this adapter; enum/preset adapters retain their
+existing deferred mirror-publication order.
+
+Control enums, range-to-screen mappings, history commands, gesture lifetimes
+across frames, persistence, and preset batching remain local to each panel.
+Tuner's specialized controls and NAM's private asset state retain their own
+adapters. This refactor changes no DSP, dependency source, dependency versions,
+or window scheduling.

@@ -10,6 +10,7 @@ use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_common::oversample::Oversampling;
 use nice_plug::context::gui::GuiContext;
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -280,27 +281,27 @@ impl DistUi {
     }
 
     fn knob_value(&self, params: &DistParams, knob: Knob) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            knob.cell(&self.shared).load()
-        } else {
-            knob.param(params).value()
-        }
+        controls::value(
+            knob.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || knob.cell(&self.shared).load(),
+        )
     }
 
     fn variant(&self, params: &DistParams) -> Variant {
-        Variant::from_index(if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.shared.variant.load()
-        } else {
-            params.variant.value()
-        })
+        Variant::from_index(controls::value(
+            &params.variant,
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || self.shared.variant.load(),
+        ))
     }
 
     fn oversampling(&self, params: &DistParams) -> Oversampling {
-        Oversampling::from_index(if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.shared.oversampling.load()
-        } else {
-            params.oversampling.value()
-        })
+        Oversampling::from_index(controls::value(
+            &params.oversampling,
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || self.shared.oversampling.load(),
+        ))
     }
     /// The oversampling write, which the pill's cycle and the history both come
     /// through: the value the circuit runs and the value the step carries are
@@ -309,12 +310,7 @@ impl DistUi {
     fn set_oversampling(&mut self, params: &DistParams, mode: Oversampling) {
         let from = self.oversampling(params).index();
         let to = mode.index();
-        if let Some(context) = &self.context {
-            let setter = context.param_setter();
-            setter.begin_set_parameter(&params.oversampling);
-            setter.set_parameter(&params.oversampling, to);
-            setter.end_set_parameter(&params.oversampling);
-        }
+        controls::set(self.context.as_ref(), &params.oversampling, to, |_| {});
         self.shared.oversampling.store(to);
         self.record(Step::Quality { from, to });
         self.save_preferences();
@@ -326,12 +322,7 @@ impl DistUi {
     fn set_variant(&mut self, params: &DistParams, mode: Variant) {
         let from = self.variant(params).index();
         let to = mode.index();
-        if let Some(context) = &self.context {
-            let setter = context.param_setter();
-            setter.begin_set_parameter(&params.variant);
-            setter.set_parameter(&params.variant, to);
-            setter.end_set_parameter(&params.variant);
-        }
+        controls::set(self.context.as_ref(), &params.variant, to, |_| {});
         self.shared.variant.store(to);
         self.record(Step::Model { from, to });
         self.save_preferences();
@@ -353,7 +344,7 @@ impl DistUi {
             && let Some(context) = &self.context
         {
             match drag {
-                Drag::Knob(kind) => context.param_setter().end_set_parameter(kind.param(params)),
+                Drag::Knob(kind) => controls::end(Some(context), kind.param(params)),
             }
         }
         self.armed = None;
@@ -579,14 +570,9 @@ impl DistUi {
     /// never have existed on the parameter, and a step holding it would move the
     /// knob somewhere the control cannot go.
     fn write_knob(&self, params: &DistParams, kind: Knob, value: f32) -> f32 {
-        let param = kind.param(params);
-        let t = param.range().normalize(value).clamp(0.0, 1.0);
-        let value = param.range().unnormalize(t);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, value);
-        }
-        kind.cell(&self.shared).store(value);
-        value
+        controls::write(self.context.as_ref(), kind.param(params), value, |value| {
+            kind.cell(&self.shared).store(value)
+        })
     }
 
     /// The door the history walks a knob through: the same write, with the
@@ -594,14 +580,9 @@ impl DistUi {
     /// and the step written down — unless the walk itself is what is writing.
     fn set_knob(&mut self, params: &DistParams, kind: Knob, value: f32) {
         let from = self.knob_value(params, kind);
-        let param = kind.param(params);
-        if let Some(context) = &self.context {
-            context.param_setter().begin_set_parameter(param);
-        }
-        let to = self.write_knob(params, kind, value);
-        if let Some(context) = &self.context {
-            context.param_setter().end_set_parameter(param);
-        }
+        let to = controls::set(self.context.as_ref(), kind.param(params), value, |value| {
+            kind.cell(&self.shared).store(value)
+        });
         self.record(Step::Turn {
             knob: kind,
             from,
@@ -739,11 +720,7 @@ impl Process for DistUi {
         if pressed {
             self.armed = hover;
             if let (Some(Hover::Knob(kind)), Some([_, my])) = (hover, mouse) {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(kind.param(&params));
-                }
+                controls::begin(self.context.as_ref(), kind.param(&params));
                 self.drag = Some(Drag::Knob(kind));
                 self.drag_anchor = my;
                 self.drag_start = self.knob_value(&params, kind);
@@ -774,11 +751,7 @@ impl Process for DistUi {
         if released {
             self.history.break_gesture();
             if let Some(Drag::Knob(kind)) = self.drag.take() {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .end_set_parameter(kind.param(&params));
-                }
+                controls::end(self.context.as_ref(), kind.param(&params));
                 self.save_preferences();
             }
             let clicked = self.armed.take().filter(|armed| Some(*armed) == hover);
@@ -809,13 +782,9 @@ impl Process for DistUi {
             let from = self.knob_value(&params, kind);
             let t =
                 (range.normalize(from) + wheel / if fine { 400.0 } else { 100.0 }).clamp(0.0, 1.0);
-            if let Some(context) = &self.context {
-                context.param_setter().begin_set_parameter(param);
-            }
+            controls::begin(self.context.as_ref(), param);
             let to = self.write_knob(&params, kind, range.unnormalize(t));
-            if let Some(context) = &self.context {
-                context.param_setter().end_set_parameter(param);
-            }
+            controls::end(self.context.as_ref(), param);
             // A run of notches on one knob is one act, so each notch is written
             // down as a frame of it and the stack folds the frames; `from` is
             // the value this notch found, and a run that came back to it folds

@@ -25,7 +25,8 @@ use nice_common::history::{Command, Direction, History};
 use nice_common::knob::{self, AMBER, BORE, GREEN, MUTED, PANEL, TEXT};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
-use nice_plug::prelude::{FloatParam, IntParam, IntRange};
+use nice_plug::prelude::{FloatParam, IntParam};
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -218,16 +219,7 @@ impl Switch {
 
     /// The first and last integer this switch's parameter accepts.
     fn bounds(self, params: &EchoParams) -> (i32, i32) {
-        match self.param(params).range() {
-            IntRange::Linear { min, max } => (min, max),
-            IntRange::Reversed(range) => match *range {
-                IntRange::Linear { min, max } => (min, max),
-                IntRange::Reversed(inner) => match *inner {
-                    IntRange::Linear { min, max } => (min, max),
-                    IntRange::Reversed(_) => (0, 0),
-                },
-            },
-        }
+        controls::int_bounds(self.param(params))
     }
 
     /// The name of the position a value is on, clamped because a hand-edited
@@ -531,19 +523,19 @@ impl EchoUi {
     /// public setter; the host's parameter everywhere else, where automation
     /// writes it and a paused host would leave a mirrored cell stale.
     fn dial_value(&self, params: &EchoParams, dial: Dial) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            dial.cell(&self.shared).load()
-        } else {
-            dial.param(params).value()
-        }
+        controls::value(
+            dial.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || dial.cell(&self.shared).load(),
+        )
     }
 
     fn switch_value(&self, params: &EchoParams, switch: Switch) -> i32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            switch.cell(&self.shared).load()
-        } else {
-            switch.param(params).value()
-        }
+        controls::value(
+            switch.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || switch.cell(&self.shared).load(),
+        )
     }
 
     /// A dial write worth remembering: the door the wheel walks and the door a
@@ -570,26 +562,19 @@ impl EchoUi {
     /// the parameter, and a step holding it would move the dial somewhere it
     /// cannot go.
     fn write_dial(&self, params: &EchoParams, dial: Dial, value: f32) -> f32 {
-        let param = dial.param(params);
-        let t = param.range().normalize(value).clamp(0.0, 1.0);
-        let value = param.range().unnormalize(t);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, value);
-        }
-        dial.cell(&self.shared).store(value);
-        value
+        controls::write(self.context.as_ref(), dial.param(params), value, |value| {
+            dial.cell(&self.shared).store(value)
+        })
     }
 
     fn set_switch(&mut self, params: &EchoParams, switch: Switch, position: i32) {
         let from = self.switch_value(params, switch);
-        let param = switch.param(params);
-        if let Some(context) = &self.context {
-            context.param_setter().begin_set_parameter(param);
-        }
-        let to = self.write_switch(params, switch, position);
-        if let Some(context) = &self.context {
-            context.param_setter().end_set_parameter(param);
-        }
+        let to = controls::set(
+            self.context.as_ref(),
+            switch.param(params),
+            position,
+            |value| switch.cell(&self.shared).store(value),
+        );
         self.record(Step::Switch { switch, from, to });
         self.save_preferences();
     }
@@ -603,15 +588,13 @@ impl EchoUi {
     /// was actually written, clamped into the parameter's own range so a stale
     /// cell or a hand-edited file cannot put a switch in a position it does not
     /// have.
-    fn write_switch(&mut self, params: &EchoParams, switch: Switch, position: i32) -> i32 {
-        let param = switch.param(params);
-        let (min, max) = switch.bounds(params);
-        let position = position.clamp(min, max);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, position);
-        }
-        switch.cell(&self.shared).store(position);
-        position
+    fn write_switch(&self, params: &EchoParams, switch: Switch, position: i32) -> i32 {
+        controls::write(
+            self.context.as_ref(),
+            switch.param(params),
+            position,
+            |value| switch.cell(&self.shared).store(value),
+        )
     }
 
     /// Write a step down, unless it was the history that moved the value: a step
@@ -630,10 +613,8 @@ impl EchoUi {
             && let Some(context) = &self.context
         {
             match drag {
-                Drag::Dial(dial) => context.param_setter().end_set_parameter(dial.param(params)),
-                Drag::Mode(_) => context
-                    .param_setter()
-                    .end_set_parameter(Switch::Mode.param(params)),
+                Drag::Dial(dial) => controls::end(Some(context), dial.param(params)),
+                Drag::Mode(_) => controls::end(Some(context), Switch::Mode.param(params)),
             }
         }
         self.armed = None;
@@ -1040,11 +1021,7 @@ impl Process for EchoUi {
             if let Some(Hit::Dial(dial)) = hover {
                 self.drag_start = self.dial_value(&params, dial);
                 self.drag = Some(Drag::Dial(dial));
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(dial.param(&params));
-                }
+                controls::begin(self.context.as_ref(), dial.param(&params));
             } else if hover == Some(Hit::Switch(Switch::Mode)) {
                 // The knob is grabbed where it points: the drag is a delta from
                 // this detent, exactly as a dial's is from its value — and the
@@ -1053,9 +1030,7 @@ impl Process for EchoUi {
                 let last = crate::dsp::MODES as i32 - 1;
                 let detent = self.switch_value(&params, Switch::Mode).clamp(0, last);
                 self.drag = Some(Drag::Mode(detent));
-                if let Some(context) = &self.context {
-                    context.param_setter().begin_set_parameter(&params.mode);
-                }
+                controls::begin(self.context.as_ref(), &params.mode);
             }
         }
         // A drag is a delta from where the press started, in normalised space,
@@ -1111,10 +1086,9 @@ impl Process for EchoUi {
             self.history.break_gesture();
             if let Some(dragged) = self.drag.take() {
                 if let Some(context) = &self.context {
-                    let setter = context.param_setter();
                     match dragged {
-                        Drag::Dial(dial) => setter.end_set_parameter(dial.param(&params)),
-                        Drag::Mode(_) => setter.end_set_parameter(&params.mode),
+                        Drag::Dial(dial) => controls::end(Some(context), dial.param(&params)),
+                        Drag::Mode(_) => controls::end(Some(context), &params.mode),
                     }
                 }
                 self.save_preferences();

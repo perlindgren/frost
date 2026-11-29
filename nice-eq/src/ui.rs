@@ -27,7 +27,8 @@ use nice_common::history::buttons::{Ink, Pair};
 use nice_common::history::{Command, Direction, History};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
-use nice_plug::prelude::{FloatParam, IntParam, IntRange};
+use nice_plug::prelude::{FloatParam, IntParam};
+use nice_plugin::controls;
 use rtrb::Consumer;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -276,16 +277,7 @@ impl Setting {
 
     /// The first and last integer this switch's parameter accepts.
     fn bounds(self, params: &EqParams) -> (i32, i32) {
-        match self.param(params).range() {
-            IntRange::Linear { min, max } => (min, max),
-            IntRange::Reversed(range) => match *range {
-                IntRange::Linear { min, max } => (min, max),
-                IntRange::Reversed(inner) => match *inner {
-                    IntRange::Linear { min, max } => (min, max),
-                    IntRange::Reversed(_) => (0, 0),
-                },
-            },
-        }
+        controls::int_bounds(self.param(params))
     }
 
     /// The name of the position a value is on, clamped because a hand-edited
@@ -949,19 +941,19 @@ impl EqUi {
     /// public setter; the host's parameter everywhere else, where automation
     /// writes it and a paused host would leave a mirrored cell stale.
     fn fader_value(&self, params: &EqParams, fader: Fader) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            fader.cell(&self.shared).load()
-        } else {
-            fader.param(params).value()
-        }
+        controls::value(
+            fader.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || fader.cell(&self.shared).load(),
+        )
     }
 
     fn setting_value(&self, params: &EqParams, setting: Setting) -> i32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            setting.cell(&self.shared).load()
-        } else {
-            setting.param(params).value()
-        }
+        controls::value(
+            setting.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || setting.cell(&self.shared).load(),
+        )
     }
 
     /// A fader write: clamp through the parameter's own range, ride the host's
@@ -973,26 +965,16 @@ impl EqUi {
     /// rail, and a step holding it would move the rail somewhere the parameter
     /// cannot go.
     fn write_fader(&self, params: &EqParams, fader: Fader, value: f32) -> f32 {
-        let param = fader.param(params);
-        let t = param.range().normalize(value).clamp(0.0, 1.0);
-        let value = param.range().unnormalize(t);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, value);
-        }
-        fader.cell(&self.shared).store(value);
-        value
+        controls::write(self.context.as_ref(), fader.param(params), value, |value| {
+            fader.cell(&self.shared).store(value)
+        })
     }
 
     fn set_fader(&mut self, params: &EqParams, fader: Fader, value: f32) {
         let from = self.fader_value(params, fader);
-        let param = fader.param(params);
-        if let Some(context) = &self.context {
-            context.param_setter().begin_set_parameter(param);
-        }
-        let to = self.write_fader(params, fader, value);
-        if let Some(context) = &self.context {
-            context.param_setter().end_set_parameter(param);
-        }
+        let to = controls::set(self.context.as_ref(), fader.param(params), value, |value| {
+            fader.cell(&self.shared).store(value)
+        });
         self.record(Step::Gain { fader, from, to });
         self.save_preferences();
     }
@@ -1013,9 +995,7 @@ impl EqUi {
             && let Some(context) = &self.context
         {
             match drag {
-                Drag::Fader(fader) => context
-                    .param_setter()
-                    .end_set_parameter(fader.param(params)),
+                Drag::Fader(fader) => controls::end(Some(context), fader.param(params)),
             }
         }
         self.armed = None;
@@ -1077,17 +1057,13 @@ impl EqUi {
     /// parameter's own range so a stale cell or a hand-edited file cannot put
     /// the analyser in a position it does not have.
     fn set_setting(&mut self, params: &EqParams, setting: Setting, position: i32) {
-        let (min, max) = setting.bounds(params);
-        let to = position.clamp(min, max);
         let from = self.setting_value(params, setting);
-        let param = setting.param(params);
-        if let Some(context) = &self.context {
-            let setter = context.param_setter();
-            setter.begin_set_parameter(param);
-            setter.set_parameter(param, to);
-            setter.end_set_parameter(param);
-        }
-        setting.cell(&self.shared).store(to);
+        let to = controls::set(
+            self.context.as_ref(),
+            setting.param(params),
+            position,
+            |value| setting.cell(&self.shared).store(value),
+        );
         self.record(Step::Switch { setting, from, to });
         self.save_preferences();
     }
@@ -1433,11 +1409,7 @@ impl Process for EqUi {
                 // rail stays where it was put even if the hand keeps moving.
                 self.set_fader(&params, fader, 0.0);
             } else {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(fader.param(&params));
-                }
+                controls::begin(self.context.as_ref(), fader.param(&params));
                 self.drag = Some(Drag::Fader(fader));
                 self.drag_anchor = my;
                 self.drag_start = self.fader_value(&params, fader);
@@ -1478,11 +1450,7 @@ impl Process for EqUi {
         if released {
             self.history.break_gesture();
             if let Some(Drag::Fader(fader)) = self.drag {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .end_set_parameter(fader.param(&params));
-                }
+                controls::end(self.context.as_ref(), fader.param(&params));
                 self.drag = None;
                 self.save_preferences();
             }

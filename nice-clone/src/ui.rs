@@ -9,6 +9,7 @@ use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -332,31 +333,31 @@ impl CloneUi {
     }
 
     fn knob_value(&self, params: &CloneParams, knob: Knob) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            knob.cell(&self.shared).load()
-        } else {
-            knob.param(params).value()
-        }
+        controls::value(
+            knob.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || knob.cell(&self.shared).load(),
+        )
     }
 
     fn oversampling(&self, params: &CloneParams) -> Oversampling {
-        Oversampling::from_index(if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.shared.oversampling.load()
-        } else {
-            params.oversampling.value()
-        })
+        Oversampling::from_index(controls::value(
+            &params.oversampling,
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || self.shared.oversampling.load(),
+        ))
     }
 
     /// The oversampling write, and the step it is worth: the rate the chip held
     /// before the pick, read first, and the rate that was actually stored.
     fn set_oversampling(&mut self, params: &CloneParams, mode: Oversampling) {
         let from = self.oversampling(params);
-        if let Some(context) = &self.context {
-            let setter = context.param_setter();
-            setter.begin_set_parameter(&params.oversampling);
-            setter.set_parameter(&params.oversampling, mode.index());
-            setter.end_set_parameter(&params.oversampling);
-        }
+        controls::set(
+            self.context.as_ref(),
+            &params.oversampling,
+            mode.index(),
+            |_| {},
+        );
         self.shared.oversampling.store(mode.index());
         self.record(Step::Rate { from, to: mode });
         self.save_preferences();
@@ -536,15 +537,9 @@ impl CloneUi {
     /// answer is what was actually written — a step has to be written down as a
     /// value the dial can hold, not as the one the pointer asked for.
     fn write_knob(&self, params: &CloneParams, kind: Knob, value: f32) -> f32 {
-        let range = kind.param(params).range();
-        let value = range.unnormalize(range.normalize(value).clamp(0.0, 1.0));
-        if let Some(context) = &self.context {
-            context
-                .param_setter()
-                .set_parameter(kind.param(params), value);
-        }
-        kind.cell(&self.shared).store(value);
-        value
+        controls::write(self.context.as_ref(), kind.param(params), value, |value| {
+            kind.cell(&self.shared).store(value)
+        })
     }
 
     /// A dial moved by anything but a drag in progress: a wheel notch, or the
@@ -553,14 +548,9 @@ impl CloneUi {
     /// written from the value the dial held before it.
     fn set_knob(&mut self, params: &CloneParams, kind: Knob, value: f32) {
         let from = self.knob_value(params, kind);
-        let param = kind.param(params);
-        if let Some(context) = &self.context {
-            context.param_setter().begin_set_parameter(param);
-        }
-        let to = self.write_knob(params, kind, value);
-        if let Some(context) = &self.context {
-            context.param_setter().end_set_parameter(param);
-        }
+        let to = controls::set(self.context.as_ref(), kind.param(params), value, |value| {
+            kind.cell(&self.shared).store(value)
+        });
         self.record(Step::Turn { kind, from, to });
         self.save_preferences();
     }
@@ -581,7 +571,7 @@ impl CloneUi {
             && let Some(context) = &self.context
         {
             match drag {
-                Drag::Knob(kind) => context.param_setter().end_set_parameter(kind.param(params)),
+                Drag::Knob(kind) => controls::end(Some(context), kind.param(params)),
             }
         }
         self.armed = None;
@@ -718,11 +708,7 @@ impl Process for CloneUi {
         if pressed {
             self.armed = hover;
             if let (Some(Hover::Knob(kind)), Some([_, my])) = (hover, mouse) {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(kind.param(&params));
-                }
+                controls::begin(self.context.as_ref(), kind.param(&params));
                 self.drag = Some(Drag::Knob(kind));
                 self.drag_anchor = my;
                 self.drag_start = self.knob_value(&params, kind);
@@ -749,11 +735,7 @@ impl Process for CloneUi {
         if released {
             self.history.break_gesture();
             if let Some(Drag::Knob(kind)) = self.drag.take() {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .end_set_parameter(kind.param(&params));
-                }
+                controls::end(self.context.as_ref(), kind.param(&params));
                 self.save_preferences();
             }
             let clicked = self.armed.take().filter(|armed| Some(*armed) == hover);

@@ -16,6 +16,7 @@ use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -351,11 +352,11 @@ impl PhaseUi {
     /// public setter; the host's parameter everywhere else, where automation
     /// writes it and a paused host would leave a mirrored cell stale.
     fn knob_value(&self, params: &PhaseParams, knob: Knob) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            knob.cell(&self.shared).load()
-        } else {
-            knob.param(params).value()
-        }
+        controls::value(
+            knob.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || knob.cell(&self.shared).load(),
+        )
     }
 
     /// The one door a value goes out through. Where there is a host the value
@@ -365,13 +366,10 @@ impl PhaseUi {
     /// a `FloatParam` no public setter, and a hostless app has no host to write
     /// through. The `begin` and `end` of a gesture belong to the caller, so a
     /// drag stays one gesture to the host while this stays one write.
-    fn write_knob(&mut self, params: &PhaseParams, knob: Knob, value: f32) {
-        if let Some(context) = &self.context {
-            context
-                .param_setter()
-                .set_parameter(knob.param(params), value);
-        }
-        knob.cell(&self.shared).store(value);
+    fn write_knob(&self, params: &PhaseParams, knob: Knob, value: f32) {
+        controls::write_plain(self.context.as_ref(), knob.param(params), value, |value| {
+            knob.cell(&self.shared).store(value)
+        });
     }
 
     /// Say that the operator just set a control. A slip — the wheel on a knob
@@ -392,9 +390,7 @@ impl PhaseUi {
     /// before another pointer edit can start.
     fn cancel_drag(&mut self, params: &PhaseParams) {
         if let Some(Drag::Knob(kind)) = self.drag.take() {
-            if let Some(context) = &self.context {
-                context.param_setter().end_set_parameter(kind.param(params));
-            }
+            controls::end(self.context.as_ref(), kind.param(params));
             // Phase records a drag on release rather than once per frame.
             // An interrupted drag must reach the stack before Undo chooses
             // its tip, otherwise it would undo an older, unrelated edit.
@@ -461,13 +457,7 @@ impl PhaseUi {
     /// notch and a walk through the record each say their piece once and not once
     /// per frame.
     fn apply_mode(&mut self, params: &PhaseParams, index: usize) {
-        if let Some(setter) = self.context.as_ref().map(|context| context.param_setter()) {
-            setter.begin_set_parameter(&params.mode);
-            setter.set_parameter(&params.mode, index as f32);
-            setter.end_set_parameter(&params.mode);
-        }
-        // The cell takes the write either way: in a host the next block's
-        // mirror confirms it, in standalone it is the sound.
+        controls::set_plain(self.context.as_ref(), &params.mode, index as f32, |_| {});
         self.shared.mode.store(index as f32);
     }
 
@@ -794,11 +784,7 @@ impl Process for PhaseUi {
             && let Some([_, my]) = mouse
             && let Some(Hover::Knob(kind)) = hover
         {
-            if let Some(context) = &self.context {
-                context
-                    .param_setter()
-                    .begin_set_parameter(kind.param(&params));
-            }
+            controls::begin(self.context.as_ref(), kind.param(&params));
             self.drag = Some(Drag::Knob(kind));
             self.drag_anchor = my;
             self.drag_start = self.knob_value(&params, kind);
@@ -829,11 +815,7 @@ impl Process for PhaseUi {
         if released {
             self.history.break_gesture();
             if let Some(Drag::Knob(kind)) = self.drag {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .end_set_parameter(kind.param(&params));
-                }
+                controls::end(self.context.as_ref(), kind.param(&params));
                 self.drag = None;
                 self.save_preferences();
                 // One act, written down once: the value the press found and the
@@ -888,13 +870,9 @@ impl Process for PhaseUi {
                 let t = (range.normalize(from) + wheel / 100.0).clamp(0.0, 1.0);
                 range.unnormalize(t)
             };
-            if let Some(context) = &self.context {
-                context.param_setter().begin_set_parameter(param);
-            }
+            controls::begin(self.context.as_ref(), param);
             self.write_knob(&params, kind, value);
-            if let Some(context) = &self.context {
-                context.param_setter().end_set_parameter(param);
-            }
+            controls::end(self.context.as_ref(), param);
             self.save_preferences();
             // A notch is a write like any other, so a run of them folds into the
             // step this knob is already the tip of: Ctrl-Z after six notches

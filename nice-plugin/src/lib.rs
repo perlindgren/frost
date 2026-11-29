@@ -1,6 +1,7 @@
 //! Shared project-owned adapters; dependency sources are never modified.
 #![deny(unsafe_code)]
 mod chord;
+pub mod controls;
 mod editor;
 mod input;
 pub mod lifecycle;

@@ -23,7 +23,8 @@ use nice_common::history::{Command, Direction, History};
 use nice_common::knob::{self, AMBER, BORE, GREEN, MUTED, PANEL, TEXT};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
-use nice_plug::prelude::{FloatParam, IntParam, IntRange};
+use nice_plug::prelude::{FloatParam, IntParam};
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -245,16 +246,7 @@ impl Switch {
 
     /// The first and last integer this switch's parameter accepts.
     fn bounds(self, params: &PiFaceParams) -> (i32, i32) {
-        match self.param(params).range() {
-            IntRange::Linear { min, max } => (min, max),
-            IntRange::Reversed(range) => match *range {
-                IntRange::Linear { min, max } => (min, max),
-                IntRange::Reversed(inner) => match *inner {
-                    IntRange::Linear { min, max } => (min, max),
-                    IntRange::Reversed(_) => (0, 0),
-                },
-            },
-        }
+        controls::int_bounds(self.param(params))
     }
 
     /// The name of the position a value is on, clamped because a hand-edited
@@ -547,19 +539,19 @@ impl PiFaceUi {
     /// public setter; the host's parameter everywhere else, where automation
     /// writes it and a paused host would leave a mirrored cell stale.
     fn dial_value(&self, params: &PiFaceParams, dial: Dial) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            dial.cell(&self.shared).load()
-        } else {
-            dial.param(params).value()
-        }
+        controls::value(
+            dial.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || dial.cell(&self.shared).load(),
+        )
     }
 
     fn switch_value(&self, params: &PiFaceParams, switch: Switch) -> i32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            switch.cell(&self.shared).load()
-        } else {
-            switch.param(params).value()
-        }
+        controls::value(
+            switch.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || switch.cell(&self.shared).load(),
+        )
     }
 
     /// A dial write, and the door through which every dial write becomes a
@@ -573,18 +565,10 @@ impl PiFaceUi {
     /// parameter cannot go.
     fn set_dial(&mut self, params: &PiFaceParams, dial: Dial, value: f32) {
         let from = self.dial_value(params, dial);
-        let param = dial.param(params);
-        let t = param.range().normalize(value).clamp(0.0, 1.0);
-        let value = param.range().unnormalize(t);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, value);
-        }
-        dial.cell(&self.shared).store(value);
-        self.record(Step::Dial {
-            dial,
-            from,
-            to: value,
+        let to = controls::write(self.context.as_ref(), dial.param(params), value, |value| {
+            dial.cell(&self.shared).store(value)
         });
+        self.record(Step::Dial { dial, from, to });
     }
 
     /// A switch write, and its own step door: the position clamped into the
@@ -596,21 +580,13 @@ impl PiFaceUi {
     /// which a walk comes through as readily as a click.
     fn set_switch(&mut self, params: &PiFaceParams, switch: Switch, position: i32) {
         let from = self.switch_value(params, switch);
-        let param = switch.param(params);
-        let (min, max) = switch.bounds(params);
-        let position = position.clamp(min, max);
-        if let Some(context) = &self.context {
-            let setter = context.param_setter();
-            setter.begin_set_parameter(param);
-            setter.set_parameter(param, position);
-            setter.end_set_parameter(param);
-        }
-        switch.cell(&self.shared).store(position);
-        self.record(Step::Switch {
-            switch,
-            from,
-            to: position,
-        });
+        let to = controls::set(
+            self.context.as_ref(),
+            switch.param(params),
+            position,
+            |value| switch.cell(&self.shared).store(value),
+        );
+        self.record(Step::Switch { switch, from, to });
     }
 
     /// Write a step down, unless it was the history that moved the value: a
@@ -630,7 +606,7 @@ impl PiFaceUi {
             && let Some(context) = &self.context
         {
             match drag {
-                Drag::Dial(dial) => context.param_setter().end_set_parameter(dial.param(params)),
+                Drag::Dial(dial) => controls::end(Some(context), dial.param(params)),
             }
         }
         self.armed = None;
@@ -1053,11 +1029,7 @@ impl Process for PiFaceUi {
                     .range()
                     .normalize(self.dial_value(&params, dial));
                 self.drag = Some(Drag::Dial(dial));
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(dial.param(&params));
-                }
+                controls::begin(self.context.as_ref(), dial.param(&params));
             }
         }
         // A drag is a delta from where the press started, in normalised space,
@@ -1075,11 +1047,7 @@ impl Process for PiFaceUi {
         if released {
             self.history.break_gesture();
             if let Some(Drag::Dial(dial)) = self.drag.take() {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .end_set_parameter(dial.param(&params));
-                }
+                controls::end(self.context.as_ref(), dial.param(&params));
                 self.save_preferences();
             }
             if let Some(click) = self.armed.take().filter(|armed| Some(*armed) == hover) {
