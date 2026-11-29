@@ -231,7 +231,8 @@ struct RackUi {
     /// A step the operator asked for and the rack has not run yet — by the
     /// chord or by the button beside it. Both routes only ask; the frame runs
     /// it, because a step moves audio and only a frame may stop it.
-    history_pending: Option<crate::history::Direction>,
+    history_pending: nice_common::chord::Chords,
+    replay_pointer: nice_common::chord::ReplayPointer,
 }
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -2252,7 +2253,8 @@ pub fn run(
         history: Default::default(),
         replaying: false,
         history_chord: Default::default(),
-        history_pending: None,
+        history_pending: Default::default(),
+        replay_pointer: Default::default(),
     };
     let scene = Scene::new(SceneNode {
         shape: Some(Shape::Background {
@@ -2423,7 +2425,7 @@ impl RackUi {
         if self.replaying {
             return;
         }
-        self.history.record(step);
+        self.history.record_control(step, self.gain_drag.is_some());
     }
     /// Who owns one wire, in the words the status line uses. The two runs that
     /// hang on a jack rather than a card are named for the jack, because there
@@ -2593,7 +2595,7 @@ impl RackUi {
             nice_common::chord::Mods::NONE,
         );
         if let Some(direction) = direction {
-            self.history_pending = Some(direction);
+            self.history_pending.note(direction);
         }
     }
     /// Run a step the operator asked for, by chord or by the button beside
@@ -2613,6 +2615,9 @@ impl RackUi {
         {
             return;
         }
+        self.gain_drag = None;
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
         use crate::history::{Command, Direction};
         let empty = match direction {
             Direction::Undo => !self.history.can_undo(),
@@ -3279,7 +3284,16 @@ impl Process for RackUi {
         // not also a frame spent dragging or editing a number the undo has
         // just taken back. The key is only noted on the event stream; the step
         // itself runs here, where audio may be stopped.
-        if let Some(direction) = self.history_pending.take() {
+        if self.settings_page
+            || self.choosing.is_some()
+            || self.gain_input.focused()
+            || self.drag.is_some()
+            || self.mark_drag.is_some()
+        {
+            self.history_pending.clear();
+        } else if !self.runtime.busy()
+            && let Some(direction) = self.history_pending.take()
+        {
             self.apply_history(direction);
         }
         // Every wire the rack carries gets its meter here, before anything is
@@ -3381,9 +3395,14 @@ impl Process for RackUi {
                 self.runtime.message = error;
             }
         }
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let press = down && !self.pressed;
         let released = !down && self.pressed;
+        if press || released {
+            self.history.break_gesture();
+        }
         self.pressed = down;
         let overlay_clicked = press;
         // While the dB editor stands, a press belongs to it alone: the
@@ -3629,7 +3648,7 @@ impl Process for RackUi {
             // Asked for, not done: the step runs at the top of the next frame,
             // through the same door the chord uses, where the rack is allowed
             // to stop the audio it has to rebuild.
-            self.history_pending = Some(direction);
+            self.history_pending.note(direction);
         }
         let cog = hit(mouse, gx, gy, 18.0, 18.0);
         ctx.text(

@@ -120,9 +120,6 @@ pub struct TunerUi {
     /// window, so a panel rebuilt after a lost device listens on the box its
     /// operator has already been pressing.
     chords: Arc<Chords>,
-    /// A walk an arrow asked for, which waits for the top of a frame the way
-    /// the chord does. Both doors only ask; one frame runs one of them.
-    asked: Option<Direction>,
     /// Whether the write happening right now came out of the stack rather than
     /// out of the operator's hand. Recording is off while it is set, which is
     /// what keeps an undo from writing itself down as a step.
@@ -244,7 +241,6 @@ impl TunerUi {
             green_t: 0.0,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
-            asked: None,
             replaying: false,
             page: Page::Main,
             prev_mouse_down: false,
@@ -563,11 +559,11 @@ impl Process for TunerUi {
         // One step, if the operator asked for one — by the chord the window's
         // event thread heard, or by a click on the arrows at the corner. It runs
         // here, above everything the frame reads, so the picture drawn below is
-        // the picture after the walk and the newest ask is the one that wins.
+        // the picture after the walk. Requests are handled in event order.
         // While the settings page owns the frame there is nothing here to walk:
         // its rows are a draft of the audio setup, not the live controls, so an
         // ask that arrived while it was up is drained and dropped, not deferred.
-        let ask = self.chords.take().or_else(|| self.asked.take());
+        let ask = self.chords.take();
         if self.page == Page::Main
             && let Some(direction) = ask
         {
@@ -669,7 +665,7 @@ impl Process for TunerUi {
                 // Asked for, not done: the walk runs at the top of the next
                 // frame, through the same door the chord uses. A popup owns the
                 // pointer while it is open, so the pair waits for it to close.
-                self.asked = Some(direction);
+                self.chords.note(direction);
             }
             let hov = point_in(ctx.mouse_position(), cog[0], cog[1], cog_grab, cog_grab);
             ctx.rectangle(

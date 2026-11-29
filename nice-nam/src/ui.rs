@@ -252,9 +252,6 @@ pub struct NamUi {
     /// Shared with the window, so a panel rebuilt while the window stayed open
     /// starts listening on the box its operator has already been pressing.
     chords: Arc<Chords>,
-    /// A step an arrow asked for, which waits for the top of a frame like the
-    /// chord does. Both doors only ask; one frame runs one of them.
-    asked: Option<Direction>,
     settings_page: bool,
     message: String,
     /// A file dialog open on its own thread, waiting to be asked what it
@@ -349,15 +346,15 @@ impl NamUi {
             }
             return;
         };
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
         match (step, direction) {
             (Step::Gate { from, .. }, Direction::Undo) => self.write_gate(from),
             (Step::Gate { to, .. }, Direction::Redo) => self.write_gate(to),
         }
         self.history.commit(direction);
-        #[cfg(feature = "standalone")]
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.message = format!("{} — {}", direction.word(), step.label());
-        }
     }
 
     pub fn new(shared: Arc<NamSharedState>, font: Arc<[u8]>) -> Self {
@@ -375,7 +372,6 @@ impl NamUi {
             armed: None,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
-            asked: None,
             settings_page: false,
             message: String::new(),
             #[cfg(windows)]
@@ -589,7 +585,7 @@ impl Process for NamUi {
             // is emptied out rather than kept, because a step that walked the
             // gate while the operator was choosing an audio device would
             // arrive as news when the page closed.
-            let _ = self.chords.take();
+            self.chords.clear();
             let down = ctx.mouse_button_down(frost::MouseButton::Left);
             let clicked = down && !self.pressed;
             self.pressed = down;
@@ -642,9 +638,9 @@ impl Process for NamUi {
         // heard on its event stream, or by a click on the arrows at the panel's
         // corner. It runs here, above everything this view reads of the gate,
         // so the picture drawn below is the picture after the walk, and the
-        // newest ask is the one that wins. The mirror published a few lines up
+        // requests are handled in event order. The mirror published a few lines up
         // cannot be left stale by it: the walk's own door republishes it.
-        let ask = self.chords.take().or_else(|| self.asked.take());
+        let ask = self.chords.take();
         if let Some(direction) = ask {
             self.apply_history(direction);
         }
@@ -859,7 +855,7 @@ impl Process for NamUi {
         {
             // Asked for, not done: the walk runs at the top of the next frame,
             // through the same door the chord uses.
-            self.asked = Some(direction);
+            self.chords.note(direction);
         }
         if rising {
             self.armed = hover;

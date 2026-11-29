@@ -203,3 +203,7 @@ measured sonic match, or trademark clearance. See the shared
 The displayed product name is **Nice Brain Lag Tube**. The `nice-ecomplex`
 package, plugin IDs, settings filename and legacy `Nice Ecomplex` bundle
 filename remain stable for existing projects and rack paths.
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

@@ -58,3 +58,8 @@ Tests exercise input forwarding without GPU resources, activation/reset ordering
 and existing per-plugin audio, metering, latency, and allocation regressions
 through the shared production adapters. Native editor appearance still needs a
 windowing session with a GPU.
+
+Undo/redo uses the [shared history and input policy](../nice-common/README.md#undo-and-redo).
+The editor factory receives a window-owned `Arc<Chords>`; both event-driven
+shortcuts and panel arrows use that ordered request queue. Each panel keeps its
+own history and cancels active automation gestures before replay.

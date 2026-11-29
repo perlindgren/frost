@@ -161,16 +161,12 @@ impl Chord {
     }
 }
 
-/// The box between the event stream and the panel: the chord a window heard,
-/// waiting for the next frame to run it.
-///
-/// `Relaxed` throughout, because both ends live on the window's own thread — a
-/// host delivers events and drives the draw on one thread — and an atomics-only
-/// box is what that needs rather than a lock: nothing may block a host's event
-/// callback to wait for a panel that is not running.
+/// Ordered requests between the GUI event stream and the next panel frames.
+/// No lock is held across callbacks or replay, and this queue is never used on
+/// the audio thread. Unlike a single-value mailbox it preserves distinct taps.
 #[derive(Default)]
 pub struct Chords {
-    pending: core::sync::atomic::AtomicU8,
+    pending: std::sync::Mutex<std::collections::VecDeque<Direction>>,
 }
 
 impl Chords {
@@ -178,27 +174,36 @@ impl Chords {
         Self::default()
     }
 
-    /// The window heard the chord. A second request before the panel has run the
-    /// first replaces it: the operator is still working at the key, and the newest
-    /// ask is the one they mean.
     pub fn note(&self, direction: Direction) {
-        let code = match direction {
-            Direction::Undo => 1,
-            Direction::Redo => 2,
-        };
-        self.pending
-            .store(code, core::sync::atomic::Ordering::Relaxed);
+        self.pending.lock().unwrap().push_back(direction);
     }
 
-    /// Take the request, leaving the box empty. A panel calls it once a frame,
-    /// before it reads the pointer, so a frame spent undoing is not also a frame
-    /// spent dragging something the undo has just taken back.
+    /// Take the oldest request. The GUI handles at most one per frame.
     pub fn take(&self) -> Option<Direction> {
-        match self.pending.swap(0, core::sync::atomic::Ordering::Relaxed) {
-            1 => Some(Direction::Undo),
-            2 => Some(Direction::Redo),
-            _ => None,
+        self.pending.lock().unwrap().pop_front()
+    }
+
+    /// Discard requests on a page that does not permit history replay.
+    pub fn clear(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+}
+
+/// Prevent a held pointer from restarting a drag cancelled by history replay.
+/// The physical button must be released before the next press is accepted.
+#[derive(Default)]
+pub struct ReplayPointer {
+    blocked: bool,
+}
+impl ReplayPointer {
+    pub fn cancel(&mut self) {
+        self.blocked = true;
+    }
+    pub fn down(&mut self, physical_down: bool) -> bool {
+        if !physical_down {
+            self.blocked = false;
         }
+        physical_down && !self.blocked
     }
 }
 
@@ -354,16 +359,47 @@ mod tests {
     }
 
     #[test]
-    fn the_box_holds_one_request_until_the_panel_runs_it() {
+    fn distinct_taps_and_mixed_directions_are_preserved_in_order() {
         let chords = Chords::new();
-        assert_eq!(chords.take(), None, "nothing has been asked yet");
+        for direction in [Direction::Undo, Direction::Undo, Direction::Redo] {
+            chords.note(direction);
+        }
+        assert_eq!(chords.take(), Some(Direction::Undo));
+        assert_eq!(chords.take(), Some(Direction::Undo));
+        assert_eq!(chords.take(), Some(Direction::Redo));
+        assert_eq!(chords.take(), None);
         chords.note(Direction::Undo);
-        chords.note(Direction::Redo);
-        assert_eq!(
-            chords.take(),
-            Some(Direction::Redo),
-            "the newest ask is the one the operator means"
-        );
-        assert_eq!(chords.take(), None, "and it is only ever run once");
+        chords.clear();
+        assert_eq!(chords.take(), None);
+    }
+
+    #[test]
+    fn two_keyboard_taps_survive_one_slow_frame_without_counting_duplicates() {
+        let mut reader = Chord::default();
+        let queue = Chords::new();
+        press(&mut reader, ChordKey::Control);
+        for _ in 0..2 {
+            for _ in 0..2 {
+                // keydown and its duplicate character event
+                if let Some(direction) = press(&mut reader, ChordKey::Z) {
+                    queue.note(direction);
+                }
+            }
+            reader.key(ChordKey::Z, false, false, Mods::NONE);
+        }
+        assert_eq!(queue.take(), Some(Direction::Undo));
+        assert_eq!(queue.take(), Some(Direction::Undo));
+        assert_eq!(queue.take(), None);
+    }
+
+    #[test]
+    fn replay_blocks_the_held_pointer_until_its_release() {
+        let mut pointer = super::ReplayPointer::default();
+        assert!(pointer.down(true));
+        pointer.cancel();
+        assert!(!pointer.down(true));
+        assert!(!pointer.down(true));
+        assert!(!pointer.down(false));
+        assert!(pointer.down(true));
     }
 }

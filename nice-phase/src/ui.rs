@@ -250,6 +250,7 @@ pub struct PhaseUi {
     input_meter: PeakMeter,
     output_meter: PeakMeter,
     was_down: bool,
+    replay_pointer: nice_common::chord::ReplayPointer,
     drag: Option<Drag>,
     /// The pointer coordinate and parameter value at the moment a drag
     /// grabbed: moves are deltas from there, so the value under the finger
@@ -269,9 +270,6 @@ pub struct PhaseUi {
     /// this panel, so a rebuild after an audio device went away starts on a
     /// fresh stack and an old mailbox.
     chords: Arc<Chords>,
-    /// A step the pointer asked for by clicking an arrow, kept for the top of
-    /// the next frame, where the keyboard's ask is read too.
-    asked: Option<Direction>,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -297,6 +295,7 @@ impl PhaseUi {
             input_meter: PeakMeter::new(crate::now_ms()),
             output_meter: PeakMeter::new(crate::now_ms()),
             was_down: false,
+            replay_pointer: Default::default(),
             drag: None,
             drag_anchor: 0.0,
             drag_start: 0.0,
@@ -304,7 +303,6 @@ impl PhaseUi {
             armed: None,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
-            asked: None,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -387,7 +385,29 @@ impl PhaseUi {
     /// through [`PhaseUi::write_knob`] and [`PhaseUi::apply_mode`], which record
     /// nothing.
     fn record(&mut self, step: Step) {
-        self.history.record(step);
+        self.history.record_control(step, self.drag.is_some());
+    }
+
+    /// Close the active automation gesture before replay and require release
+    /// before another pointer edit can start.
+    fn cancel_drag(&mut self, params: &PhaseParams) {
+        if let Some(Drag::Knob(kind)) = self.drag.take() {
+            if let Some(context) = &self.context {
+                context.param_setter().end_set_parameter(kind.param(params));
+            }
+            // Phase records a drag on release rather than once per frame.
+            // An interrupted drag must reach the stack before Undo chooses
+            // its tip, otherwise it would undo an older, unrelated edit.
+            self.history.break_gesture();
+            self.history.record(Step::Dial {
+                knob: kind,
+                from: self.drag_start,
+                to: kind.cell(&self.shared).load(),
+            });
+        }
+        self.armed = None;
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
     }
 
     /// Walk one step of the history, whichever way was asked for.
@@ -398,6 +418,8 @@ impl PhaseUi {
     /// Running one is the same write the operator's own hand makes, so a host
     /// hears a walk as the parameter change it is.
     fn apply_history(&mut self, params: &PhaseParams, direction: Direction) {
+        let had_drag = self.drag.is_some();
+        self.cancel_drag(params);
         let Some(step) = match direction {
             Direction::Undo => self.history.undo(),
             Direction::Redo => self.history.redo(),
@@ -410,8 +432,15 @@ impl PhaseUi {
                     Direction::Redo => "Nothing to redo".into(),
                 };
             }
+            if had_drag {
+                self.save_preferences();
+            }
             return;
         };
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
         match (step, direction) {
             (Step::Dial { knob, from, .. }, Direction::Undo) => self.write_knob(params, knob, from),
             (Step::Dial { knob, to, .. }, Direction::Redo) => self.write_knob(params, knob, to),
@@ -423,10 +452,6 @@ impl PhaseUi {
         // is written: what the player left this panel with is what the next
         // launch seeds from, and a step back leaves the panel with something too.
         self.save_preferences();
-        #[cfg(feature = "standalone")]
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.message = format!("{} — {}", direction.word(), step.label());
-        }
     }
 
     /// A mode button is one parameter write — that is the whole of it, which
@@ -597,7 +622,7 @@ impl Process for PhaseUi {
             // emptied out rather than kept, because a step that walked the
             // controls while the operator was choosing an audio device would
             // arrive as news when the page closed.
-            let _ = self.chords.take();
+            self.chords.clear();
             self.draw_settings_page(ctx);
             return;
         }
@@ -610,9 +635,9 @@ impl Process for PhaseUi {
         // One step, if the operator asked for one — by the chord the window
         // heard on its event stream, or by a click on the arrows at the panel's
         // corner. It runs here, above everything the frame reads, so the picture
-        // drawn below is the picture after the walk, and the newest ask is the
-        // one that wins.
-        let ask = self.chords.take().or_else(|| self.asked.take());
+        // drawn below is the picture after the walk. Requests are handled in event order.
+        let ask = self.chords.take();
+        let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
         }
@@ -718,9 +743,14 @@ impl Process for PhaseUi {
         // Pointer bookkeeping: an edge on press, a delta against the same
         // frame's position for drags, hover straight from containment.
         let mouse = ctx.mouse_position();
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        if pressed {
+            self.history.break_gesture();
+        }
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
         // An arrow gets the first claim on a press: it stands in a corner of its
@@ -732,7 +762,7 @@ impl Process for PhaseUi {
         {
             // Asked for, not done: the walk runs at the top of the next frame,
             // through the same door the chord uses.
-            self.asked = Some(direction);
+            self.chords.note(direction);
         }
 
         let mut hover = None;
@@ -797,6 +827,7 @@ impl Process for PhaseUi {
         // Release closes the gesture the press opened, and a release over
         // what the press armed is a click on it.
         if released {
+            self.history.break_gesture();
             if let Some(Drag::Knob(kind)) = self.drag {
                 if let Some(context) = &self.context {
                     context
@@ -837,12 +868,13 @@ impl Process for PhaseUi {
                     Hover::Knob(_) => {}
                 }
             }
+            self.history.break_gesture();
         }
         // Wheel: one percentile of the range per line, the same delta a
         // mouse's notch is worth everywhere else — except on the selector,
         // where a percentile of four modes is no motion at all, so a notch
         // is one mode.
-        let wheel = ctx.mouse_wheel();
+        let wheel = if replayed { 0.0 } else { ctx.mouse_wheel() };
         if wheel != 0.0
             && let Some(Hover::Knob(kind)) = hover
         {
@@ -1173,6 +1205,45 @@ mod tests {
         Command, Direction, History, Ink, Knob, Pair, Step, dsp, format_hz, format_speed,
         sweep_range,
     };
+
+    #[test]
+    fn undo_records_an_unreleased_phase_drag_before_replaying_it() {
+        use super::*;
+        let plugin = crate::PhasePlugin::default();
+        let mut ui = PhaseUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        let kind = Knob::ALL[0];
+        ui.drag_start = 0.2;
+        ui.drag = Some(Drag::Knob(kind));
+        ui.write_knob(&plugin.params, kind, 0.7);
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert_eq!(kind.cell(&ui.shared).load(), 0.2);
+        assert!(ui.history.can_redo());
+        assert!(
+            !ui.history.can_undo(),
+            "the interrupted drag was the only act"
+        );
+    }
+
+    #[test]
+    fn undo_cancels_the_active_drag_until_the_pointer_is_released() {
+        use super::*;
+        let plugin = crate::PhasePlugin::default();
+        let mut ui = PhaseUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.drag_start = ui.knob_value(&plugin.params, Knob::ALL[0]);
+        ui.drag = Some(Drag::Knob(Knob::ALL[0]));
+        ui.history.record(Step::Dial {
+            knob: Knob::ALL[0],
+            from: 0.2,
+            to: 0.7,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!(ui.drag.is_none());
+        assert!(ui.armed.is_none());
+        assert!(ui.history.can_redo());
+        assert!(!ui.replay_pointer.down(true));
+        assert!(!ui.replay_pointer.down(false));
+        assert!(ui.replay_pointer.down(true));
+    }
 
     #[test]
     fn hz_speaks_like_a_player() {

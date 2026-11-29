@@ -243,6 +243,7 @@ pub struct CloneUi {
     input_meter: PeakMeter,
     output_meter: PeakMeter,
     was_down: bool,
+    replay_pointer: nice_common::chord::ReplayPointer,
     drag: Option<Drag>,
     drag_anchor: f32,
     drag_start: f32,
@@ -261,9 +262,6 @@ pub struct CloneUi {
     /// rebuilt for the same window starts listening where its operator has
     /// already been pressing.
     chords: Arc<Chords>,
-    /// A step an arrow asked for, which waits for the top of a frame like the
-    /// chord does. Both doors only ask; one frame runs one of them.
-    asked: Option<Direction>,
     /// Whether what is being written right now came out of the history rather
     /// than out of the operator's hand. Recording is off while it is set, which
     /// is the whole of what keeps an undo from recording itself and then
@@ -290,6 +288,7 @@ impl CloneUi {
             input_meter: PeakMeter::new(crate::now_ms()),
             output_meter: PeakMeter::new(crate::now_ms()),
             was_down: false,
+            replay_pointer: Default::default(),
             drag: None,
             drag_anchor: 0.0,
             drag_start: 0.0,
@@ -300,7 +299,6 @@ impl CloneUi {
             settings_page: false,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
-            asked: None,
             replaying: false,
             #[cfg(feature = "standalone")]
             message: String::new(),
@@ -572,8 +570,23 @@ impl CloneUi {
     /// step back they asked for would be the thing that got taken back.
     fn record(&mut self, step: Step) {
         if !self.replaying {
-            self.history.record(step);
+            self.history.record_control(step, self.drag.is_some());
         }
+    }
+
+    /// Close the active automation gesture before replay and require release
+    /// before another pointer edit can start.
+    fn cancel_drag(&mut self, params: &CloneParams) {
+        if let Some(drag) = self.drag.take()
+            && let Some(context) = &self.context
+        {
+            match drag {
+                Drag::Knob(kind) => context.param_setter().end_set_parameter(kind.param(params)),
+            }
+        }
+        self.armed = None;
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
     }
 
     /// Walk one step of the history, whichever way was asked for.
@@ -585,11 +598,16 @@ impl CloneUi {
     /// with recording off for the duration, so that a host hears a write as a
     /// write and the walk does not write itself down.
     fn apply_history(&mut self, params: &CloneParams, direction: Direction) {
+        let had_drag = self.drag.is_some();
+        self.cancel_drag(params);
         let Some(step) = (match direction {
             Direction::Undo => self.history.undo(),
             Direction::Redo => self.history.redo(),
         })
         .copied() else {
+            if had_drag {
+                self.save_preferences();
+            }
             return;
         };
         self.replaying = true;
@@ -616,8 +634,7 @@ impl Process for CloneUi {
             // The page owns the whole frame, and so it owns both asks: a step
             // taken while the operator was choosing something else would arrive
             // as news when the page closed.
-            let _ = self.chords.take();
-            self.asked = None;
+            self.chords.clear();
             #[cfg(feature = "standalone")]
             if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
                 self.draw_settings_page(ctx);
@@ -632,9 +649,9 @@ impl Process for CloneUi {
         // One step, if the operator asked for one — by the chord the window
         // heard on its event stream, or by a click on the arrows at the panel's
         // corner. It runs here, above everything the frame reads, so the picture
-        // drawn below is the picture after the walk, and the newest ask is the
-        // one that wins.
-        let ask = self.chords.take().or_else(|| self.asked.take());
+        // drawn below is the picture after the walk. Requests are handled in event order.
+        let ask = self.chords.take();
+        let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
         }
@@ -651,9 +668,14 @@ impl Process for CloneUi {
         let oversampling_half = [60.0 * fit, 15.0 * fit];
         let menu_was_open = self.oversampling_open;
         let mouse = ctx.mouse_position();
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        if pressed {
+            self.history.break_gesture();
+        }
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
         // An arrow gets the first claim on a press, before anything is asked what
@@ -668,7 +690,7 @@ impl Process for CloneUi {
         {
             // Asked for, not done: the walk runs at the top of the next frame,
             // through the same door the chord uses.
-            self.asked = Some(direction);
+            self.chords.note(direction);
         }
         let mut hover = None;
         if let Some(at) = mouse
@@ -725,6 +747,7 @@ impl Process for CloneUi {
             self.record(Step::Turn { kind, from, to });
         }
         if released {
+            self.history.break_gesture();
             if let Some(Drag::Knob(kind)) = self.drag.take() {
                 if let Some(context) = &self.context {
                     context
@@ -746,8 +769,9 @@ impl Process for CloneUi {
                     self.pressed = false;
                 }
             }
+            self.history.break_gesture();
         }
-        let wheel = ctx.mouse_wheel();
+        let wheel = if replayed { 0.0 } else { ctx.mouse_wheel() };
         if self.drag.is_none()
             && wheel != 0.0
             && let Some(Hover::Knob(kind)) = hover
@@ -960,6 +984,26 @@ mod tests {
     /// A pick from the oversampling list, likewise.
     fn rate(from: Oversampling, to: Oversampling) -> Step {
         Step::Rate { from, to }
+    }
+
+    #[test]
+    fn undo_cancels_the_active_drag_until_the_pointer_is_released() {
+        use super::*;
+        let plugin = crate::ClonePlugin::default();
+        let mut ui = CloneUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.drag = Some(Drag::Knob(Knob::ALL[0]));
+        ui.history.record(Step::Turn {
+            kind: Knob::ALL[0],
+            from: 0.2,
+            to: 0.7,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!(ui.drag.is_none());
+        assert!(ui.armed.is_none());
+        assert!(ui.history.can_redo());
+        assert!(!ui.replay_pointer.down(true));
+        assert!(!ui.replay_pointer.down(false));
+        assert!(ui.replay_pointer.down(true));
     }
 
     #[test]

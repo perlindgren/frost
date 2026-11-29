@@ -612,6 +612,45 @@ fn printable(marks: &[(f32, f32, bool)], frame: (f32, f32), pad: f32) -> Vec<(us
     printed
 }
 
+/// Static grid labels and their measured placement. The font is fixed for the
+/// life of this panel; only axis bounds and label scale invalidate this cache.
+#[derive(Default)]
+struct AxisCache {
+    key: Option<[u32; 4]>,
+    marks: Vec<(f32, f32, bool)>,
+    captions: Vec<String>,
+    printed: Vec<(usize, f32)>,
+    decibels: Vec<(f32, String, f32)>,
+}
+impl AxisCache {
+    fn update(&mut self, plot: &Plot, fit: f32, size: f32, mut measure: impl FnMut(&str) -> f32) {
+        let key = [
+            plot.left.to_bits(),
+            plot.right.to_bits(),
+            fit.to_bits(),
+            size.to_bits(),
+        ];
+        if self.key == Some(key) {
+            return;
+        }
+        self.marks.clear();
+        self.captions.clear();
+        self.decibels.clear();
+        for (hz, step) in axis_minors() {
+            let caption = hz_caption(hz);
+            self.marks.push((plot.x_of(hz), measure(&caption), step));
+            self.captions.push(caption);
+        }
+        self.printed = printable(&self.marks, (plot.left, plot.right), 6.0 * fit);
+        for level in [0.0, -24.0, -48.0, -72.0] {
+            let caption = format!("{level:.0}");
+            let width = measure(&caption);
+            self.decibels.push((level, caption, width));
+        }
+        self.key = Some(key);
+    }
+}
+
 /// The two meters along the bottom edge of the panel, one at each end of it,
 /// so the row reads in the direction the signal travels: what came in under the
 /// left hand, what this panel sends on under the right.
@@ -773,6 +812,7 @@ pub struct EqUi {
     input_meter: PeakMeter,
     output_meter: PeakMeter,
     was_down: bool,
+    replay_pointer: nice_common::chord::ReplayPointer,
     drag: Option<Drag>,
     /// The pointer coordinate and parameter value at the moment a drag grabbed:
     /// the value is what an absolute drag writes and what a Shifted fine move
@@ -791,6 +831,7 @@ pub struct EqUi {
     /// drop, so a closed editor leaves the audio thread a place to write that
     /// nobody is reading rather than a ring that grows.
     analyser: Analyser,
+    axis: AxisCache,
     feed: Option<(Consumer<f32>, Consumer<f32>)>,
     /// The scratch the drawing reads: the window list, and one curve at a
     /// time. Reused every frame because a frame that allocated was the whole
@@ -812,9 +853,6 @@ pub struct EqUi {
     /// Shared with the window, so a panel rebuilt after a lost device starts
     /// listening on the box its operator has already been pressing.
     chords: Arc<Chords>,
-    /// A step an arrow asked for, which waits for the top of a frame like the
-    /// chord does. Both doors only ask; one frame runs one of them.
-    asked: Option<Direction>,
     /// Whether what is being written right now came out of the history rather
     /// than out of the operator's hand. Recording is off while it is set, which
     /// is the whole of what keeps an undo from recording itself and then
@@ -846,6 +884,7 @@ impl EqUi {
             input_meter: PeakMeter::new(crate::now_ms()),
             output_meter: PeakMeter::new(crate::now_ms()),
             was_down: false,
+            replay_pointer: Default::default(),
             drag: None,
             drag_anchor: 0.0,
             drag_start: 0.0,
@@ -853,6 +892,7 @@ impl EqUi {
             armed: None,
             rail_click: RailClick::default(),
             analyser: Analyser::new(),
+            axis: AxisCache::default(),
             feed,
             sizes: [FftSize::DEFAULT; 6],
             curve: Vec::new(),
@@ -860,7 +900,6 @@ impl EqUi {
             last_scope: Scope::Off,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
-            asked: None,
             replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
@@ -963,8 +1002,26 @@ impl EqUi {
     /// step back they asked for would be the thing that got taken back.
     fn record(&mut self, step: Step) {
         if !self.replaying {
-            self.history.record(step);
+            self.history.record_control(step, self.drag.is_some());
         }
+    }
+
+    /// Close the active automation gesture before replay and require release
+    /// before another pointer edit can start.
+    fn cancel_drag(&mut self, params: &EqParams) {
+        if let Some(drag) = self.drag.take()
+            && let Some(context) = &self.context
+        {
+            match drag {
+                Drag::Fader(fader) => context
+                    .param_setter()
+                    .end_set_parameter(fader.param(params)),
+            }
+        }
+        self.armed = None;
+        self.rail_click = RailClick::default();
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
     }
 
     /// Walk one step of the history, whichever way was asked for.
@@ -976,6 +1033,8 @@ impl EqUi {
     /// recording off for the duration, so a host hears a write as a write and
     /// the walk does not write itself down.
     fn apply_history(&mut self, params: &EqParams, direction: Direction) {
+        let had_drag = self.drag.is_some();
+        self.cancel_drag(params);
         let Some(step) = match direction {
             Direction::Undo => self.history.undo(),
             Direction::Redo => self.history.redo(),
@@ -988,8 +1047,15 @@ impl EqUi {
                     Direction::Redo => "Nothing to redo".into(),
                 };
             }
+            if had_drag {
+                self.save_preferences();
+            }
             return;
         };
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
         self.replaying = true;
         match (step, direction) {
             (Step::Gain { fader, from, .. }, Direction::Undo) => {
@@ -1005,10 +1071,6 @@ impl EqUi {
         }
         self.replaying = false;
         self.history.commit(direction);
-        #[cfg(feature = "standalone")]
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.message = format!("{} — {}", direction.word(), step.label());
-        }
     }
 
     /// A switch write: the same door, with the position clamped into the
@@ -1182,7 +1244,7 @@ impl Process for EqUi {
             // emptied out rather than kept, because a step that walked the
             // controls while the operator was choosing an audio device would
             // arrive as news when the page closed.
-            let _ = self.chords.take();
+            self.chords.clear();
             self.draw_settings_page(ctx);
             return;
         }
@@ -1195,9 +1257,9 @@ impl Process for EqUi {
         // heard on its event stream, or by a click on the arrows at the panel's
         // corner.
         // It runs here, above everything the frame reads, so the picture drawn
-        // below is the picture after the walk, and the newest ask is the one
-        // that wins.
-        let ask = self.chords.take().or_else(|| self.asked.take());
+        // below is the picture after the walk. Requests are handled in event order.
+        let ask = self.chords.take();
+        let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
         }
@@ -1301,9 +1363,14 @@ impl Process for EqUi {
         // Pointer bookkeeping: an edge on press, a delta against the same
         // frame's position for drags, hover straight from containment.
         let mouse = ctx.mouse_position();
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        if pressed {
+            self.history.break_gesture();
+        }
         // An arrow gets the first claim on a press: it stands where nothing else
         // is clickable, and a step taken here must not also grab the rail behind
         // it if the corner ever grows a neighbour.
@@ -1313,7 +1380,7 @@ impl Process for EqUi {
         {
             // Asked for, not done: the walk runs at the top of the next frame,
             // through the same door the chord uses.
-            self.asked = Some(direction);
+            self.chords.note(direction);
         }
 
         let mut hover = None;
@@ -1409,6 +1476,7 @@ impl Process for EqUi {
         // Release closes the gesture the press opened, and a release over what
         // the press armed is a click on it.
         if released {
+            self.history.break_gesture();
             if let Some(Drag::Fader(fader)) = self.drag {
                 if let Some(context) = &self.context {
                     context
@@ -1443,11 +1511,11 @@ impl Process for EqUi {
                     Hover::Fader(_) => {}
                 }
             }
+            self.history.break_gesture();
         }
-        // Wheel: half a decibel per notch on a fader — the panel's own marks
-        // are every 5 dB, so a notch is a fifth of one — and one position per
-        // notch everywhere a switch lives.
-        let wheel = ctx.mouse_wheel();
+        // Wheel: half a decibel per notch on a fader (a tenth with Shift),
+        // and one position per notch on a switch.
+        let wheel = if replayed { 0.0 } else { ctx.mouse_wheel() };
         if wheel != 0.0 {
             match hover {
                 Some(Hover::Fader(fader)) => {
@@ -1866,7 +1934,11 @@ impl EqUi {
             0.2,
         );
         let scale_size = NUMERAL_SIZE * fit;
-        for level in [0.0, -24.0, -48.0, -72.0] {
+        self.axis.update(plot, fit, scale_size, |caption| {
+            ctx.text_width(&self.font, caption, scale_size, TEXT_WEIGHT)
+        });
+        for (level, caption, words) in &self.axis.decibels {
+            let level = *level;
             let y = plot.y_of(level);
             let full = level == 0.0;
             ctx.rectangle(
@@ -1881,12 +1953,11 @@ impl EqUi {
                 },
                 0.22,
             );
-            let words = self.text_width(ctx, &format!("{level:.0}"), scale_size);
             self.text(
                 ctx,
                 plot.scale_x - words * 0.5,
                 y,
-                format!("{level:.0}"),
+                caption.clone(),
                 scale_size,
                 if full && hot { RED } else { MUTED },
             );
@@ -1918,12 +1989,7 @@ impl EqUi {
         // kinds of line; one ink at two opacities is one grid with a hierarchy, and
         // the alpha is the only thing between them.
         let line = 0.6 * fit;
-        let mut marks = Vec::with_capacity(25);
-        let mut captions = Vec::with_capacity(25);
-        for (hz, step) in axis_minors() {
-            let caption = hz_caption(hz);
-            let x = plot.x_of(hz);
-            let width = self.text_width(ctx, &caption, scale_size);
+        for &(x, _, step) in &self.axis.marks {
             ctx.rectangle(
                 x,
                 (plot.top + plot.bottom) * 0.5,
@@ -1932,20 +1998,15 @@ impl EqUi {
                 if step { GRID } else { Color { a: 0.5, ..GRID } },
                 0.21,
             );
-            marks.push((x, width, step));
-            captions.push(caption);
         }
-        for (index, centre) in printable(&marks, (plot.left, plot.right), 6.0 * fit) {
+        for &(index, centre) in &self.axis.printed {
             self.text(
                 ctx,
                 centre,
                 plot.bottom - 13.0 * fit,
-                captions[index].clone(),
+                self.axis.captions[index].clone(),
                 scale_size,
-                // The decade steps keep the axis's own ink and the minors take
-                // half of it, so the numbers a reading is taken against stay the
-                // brightest things on the line.
-                if marks[index].2 {
+                if self.axis.marks[index].2 {
                     MUTED
                 } else {
                     rgb(112, 106, 128)
@@ -2150,6 +2211,92 @@ mod tests {
             bottom: -160.0,
             scale_x: -406.0,
         }
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn undo_reports_a_failed_settings_save_instead_of_success() {
+        use super::*;
+        if std::env::var_os("NICE_UNDO_SAVE_FAILURE_CHILD").is_none() {
+            let directory = frost::scratch::claim("nice-eq-undo-save-error");
+            std::fs::create_dir(directory.join("nice-eq-settings.ron")).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::tests::undo_reports_a_failed_settings_save_instead_of_success",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("NICE_UNDO_SAVE_FAILURE_CHILD", "1")
+                .current_dir(&directory)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(directory);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        crate::STANDALONE_MODE.store(true, Ordering::Relaxed);
+        let plugin = crate::EqPlugin::default();
+        let mut ui = EqUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.history.record(Step::Gain {
+            fader: Fader::Band(0),
+            from: 0.0,
+            to: 3.0,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!(ui.history.can_redo(), "the in-memory undo still succeeds");
+        assert!(!ui.message.is_empty());
+        assert!(
+            !ui.message.starts_with("Undo"),
+            "save error was hidden: {}",
+            ui.message
+        );
+    }
+
+    #[test]
+    fn undo_cancels_the_active_drag_until_the_pointer_is_released() {
+        use super::*;
+        let plugin = crate::EqPlugin::default();
+        let mut ui = EqUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.drag = Some(Drag::Fader(Fader::Band(0)));
+        ui.history.record(Step::Gain {
+            fader: Fader::Band(0),
+            from: 0.0,
+            to: 3.0,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!(ui.drag.is_none());
+        assert!(ui.armed.is_none());
+        assert!(ui.history.can_redo());
+        assert!(!ui.replay_pointer.down(true));
+        assert!(!ui.replay_pointer.down(false));
+        assert!(ui.replay_pointer.down(true));
+    }
+
+    #[test]
+    fn axis_labels_are_reused_until_bounds_or_scale_change() {
+        let mut cache = super::AxisCache::default();
+        let mut plot = plot();
+        let calls = std::cell::Cell::new(0);
+        let measure = |text: &str| {
+            calls.set(calls.get() + 1);
+            text.len() as f32 * 6.0
+        };
+        cache.update(&plot, 1.0, 12.0, measure);
+        assert_eq!(calls.get(), 29);
+        let placement = cache.printed.clone();
+        cache.update(&plot, 1.0, 12.0, measure);
+        assert_eq!(calls.get(), 29, "an unchanged frame remeasured the labels");
+        assert_eq!(placement, cache.printed);
+        plot.right += 100.0;
+        cache.update(&plot, 1.0, 12.0, measure);
+        assert_eq!(calls.get(), 58);
+        cache.update(&plot, 0.75, 9.0, measure);
+        assert_eq!(calls.get(), 87);
     }
 
     #[test]

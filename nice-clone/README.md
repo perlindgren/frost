@@ -166,3 +166,7 @@ names identify sources and inspiration only; trademarks belong to their
 respective owners. An "inspired by" description does not claim an exact circuit,
 measured sonic match, or trademark clearance. See the shared
 [inspiration and reference notes](../docs/plugin-inspiration.md).
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

@@ -289,6 +289,7 @@ pub struct EcomplexUi {
     input_meter: PeakMeter,
     output_meter: PeakMeter,
     was_down: bool,
+    replay_pointer: nice_common::chord::ReplayPointer,
     drag: Option<Drag>,
     /// The pointer coordinate and control value at the moment a drag grabbed:
     /// moves are deltas from there, so the value under the finger never jumps,
@@ -310,9 +311,6 @@ pub struct EcomplexUi {
     /// change starts listening on the box its operator has already been
     /// pressing.
     chords: Arc<Chords>,
-    /// A step an arrow asked for, which waits for the top of a frame like the
-    /// chord does. Both doors only ask; one frame runs one of them.
-    asked: Option<Direction>,
     /// Whether what is being written right now came out of the history rather
     /// than out of the operator's hand. Recording is off while it is set,
     /// which is the whole of what keeps an undo from recording itself and
@@ -343,6 +341,7 @@ impl EcomplexUi {
             input_meter: PeakMeter::new(crate::now_ms()),
             output_meter: PeakMeter::new(crate::now_ms()),
             was_down: false,
+            replay_pointer: Default::default(),
             drag: None,
             drag_anchor: 0.0,
             drag_start: 0.0,
@@ -350,7 +349,6 @@ impl EcomplexUi {
             armed: None,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
-            asked: None,
             replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
@@ -450,8 +448,23 @@ impl EcomplexUi {
     /// back.
     fn record(&mut self, step: Step) {
         if !self.replaying {
-            self.history.record(step);
+            self.history.record_control(step, self.drag.is_some());
         }
+    }
+
+    /// Close the active automation gesture before replay and require release
+    /// before another pointer edit can start.
+    fn cancel_drag(&mut self, params: &EcomplexParams) {
+        if let Some(drag) = self.drag.take()
+            && let Some(context) = &self.context
+        {
+            match drag {
+                Drag::Dial(dial) => context.param_setter().end_set_parameter(dial.param(params)),
+            }
+        }
+        self.armed = None;
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
     }
 
     /// Walk one step of the history, whichever way was asked for.
@@ -465,6 +478,8 @@ impl EcomplexUi {
     /// the values a walk leaves the dials at are as much what the player left
     /// the plugin with as the ones their own hand left.
     fn apply_history(&mut self, params: &EcomplexParams, direction: Direction) {
+        let had_drag = self.drag.is_some();
+        self.cancel_drag(params);
         let Some(step) = (match direction {
             Direction::Undo => self.history.undo(),
             Direction::Redo => self.history.redo(),
@@ -477,8 +492,15 @@ impl EcomplexUi {
                     Direction::Redo => "Nothing to redo".into(),
                 };
             }
+            if had_drag {
+                self.save_preferences();
+            }
             return;
         };
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
         self.replaying = true;
         match (step, direction) {
             (Step::Dial { dial, from, .. }, Direction::Undo) => self.set_dial(params, dial, from),
@@ -487,10 +509,6 @@ impl EcomplexUi {
         self.replaying = false;
         self.history.commit(direction);
         self.save_preferences();
-        #[cfg(feature = "standalone")]
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.message = format!("{} — {}", direction.word(), step.label());
-        }
     }
 
     /// Standalone persistence: what the player sets is what the next launch
@@ -699,7 +717,7 @@ impl Process for EcomplexUi {
             // is emptied out rather than kept, because a step that walked the
             // dials while the operator was choosing an audio device would
             // arrive as news when the page closed.
-            let _ = self.chords.take();
+            self.chords.clear();
             self.draw_settings_page(ctx);
             return;
         }
@@ -710,9 +728,9 @@ impl Process for EcomplexUi {
         // One step, if the operator asked for one — by the chord the window
         // heard on its event stream, or by a click on the arrows beside the
         // cog. It runs here, above everything the frame reads, so the picture
-        // drawn below is the picture after the walk, and the newest ask is
-        // the one that wins.
-        let ask = self.chords.take().or_else(|| self.asked.take());
+        // drawn below is the picture after the walk. Requests are handled in event order.
+        let ask = self.chords.take();
+        let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
         }
@@ -757,9 +775,14 @@ impl Process for EcomplexUi {
         // ---- pointer bookkeeping: an edge on press, a delta against this
         // frame's position for drags, hover straight from containment ----
         let mouse = ctx.mouse_position();
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        if pressed {
+            self.history.break_gesture();
+        }
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
 
@@ -772,7 +795,7 @@ impl Process for EcomplexUi {
         {
             // Asked for, not done: the walk runs at the top of the next
             // frame, through the same door the chord uses.
-            self.asked = Some(direction);
+            self.chords.note(direction);
         }
 
         let mut hover = None;
@@ -835,6 +858,7 @@ impl Process for EcomplexUi {
             }
         }
         if released {
+            self.history.break_gesture();
             if let Some(dragged) = self.drag.take() {
                 if let Some(context) = &self.context {
                     let setter = context.param_setter();
@@ -856,10 +880,11 @@ impl Process for EcomplexUi {
                     Hit::Dial(_) => {}
                 }
             }
+            self.history.break_gesture();
         }
         // Wheel: one percentile of the range per line for a dial, the same
         // delta a mouse's notch is worth everywhere else.
-        let wheel = ctx.mouse_wheel();
+        let wheel = if replayed { 0.0 } else { ctx.mouse_wheel() };
         if wheel != 0.0 {
             match hover {
                 Some(Hit::Dial(dial)) => {
@@ -1108,6 +1133,26 @@ mod tests {
             touch: 12.0,
             ink: Ink::default(),
         }
+    }
+
+    #[test]
+    fn undo_cancels_the_active_drag_until_the_pointer_is_released() {
+        use super::*;
+        let plugin = crate::EcomplexPlugin::default();
+        let mut ui = EcomplexUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.drag = Some(Drag::Dial(Dial::ALL[0]));
+        ui.history.record(Step::Dial {
+            dial: Dial::ALL[0],
+            from: 0.2,
+            to: 0.7,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!(ui.drag.is_none());
+        assert!(ui.armed.is_none());
+        assert!(ui.history.can_redo());
+        assert!(!ui.replay_pointer.down(true));
+        assert!(!ui.replay_pointer.down(false));
+        assert!(ui.replay_pointer.down(true));
     }
 
     #[test]

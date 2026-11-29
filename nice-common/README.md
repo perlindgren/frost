@@ -1,9 +1,9 @@
 # nice-common
 
-Shared standalone audio configuration, persistence, and device discovery for
-nice-tuner and nice-nam. With the `ui` feature it also provides their shared
-frost audio-settings panel. It contains no audio processing and denies unsafe code. Native queries use the existing project-owned CoreAudio
-wrapper. Each application's editor shell and stream owner stay in that application.
+Shared audio configuration, device discovery, meters/widgets, undo support and
+DSP utilities for the Nice plugin family and Nice Rack. This crate denies unsafe
+code. Native queries use project-owned wrapper crates. Standalone audio owners
+stay in the applications; hosted audio remains the DAW's responsibility.
 
 `Settings<P>` holds backend, input/output devices, channels, independent sample
 rates and buffer sizes, monitoring latency, and window geometry. An application
@@ -156,3 +156,28 @@ loses its newest frames, says so once, and leaves the live stream running. Two
 drivers set to 48 kHz are not at the same rate, so the crossing resamples even
 when the two numbers agree, and the copy arrives one frame behind the one it was
 made from.
+
+## Undo and redo
+
+`history::History<C>` is the shared bounded command stack. Panel-specific
+commands retain their before/after values; UI layout and plugin instances are
+not stored in the stack. Use `break_gesture` on pointer press/release and
+cancellation. `record_control` folds held-drag frames; wheel notches on one
+control fold only while separated by at most 350 ms. A later drag, click, or
+edit following undo/redo starts a new step. Returning to the drag's starting
+value removes that step without reopening an older gesture.
+
+`chord::Chord` recognizes press edges and suppresses duplicate Windows character
+events and held-key repeats. `chord::Chords` queues distinct requests in order,
+including keyboard and arrow-button requests. A short GUI-only mutex protects
+the queue; no lock is held across callbacks or replay, and this queue is never
+used on the audio thread. Panels consume at most one request per frame and clear
+requests on audio-settings pages. The rack retains requests while a graph change
+is settling, but discards them while a modal edit owns its input.
+
+Before replay, the panel closes an active host parameter gesture and cancels
+its drag. `ReplayPointer` prevents a held button from starting another drag until
+release; wheel input is ignored during that replay frame. Standalone status is
+published before writing parameters/preferences so a settings-save error remains
+visible instead of being replaced by the Undo/Redo success text. An in-memory
+undo can succeed even when persistence fails.

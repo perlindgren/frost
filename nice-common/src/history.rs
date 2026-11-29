@@ -87,8 +87,9 @@ pub trait Command: Sized {
     fn label(&self) -> String;
     /// Which continuous act this belongs to, as a tag and two words, or `None`
     /// for an act that is already whole. Two commands with the same gesture
-    /// fold into one, so a drag records its value a hundred times and the
-    /// history sees a single step. `None` never matches anything, which is
+    /// fold within one uninterrupted gesture. Call [`History::break_gesture`]
+    /// at press/release boundaries; a drag may record a hundred frames while
+    /// remaining a single step. `None` never matches anything, which is
     /// right for a click: two bypasses of two cards, or of the same card twice,
     /// are two acts, not one long one.
     fn gesture(&self) -> Option<(u8, u64, u64)>;
@@ -115,11 +116,15 @@ pub trait Command: Sized {
     }
 }
 
+type WheelGesture = ((u8, u64, u64), std::time::Instant);
+
 /// The stack: what has been done, and what has been taken back.
 pub struct History<C> {
     past: Vec<C>,
     future: Vec<C>,
     depth: usize,
+    fold_next: bool,
+    last_wheel: Option<WheelGesture>,
 }
 
 impl<C: Command> History<C> {
@@ -129,6 +134,8 @@ impl<C: Command> History<C> {
             past: Vec::new(),
             future: Vec::new(),
             depth: depth.max(1),
+            fold_next: false,
+            last_wheel: None,
         }
     }
 
@@ -144,8 +151,11 @@ impl<C: Command> History<C> {
         if command.is_void() {
             return;
         }
+        self.last_wheel = None;
         self.future.clear();
-        if let Some(tip) = self.past.last_mut()
+        let fold = std::mem::replace(&mut self.fold_next, true);
+        if fold
+            && let Some(tip) = self.past.last_mut()
             && let (Some(here), Some(thence)) = (tip.gesture(), command.gesture())
             && here == thence
         {
@@ -155,6 +165,7 @@ impl<C: Command> History<C> {
             // "the last thing that actually changed something".
             if tip.is_void() {
                 self.past.pop();
+                self.fold_next = false;
             }
             return;
         }
@@ -162,6 +173,41 @@ impl<C: Command> History<C> {
         if self.past.len() > self.depth {
             self.past.remove(0);
         }
+    }
+
+    /// End the current gesture. Call on pointer press/release, discrete edits,
+    /// and whenever interaction is cancelled. Later writes must start a new step.
+    pub fn break_gesture(&mut self) {
+        self.fold_next = false;
+        self.last_wheel = None;
+    }
+
+    /// Record a control edit using the same drag/wheel grouping policy in every
+    /// panel. Discrete commands (`gesture() == None`) never fold together.
+    pub fn record_control(&mut self, command: C, dragging: bool) {
+        if dragging {
+            self.record(command);
+        } else {
+            self.record_wheel(command, std::time::Instant::now());
+        }
+    }
+
+    /// Group wheel notches only while they address the same control within
+    /// 350 ms. Drags use `record` between explicit gesture boundaries instead.
+    pub fn record_wheel(&mut self, command: C, now: std::time::Instant) {
+        if command.is_void() {
+            return;
+        }
+        let key = command.gesture();
+        let continuing = self.last_wheel.is_some_and(|(previous, at)| {
+            Some(previous) == key
+                && now.saturating_duration_since(at) <= std::time::Duration::from_millis(350)
+        });
+        if !continuing {
+            self.break_gesture();
+        }
+        self.record(command);
+        self.last_wheel = key.map(|key| (key, now));
     }
 
     /// The step Ctrl-Z would take back, without taking it back.
@@ -184,6 +230,7 @@ impl<C: Command> History<C> {
 
     /// Move the tip across, now that the world has actually moved.
     pub fn commit(&mut self, direction: Direction) {
+        self.break_gesture();
         match direction {
             Direction::Undo => {
                 if let Some(command) = self.past.pop() {
@@ -263,6 +310,63 @@ mod tests {
         };
         history.commit(direction);
         Some(step)
+    }
+
+    #[test]
+    fn separate_drags_on_one_control_remain_separate() {
+        let mut h = History::default();
+        h.record(move_(1, 0, 2));
+        h.record(move_(1, 2, 4));
+        h.break_gesture(); // release, then another press
+        h.record(move_(1, 4, 9));
+        assert_eq!(h.undo().unwrap().from, 4);
+        h.commit(Direction::Undo);
+        assert_eq!(h.undo().unwrap().from, 0);
+    }
+
+    #[test]
+    fn an_edit_after_undo_never_folds_into_an_older_gesture() {
+        let mut h = History::default();
+        h.record(move_(1, 0, 1));
+        h.record(move_(2, 0, 5));
+        h.commit(Direction::Undo);
+        h.record(move_(1, 1, 7));
+        assert_eq!(h.undo().unwrap().from, 1);
+        assert!(!h.can_redo());
+        h.commit(Direction::Undo);
+        assert_eq!(h.undo().unwrap().from, 0);
+    }
+
+    #[test]
+    fn returning_to_the_anchor_does_not_reopen_an_older_drag() {
+        let mut h = History::default();
+        h.record(move_(1, 0, 5));
+        h.break_gesture();
+        h.record(move_(1, 5, 7));
+        h.record(move_(1, 7, 5)); // the second drag momentarily changes nothing
+        h.record(move_(1, 5, 8)); // but the pointer is still held
+        assert_eq!(h.undo().unwrap().from, 5);
+        h.commit(Direction::Undo);
+        assert_eq!(h.undo().unwrap().from, 0);
+    }
+
+    #[test]
+    fn wheel_runs_expire_and_do_not_fold_into_drags_or_replay() {
+        let mut h = History::default();
+        let now = std::time::Instant::now();
+        h.record_wheel(move_(1, 0, 1), now);
+        h.record_wheel(move_(1, 1, 2), now + std::time::Duration::from_millis(100));
+        assert_eq!(h.len(), 1);
+        h.record_wheel(move_(1, 2, 3), now + std::time::Duration::from_secs(1));
+        assert_eq!(h.len(), 2);
+        h.break_gesture();
+        h.record(move_(1, 3, 4)); // drag
+        h.record_wheel(move_(1, 4, 5), now + std::time::Duration::from_secs(2));
+        assert_eq!(h.len(), 4);
+        h.commit(Direction::Undo);
+        h.commit(Direction::Redo);
+        h.record_wheel(move_(1, 5, 6), now + std::time::Duration::from_millis(2100));
+        assert_eq!(h.len(), 5);
     }
 
     #[test]

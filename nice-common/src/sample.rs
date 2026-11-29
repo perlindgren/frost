@@ -2,7 +2,7 @@
 //! naming cpal in the shared code.
 //!
 //! A standalone host is generic over the sample format its device asked for:
-//! [`crate::audio_io`] and the two standalone hosts build a callback per format
+//! `crate::audio_io` and the two standalone hosts build a callback per format
 //! and hand the buffer to code that wants `f32`. That conversion used to be
 //! written against `cpal::Sample` and `cpal::FromSample`, which is fine up to
 //! the build that cannot name them — a Windows standalone drives one ASIO
