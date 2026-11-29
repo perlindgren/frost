@@ -1542,7 +1542,7 @@ struct Layout {
 
 impl Layout {
     fn new(width: f32, height: f32) -> Self {
-        let fit = (width / 900.0).min(height / 400.0).clamp(0.45, 1.0);
+        let fit = (width / 900.0).min(height / 400.0).max(0.01);
         let span = width / 2.0 - 22.0 * fit;
         Self {
             title_y: height / 2.0 - 26.0 * fit,
@@ -1558,13 +1558,32 @@ impl Layout {
         }
     }
 
+    fn toolbar(&self) -> Pair {
+        let scale = self.width / crate::MIN_SIZE.width;
+        let mut pair = Pair::toolbar(
+            [
+                self.width / 2.0 - 26.0 * self.fit - 84.0 * scale,
+                self.title_y,
+            ],
+            Ink {
+                z: 1.0,
+                ..Default::default()
+            },
+        );
+        pair.pitch *= scale;
+        pair.size *= scale;
+        pair.touch *= scale;
+        pair
+    }
+
     fn meter_y(&self, height: f32) -> f32 {
         -height / 2.0 + 45.0 * self.fit
     }
 
     fn drum_meter_y(&self) -> f32 {
-        // Tap times extend 52px below the lane; leave 14px to the meter ticks.
-        self.timeline().y - 70.0 * self.fit
+        // Anchor the scale to the bottom, with room for its numerals and
+        // a 14px scaled margin below them.
+        -self.height / 2.0 + 48.0 * self.fit
     }
 
     fn timeline(&self) -> Timeline {
@@ -1774,16 +1793,10 @@ impl Process for EchoUi {
             layout.mode_radius
         };
 
-        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
-        let arrows = Pair::toolbar(
-            [cog_x - 84.0, y_title],
-            Ink {
-                // Where this panel's chrome — the cog's plate above all — is drawn,
-                // so the arrows sit with it rather than under it.
-                z: 1.0,
-                ..Default::default()
-            },
-        );
+        // Preserve the toolbar's size at the minimum editor width, then scale
+        // its glyphs, spacing and hit boxes with the rest of the panel.
+        let chrome_scale = w / crate::MIN_SIZE.width;
+        let arrows = layout.toolbar();
 
         let rotary = if drum { Switch::Heads } else { Switch::Mode };
         let rotary_value = self.switch_value(&params, rotary);
@@ -1841,7 +1854,10 @@ impl Process for EchoUi {
             if hover.is_none() && knob::contains([mode_x, mode_y], mode_radius, [mx, my]) {
                 hover = Some(Hit::Switch(rotary));
             }
-            if cog && hover.is_none() && (mx - cog_x).abs() <= 16.0 && (my - y_title).abs() <= 16.0
+            if cog
+                && hover.is_none()
+                && (mx - cog_x).abs() <= 16.0 * chrome_scale
+                && (my - y_title).abs() <= 16.0 * chrome_scale
             {
                 hover = Some(Hit::Cog);
             }
@@ -2596,13 +2612,20 @@ impl Process for EchoUi {
         // The cog: a plate, an icon, and — the one door the plugin build does not
         // have — the app's own audio.
         if cog {
-            ctx.rectangle(cog_x, y_title, 16.0, 16.0, PANEL, 0.5);
+            ctx.rectangle(
+                cog_x,
+                y_title,
+                16.0 * chrome_scale,
+                16.0 * chrome_scale,
+                PANEL,
+                0.5,
+            );
             ctx.text(
                 cog_x,
                 y_title,
                 &self.icon_font,
                 "\u{f6aa}",
-                nice_common::fonts::TOOLBAR_ICON_SIZE,
+                nice_common::fonts::TOOLBAR_ICON_SIZE * chrome_scale,
                 400.0,
                 if hover == Some(Hit::Cog) {
                     AMBER
@@ -2792,7 +2815,7 @@ impl Process for EchoUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Dial, Direction, History, Ink, Layout, Pair, Placement, Step, Switch, mode_detent,
+        Command, Dial, Direction, History, Layout, Pair, Placement, Step, Switch, mode_detent,
     };
 
     #[test]
@@ -2819,7 +2842,7 @@ mod tests {
     }
 
     #[test]
-    fn drum_meter_tracks_the_taps_with_a_small_gap_and_fits_the_compact_window() {
+    fn drum_meter_clears_the_taps_and_keeps_a_scaled_bottom_margin() {
         for (w, h) in [
             (620.0, 264.0),
             (900.0, 264.0),
@@ -2833,8 +2856,9 @@ mod tests {
             let tap_bottom = lane.y - lane.half - 32.0 * l.fit;
             let meter_top = l.drum_meter_y() + 4.0 * l.fit;
             let gap = tap_bottom - meter_top;
-            assert!((10.0 * l.fit..20.0 * l.fit).contains(&gap));
-            assert!(l.drum_meter_y() - 34.0 * l.fit > -h / 2.0 + 8.0 * l.fit);
+            assert!(gap > 10.0 * l.fit);
+            let bottom_margin = l.drum_meter_y() - 34.0 * l.fit + h / 2.0;
+            assert!((bottom_margin - 14.0 * l.fit).abs() < 0.001);
         }
     }
 
@@ -2989,6 +3013,54 @@ mod tests {
             assert_eq!(cached.readout, fresh.readout);
             assert_eq!(cached.fill, fresh.fill);
             assert_eq!(cached.active, fresh.active);
+        }
+    }
+
+    #[test]
+    fn enlarging_the_editor_scales_controls_toolbar_and_meter_geometry_uniformly() {
+        let base = Layout::new(620.0, 264.0);
+        for factor in [1.5, 2.0, 3.0] {
+            let enlarged = Layout::new(620.0 * factor, 264.0 * factor);
+            let close = |scaled: f32, original: f32| {
+                assert!(
+                    (scaled - original * factor).abs() < 0.001,
+                    "{scaled} != {original} * {factor}"
+                );
+            };
+            close(enlarged.fit, base.fit);
+            close(enlarged.title_y, base.title_y);
+            close(enlarged.drum_y(), base.drum_y());
+            close(enlarged.drum_radius(), base.drum_radius());
+            close(enlarged.timeline().y, base.timeline().y);
+            close(enlarged.drum_meter_y(), base.drum_meter_y());
+            for slot in 0..7 {
+                close(enlarged.drum_x(slot), base.drum_x(slot));
+            }
+            for slot in 0..4 {
+                let (at, half) = enlarged.header_field(slot, enlarged.title_y);
+                let (old_at, old_half) = base.header_field(slot, base.title_y);
+                for axis in 0..2 {
+                    close(at[axis], old_at[axis]);
+                    close(half[axis], old_half[axis]);
+                }
+            }
+            let large_toolbar = enlarged.toolbar();
+            let small_toolbar = base.toolbar();
+            close(large_toolbar.size, small_toolbar.size);
+            close(large_toolbar.pitch, small_toolbar.pitch);
+            close(large_toolbar.touch, small_toolbar.touch);
+            for axis in 0..2 {
+                close(large_toolbar.at[axis], small_toolbar.at[axis]);
+            }
+            let small_meter = base.meter_row(21.0 * base.fit, 30.0 * base.fit, 15.0 * base.fit);
+            let large_meter = enlarged.meter_row(
+                21.0 * enlarged.fit,
+                30.0 * enlarged.fit,
+                15.0 * enlarged.fit,
+            );
+            close(large_meter.half, small_meter.half);
+            close(large_meter.in_bar, small_meter.in_bar);
+            close(large_meter.out_bar, small_meter.out_bar);
         }
     }
 
@@ -3487,7 +3559,10 @@ mod tests {
     /// The pair as the panel places it, so the test argues about the same numbers
     /// the drawing does.
     fn arrows(w: f32, fit: f32, y_title: f32) -> Pair {
-        Pair::toolbar([w / 2.0 - 26.0 * fit - 84.0, y_title], Ink::default())
+        let mut layout = Layout::new(w, 400.0);
+        layout.fit = fit;
+        layout.title_y = y_title;
+        layout.toolbar()
     }
 
     #[test]
@@ -3508,11 +3583,11 @@ mod tests {
             // Clear of the cog's plate and of the box a press is accepted over, so
             // a pointer aimed at the one never asks for the other.
             assert!(
-                arrows.redo()[0] + arrows.touch <= cog_x - 16.0,
+                arrows.redo()[0] + arrows.touch <= cog_x - 16.0 * width / crate::MIN_SIZE.width,
                 "the redo's box reaches the cog at {width} x {height}: it ends at {}, \
                  the cog's box starts at {}",
                 arrows.redo()[0] + arrows.touch,
-                cog_x - 16.0
+                cog_x - 16.0 * width / crate::MIN_SIZE.width
             );
             // Inside the window with its box, both ways: a target hanging off the
             // edge is a target the pointer leaves.
