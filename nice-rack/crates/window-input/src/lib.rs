@@ -1,4 +1,4 @@
-//! Native cursor fallback for OS file drags which do not generate cursor events.
+//! Native GUI queries, including cursor fallback and thread CPU accounting.
 #![deny(unsafe_op_in_unsafe_fn)]
 use raw_window_handle::HasWindowHandle;
 
@@ -285,3 +285,6 @@ mod tests {
         assert_eq!(dpi_to_scale(144), 1.5);
     }
 }
+
+mod thread_cpu;
+pub use thread_cpu::current_thread_cpu_time;

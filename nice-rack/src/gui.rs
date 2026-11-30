@@ -1,5 +1,6 @@
 mod flow_canvas;
 mod host_profile;
+mod thread_cpu;
 mod timing;
 use crate::{
     Settings,
@@ -128,6 +129,10 @@ struct DropCache {
     targets: crate::layout::DropTargets,
 }
 struct RackUi {
+    ui_load: thread_cpu::UiLoad,
+    ui_window: Option<winit::window::WindowId>,
+    ui_monitor: Option<winit::monitor::MonitorHandle>,
+    ui_occluded: bool,
     drop_cache: Option<DropCache>,
     /// The rack's share of its own timing, appended to the file
     /// `FROST_PROFILE` names: the editor windows live in the idle hook, which
@@ -2214,6 +2219,10 @@ pub fn run(
         Arc::from(include_bytes!("../../assets/fonts/FiraCode-VariableFont_wght.ttf").as_slice());
     let icons = nice_common::fonts::icon_font();
     let ui = RackUi {
+        ui_load: Default::default(),
+        ui_window: None,
+        ui_monitor: None,
+        ui_occluded: false,
         drop_cache: None,
         host_profile: host_profile::HostProfile::from_env(),
         runtime,
@@ -3201,6 +3210,7 @@ impl Process for RackUi {
         false
     }
     fn native_about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        self.ui_load.poll();
         let t_service = host_profile::millis();
         self.windows.service(event_loop, &mut self.runtime);
         let t_capture = host_profile::millis();
@@ -3223,6 +3233,12 @@ impl Process for RackUi {
         id: winit::window::WindowId,
         event: &winit::event::WindowEvent,
     ) -> bool {
+        if self.ui_window == Some(id)
+            && let winit::event::WindowEvent::Occluded(occluded) = event
+        {
+            self.ui_occluded = *occluded;
+            self.ui_load.rendering(!*occluded);
+        }
         let t_event = host_profile::millis();
         let handled = self.windows.event(id, event, &mut self.runtime);
         if let Some(profile) = self.host_profile.as_mut() {
@@ -3278,6 +3294,30 @@ impl Process for RackUi {
         }
     }
     fn process(&mut self, ctx: &mut Context, dt: f32) {
+        self.ui_load.poll();
+        if let Some(window) = ctx.window() {
+            self.ui_window = Some(window.id());
+            if self.ui_load.refresh_due(std::time::Instant::now()) {
+                let monitor = window.current_monitor();
+                if monitor != self.ui_monitor {
+                    self.ui_load.reset_frames();
+                    self.ui_monitor = monitor.clone();
+                }
+                let refresh = match window.fullscreen() {
+                    Some(winit::window::Fullscreen::Exclusive(mode)) => {
+                        Some(mode.refresh_rate_millihertz())
+                    }
+                    _ => monitor.and_then(|monitor| monitor.refresh_rate_millihertz()),
+                };
+                self.ui_load.set_refresh_rate(refresh);
+            }
+            self.ui_load.rendering(
+                !self.ui_occluded
+                    && window.is_minimized() != Some(true)
+                    && window.is_visible() != Some(false),
+            );
+        }
+        self.ui_load.frame(std::time::Instant::now());
         self.windows.probe_shell(ctx.window());
         // Ctrl-Z and Ctrl-Shift-Z, or a click on the buttons beside the cog,
         // before anything else reads the keyboard, so a frame spent undoing is
@@ -3634,6 +3674,58 @@ impl Process for RackUi {
         // message, not a button.
         let arrows =
             nice_common::history::buttons::Pair::toolbar([gx - 84.0, gy], Default::default());
+        // Thread CPU includes editor callbacks outside this rack's render
+        // callback, while its OS clock excludes idle/presentation sleeping.
+        let load_label = self.ui_load.label();
+        let title_end =
+            -w / 2.0 + 110.0 + ctx.text_width(&self.font, "NICE RACK", 28.0, 650.0) / 2.0;
+        let tools_left = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
+        let available = (tools_left - title_end - 24.0).max(0.0);
+        let label_width = ctx.text_width(&self.font, load_label, 14.0, 600.0).max(1.0);
+        let label_scale = (available / label_width).min(1.0);
+        let load_x = (title_end + tools_left) / 2.0;
+        if available > 0.0 {
+            ctx.text(
+                load_x,
+                gy,
+                &self.font,
+                load_label,
+                14.0 * label_scale,
+                600.0,
+                rgb(190, 185, 204),
+                0.25,
+            );
+            if self.choosing.is_none()
+                && self.overlay.is_none()
+                && hit(mouse, load_x, gy, label_width * label_scale / 2.0, 12.0)
+            {
+                let lines = [
+                    "UI CPU: this thread, including editor callbacks; 100% = one core.",
+                    "0.5 s average; excludes sleeping, GPU and other threads.",
+                    "Late@Hz: estimated missed Rack frames at the reported display rate.",
+                    "Resets on display/rate changes; includes scheduling delays, not xruns.",
+                ];
+                let half = (w / 2.0 - 12.0).min(245.0);
+                let widest = lines
+                    .iter()
+                    .map(|line| ctx.text_width(&self.font, line, 11.0, 550.0))
+                    .fold(1.0_f32, f32::max);
+                let tip_size = 11.0 * ((2.0 * half - 12.0) / widest).min(1.0);
+                ctx.rectangle(0.0, gy - 55.0, half, 36.0, rgb(23, 18, 38), 0.9);
+                for (row, line) in lines.iter().enumerate() {
+                    ctx.text(
+                        0.0,
+                        gy - 31.0 - row as f32 * 16.0,
+                        &self.font,
+                        *line,
+                        tip_size,
+                        550.0,
+                        rgb(230, 230, 234),
+                        0.91,
+                    );
+                }
+            }
+        }
         nice_common::presets::draw_pending(ctx, &self.icons, &arrows);
         arrows.draw(ctx, &self.icons, &self.history, mouse);
         if clicked

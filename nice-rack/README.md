@@ -332,10 +332,58 @@ these separate-run maxima include scheduling noise and must not be subtracted
 to claim instrumentation overhead. Run the benchmark on each deployment platform.
 
 `nice_common::timing` provides a safe every-call recorder with coherent snapshots
-for further instrumentation. Standalone transport/resampler timing,
-processor-only timing, and new GUI timing displays are not yet connected; Frost's
-existing GUI diagnostics are unchanged. No third-party sources or versions were
-changed.
+for further instrumentation. Standalone transport/resampler timing
+and processor-only timing are not yet connected. Frost's existing GUI diagnostics
+are unchanged. No third-party sources or versions were changed.
+
+### UI-thread load prototype
+
+The main-view header shows `UI CPU …% · Late@<Hz> …`:
+
+- **UI CPU** is cumulative user+kernel CPU time for the rack UI thread divided
+  by elapsed wall time, sampled twice per second. 100% means one core. Waiting
+  for events/presentation does not count as CPU work. The reading includes Rack
+  maintenance and third-party plugin callbacks on that thread, not just drawing.
+  Plugin worker threads, separate editor threads and GPU work are excluded.
+- **Late@<Hz>** estimates missed display-rate slots between Rack process
+  callbacks. Winit supplies the current monitor's refresh rate in millihertz;
+  exclusive fullscreen uses its selected video mode. The reference is checked
+  twice per second, includes fractional rates such as 59.94 Hz, and resets the
+  count/timing baseline on display or rate changes. If the rate is unavailable
+  or zero, `Late@? —` disables estimation instead of assuming 60 Hz.
+  Gaps over 1.5 frame periods count as late, tolerating ordinary pacing jitter:
+  at 60 Hz a 33 ms gap adds one missed slot and a 50 ms gap adds two. Intentional
+  Rack occlusion/minimization does not add misses. This is a nominal display-rate
+  reference, not a hardware presentation/deadline query or audio xrun counter.
+  Variable-refresh displays and OS scheduling can differ from that reference.
+  GPU waits, scheduling and foreign callbacks can all increase it; it does not
+  identify an individual plugin or prove a CPU overload. It neither changes
+  redraw scheduling nor introduces an FPS limiter.
+
+Hover the readout for its meaning. Compare readings with editor windows open,
+closed and minimized to help locate unwanted GUI activity. Rack need not dispatch
+or instrument a third-party editor's rendering to see CPU work on the same thread.
+No extra wakeups are introduced. The app remains safe Rust; the native query
+lives in the existing project-owned `rack-window-input` boundary. It uses the
+thread CPU clock on 64-bit macOS/Linux and `GetThreadTimes` on Windows. An
+unavailable clock displays a dash. Only an existing Windows binding feature is
+enabled; no new crate or dependency version is needed.
+
+### Follow-up: high UI CPU before audio configuration
+
+Observed on macOS while testing the UI-load prototype: UI CPU was high before
+the audio transport was configured, then dropped after configuration. It has
+not yet been checked whether stopping audio after startup reproduces the rise.
+The cause is unconfirmed; this is recorded for later investigation, not fixed.
+
+When revisiting:
+
+1. Compare a warmed-up rack with audio running and stopped, using the same
+   plugin roster and editor visibility. Also compare an empty rack.
+2. Separate initial GUI/shader/plugin setup costs from sustained audio-off work.
+3. Capture `FROST_PROFILE` and a native main-thread profile in both states.
+   Check `Runtime::tick`, inactive-plugin parameter flushes/main-thread callbacks
+   and editor servicing. These are candidate paths, not established causes.
 
 ### Shutdown and UI-thread boundaries
 
