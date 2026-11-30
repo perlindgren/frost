@@ -3,7 +3,7 @@ name = "nice-phase"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "A five-setting phaser (script and block wirings, four stages or two) as a CLAP/VST3 plugin with a frost editor"
+description = "A phaser with two to ten allpass stages, feedback in or out, and one shared sweep, as a CLAP/VST3 plugin with a frost editor"
 license.workspace = true
 publish = false
 

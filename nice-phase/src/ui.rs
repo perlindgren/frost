@@ -1,13 +1,13 @@
-//! The phaser editor view: five knobs, a row of mode names, a meter pair
-//! with the LFO walking between them, and the sweep rail where the stage
-//! frequency actually sits.
+//! The phaser editor view: five knobs, a row of stage plates and a feedback
+//! switch, a meter pair with the LFO walking between them, and the sweep rail
+//! where the stage frequency actually sits.
 //!
 //! The layout is drawn in frost's window space: the origin sits at the
 //! window's centre and the y axis points up, so hit tests compare against
 //! `Context::mouse_position` in the same coordinates and nothing is ever
 //! negated.
-use crate::dsp::{self, Mode};
-use crate::{PhaseParams, PhaseSharedState};
+use crate::dsp;
+use crate::{FEEDBACK_POSITIONS, PhaseParams, PhaseSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_common::chord::Chords;
@@ -72,7 +72,8 @@ const MUTED: Color = rgb(150, 142, 166);
 /// names itself and the parameter it owns, and nothing else about a knob
 /// lives here — value, range and formatting all come off the parameter
 /// itself, so a range change in `lib.rs` cannot leave the view disagreeing
-/// with the DSP.
+/// with the DSP. The feedback switch is not among them: a switch has two
+/// positions and no travel, so it is drawn and hit-tested as its own thing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knob {
     Speed,
@@ -118,12 +119,13 @@ impl Knob {
     }
 
     /// The one-line value shown under the knob. Each parameter speaks its
-    /// own unit: the sine in Hz, the mode by name, the summer in
+    /// own unit: the sine in Hz, the selector by what it selects — the
+    /// sections summed and the angle that names them — the summer in
     /// percentages, the trim in signed dB.
     fn readout(self, value: f32) -> String {
         match self {
             Knob::Speed => format_speed(value),
-            Knob::Mode => dsp::mode_of(value).name.into(),
+            Knob::Mode => stage_readout(dsp::stages_of(value)),
             Knob::Depth | Knob::Mix => format!("{:.0}%", value * 100.0),
             Knob::Out => format!("{value:+.1} dB"),
         }
@@ -134,13 +136,30 @@ impl Knob {
     fn tip(self) -> &'static str {
         match self {
             Knob::Speed => "How fast the sweep walks the stage frequency",
-            Knob::Mode => "Sweep range and voicing — one of the five below the title",
+            Knob::Mode => "How many allpass sections the output is summed after",
             Knob::Depth => "How deep the notches are swept from their rest position",
             Knob::Mix => "Dry/wet blend — the hardware summer keeps its half dry",
             Knob::Out => "Output level after the blend",
         }
     }
 }
+
+/// What the selector is set to, spoken the way the plates beside the title
+/// speak it: the sections summed, then the angle that names them.
+fn stage_readout(stages: usize) -> String {
+    format!("{stages} · {}°", dsp::angle_deg(stages))
+}
+
+/// One plate's caption: the stage count first, because that is what the knob
+/// selects, and the angle after it, because that is the name this family has
+/// always gone by.
+fn stage_plate(stages: usize) -> String {
+    format!("{stages} {}°", dsp::angle_deg(stages))
+}
+
+/// The two words that say what the switch's two plates are for. The plates
+/// themselves say `OFF` and `ON`, which is a position without a subject.
+const FEEDBACK_CAPTION: &str = "FEEDBACK";
 
 /// The sine's rate the way a player sets it: `0.25 Hz`, `3.5 Hz`, `12 Hz`.
 fn format_speed(value: f32) -> String {
@@ -167,6 +186,9 @@ fn format_hz(value: f32) -> String {
 enum Hover {
     Knob(Knob),
     Mode(usize),
+    /// One of the feedback switch's two plates, named by the position it
+    /// offers rather than by its place in the row.
+    Feedback(bool),
     /// The settings page's door, present only where the app owns its audio.
     Cog,
 }
@@ -190,12 +212,14 @@ enum Drag {
 /// A knob is a continuous thing, so [`Step::Dial`] names the knob it belongs to
 /// and a run of writes to one knob folds into one step: the release of a drag
 /// and every notch of the wheel that follows it are the operator setting *that
-/// knob*, once. A mode button has positions and no travel, so [`Step::Mode`]
-/// names nothing and every click takes back on its own.
+/// knob*, once. A mode plate and a switch plate have positions and no travel, so
+/// [`Step::Mode`] and [`Step::Feedback`] name nothing and every click takes back
+/// on its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     Dial { knob: Knob, from: f32, to: f32 },
     Mode { from: usize, to: usize },
+    Feedback { from: bool, to: bool },
 }
 
 impl Command for Step {
@@ -206,8 +230,14 @@ impl Command for Step {
             Step::Dial { knob, to, .. } => format!("{} {}", knob.label(), knob.readout(*to)),
             Step::Mode { to, .. } => format!(
                 "MODE {}",
-                dsp::MODES.get(*to).map(|one| one.name).unwrap_or("?")
+                dsp::STAGES
+                    .get(*to)
+                    .map(|stages| stage_plate(*stages))
+                    .unwrap_or_else(|| "?".into())
             ),
+            Step::Feedback { to, .. } => {
+                format!("FEEDBACK {}", FEEDBACK_POSITIONS[*to as usize])
+            }
         }
     }
 
@@ -218,7 +248,7 @@ impl Command for Step {
                 Knob::ALL.iter().position(|one| *one == *knob).unwrap_or(0) as u64,
                 0,
             )),
-            Step::Mode { .. } => None,
+            Step::Mode { .. } | Step::Feedback { .. } => None,
         }
     }
 
@@ -226,6 +256,7 @@ impl Command for Step {
         match (self, later) {
             (Step::Dial { to, .. }, Step::Dial { to: last, .. }) => *to = *last,
             (Step::Mode { to, .. }, Step::Mode { to: last, .. }) => *to = *last,
+            (Step::Feedback { to, .. }, Step::Feedback { to: last, .. }) => *to = *last,
             _ => {}
         }
     }
@@ -234,6 +265,7 @@ impl Command for Step {
         match self {
             Step::Dial { from, to, .. } => from == to,
             Step::Mode { from, to } => from == to,
+            Step::Feedback { from, to } => from == to,
         }
     }
 }
@@ -347,6 +379,49 @@ impl PhaseUi {
         ctx.text_width(&self.font, text, size, TEXT_WEIGHT)
     }
 
+    /// One plate on the title row: the amber halo it wears while the control is
+    /// on it, its face, and its caption riding one notch above the face — the
+    /// only text in this view that must not share its plate's layer. Stage
+    /// plates and switch plates are drawn here once, because they are the same
+    /// object with different words on them.
+    fn draw_plate(
+        &self,
+        ctx: &mut Context,
+        plate: Plate,
+        text: String,
+        style: &PlateStyle,
+        active: bool,
+        lit: bool,
+    ) {
+        if active {
+            ctx.rectangle(
+                plate.x,
+                style.y,
+                plate.half + 2.0 * style.fit,
+                style.height + 2.0 * style.fit,
+                AMBER,
+                0.49,
+            );
+        }
+        ctx.rectangle(plate.x, style.y, plate.half, style.height, PANEL, 0.5);
+        ctx.text(
+            plate.x,
+            style.y,
+            &self.font,
+            text,
+            style.size,
+            TEXT_WEIGHT,
+            if active {
+                AMBER
+            } else if lit {
+                TEXT
+            } else {
+                MUTED
+            },
+            0.51,
+        );
+    }
+
     /// Where a knob's value is authoritative: the shared cell in standalone,
     /// where the view is the only writer and nice-plug gives a parameter no
     /// public setter; the host's parameter everywhere else, where automation
@@ -442,6 +517,8 @@ impl PhaseUi {
             (Step::Dial { knob, to, .. }, Direction::Redo) => self.write_knob(params, knob, to),
             (Step::Mode { from, .. }, Direction::Undo) => self.apply_mode(params, from),
             (Step::Mode { to, .. }, Direction::Redo) => self.apply_mode(params, to),
+            (Step::Feedback { from, .. }, Direction::Undo) => self.apply_feedback(params, from),
+            (Step::Feedback { to, .. }, Direction::Redo) => self.apply_feedback(params, to),
         }
         self.history.commit(direction);
         // The walk ends an act like any other, so it is where the settings file
@@ -461,6 +538,30 @@ impl PhaseUi {
         self.shared.mode.store(index as f32);
     }
 
+    /// Where the switch stands, by the same rule the knobs follow: the cell in
+    /// standalone, the host's parameter everywhere else. Read as "off the first
+    /// position" rather than "equal to one", so a hand-edited file holding a
+    /// nine or a minus three still lights one of the two plates instead of
+    /// leaving the panel with a switch pointing at nothing.
+    fn feedback_on(&self, params: &PhaseParams) -> bool {
+        let (low, _high) = controls::int_bounds(&params.feedback);
+        let value = controls::value(
+            &params.feedback,
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || self.shared.feedback.load(),
+        );
+        value != low
+    }
+
+    /// A switch plate is one parameter write, exactly as a mode plate is: one
+    /// door for a click, a host preset and a hand-edit of the settings file, so
+    /// the three cannot drift apart. The settings file is written by the act
+    /// that ends here, not by the door.
+    fn apply_feedback(&mut self, params: &PhaseParams, on: bool) {
+        controls::set_plain(self.context.as_ref(), &params.feedback, on as i32, |_| {});
+        self.shared.feedback.store(on as i32);
+    }
+
     /// Standalone persistence: what the player sets is what the next launch
     /// seeds from. The audio fields ride along untouched because this only
     /// ever reads and writes the flattened preferences half of the file.
@@ -471,6 +572,7 @@ impl PhaseUi {
             let mut settings = Settings::load().0;
             settings.speed = Some(shared.speed.load());
             settings.mode = Some(shared.mode.load());
+            settings.feedback = Some(shared.feedback.load());
             settings.depth = Some(shared.depth.load());
             settings.mix = Some(shared.mix.load());
             settings.out_db = Some(shared.out_db.load());
@@ -480,11 +582,18 @@ impl PhaseUi {
         }
     }
 
-    /// A mode reads as active when the selector lands on it — by
-    /// [`dsp::mode_of`], the same rounding the audio thread uses, so the
-    /// lit name is always the name the notches are obeying.
+    /// A stage plate reads as active when the selector lands on it — by
+    /// [`dsp::stage_index`], the same rounding the audio thread uses, so the
+    /// lit plate is the plate the notches are obeying.
     fn mode_active(&self, params: &PhaseParams, index: usize) -> bool {
-        dsp::mode_index(self.knob_value(params, Knob::Mode)) == index
+        dsp::stage_index(self.knob_value(params, Knob::Mode)) == index
+    }
+
+    /// The feedback switch reads as closed when the parameter is off its first
+    /// position — the same one rule the plates obey on the other side of the
+    /// row, so a host that automated the switch lights the plate it moved.
+    fn feedback_active(&self, params: &PhaseParams, on: bool) -> bool {
+        self.feedback_on(params) == on
     }
 
     /// The shared audio-settings page: the same panel nice-nam, nice-tuner
@@ -546,9 +655,11 @@ pub fn static_scene() -> Scene {
 }
 
 /// Where the sweep rail lives this frame, shared between drawing and
-/// reporting so the two can never drift apart. The rail spans the active
-/// mode's sweep, and — because both a sweep control and a frequency
-/// response are heard in octaves — its axis is logarithmic.
+/// reporting so the two can never drift apart. The rail spans the sweep —
+/// one rail for every position the selector offers, because the trimmer and
+/// the pot are shared hardware whatever the tap (`DECISIONS.md` §3) — and,
+/// because both a sweep control and a frequency response are heard in octaves,
+/// its axis is logarithmic.
 struct Rail {
     x_left: f32,
     half: f32,
@@ -559,18 +670,18 @@ struct Rail {
 }
 
 impl Rail {
-    fn new(x_left: f32, half: f32, y: f32, half_height: f32, mode: &Mode) -> Self {
+    fn new(x_left: f32, half: f32, y: f32, half_height: f32) -> Self {
         Self {
             x_left,
             half,
             y,
             half_height,
-            lo_hz: mode.lo_hz,
-            hi_hz: mode.hi_hz,
+            lo_hz: dsp::SWEEP_LO_HZ,
+            hi_hz: dsp::SWEEP_HI_HZ,
         }
     }
 
-    /// The rail x for a frequency on the mode's log axis. Clamped: a sweep
+    /// The rail x for a frequency on its log axis. Clamped: a sweep
     /// at the end of its travel parks at the end of the rail.
     fn x_of(&self, hz: f32) -> f32 {
         // A comparison that NaN loses is a comparison that parks the
@@ -594,6 +705,90 @@ impl Rail {
         let t = ((x - self.x_left) / (2.0 * self.half)).clamp(0.0, 1.0);
         self.lo_hz * (self.hi_hz / self.lo_hz).powf(t)
     }
+}
+
+/// One plate on the title row: where its centre sits and how far its face
+/// reaches either side of it.
+#[derive(Clone, Copy, Default)]
+struct Plate {
+    x: f32,
+    half: f32,
+}
+
+impl Plate {
+    /// Whether a pointer x is over the plate. The y half of the question belongs
+    /// to the row's height and is asked where the row is hit-tested.
+    fn holds(&self, x: f32) -> bool {
+        (x - self.x).abs() <= self.half
+    }
+}
+
+/// What every plate on the title row costs: the row it stands on, the glyph
+/// size it prints at, the height of its face, and the window's fit factor the
+/// halo's margin is measured against. One of these per frame, handed to every
+/// plate in the row.
+struct PlateStyle {
+    y: f32,
+    size: f32,
+    height: f32,
+    fit: f32,
+}
+
+/// The row beside the title: the stage plates, then the feedback switch, then
+/// the words that name the switch — all of it walked right to left from the
+/// row's right edge, so the group keeps its shape whatever the strings are
+/// asked to say.
+///
+/// The view measures the strings and hands the widths here; the arithmetic that
+/// decides what can be clicked is then a function of numbers, and has a test
+/// without needing a window.
+struct TitleRow {
+    stage: [Plate; dsp::STAGES.len()],
+    feedback: [Plate; FEEDBACK_POSITIONS.len()],
+    /// The caption's centre, sitting left of the plates it names.
+    caption_x: f32,
+    caption_half: f32,
+    /// The row's leftmost pixel, so a test can ask whether the row has walked
+    /// into the title.
+    left: f32,
+}
+
+/// Walk the row. `pad` is a plate's breathing room beyond its own text and
+/// `gap` the air between neighbours; both are the view's business, and a test
+/// can spend them at whatever the smallest window allows.
+fn title_row(
+    right: f32,
+    pad: f32,
+    gap: f32,
+    stage_text: [f32; dsp::STAGES.len()],
+    feedback_text: [f32; FEEDBACK_POSITIONS.len()],
+    caption_text: f32,
+) -> TitleRow {
+    let mut row = TitleRow {
+        stage: [Plate::default(); dsp::STAGES.len()],
+        feedback: [Plate::default(); FEEDBACK_POSITIONS.len()],
+        caption_x: 0.0,
+        caption_half: 0.0,
+        left: right,
+    };
+    // One walk, the plates first because they are the row's reason, the switch
+    // next, and the caption last because a caption is what is left over when
+    // the things it names have taken their place.
+    let mut x = right;
+    for (plate, text) in row.stage.iter_mut().zip(stage_text).rev() {
+        plate.half = text / 2.0 + pad;
+        plate.x = x - plate.half;
+        x -= 2.0 * plate.half + gap;
+    }
+    for (plate, text) in row.feedback.iter_mut().zip(feedback_text).rev() {
+        plate.half = text / 2.0 + pad;
+        plate.x = x - plate.half;
+        x -= 2.0 * plate.half + gap;
+    }
+    row.caption_half = caption_text / 2.0;
+    row.caption_x = x - row.caption_half;
+    row.left = row.caption_x - row.caption_half;
+    row
 }
 
 impl Process for PhaseUi {
@@ -640,30 +835,39 @@ impl Process for PhaseUi {
         let knob_radius = 24.0 * fit;
         let knob_pitch = ((w - 80.0 * fit) / 5.0).min(132.0 * fit);
         let knob_x = |i: usize| (i as f32 - 2.0) * knob_pitch;
-        let mode_value = self.knob_value(&params, Knob::Mode);
-        let mode = dsp::mode_of(mode_value);
+        let stages = dsp::stages_of(self.knob_value(&params, Knob::Mode));
         let rail = Rail::new(
             -w / 2.0 + 84.0 * fit,
             w / 2.0 - 84.0 * fit - 84.0 * fit,
             -h / 2.0 + (52.0 * fit).max(64.0),
             7.0 * fit,
-            &mode,
         );
 
-        // The mode buttons are as wide as their names, right-aligned on the
-        // title row.
-        let mode_size = 13.0 * fit;
-        let mode_height = 15.0 * fit;
-        let mut mode_x = [0.0; dsp::MODES.len()];
-        let mut mode_half = [0.0; dsp::MODES.len()];
-        {
-            let mut x = w / 2.0 - 24.0 * fit;
-            for (i, candidate) in dsp::MODES.iter().enumerate().rev() {
-                mode_half[i] = self.text_width(ctx, candidate.name, mode_size) / 2.0 + 11.0 * fit;
-                mode_x[i] = x - mode_half[i];
-                x -= 2.0 * mode_half[i] + 8.0 * fit;
-            }
-        }
+        // The stage plates and the feedback switch share the title row, each as
+        // wide as what it says, the group right-aligned on the title row's end.
+        // Fira Code is monospace, so one measured glyph covers every string the
+        // row can be asked to print; the walk itself is [`title_row`], which is
+        // arithmetic and therefore tested.
+        let plate_size = 13.0 * fit;
+        let plate_height = 15.0 * fit;
+        let glyph = self.text_width(ctx, "0", plate_size);
+        let width_of = |text: &str| glyph * text.chars().count() as f32;
+        let stage_text = dsp::STAGES.map(|stages| width_of(&stage_plate(stages)));
+        let feedback_text = FEEDBACK_POSITIONS.map(width_of);
+        let row = title_row(
+            w / 2.0 - 24.0 * fit,
+            11.0 * fit,
+            8.0 * fit,
+            stage_text,
+            feedback_text,
+            width_of(FEEDBACK_CAPTION),
+        );
+        let plate_style = PlateStyle {
+            y: y_title,
+            size: plate_size,
+            height: plate_height,
+            fit,
+        };
         // The settings cog sits in the empty corner below the OUT knob —
         // the title row's right end belongs to the mode buttons — and only
         // where the app owns its audio: a plugin's devices belong to its
@@ -744,9 +948,18 @@ impl Process for PhaseUi {
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
-            for (i, _) in dsp::MODES.iter().enumerate() {
-                if (mx - mode_x[i]).abs() <= mode_half[i] && (my - y_title).abs() <= mode_height {
-                    hover = Some(Hover::Mode(i));
+            // The title row answers as one row: whatever shares its height is
+            // fair game, stage plates and switch plates alike.
+            if (my - y_title).abs() <= plate_height {
+                for (i, plate) in row.stage.iter().enumerate() {
+                    if plate.holds(mx) {
+                        hover = Some(Hover::Mode(i));
+                    }
+                }
+                for (i, plate) in row.feedback.iter().enumerate() {
+                    if plate.holds(mx) {
+                        hover = Some(Hover::Feedback(i != 0));
+                    }
                 }
             }
             for (i, kind) in Knob::ALL.iter().enumerate() {
@@ -791,7 +1004,7 @@ impl Process for PhaseUi {
                 .clamp(0.0, 1.0);
             let value = range.unnormalize(t);
             let value = if kind == Knob::Mode {
-                dsp::mode_index(value) as f32
+                dsp::stage_index(value) as f32
             } else {
                 value
             };
@@ -819,12 +1032,22 @@ impl Process for PhaseUi {
             if let Some(click) = self.armed.take().filter(|armed| Some(*armed) == hover) {
                 match click {
                     Hover::Mode(i) => {
-                        let from = dsp::mode_index(self.knob_value(&params, Knob::Mode));
+                        let from = dsp::stage_index(self.knob_value(&params, Knob::Mode));
                         self.apply_mode(&params, i);
-                        // A click on a name is an act of its own: the strip has
+                        // A click on a plate is an act of its own: the strip has
                         // positions and no travel, so two clicks are two steps
                         // back rather than one jump to where the hand began.
                         self.record(Step::Mode { from, to: i });
+                        self.save_preferences();
+                    }
+                    Hover::Feedback(wanted) => {
+                        // The same promise one plate over: a click on `ON` when
+                        // the switch already said `ON` was written down and is
+                        // nothing, and one on the other plate takes back on its
+                        // own rather than folding into the last thing touched.
+                        let from = self.feedback_on(&params);
+                        self.apply_feedback(&params, wanted);
+                        self.record(Step::Feedback { from, to: wanted });
                         self.save_preferences();
                     }
                     Hover::Cog => {
@@ -851,7 +1074,7 @@ impl Process for PhaseUi {
             let range = param.range();
             let from = self.knob_value(&params, kind);
             let value = if kind == Knob::Mode {
-                let last = (dsp::MODES.len() - 1) as f32;
+                let last = (dsp::STAGES.len() - 1) as f32;
                 (from + wheel.signum()).clamp(0.0, last)
             } else {
                 let t = (range.normalize(from) + wheel / 100.0).clamp(0.0, 1.0);
@@ -884,37 +1107,41 @@ impl Process for PhaseUi {
             title_size,
             TEXT,
         );
-        for (i, candidate) in dsp::MODES.iter().enumerate() {
-            let active = self.mode_active(&params, i);
-            let lit = active || matches!(self.hovered, Some(Hover::Mode(v)) if v == i);
-            if active {
-                ctx.rectangle(
-                    mode_x[i],
-                    y_title,
-                    mode_half[i] + 2.0 * fit,
-                    mode_height + 2.0 * fit,
-                    AMBER,
-                    0.49,
-                );
-            }
-            ctx.rectangle(mode_x[i], y_title, mode_half[i], mode_height, PANEL, 0.5);
-            // The name rides one notch above its panel — the only text in
-            // this view that must not share its plate's layer.
-            ctx.text(
-                mode_x[i],
-                y_title,
-                &self.font,
-                candidate.name,
-                mode_size,
-                TEXT_WEIGHT,
-                if active {
-                    AMBER
-                } else if lit {
-                    TEXT
-                } else {
-                    MUTED
-                },
-                0.51,
+        for (index, stages) in dsp::STAGES.iter().enumerate() {
+            let active = self.mode_active(&params, index);
+            let lit = active || matches!(self.hovered, Some(Hover::Mode(v)) if v == index);
+            self.draw_plate(
+                ctx,
+                row.stage[index],
+                stage_plate(*stages),
+                &plate_style,
+                active,
+                lit,
+            );
+        }
+        // The feedback switch, its two plates one position each and the word
+        // beside them that says what they are positions of. The lit plate is the
+        // position the parameter holds, wherever that came from — this click, a
+        // host's automation, or a preset the player loaded an hour ago.
+        self.text(
+            ctx,
+            row.caption_x,
+            y_title,
+            FEEDBACK_CAPTION.into(),
+            plate_size,
+            MUTED,
+        );
+        for (index, label) in FEEDBACK_POSITIONS.iter().enumerate() {
+            let on = index != 0;
+            let active = self.feedback_active(&params, on);
+            let lit = active || matches!(self.hovered, Some(Hover::Feedback(v)) if v == on);
+            self.draw_plate(
+                ctx,
+                row.feedback[index],
+                (*label).into(),
+                &plate_style,
+                active,
+                lit,
             );
         }
 
@@ -996,15 +1223,14 @@ impl Process for PhaseUi {
             );
         }
 
-        // The sweep rail: the mode's whole sweep as the axis, pale ticks
-        // where the filter says its cancellations actually stand this
-        // block, and a green needle at the stage frequency. The
-        // positions are the audio thread's exact arithmetic — it knows
-        // the sample rate and the tap's live position, mid-flip included;
-        // a zero means the chain has no such notch today (a two-stage
-        // setting has one hole, not two) and nothing is drawn. A notch
-        // outside the mode's own axis is likewise unmarked: the rail
-        // draws what it spans.
+        // The sweep rail: the sweep as the axis, pale ticks where the filter
+        // says its cancellations actually stand this block, and a green needle
+        // at the stage frequency. The positions are the audio thread's exact
+        // arithmetic — it knows the sample rate and the tap's live position,
+        // mid-move included. A cell that reads zero is a cancellation the chain
+        // does not reach today — a two-section chain has one hole where a
+        // ten-section one has five — and is not drawn; so is a notch outside
+        // the rail, which draws what it spans.
         ctx.rectangle(
             rail.x_left + rail.half,
             rail.y,
@@ -1014,8 +1240,8 @@ impl Process for PhaseUi {
             0.5,
         );
         if live {
-            let notches = [self.shared.notch_lo.load(), self.shared.notch_hi.load()];
-            for notch in notches {
+            for cell in self.shared.notches.iter() {
+                let notch = cell.load();
                 if notch > rail.lo_hz && notch < rail.hi_hz {
                     ctx.rectangle(
                         rail.x_of(notch),
@@ -1073,7 +1299,7 @@ impl Process for PhaseUi {
             ctx,
             rail.x_left + rail.half,
             rail.y - rail.half_height - 18.0 * fit,
-            mode.name.into(),
+            stage_readout(stages),
             13.0 * fit,
             MUTED,
         );
@@ -1135,17 +1361,27 @@ impl Process for PhaseUi {
                     kind.tip(),
                     kind.readout(self.knob_value(&params, kind))
                 )),
-                Some(Hover::Mode(i)) => Some(format!(
-                    "{} — sweep {}, {} stages, {} notches{}: write the selector",
-                    dsp::MODES[i].name,
-                    sweep_range(&dsp::MODES[i]),
-                    dsp::MODES[i].stages,
-                    dsp::notch_count(dsp::MODES[i].stages),
-                    if dsp::MODES[i].feedback > 0.0 {
-                        ", feedback on"
+                Some(Hover::Mode(index)) => {
+                    let stages = dsp::STAGES[index];
+                    Some(format!(
+                        "{} allpass sections — the plates call this {}°, it is {} notches across {}: write the selector",
+                        stages,
+                        dsp::angle_deg(stages),
+                        dsp::notch_count(stages),
+                        sweep_range(),
+                    ))
+                }
+                Some(Hover::Feedback(on)) => Some(format!(
+                    "Feedback {}: {}",
+                    FEEDBACK_POSITIONS[on as usize],
+                    if on {
+                        format!(
+                            "closed — {:.0}% of the wet output back into the network. The holes cannot move, but they fill in and the band around them blooms",
+                            dsp::FEEDBACK_RATIO * 100.0
+                        )
                     } else {
-                        ", no feedback"
-                    },
+                        "open — the chain runs as the summer hands it out: the holes at their deepest, and the most headroom left".into()
+                    }
                 )),
                 Some(Hover::Cog) => Some("Audio settings — devices, rates and buffers".into()),
                 None => None,
@@ -1157,10 +1393,15 @@ impl Process for PhaseUi {
     }
 }
 
-/// A mode's sweep spoken once, for the tooltip and for anyone else who
-/// wants the range without unpacking the table by hand.
-fn sweep_range(mode: &Mode) -> String {
-    format!("{}–{}", format_hz(mode.lo_hz), format_hz(mode.hi_hz))
+/// The sweep spoken once, for the tooltip and for anyone else who wants the
+/// range without unpacking the constants by hand. One rail serves every
+/// position, so there is one range to speak and nothing to pass in.
+fn sweep_range() -> String {
+    format!(
+        "{}–{}",
+        format_hz(dsp::SWEEP_LO_HZ),
+        format_hz(dsp::SWEEP_HI_HZ)
+    )
 }
 
 /// baseview's button names to frost's; anything frost has no word for is
@@ -1168,8 +1409,9 @@ fn sweep_range(mode: &Mode) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Direction, History, Ink, Knob, Pair, Step, dsp, format_hz, format_speed,
-        sweep_range,
+        Command, Direction, FEEDBACK_CAPTION, FEEDBACK_POSITIONS, History, Ink, Knob, Pair, Plate,
+        Rail, Step, dsp, format_hz, format_speed, stage_plate, stage_readout, sweep_range,
+        title_row,
     };
 
     #[test]
@@ -1237,11 +1479,23 @@ mod tests {
     }
 
     #[test]
-    fn the_selector_knob_reads_the_table_by_name() {
-        // The MODE caption under the knob is the mode the audio thread runs,
-        // not the mode number: the readout proves it.
-        for (i, mode) in dsp::MODES.iter().enumerate() {
-            assert_eq!(Knob::Mode.readout(i as f32 + 0.49), mode.name);
+    fn the_selector_knob_reads_the_stages_and_their_label() {
+        // The MODE caption under the knob is what the audio thread sums after,
+        // with the angle the plates print beside it — not a mode number, and
+        // not a name any more.
+        assert_eq!(Knob::Mode.readout(0.0), "2 · 45°");
+        assert_eq!(Knob::Mode.readout(1.0), "4 · 90°");
+        assert_eq!(Knob::Mode.readout(2.0), "6 · 135°");
+        assert_eq!(Knob::Mode.readout(3.0), "10 · 225°");
+        // Rounds to the nearest position, the way the drag and the audio
+        // thread both do, and every plate agrees with the knob.
+        assert_eq!(Knob::Mode.readout(1.49), "4 · 90°");
+        for (index, stages) in dsp::STAGES.iter().enumerate() {
+            assert_eq!(Knob::Mode.readout(index as f32), stage_readout(*stages));
+            assert_eq!(
+                stage_plate(*stages),
+                format!("{stages} {}°", dsp::angle_deg(*stages))
+            );
         }
     }
 
@@ -1250,32 +1504,92 @@ mod tests {
     /// of the bar, and the axis is octaves, not hertz.
     #[test]
     fn the_rail_is_logarithmic_and_back_again() {
-        use super::{Mode, Rail};
-        let mode = Mode {
-            name: "TEST",
-            lo_hz: 100.0,
-            hi_hz: 1600.0,
-            stages: 4,
-            feedback: 0.0,
-            trim_db: 0.0,
-        };
-        let rail = Rail::new(-100.0, 100.0, 0.0, 7.0, &mode);
-        assert_eq!(rail.x_of(100.0), -100.0);
-        assert_eq!(rail.x_of(1600.0), 100.0);
+        use super::Rail;
+        let rail = Rail::new(-100.0, 100.0, 0.0, 7.0);
+        assert_eq!(rail.lo_hz, dsp::SWEEP_LO_HZ);
+        assert_eq!(rail.hi_hz, dsp::SWEEP_HI_HZ);
+        assert_eq!(rail.x_of(dsp::SWEEP_LO_HZ), -100.0);
+        assert_eq!(rail.x_of(dsp::SWEEP_HI_HZ), 100.0);
         // The geometric middle of a log axis is its centre, not its average.
-        assert_eq!(rail.x_of(400.0), 0.0);
+        let middle = (dsp::SWEEP_LO_HZ * dsp::SWEEP_HI_HZ).sqrt();
+        assert!((rail.x_of(middle) - 0.0).abs() < 1e-3);
         for hz in [150.0, 400.0, 900.0] {
             assert!((rail.hz_at(rail.x_of(hz)) - hz).abs() < 1e-3);
         }
         // Outside the sweep the needle parks; it never wraps or extrapolates.
         assert_eq!(rail.x_of(10.0), -100.0);
         assert_eq!(rail.x_of(1e6), 100.0);
+        // And the one rail belongs to every position: the sweep is shared
+        // hardware, so no tap may redraw the axis under the player's eye.
+        assert!(sweep_range().contains('–'));
     }
 
     #[test]
-    fn every_mode_introduces_itself() {
-        for mode in dsp::MODES {
-            assert!(sweep_range(&mode).contains('–'));
+    fn every_position_prints_the_same_sweep() {
+        // `DECISIONS.md` §3 on the panel: the plates differ in stages and
+        // notches, never in the rail they sweep.
+        for stages in dsp::STAGES {
+            assert!(!stage_plate(stages).is_empty());
+            assert!(stage_plate(stages).ends_with('°'));
+            assert!(sweep_range().contains('–'));
+        }
+    }
+
+    /// The title row is walked right to left: the stage plates, then the
+    /// switch's two, then the word that names them. The row must neither
+    /// overlap itself nor run into the title at the smallest window, or a
+    /// plate becomes a target the pointer cannot land on.
+    #[test]
+    fn the_title_row_walks_left_without_touching_the_title() {
+        // Text widths are estimated at the widest plausible glyph — a
+        // monospace face is 0.6 em, and this spends a quarter again — so the
+        // row that fits here fits the one the view draws.
+        let glyph = 0.75;
+        for (w, h) in [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (860.0f32, 440.0),
+            (1_600.0, 1_000.0),
+        ] {
+            let fit = (w / 860.0).clamp(0.45, 1.0);
+            let size = 13.0 * fit;
+            let width_of = |text: &str| glyph * size * text.chars().count() as f32;
+            let stage_text = dsp::STAGES.map(|stages| width_of(&stage_plate(stages)));
+            let feedback_text = FEEDBACK_POSITIONS.map(width_of);
+            let row = title_row(
+                w / 2.0 - 24.0 * fit,
+                11.0 * fit,
+                8.0 * fit,
+                stage_text,
+                feedback_text,
+                width_of(FEEDBACK_CAPTION),
+            );
+            // Right to left, and every plate clear of its neighbour's halo,
+            // which is two fits wider than the face on each side.
+            let mut edges: Vec<&Plate> = row.stage.iter().chain(row.feedback.iter()).collect();
+            edges.sort_by(|a, b| b.x.total_cmp(&a.x));
+            for pair in edges.windows(2) {
+                assert!(
+                    pair[0].x - pair[0].half > pair[1].x + pair[1].half,
+                    "two plates of the title row overlap at {w} x {h}"
+                );
+            }
+            assert!(
+                row.feedback[1].x > row.feedback[0].x,
+                "`ON` sits right of `OFF` at {w} x {h}, the way it reads"
+            );
+            // The whole row clears the title: the title is ten glyphs at
+            // twenty-one fits, centred one-and-a-half glyphs from the left
+            // edge with the same padding as the row's own right margin.
+            let title_right = -w / 2.0 + 24.0 * fit + glyph * 21.0 * fit * 10.0;
+            assert!(
+                row.left > title_right,
+                "the title row reaches the title at {w} x {h}: it begins at {}, \
+                 the title ends at {}",
+                row.left,
+                title_right
+            );
+            // And it stays inside the window's left edge, of course.
+            assert!(row.left > -w / 2.0, "off the left at {w} x {h}");
         }
     }
 
@@ -1389,11 +1703,32 @@ mod tests {
         assert_eq!(dial(Knob::Depth, 0.0, 0.42).label(), "DEPTH 42%");
         assert_eq!(
             Step::Mode { from: 0, to: 1 }.label(),
-            format!("MODE {}", dsp::MODES[1].name)
+            format!("MODE {}", stage_plate(dsp::STAGES[1])),
+            "the step says what the plate says"
+        );
+        assert_eq!(Step::Mode { from: 0, to: 3 }.label(), "MODE 10 225°");
+        // A switch step names the position in the same words the plates and the
+        // host's generic UI both print.
+        assert_eq!(
+            Step::Feedback {
+                from: false,
+                to: true
+            }
+            .label(),
+            "FEEDBACK ON"
+        );
+        assert_eq!(
+            Step::Feedback {
+                from: true,
+                to: false
+            }
+            .label(),
+            "FEEDBACK OFF",
+            "the step is named by where it leaves the switch"
         );
 
         // The number the stack folds on is one per knob, in the order the knobs
-        // stand; and no number at all for a click.
+        // stand; and no number at all for a click, on a plate or a switch.
         for (index, kind) in Knob::ALL.iter().enumerate() {
             assert_eq!(
                 dial(*kind, 0.0, 1.0).gesture().map(|(_, column, _)| column),
@@ -1401,6 +1736,105 @@ mod tests {
             );
         }
         assert_eq!(Step::Mode { from: 0, to: 1 }.gesture(), None);
+        assert_eq!(
+            Step::Feedback {
+                from: false,
+                to: true
+            }
+            .gesture(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_switch_click_is_one_click_back() {
+        use super::*;
+        let plugin = crate::PhasePlugin::default();
+        let mut ui = PhaseUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        // The cell is what the panel and the audio thread read in standalone,
+        // and the only door a hostless write has: nice-plug gives a parameter no
+        // public setter outside a host's `GuiContext`.
+        assert_eq!(ui.shared.feedback.load(), 0, "the switch ships open");
+        ui.apply_feedback(&plugin.params, true);
+        ui.record(Step::Feedback {
+            from: false,
+            to: true,
+        });
+        assert_eq!(ui.shared.feedback.load(), 1, "the closed switch is written");
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert_eq!(ui.shared.feedback.load(), 0, "and one step opens it again");
+        assert!(
+            !ui.history.can_undo(),
+            "the click was the only thing that happened at this panel"
+        );
+        ui.apply_history(&plugin.params, Direction::Redo);
+        assert_eq!(ui.shared.feedback.load(), 1, "and one step on closes it");
+        assert!(
+            !ui.history.can_redo(),
+            "and the walk is back where the panel stands"
+        );
+    }
+
+    #[test]
+    fn a_switch_click_on_the_position_it_is_on_is_nothing() {
+        // Ctrl-Z must take back the last thing that changed something, so a
+        // click that left the switch where it stood — a player tapping `ON`
+        // twice — may not become a step, and may not eat the step before it.
+        use super::*;
+        let plugin = crate::PhasePlugin::default();
+        let mut ui = PhaseUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.history.record(Step::Mode { from: 0, to: 2 });
+        ui.apply_feedback(&plugin.params, true);
+        ui.record(Step::Feedback {
+            from: false,
+            to: true,
+        });
+        ui.apply_feedback(&plugin.params, true);
+        ui.record(Step::Feedback {
+            from: true,
+            to: true,
+        });
+        assert_eq!(
+            walk(&mut ui.history, Direction::Undo),
+            Some(Step::Feedback {
+                from: false,
+                to: true
+            }),
+            "the real click takes back, the tap does not"
+        );
+        assert_eq!(
+            walk(&mut ui.history, Direction::Undo),
+            Some(Step::Mode { from: 0, to: 2 })
+        );
+    }
+
+    #[test]
+    fn two_switch_clicks_are_two_steps_back() {
+        use super::*;
+        let mut history = History::default();
+        history.record(Step::Feedback {
+            from: false,
+            to: true,
+        });
+        history.record(Step::Feedback {
+            from: true,
+            to: false,
+        });
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(Step::Feedback {
+                from: true,
+                to: false
+            }),
+            "a switch has positions and no travel, so clicks do not fold"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(Step::Feedback {
+                from: false,
+                to: true
+            })
+        );
     }
 
     /// The pair as the panel places it, so the test argues about the numbers the
@@ -1411,8 +1845,6 @@ mod tests {
 
     #[test]
     fn the_arrows_stand_in_the_corner_beside_the_cog() {
-        use super::Rail;
-        let mode = &dsp::MODES[0];
         for (w, h) in [
             (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
             (860.0f32, 560.0),
@@ -1440,7 +1872,6 @@ mod tests {
                 w / 2.0 - 168.0 * fit,
                 -h / 2.0 + (52.0 * fit).max(64.0),
                 7.0 * fit,
-                mode,
             );
             let printed = rail.x_left + 2.0 * rail.half + 58.0 * fit;
             assert!(

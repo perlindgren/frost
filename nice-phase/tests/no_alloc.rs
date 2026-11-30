@@ -26,9 +26,13 @@ use dsp::*;
 
 #[test]
 fn a_block_costs_nothing_to_the_allocator() {
-    for mode in MODES {
+    for (index, stages) in STAGES.iter().enumerate() {
+        // Every position, and the switch closed on half of them: the tap and
+        // the feedback wire are the two things a block's arithmetic differs
+        // over, and both are measured here.
         let controls = Controls {
-            mode: MODES.iter().position(|m| *m == mode).expect("in the table") as f32,
+            mode: index as f32,
+            feedback: index % 2 != 0,
             ..Controls::default()
         };
         let mut phaser = Phase::new(48_000.0, &controls);
@@ -43,15 +47,15 @@ fn a_block_costs_nothing_to_the_allocator() {
                 phaser.process_mono(&controls, &input, &mut mono);
             }
         });
-        assert_eq!(counted.count_total, 0, "{} allocates", mode.name);
+        assert_eq!(counted.count_total, 0, "{stages} stages allocates");
     }
 }
 
 /// Automation is the other thing that happens on the audio thread: the
 /// controls change between blocks, and that path must not allocate
-/// either. The mode parameter walks its whole table mid-block — the
-/// stage crossfade's `Vec`-shaped temptation — and every knob sweeps
-/// while it is at it.
+/// either. The mode parameter walks its whole list mid-block — the
+/// stage crossfade's `Vec`-shaped temptation — the switch flips across
+/// it, and every knob sweeps while it is at it.
 #[test]
 fn moving_the_controls_costs_nothing_either() {
     let mut controls = Controls::default();
@@ -60,10 +64,14 @@ fn moving_the_controls_costs_nothing_either() {
     let mut output = [0.0f32; BLOCK];
     let counted = allocation_counter::measure(|| {
         for i in 0..256 {
-            // Walk the fractional part of the mode continuously, flipping
-            // whole settings every sixteen blocks: the slewing path sees
+            // Walk the fractional part of the selector continuously, jumping
+            // whole positions every sixteen blocks: the slewing path sees
             // both a mid-crossfade block and a settings jump.
-            controls.mode = (i / 16) as f32 % 5.0 + (i % 16) as f32 / 32.0;
+            controls.mode = (i / 16) as f32 % STAGES.len() as f32 + (i % 16) as f32 / 32.0;
+            // And the switch open and closed once an eighth of the way
+            // through: a wire being wired in is a slew like any other, and
+            // a slew must not reach for the allocator.
+            controls.feedback = (i / 32) % 2 != 0;
             controls.speed = 0.1 + (i % 40) as f32 * 0.5;
             controls.depth = (i % 16) as f32 / 15.0;
             controls.mix = 1.0 - (i % 16) as f32 / 15.0;
