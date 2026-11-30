@@ -29,10 +29,14 @@ fn a_block_costs_nothing_to_the_allocator() {
     for (index, stages) in STAGES.iter().enumerate() {
         // Every position, and the switch closed on half of them: the tap and
         // the feedback wire are the two things a block's arithmetic differs
-        // over, and both are measured here.
+        // over, and both are measured here. The two curve switches ride along,
+        // alternated with the rest, because the blends they drive are the newest
+        // arithmetic inside the sample loop.
         let controls = Controls {
             mode: index as f32,
             feedback: index % 2 != 0,
+            shape: LfoShape::from_index(index as i32),
+            law: SweepLaw::from_index(index as i32),
             ..Controls::default()
         };
         let mut phaser = Phase::new(48_000.0, &controls);
@@ -70,8 +74,11 @@ fn moving_the_controls_costs_nothing_either() {
             controls.mode = (i / 16) as f32 % STAGES.len() as f32 + (i % 16) as f32 / 32.0;
             // And the switch open and closed once an eighth of the way
             // through: a wire being wired in is a slew like any other, and
-            // a slew must not reach for the allocator.
+            // a slew must not reach for the allocator. The two curve switches
+            // follow the same rhythm, since each drives a blend of its own.
             controls.feedback = (i / 32) % 2 != 0;
+            controls.shape = LfoShape::from_index(i / 64);
+            controls.law = SweepLaw::from_index(i / 96);
             controls.speed = 0.1 + (i % 40) as f32 * 0.5;
             controls.depth = (i % 16) as f32 / 15.0;
             controls.mix = 1.0 - (i % 16) as f32 / 15.0;

@@ -1,6 +1,7 @@
 //! The phaser editor view: five knobs, a row of stage plates and a feedback
-//! switch, a meter pair with the LFO walking between them, and the sweep rail
-//! where the stage frequency actually sits.
+//! switch, a second row for the two switches that choose how the sweep moves, a
+//! meter pair with the LFO walking between them, and the sweep rail where the
+//! stage frequency actually sits.
 //!
 //! The layout is drawn in frost's window space: the origin sits at the
 //! window's centre and the y axis points up, so hit tests compare against
@@ -16,6 +17,7 @@ use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
+use nice_plug::prelude::IntParam;
 use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -119,7 +121,7 @@ impl Knob {
     }
 
     /// The one-line value shown under the knob. Each parameter speaks its
-    /// own unit: the sine in Hz, the selector by what it selects — the
+    /// own unit: the modulator in Hz, the selector by what it selects — the
     /// sections summed and the angle that names them — the summer in
     /// percentages, the trim in signed dB.
     fn readout(self, value: f32) -> String {
@@ -160,8 +162,14 @@ fn stage_plate(stages: usize) -> String {
 /// The two words that say what the switch's two plates are for. The plates
 /// themselves say `OFF` and `ON`, which is a position without a subject.
 const FEEDBACK_CAPTION: &str = "FEEDBACK";
+/// The modulator shape's caption. Its plates spell their positions out —
+/// `SINE`, `TRIANGLE` — because the whole point of the switch is which curve is
+/// walking the rail, and a `0`/`1` would hide the finding.
+const SHAPE_CAPTION: &str = "LFO";
+/// The sweep's caption, naming the scale the rail is walked on.
+const LAW_CAPTION: &str = "SWEEP";
 
-/// The sine's rate the way a player sets it: `0.25 Hz`, `3.5 Hz`, `12 Hz`.
+/// The modulator's rate the way a player sets it: `0.25 Hz`, `3.5 Hz`, `12 Hz`.
 fn format_speed(value: f32) -> String {
     if value < 1.0 {
         format!("{value:.2} Hz")
@@ -189,6 +197,11 @@ enum Hover {
     /// One of the feedback switch's two plates, named by the position it
     /// offers rather than by its place in the row.
     Feedback(bool),
+    /// One plate of the modulator switch or of the sweep-law switch, named by
+    /// the integer its position carries — the same integer the parameter holds,
+    /// so a lit plate and a written parameter are one fact and not two.
+    Shape(i32),
+    Law(i32),
     /// The settings page's door, present only where the app owns its audio.
     Cog,
 }
@@ -217,9 +230,31 @@ enum Drag {
 /// on its own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
-    Dial { knob: Knob, from: f32, to: f32 },
-    Mode { from: usize, to: usize },
-    Feedback { from: bool, to: bool },
+    Dial {
+        knob: Knob,
+        from: f32,
+        to: f32,
+    },
+    Mode {
+        from: usize,
+        to: usize,
+    },
+    Feedback {
+        from: bool,
+        to: bool,
+    },
+    /// The two modelling switches. Both carry the parameter's integer rather
+    /// than a `bool` or a `dsp` type, because what a step owes the world is the
+    /// number the parameter holds, and the shape and the law both have two
+    /// positions that a `bool` would name wrongly the moment a third appears.
+    Shape {
+        from: i32,
+        to: i32,
+    },
+    Law {
+        from: i32,
+        to: i32,
+    },
 }
 
 impl Command for Step {
@@ -238,6 +273,8 @@ impl Command for Step {
             Step::Feedback { to, .. } => {
                 format!("FEEDBACK {}", FEEDBACK_POSITIONS[*to as usize])
             }
+            Step::Shape { to, .. } => format!("LFO {}", dsp::LfoShape::LABELS[*to as usize]),
+            Step::Law { to, .. } => format!("SWEEP {}", dsp::SweepLaw::LABELS[*to as usize]),
         }
     }
 
@@ -248,7 +285,9 @@ impl Command for Step {
                 Knob::ALL.iter().position(|one| *one == *knob).unwrap_or(0) as u64,
                 0,
             )),
-            Step::Mode { .. } | Step::Feedback { .. } => None,
+            Step::Mode { .. } | Step::Feedback { .. } | Step::Shape { .. } | Step::Law { .. } => {
+                None
+            }
         }
     }
 
@@ -257,6 +296,8 @@ impl Command for Step {
             (Step::Dial { to, .. }, Step::Dial { to: last, .. }) => *to = *last,
             (Step::Mode { to, .. }, Step::Mode { to: last, .. }) => *to = *last,
             (Step::Feedback { to, .. }, Step::Feedback { to: last, .. }) => *to = *last,
+            (Step::Shape { to, .. }, Step::Shape { to: last, .. }) => *to = *last,
+            (Step::Law { to, .. }, Step::Law { to: last, .. }) => *to = *last,
             _ => {}
         }
     }
@@ -266,6 +307,8 @@ impl Command for Step {
             Step::Dial { from, to, .. } => from == to,
             Step::Mode { from, to } => from == to,
             Step::Feedback { from, to } => from == to,
+            Step::Shape { from, to } => from == to,
+            Step::Law { from, to } => from == to,
         }
     }
 }
@@ -519,6 +562,10 @@ impl PhaseUi {
             (Step::Mode { to, .. }, Direction::Redo) => self.apply_mode(params, to),
             (Step::Feedback { from, .. }, Direction::Undo) => self.apply_feedback(params, from),
             (Step::Feedback { to, .. }, Direction::Redo) => self.apply_feedback(params, to),
+            (Step::Shape { from, .. }, Direction::Undo) => self.apply_shape(params, from),
+            (Step::Shape { to, .. }, Direction::Redo) => self.apply_shape(params, to),
+            (Step::Law { from, .. }, Direction::Undo) => self.apply_law(params, from),
+            (Step::Law { to, .. }, Direction::Redo) => self.apply_law(params, to),
         }
         self.history.commit(direction);
         // The walk ends an act like any other, so it is where the settings file
@@ -538,28 +585,65 @@ impl PhaseUi {
         self.shared.mode.store(index as f32);
     }
 
-    /// Where the switch stands, by the same rule the knobs follow: the cell in
-    /// standalone, the host's parameter everywhere else. Read as "off the first
-    /// position" rather than "equal to one", so a hand-edited file holding a
-    /// nine or a minus three still lights one of the two plates instead of
-    /// leaving the panel with a switch pointing at nothing.
-    fn feedback_on(&self, params: &PhaseParams) -> bool {
-        let (low, _high) = controls::int_bounds(&params.feedback);
-        let value = controls::value(
-            &params.feedback,
+    /// Where a switch stands, by the same rule the knobs follow: the cell in
+    /// standalone, the host's parameter everywhere else. Clamped into the
+    /// parameter's own range rather than matched against a position list, so a
+    /// hand-edited file holding a nine or a minus three still lights one plate
+    /// instead of leaving the panel with a switch pointing at nothing.
+    fn switch_index(&self, param: &IntParam, cell: &AtomicCell<i32>) -> i32 {
+        let (low, high) = controls::int_bounds(param);
+        controls::value(
+            param,
             crate::STANDALONE_MODE.load(Ordering::Relaxed),
-            || self.shared.feedback.load(),
-        );
-        value != low
+            || cell.load(),
+        )
+        .clamp(low, high)
     }
 
     /// A switch plate is one parameter write, exactly as a mode plate is: one
     /// door for a click, a host preset and a hand-edit of the settings file, so
     /// the three cannot drift apart. The settings file is written by the act
     /// that ends here, not by the door.
+    fn apply_switch(&mut self, param: &IntParam, cell: &AtomicCell<i32>, index: i32) {
+        let (low, high) = controls::int_bounds(param);
+        let index = index.clamp(low, high);
+        controls::set_plain(self.context.as_ref(), param, index, |_| {});
+        cell.store(index);
+    }
+
+    /// Where the feedback switch stands, spoken as the boolean the DSP takes:
+    /// "off the first position" rather than "equal to one".
+    fn feedback_on(&self, params: &PhaseParams) -> bool {
+        self.feedback_active_index(params) != 0
+    }
+
+    /// Which of the feedback switch's plates is lit.
+    fn feedback_active_index(&self, params: &PhaseParams) -> i32 {
+        self.switch_index(&params.feedback, &self.shared.feedback)
+    }
+
+    /// Which plate of the modulator switch and of the sweep-law switch is lit.
+    fn shape_index(&self, params: &PhaseParams) -> i32 {
+        self.switch_index(&params.lfo_shape, &self.shared.lfo_shape)
+    }
+
+    fn law_index(&self, params: &PhaseParams) -> i32 {
+        self.switch_index(&params.sweep_law, &self.shared.sweep_law)
+    }
+
     fn apply_feedback(&mut self, params: &PhaseParams, on: bool) {
-        controls::set_plain(self.context.as_ref(), &params.feedback, on as i32, |_| {});
-        self.shared.feedback.store(on as i32);
+        let shared = self.shared.clone();
+        self.apply_switch(&params.feedback, &shared.feedback, on as i32);
+    }
+
+    fn apply_shape(&mut self, params: &PhaseParams, index: i32) {
+        let shared = self.shared.clone();
+        self.apply_switch(&params.lfo_shape, &shared.lfo_shape, index);
+    }
+
+    fn apply_law(&mut self, params: &PhaseParams, index: i32) {
+        let shared = self.shared.clone();
+        self.apply_switch(&params.sweep_law, &shared.sweep_law, index);
     }
 
     /// Standalone persistence: what the player sets is what the next launch
@@ -573,6 +657,8 @@ impl PhaseUi {
             settings.speed = Some(shared.speed.load());
             settings.mode = Some(shared.mode.load());
             settings.feedback = Some(shared.feedback.load());
+            settings.lfo_shape = Some(shared.lfo_shape.load());
+            settings.sweep_law = Some(shared.sweep_law.load());
             settings.depth = Some(shared.depth.load());
             settings.mix = Some(shared.mix.load());
             settings.out_db = Some(shared.out_db.load());
@@ -587,13 +673,6 @@ impl PhaseUi {
     /// lit plate is the plate the notches are obeying.
     fn mode_active(&self, params: &PhaseParams, index: usize) -> bool {
         dsp::stage_index(self.knob_value(params, Knob::Mode)) == index
-    }
-
-    /// The feedback switch reads as closed when the parameter is off its first
-    /// position — the same one rule the plates obey on the other side of the
-    /// row, so a host that automated the switch lights the plate it moved.
-    fn feedback_active(&self, params: &PhaseParams, on: bool) -> bool {
-        self.feedback_on(params) == on
     }
 
     /// The shared audio-settings page: the same panel nice-nam, nice-tuner
@@ -734,10 +813,9 @@ struct PlateStyle {
     fit: f32,
 }
 
-/// The row beside the title: the stage plates, then the feedback switch, then
-/// the words that name the switch — all of it walked right to left from the
-/// row's right edge, so the group keeps its shape whatever the strings are
-/// asked to say.
+/// The row beside the title: the stage plates, then the feedback switch and the
+/// word that names it — walked right to left from the row's right edge, so the
+/// group keeps its shape whatever the strings are asked to say.
 ///
 /// The view measures the strings and hands the widths here; the arithmetic that
 /// decides what can be clicked is then a function of numbers, and has a test
@@ -747,15 +825,14 @@ struct TitleRow {
     feedback: [Plate; FEEDBACK_POSITIONS.len()],
     /// The caption's centre, sitting left of the plates it names.
     caption_x: f32,
-    caption_half: f32,
     /// The row's leftmost pixel, so a test can ask whether the row has walked
     /// into the title.
     left: f32,
 }
 
-/// Walk the row. `pad` is a plate's breathing room beyond its own text and
-/// `gap` the air between neighbours; both are the view's business, and a test
-/// can spend them at whatever the smallest window allows.
+/// Walk the title row. `pad` is a plate's breathing room beyond its own text and
+/// `gap` the air between neighbours; both are the view's business, and a test can
+/// spend them at whatever the smallest window allows.
 fn title_row(
     right: f32,
     pad: f32,
@@ -768,7 +845,6 @@ fn title_row(
         stage: [Plate::default(); dsp::STAGES.len()],
         feedback: [Plate::default(); FEEDBACK_POSITIONS.len()],
         caption_x: 0.0,
-        caption_half: 0.0,
         left: right,
     };
     // One walk, the plates first because they are the row's reason, the switch
@@ -785,9 +861,69 @@ fn title_row(
         plate.x = x - plate.half;
         x -= 2.0 * plate.half + gap;
     }
-    row.caption_half = caption_text / 2.0;
-    row.caption_x = x - row.caption_half;
-    row.left = row.caption_x - row.caption_half;
+    row.caption_x = x - caption_text / 2.0;
+    row.left = row.caption_x - caption_text / 2.0;
+    row
+}
+
+/// The row under the title: the two switches that choose *how* the sweep moves,
+/// each with its own caption. They are not on the title row because that row is
+/// already the four stage plates, the feedback switch and its word, and every
+/// string in it grows with the window's fit factor — measured at the smallest
+/// window, a third switch walked the row's own left edge into the plugin's name.
+/// The modelling switches have a row to themselves and the room that implies.
+struct ModelRow {
+    shape: [Plate; dsp::LfoShape::LABELS.len()],
+    law: [Plate; dsp::SweepLaw::LABELS.len()],
+    shape_caption_x: f32,
+    law_caption_x: f32,
+    left: f32,
+}
+
+/// Walk the modelling row, one switch at a time from the right: `LFO
+/// SINE|TRIANGLE`, then `SWEEP LOG|LINEAR`. The same arithmetic as the title
+/// row's, in a loop, because a caption belongs to the plates it names and each
+/// switch therefore pays for its own.
+fn model_row(
+    right: f32,
+    pad: f32,
+    gap: f32,
+    shape_text: [f32; dsp::LfoShape::LABELS.len()],
+    law_text: [f32; dsp::SweepLaw::LABELS.len()],
+    shape_caption: f32,
+    law_caption: f32,
+) -> ModelRow {
+    let mut row = ModelRow {
+        shape: [Plate::default(); dsp::LfoShape::LABELS.len()],
+        law: [Plate::default(); dsp::SweepLaw::LABELS.len()],
+        shape_caption_x: 0.0,
+        law_caption_x: 0.0,
+        left: right,
+    };
+    let mut x = right;
+    for (plates, texts, caption, caption_x) in [
+        (
+            &mut row.law as &mut [Plate],
+            law_text.as_slice(),
+            law_caption,
+            &mut row.law_caption_x,
+        ),
+        (
+            &mut row.shape,
+            shape_text.as_slice(),
+            shape_caption,
+            &mut row.shape_caption_x,
+        ),
+    ] {
+        for (plate, text) in plates.iter_mut().zip(texts).rev() {
+            plate.half = text / 2.0 + pad;
+            plate.x = x - plate.half;
+            x -= 2.0 * plate.half + gap;
+        }
+        *caption_x = x - caption / 2.0;
+        x -= caption + gap;
+    }
+    row.left = x + gap;
     row
 }
 
@@ -862,6 +998,20 @@ impl Process for PhaseUi {
             feedback_text,
             width_of(FEEDBACK_CAPTION),
         );
+        // The modelling switches get the band between the title and the meters:
+        // the title row is full, and these two have the longest words on the
+        // panel, since a position that says `TRIANGLE` or `LINEAR` is a position
+        // that needs no legend.
+        let y_model = y_title - 24.0 * fit;
+        let models = model_row(
+            w / 2.0 - 24.0 * fit,
+            11.0 * fit,
+            8.0 * fit,
+            dsp::LfoShape::LABELS.map(width_of),
+            dsp::SweepLaw::LABELS.map(width_of),
+            width_of(SHAPE_CAPTION),
+            width_of(LAW_CAPTION),
+        );
         let plate_style = PlateStyle {
             y: y_title,
             size: plate_size,
@@ -912,7 +1062,7 @@ impl Process for PhaseUi {
             db(self.shared.output_peak.load()),
             now,
         );
-        // The sine's own position and where it parked the stage frequency,
+        // The modulator's own position and where it parked the stage frequency,
         // both the audio thread's, because it is the one that ran them.
         let lfo = if live {
             self.shared.lfo.load().rem_euclid(1.0)
@@ -948,6 +1098,21 @@ impl Process for PhaseUi {
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
+            // The modelling row first, so the title row — the row whose band the
+            // two overlap — answers a pointer that stands between them: the
+            // nearer row wins its own ground.
+            if (my - y_model).abs() <= plate_height {
+                for (i, plate) in models.shape.iter().enumerate() {
+                    if plate.holds(mx) {
+                        hover = Some(Hover::Shape(i as i32));
+                    }
+                }
+                for (i, plate) in models.law.iter().enumerate() {
+                    if plate.holds(mx) {
+                        hover = Some(Hover::Law(i as i32));
+                    }
+                }
+            }
             // The title row answers as one row: whatever shares its height is
             // fair game, stage plates and switch plates alike.
             if (my - y_title).abs() <= plate_height {
@@ -1050,6 +1215,18 @@ impl Process for PhaseUi {
                         self.record(Step::Feedback { from, to: wanted });
                         self.save_preferences();
                     }
+                    Hover::Shape(wanted) => {
+                        let from = self.shape_index(&params);
+                        self.apply_shape(&params, wanted);
+                        self.record(Step::Shape { from, to: wanted });
+                        self.save_preferences();
+                    }
+                    Hover::Law(wanted) => {
+                        let from = self.law_index(&params);
+                        self.apply_law(&params, wanted);
+                        self.record(Step::Law { from, to: wanted });
+                        self.save_preferences();
+                    }
                     Hover::Cog => {
                         #[cfg(feature = "standalone")]
                         {
@@ -1132,9 +1309,9 @@ impl Process for PhaseUi {
             MUTED,
         );
         for (index, label) in FEEDBACK_POSITIONS.iter().enumerate() {
-            let on = index != 0;
-            let active = self.feedback_active(&params, on);
-            let lit = active || matches!(self.hovered, Some(Hover::Feedback(v)) if v == on);
+            let on = index as i32;
+            let active = self.feedback_active_index(&params) == on;
+            let lit = active || matches!(self.hovered, Some(Hover::Feedback(v)) if v as i32 == on);
             self.draw_plate(
                 ctx,
                 row.feedback[index],
@@ -1145,10 +1322,56 @@ impl Process for PhaseUi {
             );
         }
 
-        // Meters, and the sine between them: input and output use the
+        // The modelling row, one band under the title: which curve walks the
+        // rail, and on which scale the rail is walked. Both plates say what they
+        // are, so the captions beside them are the row's only other ink.
+        let model_style = PlateStyle {
+            y: y_model,
+            ..plate_style
+        };
+        for (plates, labels, caption_x, caption, active_index, hovered) in [
+            (
+                &models.shape as &[_],
+                &dsp::LfoShape::LABELS as &[_],
+                models.shape_caption_x,
+                SHAPE_CAPTION,
+                self.shape_index(&params),
+                self.hovered.and_then(|h| match h {
+                    Hover::Shape(v) => Some(v),
+                    _ => None,
+                }),
+            ),
+            (
+                &models.law,
+                &dsp::SweepLaw::LABELS,
+                models.law_caption_x,
+                LAW_CAPTION,
+                self.law_index(&params),
+                self.hovered.and_then(|h| match h {
+                    Hover::Law(v) => Some(v),
+                    _ => None,
+                }),
+            ),
+        ] {
+            self.text(ctx, caption_x, y_model, caption.into(), plate_size, MUTED);
+            for (index, label) in labels.iter().enumerate() {
+                let active = active_index == index as i32;
+                let lit = active || hovered == Some(index as i32);
+                self.draw_plate(
+                    ctx,
+                    plates[index],
+                    (*label).into(),
+                    &model_style,
+                    active,
+                    lit,
+                );
+            }
+        }
+
+        // Meters, and the modulator between them: input and output use the
         // shared dB scale; the LFO gets its own bare bar because a phase
         // angle is not a level anybody would want in dBFS. It swings from
-        // the centre out, the way the sine itself leaves zero.
+        // the centre out, the way either shape leaves its midpoint.
         let meter_half = (w * 0.17).min(165.0 * fit);
         let meter_x = w / 2.0 - 24.0 * fit - meter_half;
         self.input_meter
@@ -1383,6 +1606,29 @@ impl Process for PhaseUi {
                         "open — the chain runs as the summer hands it out: the holes at their deepest, and the most headroom left".into()
                     }
                 )),
+                Some(Hover::Shape(index)) => Some(format!(
+                    "Modulator {} — {}",
+                    dsp::LfoShape::LABELS[index as usize],
+                    match dsp::LfoShape::from_index(index) {
+                        dsp::LfoShape::Sine =>
+                            "dwells at both ends of the rail and moves fastest through the middle: where this plugin sounded before the shape was a switch, and the smoother of the two",
+                        dsp::LfoShape::Triangle =>
+                            "the rail at one constant velocity, turning around instantly at the ends: the shape a charging and discharging capacitor makes, which is what this family's oscillator is said to be — a reading nobody here has measured (DECISIONS §10)",
+                    }
+                )),
+                Some(Hover::Law(index)) => {
+                    let high = high_half_of_travel(index);
+                    Some(format!(
+                        "Sweep {} — {high:.0}% of its travel above the rail's middle, {}",
+                        dsp::SweepLaw::LABELS[index as usize],
+                        match dsp::SweepLaw::from_index(index) {
+                            dsp::SweepLaw::Log =>
+                                "because the travel is equal ratios in equal steps: an octave per slice of the dial. What this plugin has always run, and the audio convention",
+                            dsp::SweepLaw::Linear =>
+                                "because the travel is equal hertz in equal steps, and most of the hertz are up there. Where a JFET's own frequency equation points — a derivation from a device model, not a measurement (DECISIONS §10)",
+                        }
+                    ))
+                }
                 Some(Hover::Cog) => Some("Audio settings — devices, rates and buffers".into()),
                 None => None,
             };
@@ -1390,6 +1636,22 @@ impl Process for PhaseUi {
                 nice_common::tooltip::draw(ctx, &self.font, &tip, fit);
             }
         }
+    }
+}
+
+/// The share of one cycle's *travel* a law leaves above the rail's own middle,
+/// in percent — the number the sweep tooltip speaks, and arithmetic rather than a
+/// claim: the middle of a logarithmic rail is its geometric mean, and the log law
+/// is symmetric about it by construction, so the log answer is exactly half.
+/// Under the linear law the modulator walks the hertz evenly, and on a rail whose
+/// top is sixteen times its bottom four fifths of the hertz lie above that mean.
+/// Travel rather than time, because time follows travel exactly only under the
+/// triangle.
+fn high_half_of_travel(law: i32) -> f32 {
+    let (lo, hi) = (dsp::SWEEP_LO_HZ, dsp::SWEEP_HI_HZ);
+    match dsp::SweepLaw::from_index(law) {
+        dsp::SweepLaw::Log => 50.0,
+        dsp::SweepLaw::Linear => (hi - lo.sqrt() * hi.sqrt()) / (hi - lo) * 100.0,
     }
 }
 
@@ -1409,9 +1671,9 @@ fn sweep_range() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Direction, FEEDBACK_CAPTION, FEEDBACK_POSITIONS, History, Ink, Knob, Pair, Plate,
-        Rail, Step, dsp, format_hz, format_speed, stage_plate, stage_readout, sweep_range,
-        title_row,
+        Command, Direction, FEEDBACK_CAPTION, FEEDBACK_POSITIONS, History, Ink, Knob, LAW_CAPTION,
+        Pair, Plate, Rail, SHAPE_CAPTION, Step, dsp, format_hz, format_speed, high_half_of_travel,
+        model_row, stage_plate, stage_readout, sweep_range, title_row,
     };
 
     #[test]
@@ -1451,6 +1713,29 @@ mod tests {
         assert!(!ui.replay_pointer.down(true));
         assert!(!ui.replay_pointer.down(false));
         assert!(ui.replay_pointer.down(true));
+    }
+
+    /// The modelling row's tooltip speaks one number, and it is arithmetic: the
+    /// share of a cycle's travel a law leaves above the rail's own middle. The log
+    /// law is symmetric about that middle by construction; the linear law is not,
+    /// and the difference — a sweep that halves the band against one that only
+    /// grazes the bass — is the whole reason the switch exists.
+    #[test]
+    fn the_linear_law_spends_most_of_its_travel_above_the_middle() {
+        assert_eq!(high_half_of_travel(dsp::SweepLaw::Log.index()), 50.0);
+        let linear = high_half_of_travel(dsp::SweepLaw::Linear.index());
+        assert!(
+            linear > 50.0,
+            "a linear sweep lingers above its middle: {linear}"
+        );
+        // The same number from the hertz themselves, so the tooltip cannot drift
+        // from the rail it describes.
+        let (lo, hi) = (dsp::SWEEP_LO_HZ, dsp::SWEEP_HI_HZ);
+        let middle = (lo * hi).sqrt();
+        assert!(
+            (linear - (hi - middle) / (hi - lo) * 100.0).abs() < 1e-3,
+            "the tooltip speaks the hertz, not a taste: {linear}"
+        );
     }
 
     #[test]
@@ -1589,6 +1874,65 @@ mod tests {
                 title_right
             );
             // And it stays inside the window's left edge, of course.
+            assert!(row.left > -w / 2.0, "off the left at {w} x {h}");
+        }
+    }
+
+    /// The modelling row is the panel's newest piece of furniture and the one
+    /// with the longest words, so it gets the same measurement as the title row:
+    /// plates that do not overlap, captions behind the plates they name, and a
+    /// left edge that stays inside the window. It sits a band under the title, so
+    /// unlike the title row it has no name to avoid — its own ceiling is the
+    /// meter captions, and that is the view's arithmetic, not this row's.
+    #[test]
+    fn the_model_row_walks_left_and_keeps_its_captions_behind() {
+        let glyph = 0.75;
+        for (w, h) in [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (860.0f32, 440.0),
+            (1_600.0, 1_000.0),
+        ] {
+            let fit = (w / 860.0).clamp(0.45, 1.0);
+            let size = 13.0 * fit;
+            let width_of = |text: &str| glyph * size * text.chars().count() as f32;
+            let row = model_row(
+                w / 2.0 - 24.0 * fit,
+                11.0 * fit,
+                8.0 * fit,
+                dsp::LfoShape::LABELS.map(width_of),
+                dsp::SweepLaw::LABELS.map(width_of),
+                width_of(SHAPE_CAPTION),
+                width_of(LAW_CAPTION),
+            );
+            let mut edges: Vec<&Plate> = row.shape.iter().chain(row.law.iter()).collect();
+            edges.sort_by(|a, b| b.x.total_cmp(&a.x));
+            for pair in edges.windows(2) {
+                assert!(
+                    pair[0].x - pair[0].half > pair[1].x + pair[1].half,
+                    "two plates of the modelling row overlap at {w} x {h}"
+                );
+            }
+            // Each switch reads left to right in its own parameter order, and its
+            // caption is the last thing on its left — `SWEEP LOG LINEAR`, not a
+            // word that could belong to either neighbour.
+            assert!(
+                row.shape[1].x > row.shape[0].x && row.law[1].x > row.law[0].x,
+                "a switch's second position sits right of its first at {w} x {h}"
+            );
+            assert!(
+                row.shape[0].x - row.shape[0].half
+                    > row.shape_caption_x + width_of(SHAPE_CAPTION) / 2.0,
+                "the LFO caption crowds its plates at {w} x {h}"
+            );
+            assert!(
+                row.law[0].x - row.law[0].half > row.law_caption_x + width_of(LAW_CAPTION) / 2.0,
+                "the sweep caption crowds its plates at {w} x {h}"
+            );
+            assert!(
+                row.law_caption_x - width_of(LAW_CAPTION) / 2.0
+                    > row.shape[1].x + row.shape[1].half,
+                "the two switches overlap each other at {w} x {h}"
+            );
             assert!(row.left > -w / 2.0, "off the left at {w} x {h}");
         }
     }

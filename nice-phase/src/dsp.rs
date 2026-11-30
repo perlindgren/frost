@@ -1,4 +1,4 @@
-//! The allpass chain, the sine that walks it, the feedback wire, and the
+//! The allpass chain, the modulator that walks it, the feedback wire, and the
 //! four stage counts the selector offers.
 //!
 //! A phaser is a standing waveform as surely as a wah is: identical
@@ -104,7 +104,7 @@ pub const MAX_NOTCHES: usize = MAX_STAGES / 2;
 /// allpasses hand back what they are given, so the loop can never grow.
 pub const FEEDBACK_RATIO: f32 = 0.25;
 
-/// The sweep's bottom: the stage frequency at the sine's foot. The consensus
+/// The sweep's bottom: the stage frequency at the modulator's foot. The consensus
 /// resistor and capacitor values put the notches' rest position near 58 Hz,
 /// which this rail's bottom brackets — and nobody ever published the rail's
 /// ends, so `DECISIONS.md` §3 owns the pair as a labelled guess.
@@ -185,6 +185,110 @@ pub fn stages_of(value: f32) -> usize {
     STAGES[stage_index(value)]
 }
 
+/// What walks the rail: the shape of the modulator's one cycle.
+///
+/// **The sine is this model's choice, not a verified reading of the hardware.**
+/// The owner's correction — that the circuit family drives its ganged JFET gates
+/// from a *triangle*, a capacitor charged and discharged, so the real sweep has a
+/// constant velocity and reverses instantly at each end while a sine arrives at
+/// each end stopped dead — is on the record, and so is the fact that nobody here
+/// re-read a schematic to confirm it, nor measured the hardware's ramp in any
+/// way. Same two turnarounds, opposite manners of reaching them. `DECISIONS.md`
+/// §10 keeps the whole of that, including what is unknown.
+///
+/// The two shapes here are built to agree on *where* the extremes fall — crest
+/// at a quarter of the cycle, bottom at three quarters, mid-travel and climbing
+/// at the top of it — so choosing one moves the sweep's velocity profile and
+/// nothing else. That is deliberate: it keeps a frozen sweep, and every closed
+/// form measured on one, identical between the shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LfoShape {
+    /// `(1 + sin φ) / 2`, the curve this plugin sounded like before the shape
+    /// was a parameter.
+    Sine,
+    /// The same travel at constant velocity, which is what an integrator fed by
+    /// a square wave produces.
+    Triangle,
+}
+
+impl LfoShape {
+    /// The positions' names, in parameter order: index 0 is the curve that was
+    /// here first, so the plugin's default is its own lowest position. One list
+    /// for the host's parameter labels and the panel's plates, so a switch cannot
+    /// offer a position in one and not the other.
+    pub const LABELS: [&'static str; 2] = ["SINE", "TRIANGLE"];
+
+    /// The parameter integer this shape sits at.
+    pub const fn index(self) -> i32 {
+        match self {
+            LfoShape::Sine => 0,
+            LfoShape::Triangle => 1,
+        }
+    }
+
+    /// The shape a parameter integer names, total the way [`stage_index`] is:
+    /// anything outside the two positions reads an end rather than failing, so a
+    /// hand-edited settings file or a host's stray 7 reaches a real curve.
+    pub const fn from_index(index: i32) -> LfoShape {
+        if index <= 0 {
+            LfoShape::Sine
+        } else {
+            LfoShape::Triangle
+        }
+    }
+}
+
+/// How a normalized modulator position maps onto the rail between its two ends.
+///
+/// The two differ in what the sweep spends its travel doing. Logarithmic travel
+/// moves equal *ratios* in equal steps, so on a 100 Hz–1.6 kHz rail — four
+/// octaves — the notches crawl through the bass and rush across the upper
+/// mids. Linear travel moves equal *hertz* in equal steps, which is what the
+/// JFET's own physics points at: a channel resistance of
+/// `R ≈ 1/[k(V_p − V_gs)]` makes `f_c = 1/(2πRC)` proportional to gate voltage,
+/// so a triangle on the gate is a triangle in hertz. A derivation from a device
+/// model, not a measurement of any pedal — §10 keeps that limit, and the rail's
+/// own ends are a guess (§3), so neither law has anything to be checked against.
+///
+/// The honest way to state the difference is as *travel*, not time: measured
+/// against the rail's own middle, its geometric mean, the log law is symmetric
+/// about it and spends exactly half its travel above, while the linear law
+/// spends `(f_hi − √(f_lo·f_hi)) / (f_hi − f_lo)` — four fifths on this rail, and
+/// the number the panel's tooltip speaks. Time follows travel exactly under the
+/// triangle and only roughly under the sine, which is why the crate says travel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepLaw {
+    /// Equal ratios in equal steps — the travel this plugin shipped with.
+    Log,
+    /// Equal hertz in equal steps — the travel a JFET's physics implies, and a
+    /// derivation nobody here has measured (§10).
+    Linear,
+}
+
+impl SweepLaw {
+    /// The positions' names, in parameter order, lowest first — the one list
+    /// behind both the host's labels and the panel's plates.
+    pub const LABELS: [&'static str; 2] = ["LOG", "LINEAR"];
+
+    /// The parameter integer this law sits at.
+    pub const fn index(self) -> i32 {
+        match self {
+            SweepLaw::Log => 0,
+            SweepLaw::Linear => 1,
+        }
+    }
+
+    /// The law a parameter integer names, total for the same reason
+    /// [`LfoShape::from_index`] is.
+    pub const fn from_index(index: i32) -> SweepLaw {
+        if index <= 0 {
+            SweepLaw::Log
+        } else {
+            SweepLaw::Linear
+        }
+    }
+}
+
 /// The ratio the feedback switch's two positions mean. A closed switch is
 /// [`FEEDBACK_RATIO`]; an open one is `0.0`, which leaves the sample loop bit
 /// identical to the chain that ran before the switch existed.
@@ -192,17 +296,78 @@ pub fn feedback_ratio(on: bool) -> f32 {
     if on { FEEDBACK_RATIO } else { 0.0 }
 }
 
-/// The stage frequency at a normalized LFO position, on the logarithmic
-/// scale: the sine's own output is linear, and equal swings of it move
-/// equal *ratios*, which is what makes the sweep sound like the analog
-/// one. The endpoints are guarded the way the wah guards its sweep,
-/// because a hand-edited settings file is a user error, not a license to
-/// take the logarithm of zero.
+/// The stage frequency at a normalized modulator position, on the logarithmic
+/// scale: equal swings of the position move equal *ratios*, so the notches
+/// travel a musically even distance instead of a fixed number of hertz.
+///
+/// **That is a choice, and not a fidelity claim.** The hardware is nearer the
+/// other law — [`SweepLaw::Linear`] explains why, and [`sweep_hz_at`] is the
+/// dispatch — and the rail's ends are themselves a guess (§3), so neither law
+/// can be checked against a measured sweep today. Both are parameters now, and
+/// `DECISIONS.md` §10 owns the difference. The endpoints are guarded the way the
+/// wah guards its sweep, because a hand-edited settings file is a user error,
+/// not a license to take the logarithm of zero.
 pub fn sweep_hz(t: f32, lo_hz: f32, hi_hz: f32) -> f32 {
     let lo = lo_hz.clamp(10.0, 20_000.0);
     let hi = hi_hz.clamp(lo, 22_000.0);
     let t = t.clamp(0.0, 1.0);
     (lo.ln() + (hi / lo).ln() * t).exp()
+}
+
+/// The modulator's normalized position, 0..1, for a phase in radians.
+///
+/// Both shapes start mid-travel and climbing at `phase = 0` and put their crest
+/// at π/2 and their bottom at 3π/2, so the sweep's extremes stay where every
+/// test and every readout expects them and only the velocity between them
+/// changes. The triangle is written as three linear pieces rather than as a
+/// transform of the sine because the pieces *are* the point: a constant slope,
+/// and a corner at each end.
+pub fn lfo_position(shape: LfoShape, phase: f32) -> f32 {
+    match shape {
+        LfoShape::Sine => (1.0 + phase.sin()) * 0.5,
+        LfoShape::Triangle => {
+            let u = (phase / (2.0 * std::f32::consts::PI)).rem_euclid(1.0);
+            if u < 0.25 {
+                0.5 + 2.0 * u
+            } else if u < 0.75 {
+                1.5 - 2.0 * u
+            } else {
+                2.0 * u - 1.5
+            }
+        }
+    }
+}
+
+/// The stage frequency a position names under a law, between two ends. The
+/// guards are [`sweep_hz`]'s, repeated on the linear arm so a hand-edited
+/// settings file meets a clamp there too rather than a negative frequency.
+pub fn sweep_hz_at(law: SweepLaw, t: f32, lo_hz: f32, hi_hz: f32) -> f32 {
+    match law {
+        SweepLaw::Log => sweep_hz(t, lo_hz, hi_hz),
+        SweepLaw::Linear => {
+            let lo = lo_hz.clamp(10.0, 20_000.0);
+            let hi = hi_hz.clamp(lo, 22_000.0);
+            lo + (hi - lo) * t.clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// The two modulator shapes, crossfaded. `mix` 0 is a pure [`LfoShape::Sine`]
+/// and 1 a pure [`LfoShape::Triangle`]; between them the position walks from one
+/// curve to the other, which is what makes the shape a parameter rather than a
+/// click. The endpoints short-circuit so a settled plugin computes the plain
+/// [`lfo_position`] result bit for bit and only the walk pays for the extra
+/// terms.
+fn blend_position(mix: f32, phase: f32) -> f32 {
+    if mix <= 0.0 {
+        return lfo_position(LfoShape::Sine, phase);
+    }
+    if mix >= 1.0 {
+        return lfo_position(LfoShape::Triangle, phase);
+    }
+    let sine = lfo_position(LfoShape::Sine, phase);
+    let triangle = lfo_position(LfoShape::Triangle, phase);
+    sine + (triangle - sine) * mix
 }
 
 /// The allpass coefficient for a section with its −90° crossing at `fc`.
@@ -248,6 +413,14 @@ pub struct Controls {
     /// filter slews between them, so a host that writes it in one block still
     /// gets a walk rather than a click.
     pub feedback: bool,
+    /// What walks the rail — a sine or the hardware's triangle. Discrete, and
+    /// crossfaded on the same slew as the tap for the same reason
+    /// [`Controls::feedback`] is: both change the frequency this block runs at,
+    /// so a step in either would be a step in the output.
+    pub shape: LfoShape,
+    /// How the position maps onto the rail — equal ratios or equal hertz.
+    /// Discrete, and blended geometrically between the two.
+    pub law: SweepLaw,
     /// How deep the notches cut, 0 dry .. 1 the summer's own half.
     pub depth: f32,
     /// The dry/wet blend after the phaser, 0 dry .. 1 wet.
@@ -258,10 +431,16 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Self {
+        // The four-section tap, the wire open, the sine on the logarithmic
+        // rail — the two new axes sit at the end of the list that this plugin
+        // has always sounded like, so a default instance is bit-identical to
+        // the one that shipped before they existed.
         Self {
             speed: 0.5,
             mode: DEFAULT_STAGE_INDEX as f32,
             feedback: false,
+            shape: LfoShape::Sine,
+            law: SweepLaw::Log,
             depth: 1.0,
             mix: 1.0,
             gain_db: 0.0,
@@ -291,13 +470,13 @@ impl Allpass {
     }
 }
 
-/// The phaser itself: ten allpasses, one shared sine, and the smoothed state
+/// The phaser itself: ten allpasses, one shared modulator, and the smoothed state
 /// that carries between blocks.
 pub struct Phase {
     rate: f32,
     /// The LFO's phase in radians, wrapped to `0..2π` every block. Phase,
     /// not time: a speed change continues the sweep from where it stands
-    /// instead of snapping the sine to a new clock, which is the whole
+    /// instead of snapping the modulator to a new clock, which is the whole
     /// difference between a tempo change and a thump.
     phase: f32,
     /// The last block's sweep position, 0..1, and the stage frequency it
@@ -326,6 +505,14 @@ pub struct Phase {
     /// closes through: the network's wet output as of the previous sample.
     feedback: f32,
     fb_bus: f32,
+    /// The two curve choices, mid-walk: 0 is the first position of each axis
+    /// (sine, logarithmic) and 1 the second (triangle, linear). They are held as
+    /// blends rather than read as enums because both change the frequency this
+    /// block runs at, and a frequency that steps is a click. `new` seeds them
+    /// from the controls, so a phaser built at its defaults computes the plain
+    /// curves and pays nothing for a possibility it is not using.
+    shape_mix: f32,
+    law_mix: f32,
     /// The allpass coefficient as the last block left it — the blend's
     /// start. One number for all the sections, because the hardware's
     /// ganged capacitor kept their cutoffs equal, and the notch
@@ -367,6 +554,8 @@ impl Phase {
             gain_db: controls.gain_db,
             feedback: feedback_ratio(controls.feedback),
             fb_bus: 0.0,
+            shape_mix: controls.shape.index() as f32,
+            law_mix: controls.law.index() as f32,
             previous: 0.0,
             previous_gain: 1.0,
             // Every walked number starts where the controls say it stands, so
@@ -396,7 +585,7 @@ impl Phase {
     }
 
     /// Silence's memory: the stored samples, but not the sweep — a reset
-    /// should still keep walking from where the sine stands rather than
+    /// should still keep walking from where the modulator stands rather than
     /// restart it under the player's feet. The feedback bus empties with
     /// the rest: whatever the ring was mid-flight, the reset says it
     /// never was.
@@ -405,7 +594,7 @@ impl Phase {
         self.fb_bus = 0.0;
     }
 
-    /// Where the sine stood for the last block, 0..1 — the editor's
+    /// Where the modulator stood for the last block, 0..1 — the editor's
     /// needle, the same number the sweep ran on.
     pub fn lfo_position(&self) -> f32 {
         self.lfo
@@ -531,7 +720,7 @@ impl Phase {
     }
 
     /// The block's shared advance — the slews, the held controls for the
-    /// rate handler, the sine's walk, and the coefficient the blend will
+    /// rate handler, the modulator's walk, and the coefficient the blend will
     /// arrive at. The sweep reads ahead by a block rather than per
     /// sample; sixty-four samples at any rate a DAW runs is below the
     /// grain of a sweep nobody could mistake for fast anyway.
@@ -546,16 +735,24 @@ impl Phase {
         // a hand finding the toggle mid-song, and the reason the switch is a
         // slewed parameter rather than a branch in the sample loop.
         self.feedback += (feedback_ratio(controls.feedback) - self.feedback) * slew;
+        // The two curve axes walk on the same slew as the tap and the wire.
+        // Either one, taken literally, changes the frequency this block runs at
+        // — the shape by moving the position for a given phase, the law by
+        // remapping the whole rail — so both are blended rather than switched,
+        // and [`Phase::center_at`] and [`blend_position`] settle exactly on their
+        // endpoints so nothing is paid once a walk is over.
+        self.shape_mix += (controls.shape.index() as f32 - self.shape_mix) * slew;
+        self.law_mix += (controls.law.index() as f32 - self.law_mix) * slew;
         let gain_slew = 1.0 - (-n / (self.rate.max(1.0) * GAIN_SLEW)).exp();
         self.depth += (controls.depth - self.depth) * gain_slew;
         self.mix += (controls.mix - self.mix) * gain_slew;
         self.gain_db += (controls.gain_db - self.gain_db) * gain_slew;
-        // The sine walks. `speed = 0` is the frozen sweep the tests lean
+        // The modulator walks. `speed = 0` is the frozen sweep the tests lean
         // on and the one thing the parameter's floor — 0.05 Hz, so the
         // effect is never mistaken for stopped — politely refuses.
         let advance = 2.0 * std::f32::consts::PI * controls.speed.max(0.0) * n / self.rate;
         self.phase = (self.phase + advance) % (2.0 * std::f32::consts::PI);
-        let t = (1.0 + self.phase.sin()) * 0.5;
+        let t = blend_position(self.shape_mix, self.phase);
         self.lfo = t;
         self.center = self.center_at(t);
         allpass_a(self.center, self.rate)
@@ -573,12 +770,29 @@ impl Phase {
         self.previous_mix = self.mix;
     }
 
-    /// The stage frequency for a sweep position, through the slews: the
-    /// geometric walk between the rail's ends, mid-slew included.
+    /// The stage frequency for a modulator position, through the slews: the
+    /// walk between the rail's ends, mid-slew included, under wherever the
+    /// law's blend has got to.
+    ///
+    /// The logarithmic arm is [`sweep_hz`] on the slewed ends, called directly
+    /// and not recomputed, so a plugin settled on its default law arrives at
+    /// exactly the frequencies it always arrived at. The linear arm is
+    /// [`sweep_hz_at`]'s. Between them the two candidate frequencies are
+    /// interpolated in the logarithm — a ratio's worth of travel, positive by
+    /// construction, which is the same reason the rail itself is held in
+    /// logarithms.
     fn center_at(&self, t: f32) -> f32 {
         let lo = self.ln_lo.exp().clamp(10.0, 20_000.0);
         let hi = self.ln_hi.exp().clamp(lo, 22_000.0);
-        sweep_hz(t, lo, hi)
+        if self.law_mix <= 0.0 {
+            return sweep_hz(t, lo, hi);
+        }
+        let linear = sweep_hz_at(SweepLaw::Linear, t, lo, hi);
+        if self.law_mix >= 1.0 {
+            return linear;
+        }
+        let log = sweep_hz(t, lo, hi).ln();
+        (log + (linear.ln() - log) * self.law_mix).exp()
     }
 }
 
@@ -829,6 +1043,224 @@ mod tests {
                 let phaser = Phase::new(RATE, &position(stages, feedback));
                 assert!((phaser.center_at(0.0) - SWEEP_LO_HZ).abs() < 1e-3);
                 assert!((phaser.center_at(1.0) - SWEEP_HI_HZ).abs() < 1e-2);
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_shapes_share_their_landmarks_and_differ_between_them() {
+        // The shape switch is allowed to change how fast the rail is walked and
+        // nothing else: both curves start mid-travel and climbing, crest a
+        // quarter into the cycle and bottom three quarters in, so a frozen
+        // sweep — and every closed form the suite measures on one — reads the
+        // same whichever shape is chosen.
+        let tau = std::f32::consts::TAU;
+        let quarter = std::f32::consts::FRAC_PI_2;
+        for shape in [LfoShape::Sine, LfoShape::Triangle] {
+            assert!(
+                (lfo_position(shape, 0.0) - 0.5).abs() < 1e-6,
+                "{shape:?} does not start mid-travel"
+            );
+            assert!(
+                (lfo_position(shape, quarter) - 1.0).abs() < 1e-6,
+                "{shape:?} does not crest at a quarter"
+            );
+            assert!(
+                lfo_position(shape, 3.0 * quarter).abs() < 1e-6,
+                "{shape:?} does not bottom at three quarters"
+            );
+            // Periodic, and on the rail the whole way round.
+            for step in 0..=256 {
+                let phase = step as f32 * tau / 256.0;
+                let here = lfo_position(shape, phase);
+                let next = lfo_position(shape, phase + tau);
+                assert!((0.0..=1.0).contains(&here), "{shape:?} at {phase}: {here}");
+                assert!((here - next).abs() < 1e-5, "{shape:?} is not periodic");
+            }
+        }
+        // Between the landmarks they are different machines, and that is the
+        // switch's entire content: the sine leaves its midpoint at half a unit
+        // per radian and arrives at each end stopped dead, while the triangle
+        // leaves more slowly, holds one velocity all the way, and reverses at a
+        // corner. Measured as a difference quotient, because neither curve is
+        // differentiated anywhere else in the crate.
+        let slope = |shape: LfoShape, at: f32| {
+            let h = 1e-4;
+            (lfo_position(shape, at + h) - lfo_position(shape, at - h)) / (2.0 * h)
+        };
+        let constant = 1.0 / std::f32::consts::PI;
+        assert!((slope(LfoShape::Sine, 0.0) - 0.5).abs() < 1e-3);
+        assert!((slope(LfoShape::Triangle, 0.0) - constant).abs() < 1e-3);
+        assert!(
+            slope(LfoShape::Sine, 0.0) > slope(LfoShape::Triangle, 0.0),
+            "the sine leaves its midpoint faster"
+        );
+        assert!(
+            slope(LfoShape::Triangle, quarter - 1e-3) > constant * 0.9,
+            "the triangle is still climbing at its crest"
+        );
+        assert!(
+            slope(LfoShape::Sine, quarter - 1e-3) < constant * 0.1,
+            "the sine has already stopped at its crest"
+        );
+        // One eighth in, the two positions differ by more than a rounding:
+        // 0.854 of the rail against exactly 0.75 of it.
+        assert!(
+            (lfo_position(LfoShape::Sine, quarter / 2.0) - 0.75).abs() > 0.05,
+            "the shapes agree only where they must"
+        );
+        assert!((lfo_position(LfoShape::Triangle, quarter / 2.0) - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_two_laws_share_their_ends_and_differ_in_the_middle() {
+        let (lo, hi) = (100.0f32, 1_600.0);
+        for law in [SweepLaw::Log, SweepLaw::Linear] {
+            assert!(
+                (sweep_hz_at(law, 0.0, lo, hi) - lo).abs() < 1e-3,
+                "{law:?} bottom"
+            );
+            assert!(
+                (sweep_hz_at(law, 1.0, lo, hi) - hi).abs() < 1e-3,
+                "{law:?} top"
+            );
+            // Off the ends the modulator simply stops, under either law:
+            // automation beyond the parameter range moves nothing.
+            assert!((sweep_hz_at(law, -3.0, lo, hi) - lo).abs() < 1e-3);
+            assert!((sweep_hz_at(law, 4.0, lo, hi) - hi).abs() < 1e-3);
+            // And the same guard rail the logarithmic arm has always had: a
+            // bottom above the top parks at the bottom rather than inverting.
+            assert!((sweep_hz_at(law, 0.62, 2_000.0, 500.0) - 2_000.0).abs() < 1e-3);
+        }
+        // The middle is where they part, and each middle is a named mean: the
+        // geometric one for a law of ratios, the arithmetic one for a law of
+        // steps — and the arithmetic mean is never below the geometric.
+        let log_mid = sweep_hz_at(SweepLaw::Log, 0.5, lo, hi);
+        let linear_mid = sweep_hz_at(SweepLaw::Linear, 0.5, lo, hi);
+        assert!((log_mid - (lo * hi).sqrt()).abs() < 0.1, "geometric middle");
+        assert!(
+            (linear_mid - (lo + hi) * 0.5).abs() < 0.1,
+            "arithmetic middle"
+        );
+        assert!(linear_mid > log_mid);
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            assert!(
+                sweep_hz_at(SweepLaw::Linear, t, lo, hi)
+                    >= sweep_hz_at(SweepLaw::Log, t, lo, hi) - 1e-4,
+                "the linear law dips below the log law at t {t}"
+            );
+        }
+        // What that costs a listener: on a rail whose top is sixteen times its
+        // bottom, the log law spends half its cycle above its own middle and
+        // the linear law nearly four fifths. The bass is where the difference
+        // lives, and this is the number the panel's tooltip speaks.
+        let above = (hi - log_mid) / (hi - lo);
+        assert!(
+            above > 0.79 && above < 0.81,
+            "linear law's share above: {above}"
+        );
+    }
+
+    #[test]
+    fn every_law_cancels_at_the_stage_frequency_it_actually_runs() {
+        // The notch arithmetic does not care *how* the corner got where it is: it
+        // says where a chain standing at `fc` cancels, and the law only chooses
+        // `fc`. The claim is therefore checked against the frequency the filter
+        // publishes, not the one the log rail would have handed it — which is
+        // what makes this a test of the law rather than of the log law twice.
+        for stages in STAGES {
+            for law in [SweepLaw::Log, SweepLaw::Linear] {
+                let controls = Controls {
+                    law,
+                    ..position(stages, false)
+                };
+                let fc = Phase::new(RATE, &controls).center_hz();
+                assert!(fc > 0.0, "{law:?} parked the corner nowhere");
+                for index in 0..notch_count(stages) {
+                    let notch = notch_hz(fc, index, stages, RATE);
+                    let g = gain_at(&controls, notch);
+                    assert!(
+                        g < 0.02,
+                        "{stages} sections under {law:?}: notch {index} at {notch:.0} Hz left {g}"
+                    );
+                }
+            }
+        }
+        // And the two laws do stand the corner in different places, or the loop
+        // above would be one test wearing two hats. A frozen sweep under the
+        // linear law sits on the arithmetic mean of the rail's ends.
+        let log = Phase::new(
+            RATE,
+            &Controls {
+                law: SweepLaw::Log,
+                ..stock()
+            },
+        )
+        .center_hz();
+        let linear = Phase::new(
+            RATE,
+            &Controls {
+                law: SweepLaw::Linear,
+                ..stock()
+            },
+        )
+        .center_hz();
+        let middle = (SWEEP_LO_HZ + SWEEP_HI_HZ) * 0.5;
+        assert!(
+            (linear - middle).abs() < 1.0,
+            "a frozen linear sweep runs the arithmetic mean: {linear} vs {middle}"
+        );
+        assert!(
+            linear > log * 2.0,
+            "the laws are not one choice: {linear} vs {log}"
+        );
+    }
+
+    #[test]
+    fn the_two_invariants_survive_both_curves() {
+        // The suite's two promises that do not belong to the chain — DEPTH 0 is
+        // the dry signal bit for bit, MIX 0 is flat and unity — are promises
+        // about the mixer, so the shape of the modulator and the law of the rail
+        // must not be able to touch them. All four combinations, under a moving
+        // sweep, so the slews and the blends are actually running.
+        for shape in [LfoShape::Sine, LfoShape::Triangle] {
+            for law in [SweepLaw::Log, SweepLaw::Linear] {
+                let base = Controls {
+                    shape,
+                    law,
+                    ..stock()
+                };
+                let dry = Controls {
+                    speed: 0.33,
+                    depth: 0.0,
+                    ..base
+                };
+                let input: Vec<f32> = (0..RATE as usize)
+                    .map(|i| (i as f32 * 0.37).sin() * (i as f32 * 0.011).cos())
+                    .collect();
+                let output = run(&dry, 1.0, |i| input[i]);
+                for (x, y) in input.iter().zip(&output) {
+                    assert_eq!(
+                        y, x,
+                        "depth 0 must not touch a sample, {shape:?} on {law:?}"
+                    );
+                }
+                for stages in STAGES {
+                    let flat = Controls {
+                        mix: 0.0,
+                        shape,
+                        law,
+                        ..position(stages, false)
+                    };
+                    for probe in [120.0, 440.0, 1_200.0, 5_000.0] {
+                        let g = gain_at(&flat, probe);
+                        assert!(
+                            (g - 1.0).abs() < 0.01,
+                            "mix 0 at {probe}, {stages} sections, {shape:?} on {law:?}: {g}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1143,6 +1575,45 @@ mod tests {
             walked < step * 1.5,
             "worst sample step while walking: {walked}, the tone's own {step}"
         );
+        // The two curve switches ride the same duty, and they are the harder
+        // case: a shape flip moves the position a given phase names and a law
+        // flip moves that position's mapping onto the rail, so both push the
+        // corner along — the law's whole journey at that — where the tap above
+        // only moves a crossfade between unity-gain outputs. Measured the same
+        // way, against a settled run at the same speed rather than against the
+        // tone, because a running sweep has a step of its own to account for.
+        let speed = Controls {
+            speed: 0.5,
+            ..position(4, false)
+        };
+        let curves = [
+            (
+                "shape",
+                Controls {
+                    shape: LfoShape::Triangle,
+                    ..speed
+                },
+            ),
+            (
+                "law",
+                Controls {
+                    law: SweepLaw::Linear,
+                    ..speed
+                },
+            ),
+        ];
+        let settled_running = worst_step(speed, None);
+        for (name, flipped) in curves {
+            let walked = worst_step(speed, Some(flipped));
+            assert!(
+                walked < settled_running + 0.01,
+                "flipping the {name} steps {walked}, settled at the same speed it steps {settled_running}"
+            );
+            assert!(
+                walked < step * 1.5,
+                "worst sample step flipping the {name}: {walked}, the tone's own {step}"
+            );
+        }
     }
 
     #[test]

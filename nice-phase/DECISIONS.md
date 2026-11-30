@@ -260,8 +260,77 @@ a host can automate either half, which a row never allowed.
   topology and §4's taste-value both carry over untouched, so the switch's closed
   position is bit-identical to what the old BLOCK rows ran.
 - **Where the models belong.** The owner's next step — SCRIPT, BLOCK and EVH
-  machines as presets — wants no table back. A preset is a snapshot of these six
-  parameters, so a model that turns out to need its own rail or its own trim
-  still fits without a structural change; a row would have needed a new column
-  every time the research moved.
+  machines as presets — wants no table back. A preset is a snapshot of these
+  eight parameters, so a model that turns out to need its own rail or its own
+  trim still fits without a structural change; a row would have needed a new
+  column every time the research moved.
+
+## 10. Two curve axes the hardware never printed an answer for
+
+Midway through §9 the owner asked how closely the sweep models the machine —
+*this* runs a sine, the pedal runs a triangle. The observation is right, and it
+opened a second one of the same shape: nobody has ever published how the sweep
+pot maps onto hertz either. Both questions got a switch rather than a swap of one
+opinion for another. `LFO` is `SINE`/`TRIANGLE` ([`dsp::LfoShape`]), `SWEEP` is
+`LOG`/`LINEAR` ([`dsp::SweepLaw`]), and both default to what the plugin has
+always run, so every number §7 published and every closed form §9 left standing
+stay exactly where they were.
+
+- **The shape: an owner's correction, not a measurement.** The objection that
+  opened this section — *your* sweep is a sine, the pedal's is a triangle — is the
+  right kind, because a charge-and-discharge oscillator is a ramp maker and a
+  ramp is a triangle. What this crate has **not** done is re-read a schematic to
+  confirm which circuit the family's oscillator is: §2's sources were consulted
+  for the control surface, the topology and the feedback resistor, and the
+  oscillator's waveform was not taken apart by anyone here. So the claim on the
+  record is the owner's, and nothing stronger. Nor was the hardware's ramp
+  measured in any way: its symmetry, its midpoint and its amplitude are all
+  unknown to the model. What ships instead is the least assumptive version of the
+  correction — an ideal symmetric triangle, built to share the sine's landmarks
+  (mid-travel and climbing at the top of the cycle, crest a quarter in, bottom
+  three quarters in), so the choice moves the sweep's velocity profile and
+  nothing else. `the_two_shapes_share_their_landmarks_and_differ_between_them`
+  holds that line: the sine leaves its midpoint at 0.5 units per radian and
+  arrives at each end stopped dead; the triangle leaves at 1/π, holds it, and
+  reverses at a corner.
+- **The law: reasoned, not measured.** A JFET used as the variable resistor in a
+  phase splitter has channel resistance `R ≈ 1/[k(V_GS − V_t)]`, so a section's
+  corner `f_c = 1/(2πRC)` comes out proportional to gate voltage — which makes a
+  triangle on the gate a triangle in *hertz*, the linear law, and makes the
+  logarithmic rail this crate shipped the audio convention rather than the
+  circuit's own behaviour. Two honest limits on that sentence: it is a
+  derivation from a device model, not a measurement of a sweep, and §3's rail
+  ends are themselves a guess, so there is nothing to check either law against
+  yet. A community sweep capture would settle it; until then both are positions.
+- **What neither switch can touch, and that is the point.** Both curves reach the
+  rail's ends at the same landmarks and both laws map 0 → bottom, 1 → top, so
+  neither moves a cancellation: the modulator decides *when* the corner is
+  somewhere, not what a corner does. The suite asks the notch question of
+  whichever `fc` the chosen law actually publishes
+  (`every_law_cancels_at_the_stage_frequency_it_actually_runs`, which also proves
+  the two laws are not one choice in disguise), and the two mixer invariants —
+  DEPTH 0 bit-exact, MIX 0 flat — are asserted under all four combinations.
+- **They slew, like everything else.** §5's 20 ms drives both blends: the
+  modulator's position is the two shapes' crossfade and the rail's mapping is the
+  two laws', interpolated in the logarithm so a flip walks instead of stepping.
+  Each blend short-circuits at its ends, so a box settled on either position
+  computes the plain curve bit for bit and only the walk pays. A law flip moves
+  the corner the law's whole distance and still prints no step the settled run
+  does not already print — measured in the same test as the tap's walk.
+- **The audible difference, as arithmetic.** On a rail whose top is sixteen times
+  its bottom, the log law spends half its travel above the rail's own middle and
+  the linear law four fifths — the difference between a sweep that halves the
+  band and one that only grazes the bass. Travel rather than time, deliberately:
+  time follows travel exactly only under the triangle, and under the sine the
+  dwell at each turnaround shifts those shares by a few points. The shape's own
+  difference is the mirror image in time rather than frequency: the sine dwells at
+  each turnaround, where its velocity is zero, and the triangle spends no time
+  there at all. Both numbers come out of the two formulas, and the panel's tooltip
+  speaks the first of them;
+  `the_linear_law_spends_most_of_its_travel_above_the_middle` keeps the tooltip
+  tied to the hertz.
+- **What is still not modelled.** The hardware's ramp is almost certainly a
+  slightly asymmetric one, its midpoint and amplitude are unknown, and the
+  freeze-at-the-bottom of a real speed trimmer is not this parameter's floor.
+  `TODO.md` keeps those rows; the switch is a better guess, not the last one.
 

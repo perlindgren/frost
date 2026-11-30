@@ -1,10 +1,10 @@
 //! Standalone phaser preferences, kept in the same file as the audio settings.
 //!
-//! The six parameters are what the standalone remembers between runs. Each is
+//! The eight parameters are what the standalone remembers between runs. Each is
 //! an `Option`: `None` means the control was never moved and the parameter's
 //! own default answers, so the file records the player's moves rather than a
-//! second copy of the plugin that could drift from the first. The switch is
-//! saved as its integer, the way every switch in the family is.
+//! second copy of the plugin that could drift from the first. The three switches
+//! are saved as their integers, the way every switch in the family is.
 use serde::{Deserialize, Serialize};
 
 pub use nice_common::settings::{OUR_INPUT_LATENCY_DEFAULT, OutputChannels, WindowGeom};
@@ -17,6 +17,8 @@ pub struct PhasePreferences {
     pub speed: Option<f32>,
     pub mode: Option<f32>,
     pub feedback: Option<i32>,
+    pub lfo_shape: Option<i32>,
+    pub sweep_law: Option<i32>,
     pub depth: Option<f32>,
     pub mix: Option<f32>,
     pub out_db: Option<f32>,
@@ -30,6 +32,8 @@ impl nice_common::Preferences for PhasePreferences {
         self.speed.is_none()
             && self.mode.is_none()
             && self.feedback.is_none()
+            && self.lfo_shape.is_none()
+            && self.sweep_law.is_none()
             && self.depth.is_none()
             && self.mix.is_none()
             && self.out_db.is_none()
@@ -49,6 +53,8 @@ mod tests {
                 speed: Some(0.35),
                 mode: Some(1.0),
                 feedback: Some(1),
+                lfo_shape: Some(1),
+                sweep_law: Some(1),
                 depth: Some(0.6),
                 out_db: Some(3.5),
                 ..Default::default()
@@ -66,10 +72,13 @@ mod tests {
 
     #[test]
     fn a_settings_file_from_before_the_switch_still_loads() {
-        // The file is the player's, and this adds a field to it. `serde`'s
-        // `default` on the struct is what keeps a file written before the
-        // switch existed readable: an absent `feedback` reads as "never
-        // moved", which is the parameter's own default rather than a guess.
+        // The file is the player's, and this adds fields to it — first the
+        // feedback switch, then the two modelling axes. `serde`'s `default` on
+        // the struct is what keeps a file written before any of them existed
+        // readable: an absent switch reads as "never moved", which is the
+        // parameter's own default rather than a guess. A file from the plugin's
+        // first five parameters is therefore still the plugin's own defaults
+        // for everything added since.
         let path = frost::scratch::claim("nice-phase-legacy-ron").join("settings.ron");
         std::fs::write(
             &path,
@@ -82,6 +91,8 @@ mod tests {
         assert_eq!(restored.mode, Some(4.0));
         assert_eq!(restored.mix, Some(0.9));
         assert_eq!(restored.feedback, None);
+        assert_eq!(restored.lfo_shape, None);
+        assert_eq!(restored.sweep_law, None);
     }
 
     #[test]

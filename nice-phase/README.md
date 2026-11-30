@@ -1,8 +1,9 @@
 # Nice Phase
 
 A phase shifter in the shape of the pedal that named the effect: first-order
-allpass sections chained, a sine wave walking their corner
-frequency up and down an octave-and-a-half of logarithmic rail, and the
+allpass sections chained, a modulator walking their corner
+frequency up and down an octave-and-a-half of rail — the wave's shape and the
+rail's law both selectable, a sine on a logarithmic travel by default — and the
 shifted copy rejoined with the dry at the summer's equal split — the place
 where a chain at −360° per section cancels holes into the mids and sails
 everything else through untouched. The selector chooses how many sections the
@@ -69,7 +70,7 @@ cog counts capture-side overruns.
 Without a host the editor owns the parameters: nice-plug's `FloatParam` has
 no public setter outside a host's `GuiContext`, so in standalone the shared
 cells the audio thread reads *are* the truth, written straight from drags,
-wheel notches, the four stage plates and the feedback switch. In a host the same
+wheel notches, the four stage plates and the three switches. In a host the same
 writes ride
 `ParamSetter`, and a mirror keeps the cells a frame behind the parameters,
 so automation stays the authority and the filter still reads one place.
@@ -78,9 +79,11 @@ so automation stays the authority and the filter still reads one place.
 
 | Parameter | Range | What it is |
 | --- | --- | --- |
-| SPEED | 0.05–20 Hz | The sine's rate. At 0 — its bottom — the sweep freezes wherever it stood. |
+| SPEED | 0.05–20 Hz | The modulator's rate. At 0 — its bottom — the sweep freezes wherever it stood. |
 | MODE | 4 positions | How many allpass sections the output is summed after: 2, 4, 6, 10 — labelled 45°, 90°, 135°, 225°. |
 | FEEDBACK | OFF / ON | Whether the summer's wire back into the phase network is closed, and with it the resonant whoosh. |
+| LFO | SINE / TRI | What walks the rail: a sine's tangent, or the constant slew of a charge-and-discharge oscillator. |
+| SWEEP | LOG / LINEAR | How a position maps onto the rail: equal *ratios* of hertz, or equal *steps* of them. |
 | DEPTH | 0–100% | How far the summer leans toward the chain. At 0 the dry passes bit for bit. |
 | MIX | 0–100% | The blend after the phaser. At 0 the output is flat and unity. |
 | OUT | ±12 dB | Output trim, after everything. |
@@ -94,6 +97,17 @@ between the meters shows where the sweep is, where its cancellation
 holes actually sit right now (the green ticks, as many as the position has),
 and the rail's ends.
 
+LFO and SWEEP are the two axes this box refuses to guess a hardware answer
+for. The owner's read of the circuit is that its oscillator charges and
+discharges a capacitor — a ramp, not the sine this plugin shipped with — and a
+JFET's own frequency equation points at a rail of equal *hertz* rather than
+equal *ratios*; neither claim has been checked against a schematic or a capture
+by anyone here, and nobody has printed the sweep's mapping either. So both
+questions get a switch instead of an opinion, and the defaults are the two
+positions this plugin has always run: `DECISIONS.md` §10. Each axis slews like
+everything else, so a flip walks from one curve to the other rather than
+clicking.
+
 Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
 the Command key answers for Control. The two arrows at the panel's bottom-right
 corner — in the app they stand just left of the cog — do the same two things for
@@ -104,7 +118,7 @@ touched it, while every click on a stage plate or a switch plate is a step of
 its own — a click has positions and no travel. A turn of the MODE knob folds as
 a drag does,
 because a turn crosses the names under the hand. A knob wound out of its own
-value and back leaves no step at all, and the record holds the six parameters
+value and back leaves no step at all, and the record holds the eight parameters
 and nothing else — not the window's size, not which device the app is listening
 to — kept in memory only, so a new window starts with nothing to undo.
 
@@ -169,7 +183,12 @@ The mode parameter is continuous underneath its four positions, and a move
 crossfades stages *and* feedback on the same 20 ms slew — the widest move the
 panel offers blends a four-stage chain's output with a ten-stage chain's, sample
 by sample, which is click-free because every tap point is unity-gain at every
-frequency. Coefficients are computed per block and blended per sample;
+frequency. The two curve switches ride that same slew: the modulator's position
+is the two shapes' crossfade and the rail's mapping is the two laws', blended in
+the logarithm so a flip walks from one curve to the other instead of stepping.
+Both blends short-circuit at their ends, so a box settled on either position
+computes the plain curve bit for bit and only the walk pays for the choice.
+Coefficients are computed per block and blended per sample;
 nothing inside the sample loop touches an atomic, and
 `tests/no_alloc.rs` proves the allocator never sees a block, an
 automation move, or a stage or switch move.
@@ -178,7 +197,7 @@ The feedback wire samples the block-era resistor's *function*, not its
 literal wiring: the wet chain's output, one sample late, joins the
 network's input. Closed inside the wet path, it leaves both invariants
 whole — DEPTH 0 is the dry signal bit for bit and MIX 0 is flat whatever
-the mode or the switch. At the stage frequency a chain arrives back at
+the mode or any of the switches. At the stage frequency a chain arrives back at
 −90·n°, so a multiple of 360° (four sections here) means the loop is positive
 and blooms to 0.5 + 0.5/(1−fb) ≈ +1.3 dB at
 fb = 0.25, while an odd multiple of 180° (two, six and ten sections) means the
@@ -210,7 +229,7 @@ sweep of its own. `tests/no_alloc.rs` is the audio thread's witness; it
 deliberately links without nice-plug, whose debug allocator and the
 counter's allocator cannot share a binary. The standalone tests need no
 hardware: the pump moves ring buffers through a real plugin instance, the
-settings file round-trips — including a file written before the switch existed,
+settings file round-trips — including a file written before a switch existed,
 which must read as "never stored" rather than as an error — and the dummy
 backend resolves to exactly the silence it promises.
 

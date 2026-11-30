@@ -3,13 +3,14 @@
 //! parameters the host can automate, a shared view of the metering, the sweep
 //! and the cancellations for the editor, and the two plugin-API identities.
 //!
-//! Six parameters, of which five are continuous and one is a switch: the sine's
-//! speed, the stage tap, the feedback wire, the summer's depth, the dry/wet
-//! blend and the output trim. There are no named settings any more — the tap
-//! and the wire are the two things the five named rows used to differ by, and
-//! a model of the SCRIPT / BLOCK / EVH machines is now a preset over these two
-//! rather than a row in a table. [`dsp`] keeps the reasoning and
-//! `DECISIONS.md` §9 keeps the cost.
+//! Eight parameters, of which five are continuous and three are switches: the
+//! modulator's speed, the stage tap, the feedback wire, the modulator's shape,
+//! the rail's law, the summer's depth, the dry/wet blend and the output trim.
+//! There are no named settings any more — the tap and the wire are the two
+//! things the five named rows used to differ by, and a model of the SCRIPT /
+//! BLOCK / EVH machines is now a preset over these two rather than a row in a
+//! table. [`dsp`] keeps the reasoning, `DECISIONS.md` §9 keeps the cost, and §10
+//! the two curve axes the hardware never printed an answer for.
 #![deny(unsafe_code)]
 
 mod dsp;
@@ -66,7 +67,7 @@ pub struct PhaseSharedState {
     pub output_rms: AtomicCell<f32>,
     /// As the input peak, of what the plugin sent out.
     pub output_peak: AtomicCell<f32>,
-    /// Where the sine stood, 0..1, and the stage frequency that position
+    /// Where the modulator stood, 0..1, and the stage frequency that position
     /// named — the sweep as the thread that knows the sample rate ran it.
     pub lfo: AtomicCell<f32>,
     pub center_hz: AtomicCell<f32>,
@@ -78,7 +79,7 @@ pub struct PhaseSharedState {
     /// chain has one hole, so four of the five mark nothing.
     pub notches: [AtomicCell<f32>; dsp::MAX_NOTCHES],
     pub meter_updated: AtomicU64,
-    /// The six parameters as the two threads last saw them. In a host
+    /// The eight parameters as the two threads last saw them. In a host
     /// `process()` mirrors these from the parameters each block, so they say
     /// what the filter actually ran on. In standalone the mirror is skipped
     /// and these cells are the parameters' truth: nice-plug gives a
@@ -89,6 +90,12 @@ pub struct PhaseSharedState {
     /// The feedback switch, in the parameter's own integers: `0` open, `1`
     /// closed. The filter is handed a [`bool`] and slews whatever that means.
     pub feedback: AtomicCell<i32>,
+    /// The modulator's shape and the rail's law, likewise in their parameter
+    /// integers — `0`/`1` each, read back through [`dsp::LfoShape::from_index`]
+    /// and [`dsp::SweepLaw::from_index`] so a stray value cannot reach the
+    /// filter as anything but a real curve.
+    pub lfo_shape: AtomicCell<i32>,
+    pub sweep_law: AtomicCell<i32>,
     pub depth: AtomicCell<f32>,
     pub mix: AtomicCell<f32>,
     pub out_db: AtomicCell<f32>,
@@ -130,6 +137,8 @@ impl PhaseSharedState {
             speed: self.speed.load(),
             mode: self.mode.load(),
             feedback: self.feedback.load() != 0,
+            shape: dsp::LfoShape::from_index(self.lfo_shape.load()),
+            law: dsp::SweepLaw::from_index(self.sweep_law.load()),
             depth: self.depth.load(),
             mix: self.mix.load(),
             gain_db: self.out_db.load(),
@@ -142,6 +151,8 @@ impl PhaseSharedState {
         self.speed.store(controls.speed);
         self.mode.store(controls.mode);
         self.feedback.store(controls.feedback as i32);
+        self.lfo_shape.store(controls.shape.index());
+        self.sweep_law.store(controls.law.index());
         self.depth.store(controls.depth);
         self.mix.store(controls.mix);
         self.out_db.store(controls.gain_db);
@@ -196,16 +207,16 @@ fn switch(name: &str, default: i32, labels: Labels) -> IntParam {
     .with_string_to_value(to_value)
 }
 
-/// The six parameters, each exactly as the host sees it. Five are plain floats
+/// The eight parameters, each exactly as the host sees it. Five are plain floats
 /// the host can automate; the stage selector is a float too, which is how every
 /// selector in this family's history ends up under a host's cursor — a stepped
 /// lane if the host offers one, a hard snap by [`dsp::stages_of`] whatever it
-/// sends, and a morph between two taps if the host rides one. The feedback
-/// switch is the family's stepped integer with names on its positions, because
-/// a switch should read `ON` in a host's generic UI rather than `1`.
+/// sends, and a morph between two taps if the host rides one. The other three are
+/// the family's stepped integer with names on its positions, because a switch
+/// should read `ON` in a host's generic UI rather than `1`.
 #[derive(Params)]
 pub struct PhaseParams {
-    /// The sine, in cycles per second.
+    /// The modulator, in cycles per second.
     #[id = "speed"]
     pub speed: FloatParam,
     /// The stage tap, 0 .. 3, read by [`dsp::stages_of`]. The id stays `mode`
@@ -217,6 +228,12 @@ pub struct PhaseParams {
     /// The feedback switch: `0` open, `1` closed.
     #[id = "feedback"]
     pub feedback: IntParam,
+    /// What walks the rail: `0` sine, `1` triangle.
+    #[id = "lfo_shape"]
+    pub lfo_shape: IntParam,
+    /// How the position maps onto the rail: `0` logarithmic, `1` linear.
+    #[id = "sweep_law"]
+    pub sweep_law: IntParam,
     /// How deep the notches cut.
     #[id = "depth"]
     pub depth: FloatParam,
@@ -230,9 +247,11 @@ pub struct PhaseParams {
 
 impl Default for PhaseParams {
     fn default() -> Self {
-        // Four sections at the sine's middle speed, the switch open, full
+        // Four sections at the modulator's middle speed, the switch open, full
         // phase, and no trim of the player's — the wiring the family is known
-        // by, until a selector move or a preset says otherwise.
+        // by, until a selector move or a preset says otherwise. The two curve
+        // axes open on the positions this plugin has always run: a sine, on a
+        // logarithmic rail.
         Self {
             speed: FloatParam::new(
                 "Speed",
@@ -251,6 +270,8 @@ impl Default for PhaseParams {
                 },
             ),
             feedback: switch("Feedback", 0, &FEEDBACK_POSITIONS),
+            lfo_shape: switch("LFO Shape", 0, &dsp::LfoShape::LABELS),
+            sweep_law: switch("Sweep Law", 0, &dsp::SweepLaw::LABELS),
             depth: FloatParam::new("Depth", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
             mix: FloatParam::new("Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
             out_db: FloatParam::new(
@@ -271,6 +292,8 @@ impl PhaseParams {
             speed: self.speed.value(),
             mode: self.mode.value(),
             feedback: self.feedback.value() != 0,
+            shape: dsp::LfoShape::from_index(self.lfo_shape.value()),
+            law: dsp::SweepLaw::from_index(self.sweep_law.value()),
             depth: self.depth.value(),
             mix: self.mix.value(),
             gain_db: self.out_db.value(),
@@ -314,13 +337,20 @@ pub(crate) fn seed_standalone_params(
     seed(&shared.depth, &params.depth, prefs.depth);
     seed(&shared.mix, &params.mix, prefs.mix);
     seed(&shared.out_db, &params.out_db, prefs.out_db);
-    // The switch seeds on its integers rather than the float round-trip: a
-    // hand-edited value outside the two positions is clamped to one of them,
-    // which is `IntParam`'s own reachability promise.
-    if let Some(value) = prefs.feedback {
-        let (low, high) = nice_plugin::controls::int_bounds(&params.feedback);
-        shared.feedback.store(value.clamp(low, high));
-    }
+    // The three switches seed on their integers rather than the float
+    // round-trip: a hand-edited value outside a switch's positions is clamped to
+    // one of them, which is `IntParam`'s own reachability promise — and a file
+    // written before a switch existed leaves that switch at its default, because
+    // `None` is the absence the field means.
+    let seed_switch = |cell: &AtomicCell<i32>, param: &IntParam, saved: Option<i32>| {
+        if let Some(value) = saved {
+            let (low, high) = nice_plugin::controls::int_bounds(param);
+            cell.store(value.clamp(low, high));
+        }
+    };
+    seed_switch(&shared.feedback, &params.feedback, prefs.feedback);
+    seed_switch(&shared.lfo_shape, &params.lfo_shape, prefs.lfo_shape);
+    seed_switch(&shared.sweep_law, &params.sweep_law, prefs.sweep_law);
 }
 
 impl Default for PhasePlugin {
@@ -338,6 +368,8 @@ impl Default for PhasePlugin {
             speed: AtomicCell::new(params.speed.value()),
             mode: AtomicCell::new(params.mode.value()),
             feedback: AtomicCell::new(params.feedback.value()),
+            lfo_shape: AtomicCell::new(params.lfo_shape.value()),
+            sweep_law: AtomicCell::new(params.sweep_law.value()),
             depth: AtomicCell::new(params.depth.value()),
             mix: AtomicCell::new(params.mix.value()),
             out_db: AtomicCell::new(params.out_db.value()),
@@ -543,12 +575,24 @@ mod tests {
         let map = plugin.params().param_map();
         let mut ids: Vec<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["depth", "feedback", "mix", "mode", "out_db", "speed"]);
+        assert_eq!(
+            ids,
+            [
+                "depth",
+                "feedback",
+                "lfo_shape",
+                "mix",
+                "mode",
+                "out_db",
+                "speed",
+                "sweep_law"
+            ]
+        );
     }
 
     #[test]
     fn the_defaults_are_four_sections_and_the_wire_open() {
-        // Four sections at the sine's middle speed, the switch open, the
+        // Four sections at the modulator's middle speed, the switch open, the
         // summer's own depth, fully wet, level in as level out: the wiring the
         // family is known by, which is what the old default row meant and what
         // these two parameters now say outright.
@@ -582,6 +626,33 @@ mod tests {
             "a closed switch stays closed through the cells"
         );
         assert_eq!(plugin.shared.feedback.load(), 1);
+    }
+
+    #[test]
+    fn the_modelling_switches_speak_their_positions_in_their_own_order() {
+        // The names and the integers are one list now: `LABELS` is both the host's
+        // parameter labels and the panel's plates. What can still go wrong is the
+        // order — an integer that reads back as a different position than the
+        // plate that wrote it is a switch whose plates lie.
+        for (index, label) in dsp::LfoShape::LABELS.iter().enumerate() {
+            assert_eq!(
+                dsp::LfoShape::from_index(index as i32).index(),
+                index as i32,
+                "{label} is not the {index}th shape"
+            );
+        }
+        for (index, label) in dsp::SweepLaw::LABELS.iter().enumerate() {
+            assert_eq!(
+                dsp::SweepLaw::from_index(index as i32).index(),
+                index as i32,
+                "{label} is not the {index}th law"
+            );
+        }
+        // And both ship on their own lowest position, so a fresh instance is the
+        // plugin that existed before either switch was added.
+        let params = PhaseParams::default();
+        assert_eq!(params.lfo_shape.value(), dsp::LfoShape::Sine.index());
+        assert_eq!(params.sweep_law.value(), dsp::SweepLaw::Log.index());
     }
 
     #[test]
@@ -639,6 +710,8 @@ mod tests {
                 speed: Some(2.5),
                 mode: Some(2.0),
                 feedback: Some(1),
+                lfo_shape: Some(1),
+                sweep_law: Some(1),
                 depth: Some(0.6),
                 mix: Some(0.4),
                 out_db: Some(3.5),
@@ -652,6 +725,12 @@ mod tests {
         assert!(close(seeded.speed, 2.5));
         assert!(close(seeded.mode, 2.0));
         assert!(seeded.feedback, "a saved closed switch comes back closed");
+        assert_eq!(
+            seeded.shape,
+            dsp::LfoShape::Triangle,
+            "and so does a saved shape"
+        );
+        assert_eq!(seeded.law, dsp::SweepLaw::Linear, "and so does a saved law");
         assert!(close(seeded.depth, 0.6));
         assert!(close(seeded.mix, 0.4));
         assert!(close(seeded.gain_db, 3.5));
