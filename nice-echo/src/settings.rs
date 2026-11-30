@@ -19,6 +19,7 @@ pub type Settings = nice_common::Settings<EchoPreferences>;
 pub struct EchoPreferences {
     pub mode: Option<i32>,
     pub echo_type: Option<i32>,
+    pub drum_style: Option<i32>,
     pub drum_input: Option<f32>,
     pub drum_swell: Option<f32>,
     pub drum_volume: Option<f32>,
@@ -47,7 +48,8 @@ impl nice_common::Preferences for EchoPreferences {
     const APP_NAME: &'static str = "nice-echo";
 
     fn is_blank(&self) -> bool {
-        self.drum_input_model.is_none()
+        self.drum_style.is_none()
+            && self.drum_input_model.is_none()
             && self.drum_oversampling.is_none()
             && self.drum_input.is_none()
             && self.drum_swell.is_none()
@@ -88,6 +90,7 @@ mod tests {
             preferences: EchoPreferences {
                 mode: Some(11),
                 echo_type: Some(1),
+                drum_style: Some(0),
                 drum_heads: Some(9),
                 drum_selector: Some(2),
                 drum_input: Some(0.7),

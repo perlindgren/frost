@@ -13,6 +13,19 @@ use std::{error::Error, sync::Arc};
 pub trait WindowState: Send + Sync + 'static {
     fn logical_size(&self) -> LogicalSize<f32>;
     fn scale_factor(&self) -> f64;
+    /// Optional live sizing policy for editors with compact/expanded views.
+    fn resize_hint(&self) -> Option<ResizeHint> {
+        None
+    }
+    fn minimum_size(&self) -> Option<LogicalSize<f32>> {
+        None
+    }
+    /// Consumed on the GUI thread; Baseview negotiates hosted resizes.
+    fn take_resize_request(&self) -> Option<LogicalSize<f32>> {
+        None
+    }
+    /// Native containing-window state, observed on the GUI thread.
+    fn maximized_changed(&self, _maximized: bool) {}
     fn resized(&self, size: baseview::WindowSize);
     fn set_open(&self, open: bool);
     fn standalone(&self) -> bool {
@@ -122,6 +135,10 @@ impl<U: Process + 'static> Editor<U> {
         let factory = Arc::clone(&self.factory);
         let config = self.config;
         let standalone = state.standalone() && parent.is_none();
+        #[cfg(target_os = "macos")]
+        let platform = Arc::new(std::sync::OnceLock::new());
+        #[cfg(target_os = "macos")]
+        let platform_for_handler = Arc::clone(&platform);
         let window = baseview::Window::create_with_host(
             WindowSettings::new()
                 .with_title(config.title)
@@ -132,6 +149,8 @@ impl<U: Process + 'static> Editor<U> {
                 .with_wait_for_parent(wait_for_parent)
                 .with_fallback_scale_factor(fallback_scale_factor),
             move |window: WindowContext| {
+                #[cfg(target_os = "macos")]
+                let _ = platform_for_handler.set(window.platform_handle());
                 crate::window::PluginWindow::new(
                     window,
                     state,
@@ -150,6 +169,8 @@ impl<U: Process + 'static> Editor<U> {
                 state: self.state.clone(),
                 waker,
                 hint: config.resize_hint,
+                #[cfg(target_os = "macos")]
+                platform,
             },
             window,
         })
@@ -177,13 +198,15 @@ impl<U: Process + 'static> nice_plug::editor::Editor for Editor<U> {
         NativeSize::from_size(self.state.logical_size().into(), self.state.scale_factor())
     }
     fn resize_hint(&self) -> ResizeHint {
-        self.config.resize_hint
+        self.state.resize_hint().unwrap_or(self.config.resize_hint)
     }
 }
 pub struct EditorHandle {
     state: Arc<dyn WindowState>,
     waker: baseview::WindowWaker,
     hint: ResizeHint,
+    #[cfg(target_os = "macos")]
+    platform: Arc<std::sync::OnceLock<baseview::PlatformHandle>>,
 }
 impl nice_plug::editor::EditorHandle for EditorHandle {
     type Window = baseview::Window;
@@ -240,11 +263,27 @@ impl nice_plug::editor::EditorHandle for EditorHandle {
         new_size: NativeSize<u32>,
         window: &Self::Window,
     ) -> Option<NativeSize<u32>> {
+        #[cfg(target_os = "macos")]
+        let screen = self
+            .platform
+            .get()
+            .and_then(|platform| macos_metal_view::window_layout(platform).ok().flatten())
+            .map(|layout| (layout.maximum_content_size, layout.maximized));
+        #[cfg(not(target_os = "macos"))]
+        let screen: Option<([f64; 2], bool)> = None;
+        if let Some((_, maximized)) = screen {
+            self.state.maximized_changed(maximized);
+        }
         let current_size = window.size();
-        Some(self.hint.adjust_size(
+        let hint = self.state.resize_hint().unwrap_or(self.hint);
+        let current =
+            NativeSize::from_logical_or_physical(current_size.logical, current_size.physical);
+        Some(crate::sizing::negotiate_size(
+            hint,
             new_size,
-            NativeSize::from_logical_or_physical(current_size.logical, current_size.physical),
+            current,
             current_size.scale_factor,
+            screen.map(|(bounds, _)| bounds),
         ))
     }
 

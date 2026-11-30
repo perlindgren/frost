@@ -32,11 +32,18 @@ Drag or wheel either rotary to select its position; a drag is one undo step.
 Echo disables repeat feedback, Repeat enables it, and Swell blends selected
 heads with all-head diffusion.
 
-The digital emulation choices **Input Tube** and **Oversampling** are compact
+The digital emulation choices **Input Tube**, **Oversampling** and **Style** are compact
 dropdowns on the top row. Their values still use the same host parameters,
 standalone settings and undo path as before.
-There is no spring reverb or spring-volume control in Drum. The timeline to
-below Switch is an extension to the fixed-speed vintage reference. Its
+There is no spring reverb or spring-volume control in Drum.
+**Modern** (the default, including older saved projects) keeps the editable tap
+lane, BPM and rhythm controls. **Classic** hides those controls and fixes the
+four nominal tap times at **75, 150, 225 and 300 ms**, with unity tap gains.
+The head selector, tube stages, tone and swell controls remain available.
+Modern timing/gain settings are retained when switching to Classic and restored
+when switching back; Style itself is a saved, automatable, undoable parameter.
+
+The Modern timeline below Switch extends the fixed-speed vintage reference. Its
 default **100 BPM / 1/8** gives a 300 ms last tap: the four heads initially read
 at **75, 150, 225 and 300 ms**. Rhythm values are fractions of a 4/4 bar, with
 straight, dotted (`.`) and triplet (`t`) variants from 1/1 through 1/16.
@@ -50,7 +57,7 @@ The other heads retain their relative timing positions.
 Clicking a fader (or its number) toggles its head; right-click also toggles.
 Dragging does not toggle. Positive gain is green, negative gain amber, and
 0 dB is neutral; disabled heads are dim. The tempo field accepts a typed BPM or
-mouse-wheel adjustment; the adjacent dropdown selects the rhythm. Both sit on the top row, immediately to the right of Oversampling. The time
+mouse-wheel adjustment; the adjacent dropdown selects the rhythm. Both sit on the top row, immediately to the right of Style. The time
 lane spans from the center of Input Control to the center of Selector Switch. Edits use
 host parameters in plugins and are persisted immediately in standalone, with
 one undo step for a complete two-dimensional drag.
@@ -113,14 +120,30 @@ level rises. This is an original drawing inspired by an EM81 indicator, not
 copied artwork. Its calibration is a display choice; it is not a dBFS meter or
 a measured reproduction of a particular unit's detector/trimmer setting.
 Input/output dBFS meters sit near the bottom in both models, with a scaled
-margin below their labels. The editor preserves the compact 620:264 aspect ratio, with a default
-width of 900. Standalone restores saved widths and adjusts height to match.
-Minimum size is 620×264; the main
+margin below their labels. Modern and Tape preserve a 620:264 aspect ratio;
+Classic uses 620:192, preserving control sizes while removing the tap lane.
+Changing style requests a height change at the same width through Baseview's
+host resize callback (or directly for standalone). The host controls the final
+outer window size. Classic's meters retain the bottom margin and sit below the
+dials with the clearance Modern leaves below its taps. The standalone audio
+settings page temporarily expands to the normal height.
+Default width is 900. Standalone restores saved widths and adjusts height to
+match the current style. Minimum width is 620; the main
 view scales with height as well as width so a short window remains usable.
 Controls, text, toolbar icons and their hit areas grow proportionally beyond
 the default size, preserving the minimum layout's proportions.
+On macOS, maximized/full-screen windows keep the rectangle supplied by the OS,
+in both standalone and hosted editors. Controls and toolbar share a scale based
+on the limiting dimension; additional space spreads the rows rather than
+forcing the window wider. Style changes leave maximized bounds intact. Restoring
+a normal window restores its aspect constraint. Normal standalone resizing is
+also bounded by the screen's available content area. The native state queries
+live in our safe macOS wrapper; no dependency source is changed.
+Hosted resize negotiation applies the aspect constraint once, without choosing
+an axis from the asynchronously resized child window. Repeated requests return
+the same size, including after screen-bound clamping.
 Control geometry and meter-label measurements are cached until the window size
-or Tape/Drum model changes; parameter readouts and meters remain live.
+or model/style changes; parameter readouts and meters remain live.
 Hosts such as Nice Rack restore their own editor sizes: resize a previously
 saved tall editor once after reloading the plugin; the host remembers it.
 

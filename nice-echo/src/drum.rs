@@ -49,6 +49,8 @@ pub fn drum_seconds(tempo: f32, division: i32) -> f32 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrumControls {
+    /// 0 Classic (fixed nominal taps), 1 Modern (editable timeline).
+    pub style: i32,
     pub input: f32,
     pub swell: f32,
     pub volume: f32,
@@ -67,6 +69,7 @@ pub struct DrumControls {
 impl Default for DrumControls {
     fn default() -> Self {
         Self {
+            style: 1,
             input: 0.5,
             swell: 0.4,
             volume: 0.5,
@@ -290,9 +293,16 @@ struct Recipe {
 impl Recipe {
     fn new(controls: &Controls) -> Self {
         let c = &controls.drum;
-        let target_seconds = drum_seconds(c.tempo, c.division);
+        let classic = c.style == 0;
+        let target_seconds = if classic {
+            0.3
+        } else {
+            drum_seconds(c.tempo, c.division)
+        };
         let ratios = std::array::from_fn(|i| {
-            if i == 3 {
+            if classic {
+                (i + 1) as f32 * 0.25
+            } else if i == 3 {
                 1.0
             } else {
                 let value = c.tap_positions[i];
@@ -304,7 +314,9 @@ impl Recipe {
             }
         });
         let head_gains = c.tap_gain_db.map(|db| {
-            let db = if db.is_finite() {
+            let db = if classic {
+                0.0
+            } else if db.is_finite() {
                 db.clamp(-6.0, 6.0)
             } else {
                 0.0
@@ -450,6 +462,30 @@ mod tests {
             drum.process(&controls, &input[..block.len()], block);
         }
         result
+    }
+
+    #[test]
+    fn classic_uses_nominal_300ms_taps_without_overwriting_modern_controls() {
+        let mut controls = Controls::default();
+        controls.drum.tempo = 140.0;
+        controls.drum.division = 8;
+        controls.drum.tap_positions = [0.1, 0.6, 0.9];
+        controls.drum.tap_gain_db = [-6.0, 1.0, 3.0, 6.0];
+        let saved = controls.drum;
+        controls.drum.style = 0;
+        let classic = Recipe::new(&controls);
+        assert_eq!(classic.target_seconds, 0.3);
+        assert_eq!(classic.ratios, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(classic.head_gains, [1.0; 4]);
+        for (tap, seconds) in classic.ratios.iter().zip([0.075, 0.15, 0.225, 0.3]) {
+            assert!((tap * classic.target_seconds - seconds).abs() < 1e-6);
+        }
+        controls.drum.style = 1;
+        assert_eq!(controls.drum, saved);
+        let modern = Recipe::new(&controls);
+        assert_eq!(modern.target_seconds, drum_seconds(140.0, 8));
+        assert_eq!(modern.ratios, [0.1, 0.6, 0.9, 1.0]);
+        assert!(modern.head_gains[0] < 1.0 && modern.head_gains[3] > 1.0);
     }
 
     #[test]

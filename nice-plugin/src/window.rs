@@ -132,6 +132,22 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         #[cfg(all(windows, feature = "unsafe"))]
         self.track_geometry();
         self.frame.tick()?;
+        if let Some(size) = self.state.take_resize_request() {
+            #[cfg(target_os = "macos")]
+            let maximized = macos_metal_view::window_layout(&self.window.platform_handle())
+                .ok()
+                .flatten()
+                .is_some_and(|layout| layout.maximized);
+            #[cfg(not(target_os = "macos"))]
+            let maximized = false;
+            if !maximized && let Err(error) = self.window.resize(size) {
+                // A host may refuse a resize; keep the current editor usable.
+                eprintln!(
+                    "{}: editor resize declined: {error}",
+                    self.frame.config.title
+                );
+            }
+        }
         // Use Baseview's coalesced redraw API on every target. On macOS its
         // own display link drives this draw callback; no second link is needed.
         self.window.request_redraw();
@@ -158,22 +174,33 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     fn resized(&self, new_size: baseview::WindowSize) -> Result<(), HandlerError> {
         // Hosts negotiate plugin sizes through ResizeHint. Standalone windows
         // have no host, so apply an opted-in aspect ratio here as well.
-        let hint = self.frame.config.resize_hint;
+        #[cfg(target_os = "macos")]
+        let screen = macos_metal_view::window_layout(&self.window.platform_handle())
+            .ok()
+            .flatten()
+            .map(|layout| (layout.maximum_content_size, layout.maximized));
+        #[cfg(not(target_os = "macos"))]
+        let screen: Option<([f64; 2], bool)> = None;
+        if let Some((_, maximized)) = screen {
+            self.state.maximized_changed(maximized);
+        }
+        let hint = self
+            .state
+            .resize_hint()
+            .unwrap_or(self.frame.config.resize_hint);
+        let minimum = self
+            .state
+            .minimum_size()
+            .unwrap_or(self.frame.config.min_size);
         if self.standalone && hint.preserve_aspect_ratio {
-            let ratio = hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64;
             let previous = self.state.logical_size();
-            let width_changed = (new_size.logical.width - f64::from(previous.width)).abs() > 0.5;
-            let width = if width_changed {
-                new_size.logical.width
-            } else {
-                new_size.logical.height * ratio
-            }
-            .max(f64::from(self.frame.config.min_size.width))
-            .max(f64::from(self.frame.config.min_size.height) * ratio);
-            let height = width / ratio;
-            if (new_size.logical.width - width).abs() > 1.0
-                || (new_size.logical.height - height).abs() > 1.0
-            {
+            if let Some([width, height]) = crate::sizing::aspect_size(
+                [new_size.logical.width, new_size.logical.height],
+                [f64::from(previous.width), f64::from(previous.height)],
+                [f64::from(minimum.width), f64::from(minimum.height)],
+                hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64,
+                screen,
+            ) {
                 self.window
                     .resize(nice_plug::editor::dpi::LogicalSize::new(width, height))?;
                 return Ok(());

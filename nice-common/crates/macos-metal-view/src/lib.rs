@@ -52,3 +52,53 @@ pub fn prepare(window: &impl raw_window_handle::HasWindowHandle, scale: f64) -> 
     drop(layer);
     Ok(())
 }
+
+/// Screen work-area information in logical points for a live AppKit window.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowLayout {
+    /// Native zoom or full-screen state; do not resize this rectangle in response
+    /// to its own resize notification.
+    pub maximized: bool,
+    /// Largest content size that fits the screen, excluding window decorations.
+    pub maximum_content_size: [f64; 2],
+}
+
+/// Read a view's containing window state on the main thread. No native handle
+/// is retained and the containing window is never modified. This also allows
+/// a hosted editor to observe whether its host-owned frame is maximized.
+/// An unattached view has no window information yet.
+#[cfg(target_os = "macos")]
+pub fn window_layout(
+    window: &impl raw_window_handle::HasWindowHandle,
+) -> Result<Option<WindowLayout>, String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    use raw_window_handle::RawWindowHandle;
+    let _main = MainThreadMarker::new().ok_or("Window sizing requires the main thread")?;
+    let borrowed = window.window_handle().map_err(|error| error.to_string())?;
+    let RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+        return Err("Expected an AppKit view".into());
+    };
+    // SAFETY: the borrowed handle guarantees a live NSView for this borrow.
+    // Access is on the main thread. The view and its window remain retained
+    // throughout these synchronous, read-only queries; no reference escapes.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(window) = view.window() else {
+        return Ok(None);
+    };
+    let Some(screen) = window.screen() else {
+        return Ok(None);
+    };
+    let full_screen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+    let frame = if full_screen {
+        screen.frame()
+    } else {
+        screen.visibleFrame()
+    };
+    let content = window.contentRectForFrameRect(frame);
+    Ok(Some(WindowLayout {
+        maximized: full_screen || window.isZoomed(),
+        maximum_content_size: [content.size.width, content.size.height],
+    }))
+}

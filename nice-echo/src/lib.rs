@@ -54,6 +54,7 @@ use std::sync::Mutex;
 pub static STANDALONE_MODE: AtomicBool = AtomicBool::new(false);
 
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(620.0, 264.0);
+const CLASSIC_MIN_HEIGHT: f32 = 192.0;
 const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 900.0 * 264.0 / 620.0);
 const RESIZE_HINT: ResizeHint = ResizeHint {
     preserve_aspect_ratio: true,
@@ -62,11 +63,38 @@ const RESIZE_HINT: ResizeHint = ResizeHint {
         .with_aspect_ratio(620, 264)
 };
 
+fn editor_minimum(compact: bool) -> LogicalSize<f32> {
+    LogicalSize::new(
+        MIN_SIZE.width,
+        if compact {
+            CLASSIC_MIN_HEIGHT
+        } else {
+            MIN_SIZE.height
+        },
+    )
+}
+fn editor_hint(compact: bool) -> ResizeHint {
+    if !compact {
+        return RESIZE_HINT;
+    }
+    let min = editor_minimum(compact);
+    ResizeHint {
+        preserve_aspect_ratio: true,
+        ..ResizeHint::resizable()
+            .with_min_logical_size(min)
+            .with_aspect_ratio(620, min.height as u32)
+    }
+}
+fn editor_size(width: f32, compact: bool) -> LogicalSize<f32> {
+    let min = editor_minimum(compact);
+    let width = width.max(min.width);
+    LogicalSize::new(width, width * min.height / min.width)
+}
+
 /// Keep the saved width while fitting the compact editor proportions.
 #[cfg(feature = "standalone")]
 fn restored_editor_size(width: f32, _height: f32) -> LogicalSize<f32> {
-    let width = width.max(MIN_SIZE.width);
-    LogicalSize::new(width, width * 264.0 / 620.0)
+    editor_size(width, false)
 }
 
 use nice_plug::prelude::*;
@@ -96,6 +124,11 @@ pub struct EchoSharedState {
     /// view writes these cells directly.
     pub mode: AtomicCell<i32>,
     pub echo_type: AtomicCell<i32>,
+    pub drum_style: AtomicCell<i32>,
+    /// UI-thread sizing policy and a one-shot request to the window adapter.
+    pub editor_compact: AtomicBool,
+    pub editor_maximized: AtomicBool,
+    pub editor_resize: AtomicCell<Option<LogicalSize<f32>>>,
     pub drum_input: AtomicCell<f32>,
     pub drum_swell: AtomicCell<f32>,
     pub drum_volume: AtomicCell<f32>,
@@ -155,6 +188,7 @@ impl EchoSharedState {
             mode: self.mode.load(),
             echo_type: self.echo_type.load(),
             drum: dsp::DrumControls {
+                style: self.drum_style.load(),
                 input: self.drum_input.load(),
                 swell: self.drum_swell.load(),
                 volume: self.drum_volume.load(),
@@ -184,6 +218,7 @@ impl EchoSharedState {
     fn publish(&self, controls: &dsp::Controls) {
         self.mode.store(controls.mode);
         self.echo_type.store(controls.echo_type);
+        self.drum_style.store(controls.drum.style);
         self.drum_input.store(controls.drum.input);
         self.drum_swell.store(controls.drum.swell);
         self.drum_volume.store(controls.drum.volume);
@@ -301,6 +336,8 @@ pub struct EchoParams {
     pub drum_volume: FloatParam,
     #[id = "drum_tone"]
     pub drum_tone: FloatParam,
+    #[id = "drum_style"]
+    pub drum_style: IntParam,
     #[id = "drum_tempo"]
     pub drum_tempo: FloatParam,
     #[id = "drum_division"]
@@ -398,6 +435,7 @@ impl Default for EchoParams {
                     max: 400.0,
                 },
             ),
+            drum_style: stepped("Drum Style", 0, 1, &["Classic", "Modern"]),
             drum_division: stepped("Drum Rhythm", 0, 3, &dsp::DRUM_DIVISION_LABELS),
             drum_gain_1: FloatParam::new(
                 "Drum Tap 1 Gain",
@@ -498,6 +536,7 @@ impl EchoParams {
             mode: self.mode.value(),
             echo_type: self.echo_type.value(),
             drum: dsp::DrumControls {
+                style: self.drum_style.value(),
                 input: self.drum_input.value(),
                 swell: self.drum_swell.value(),
                 volume: self.drum_volume.value(),
@@ -570,6 +609,7 @@ pub(crate) fn seed_standalone_params(
             cell.store(value.clamp(min, max));
         }
     };
+    seed_stepped(&shared.drum_style, &params.drum_style, prefs.drum_style);
     seed(&shared.drum_input, &params.drum_input, prefs.drum_input);
     seed(&shared.drum_swell, &params.drum_swell, prefs.drum_swell);
     seed(&shared.drum_volume, &params.drum_volume, prefs.drum_volume);
@@ -644,6 +684,10 @@ impl Default for EchoPlugin {
             meter_updated: AtomicU64::new(0),
             mode: AtomicCell::new(params.mode.value()),
             echo_type: AtomicCell::new(params.echo_type.value()),
+            drum_style: AtomicCell::new(params.drum_style.value()),
+            editor_compact: AtomicBool::new(false),
+            editor_maximized: AtomicBool::new(false),
+            editor_resize: AtomicCell::new(None),
             drum_input: AtomicCell::new(params.drum_input.value()),
             drum_swell: AtomicCell::new(params.drum_swell.value()),
             drum_volume: AtomicCell::new(params.drum_volume.value()),
@@ -914,6 +958,7 @@ mod tests {
                 "drum_position_2",
                 "drum_position_3",
                 "drum_selector",
+                "drum_style",
                 "drum_swell",
                 "drum_tempo",
                 "drum_tone",
@@ -1110,6 +1155,20 @@ mod tests {
         // the mode table actually has.
         assert_eq!(plugin.shared.mode.load(), dsp::MODES as i32 - 1);
         assert_eq!(plugin.shared.output_level.load(), 2);
+    }
+
+    #[test]
+    fn classic_and_modern_editor_sizes_match_their_resize_hints() {
+        for compact in [false, true] {
+            let hint = editor_hint(compact);
+            let expected_height = if compact { 192.0 } else { 264.0 };
+            for width in [500.0, 620.0, 900.0, 1240.0] {
+                let size = editor_size(width, compact);
+                assert!(size.width >= 620.0);
+                assert!((size.height / size.width - expected_height / 620.0).abs() < 1e-6);
+                assert_eq!(hint.aspect_ratio_height, expected_height as u32);
+            }
+        }
     }
 
     #[cfg(feature = "standalone")]

@@ -233,6 +233,7 @@ impl Dial {
 /// twelve positions the way the panel switch does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Switch {
+    Style,
     Division,
     Oversampling,
     InputModel,
@@ -245,7 +246,8 @@ enum Switch {
 }
 
 impl Switch {
-    const ALL: [Switch; 9] = [
+    const ALL: [Switch; 10] = [
+        Switch::Style,
         Switch::Division,
         Switch::Oversampling,
         Switch::InputModel,
@@ -260,7 +262,8 @@ impl Switch {
     fn visible(self, drum: bool) -> bool {
         match self {
             Self::Type => true,
-            Self::Heads
+            Self::Style
+            | Self::Heads
             | Self::Selector
             | Self::Oversampling
             | Self::Division
@@ -271,6 +274,7 @@ impl Switch {
 
     fn label(self) -> &'static str {
         match self {
+            Switch::Style => "STYLE",
             Switch::Division => "RHYTHM",
             Switch::Oversampling => "OVERSAMPLING",
             Switch::InputModel => "INPUT TUBE",
@@ -285,6 +289,9 @@ impl Switch {
 
     fn tip(self) -> &'static str {
         match self {
+            Switch::Style => {
+                "Classic: nominal taps at 75/150/225/300 ms; Modern: editable timeline"
+            }
             Switch::InputModel => {
                 "Simple: zero-grid bias; Grid-leak: dynamic bias; Full: measured plate/grid laws"
             }
@@ -312,6 +319,7 @@ impl Switch {
     /// The names on the positions, in the order the parameter's integers run.
     fn positions(self) -> &'static [&'static str] {
         match self {
+            Switch::Style => &["Classic", "Modern"],
             Switch::Division => &crate::dsp::DRUM_DIVISION_LABELS,
             Switch::Oversampling => &["Off", "2×", "4×", "8×"],
             Switch::InputModel => &["Simple", "Grid-leak", "Full"],
@@ -326,6 +334,7 @@ impl Switch {
 
     fn param<'a>(&self, params: &'a EchoParams) -> &'a IntParam {
         match self {
+            Switch::Style => &params.drum_style,
             Switch::Division => &params.drum_division,
             Switch::Oversampling => &params.drum_oversampling,
             Switch::InputModel => &params.drum_input_model,
@@ -340,6 +349,7 @@ impl Switch {
 
     fn cell<'a>(&self, shared: &'a EchoSharedState) -> &'a AtomicCell<i32> {
         match self {
+            Switch::Style => &shared.drum_style,
             Switch::Division => &shared.drum_division,
             Switch::Oversampling => &shared.drum_oversampling,
             Switch::InputModel => &shared.drum_input_model,
@@ -545,6 +555,7 @@ impl Placement for Switch {
         match self {
             Switch::Type | Switch::Mode | Switch::Heads | Switch::Division => None,
             Switch::Selector => Some((2, 0)),
+            Switch::Style => None,
             Switch::Oversampling => Some((1, 2)),
             Switch::InputModel => Some((0, 3)),
             Switch::Echo => Some((2, 1)),
@@ -935,6 +946,7 @@ impl EchoUi {
             settings.drum_swell = Some(shared.drum_swell.load());
             settings.drum_volume = Some(shared.drum_volume.load());
             settings.drum_tone = Some(shared.drum_tone.load());
+            settings.drum_style = Some(shared.drum_style.load());
             settings.drum_tempo = Some(shared.drum_tempo.load());
             settings.drum_division = Some(shared.drum_division.load());
             settings.drum_tap_gain_db =
@@ -1068,10 +1080,14 @@ impl EchoUi {
         height: f32,
         drum: bool,
     ) -> (Layout, Timeline, Arc<Vec<Row>>) {
+        let compact = drum && self.switch_value(params, Switch::Style) == 0;
         if self.geometry.as_ref().is_none_or(|cache| {
-            cache.layout.width != width || cache.layout.height != height || cache.drum != drum
+            cache.layout.width != width
+                || cache.layout.height != height
+                || cache.drum != drum
+                || cache.layout.compact != compact
         }) {
-            let layout = Layout::new(width, height);
+            let layout = Layout::for_view(width, height, compact);
             self.geometry = Some(GeometryCache {
                 rows: Arc::new(self.rows(params, &layout, drum)),
                 timeline: layout.timeline(),
@@ -1529,6 +1545,7 @@ struct Layout {
     title_y: f32,
     width: f32,
     height: f32,
+    compact: bool,
     fit: f32,
     y_head: f32,
     column_half: f32,
@@ -1541,13 +1558,29 @@ struct Layout {
 }
 
 impl Layout {
+    #[cfg(test)]
     fn new(width: f32, height: f32) -> Self {
-        let fit = (width / 900.0).min(height / 400.0).max(0.01);
+        Self::for_view(width, height, false)
+    }
+
+    fn for_view(width: f32, height: f32, compact: bool) -> Self {
+        let minimum_height = if compact {
+            crate::CLASSIC_MIN_HEIGHT
+        } else {
+            crate::MIN_SIZE.height
+        };
+        // One scale for controls, text and chrome, even in a maximized rectangle
+        // whose aspect differs from the normal, aspect-locked editor.
+        let fit = 0.66
+            * (width / crate::MIN_SIZE.width)
+                .min(height / minimum_height)
+                .max(0.01);
         let span = width / 2.0 - 22.0 * fit;
         Self {
             title_y: height / 2.0 - 26.0 * fit,
             width,
             height,
+            compact,
             fit,
             y_head: height / 2.0 - 150.0 * fit,
             column_half: span / GROUPS.len() as f32 - 10.0 * fit,
@@ -1558,8 +1591,21 @@ impl Layout {
         }
     }
 
+    fn chrome_scale(&self) -> f32 {
+        self.fit / 0.66
+    }
+
+    fn extra_height(&self) -> f32 {
+        let design_height = if self.compact {
+            400.0 * crate::CLASSIC_MIN_HEIGHT / crate::MIN_SIZE.height
+        } else {
+            400.0
+        };
+        (self.height - design_height * self.fit).max(0.0)
+    }
+
     fn toolbar(&self) -> Pair {
-        let scale = self.width / crate::MIN_SIZE.width;
+        let scale = self.chrome_scale();
         let mut pair = Pair::toolbar(
             [
                 self.width / 2.0 - 26.0 * self.fit - 84.0 * scale,
@@ -1590,9 +1636,9 @@ impl Layout {
         Timeline {
             left: self.drum_x(0),
             right: self.drum_x(6),
-            y: self.drum_y() - 140.0 * self.fit,
-            tempo_field: self.header_field(2, self.title_y),
-            division_field: self.header_field(3, self.title_y),
+            y: self.drum_y() - 140.0 * self.fit - 0.35 * self.extra_height(),
+            tempo_field: self.header_field(3, self.title_y),
+            division_field: self.header_field(4, self.title_y),
             half: 20.0 * self.fit,
             fit: self.fit,
         }
@@ -1605,7 +1651,9 @@ impl Layout {
     fn drum_y(&self) -> f32 {
         // Keep the analog row close to the header; the tap lane follows it
         // rather than opening an expanding gap across the middle of the view.
-        self.title_y - 100.0 * self.fit
+        self.title_y
+            - 100.0 * self.fit
+            - self.extra_height() * if self.compact { 0.5 } else { 0.25 }
     }
     fn drum_radius(&self) -> f32 {
         30.0 * self.fit
@@ -1613,10 +1661,10 @@ impl Layout {
     /// Compact header fields after Type, with room for the fixed-size toolbar
     /// even at the minimum window width. Shared by drawing, popup and hits.
     fn header_field(&self, slot: usize, title_y: f32) -> ([f32; 2], [f32; 2]) {
-        let halves = [50.0, 32.0, 30.0, 32.0];
-        let mut left = -self.width / 2.0 + 286.0 * self.fit;
+        let halves = [43.0, 34.0, 34.0, 24.0, 26.0];
+        let mut left = -self.width / 2.0 + 252.0 * self.fit;
         for half in &halves[..slot] {
-            left += (2.0 * half + 8.0) * self.fit;
+            left += (2.0 * half + 6.0) * self.fit;
         }
         (
             [left + halves[slot] * self.fit, title_y],
@@ -1628,6 +1676,7 @@ impl Layout {
             match switch {
                 Switch::InputModel => 0,
                 Switch::Oversampling => 1,
+                Switch::Style => 2,
                 _ => unreachable!("only emulation settings live in these dropdowns"),
             },
             title_y,
@@ -1636,7 +1685,7 @@ impl Layout {
 
     fn type_selector(&self, title_y: f32) -> ([f32; 2], [f32; 2]) {
         (
-            [-self.width / 2.0 + 220.0 * self.fit, title_y],
+            [-self.width / 2.0 + 212.0 * self.fit, title_y],
             [32.0 * self.fit, 12.0 * self.fit],
         )
     }
@@ -1775,6 +1824,15 @@ impl Process for EchoUi {
         let drum = self.switch_value(&params, Switch::Type) == 1;
         let (layout, timeline, rows) = self.cached_geometry(&params, w, h, drum);
         let fit = layout.fit;
+        let compact = layout.compact;
+        if self.shared.editor_compact.swap(compact, Ordering::Relaxed) != compact {
+            self.cancel_drag(&params);
+            self.tempo_input.set_focus(false);
+            self.division_open = false;
+            self.shared
+                .editor_resize
+                .store(Some(crate::editor_size(w, compact)));
+        }
 
         // ---- geometry, once, shared by drawing and hit testing ----
         let y_title = layout.title_y;
@@ -1795,7 +1853,7 @@ impl Process for EchoUi {
 
         // Preserve the toolbar's size at the minimum editor width, then scale
         // its glyphs, spacing and hit boxes with the rest of the panel.
-        let chrome_scale = w / crate::MIN_SIZE.width;
+        let chrome_scale = layout.chrome_scale();
         let arrows = layout.toolbar();
 
         let rotary = if drum { Switch::Heads } else { Switch::Mode };
@@ -1870,7 +1928,7 @@ impl Process for EchoUi {
             hover = Some(Hit::Switch(Switch::Type));
         }
         if drum && !popup_was_open {
-            for switch in [Switch::InputModel, Switch::Oversampling] {
+            for switch in [Switch::InputModel, Switch::Oversampling, Switch::Style] {
                 let (at, half) = layout.emulation(switch, y_title);
                 if mouse.is_some_and(|[x, y]| {
                     (x - at[0]).abs() <= half[0] && (y - at[1]).abs() <= half[1]
@@ -1880,6 +1938,7 @@ impl Process for EchoUi {
             }
         }
         if drum
+            && !compact
             && !popup_was_open
             && let Some([x, y]) = mouse
         {
@@ -1946,7 +2005,9 @@ impl Process for EchoUi {
             self.division_open = true;
         }
         if pressed
-            && let Some(Hit::Switch(switch @ (Switch::InputModel | Switch::Oversampling))) = hover
+            && let Some(Hit::Switch(
+                switch @ (Switch::InputModel | Switch::Oversampling | Switch::Style),
+            )) = hover
         {
             self.emulation_open = Some(switch);
         }
@@ -1961,7 +2022,11 @@ impl Process for EchoUi {
                 !matches!(
                     hit,
                     Hit::Switch(
-                        Switch::Type | Switch::Division | Switch::InputModel | Switch::Oversampling
+                        Switch::Type
+                            | Switch::Division
+                            | Switch::InputModel
+                            | Switch::Oversampling
+                            | Switch::Style
                     ) | Hit::Tap(_)
                         | Hit::Tempo
                 )
@@ -2131,6 +2196,11 @@ impl Process for EchoUi {
                         {
                             self.panel = None;
                             self.settings_page = true;
+                            if self.shared.editor_compact.swap(false, Ordering::Relaxed) {
+                                self.shared
+                                    .editor_resize
+                                    .store(Some(crate::editor_size(w, false)));
+                            }
                         }
                     }
                     Hit::Switch(switch) => {
@@ -2271,7 +2341,7 @@ impl Process for EchoUi {
         );
 
         if drum {
-            for switch in [Switch::InputModel, Switch::Oversampling] {
+            for switch in [Switch::InputModel, Switch::Oversampling, Switch::Style] {
                 let (at, half) = layout.emulation(switch, y_title);
                 ctx.rectangle(at[0], at[1], half[0], half[1], PANEL, 0.4);
                 self.text(
@@ -2279,7 +2349,7 @@ impl Process for EchoUi {
                     at[0] - 5.0 * fit,
                     at[1],
                     switch.readout(&params, self.switch_value(&params, switch)),
-                    13.0 * fit,
+                    if switch == Switch::Style { 12.0 } else { 13.0 } * fit,
                     TEXT,
                 );
                 self.text(
@@ -2460,7 +2530,9 @@ impl Process for EchoUi {
         }
 
         if drum {
-            self.draw_timeline(ctx, &params, timeline);
+            if !compact {
+                self.draw_timeline(ctx, &params, timeline);
+            }
             let level = if live {
                 self.shared.drum_level.load().clamp(0.0, 1.0)
             } else {
@@ -2908,19 +2980,21 @@ mod tests {
             assert!(input[0] + ih[0] + 4.0 * f < os[0] - oh[0]);
             let pair = arrows(w, f, y);
             let load_left = nice_common::presets::positions(&pair)[0][0] - pair.touch;
-            let (bpm, bh) = l.header_field(2, y);
-            let (rhythm, rh) = l.header_field(3, y);
-            assert!(os[0] + oh[0] + 4.0 * f < bpm[0] - bh[0]);
+            let (bpm, bh) = l.header_field(3, y);
+            let (rhythm, rh) = l.header_field(4, y);
+            let (style, sh) = l.emulation(Switch::Style, y);
+            assert!(os[0] + oh[0] + 4.0 * f < style[0] - sh[0]);
+            assert!(style[0] + sh[0] + 4.0 * f < bpm[0] - bh[0]);
             assert!(bpm[0] + bh[0] + 4.0 * f < rhythm[0] - rh[0]);
             assert!(rhythm[0] + rh[0] + 4.0 * f < load_left);
             assert!(y + 22.5 * f < h / 2.0);
             assert!(l.drum_y() + l.drum_radius() * 1.3 < y - 30.0 * f);
             let header_gap = y - (l.drum_y() + l.drum_radius() * 1.3);
-            assert!((20.0 * f..65.0 * f).contains(&header_gap));
+            assert!(header_gap >= 20.0 * f);
             let lane = l.timeline();
             let tap_gap =
                 (l.drum_y() - l.drum_radius() - 53.0 * f) - (lane.y + lane.half + 19.0 * f);
-            assert!((8.0 * f..35.0 * f).contains(&tap_gap));
+            assert!(tap_gap >= 8.0 * f && tap_gap <= 35.0 * f + 0.35 * l.extra_height());
             assert!(bpm[1] - bh[1] > l.drum_y() + l.drum_radius() * 1.3 + 10.0 * f);
         }
     }
@@ -3036,7 +3110,7 @@ mod tests {
             for slot in 0..7 {
                 close(enlarged.drum_x(slot), base.drum_x(slot));
             }
-            for slot in 0..4 {
+            for slot in 0..5 {
                 let (at, half) = enlarged.header_field(slot, enlarged.title_y);
                 let (old_at, old_half) = base.header_field(slot, base.title_y);
                 for axis in 0..2 {
@@ -3061,6 +3135,94 @@ mod tests {
             close(large_meter.half, small_meter.half);
             close(large_meter.in_bar, small_meter.in_bar);
             close(large_meter.out_bar, small_meter.out_bar);
+        }
+    }
+
+    #[test]
+    fn classic_compacts_height_without_shrinking_controls_or_meter_margins() {
+        for scale in [1.0, 1.5, 2.0] {
+            let modern = Layout::for_view(620.0 * scale, 264.0 * scale, false);
+            let classic = Layout::for_view(620.0 * scale, crate::CLASSIC_MIN_HEIGHT * scale, true);
+            assert!((classic.fit - modern.fit).abs() < 1e-5);
+            assert!((classic.drum_radius() - modern.drum_radius()).abs() < 1e-5);
+            let bottom_margin = |l: &Layout| l.drum_meter_y() - 34.0 * l.fit + l.height / 2.0;
+            assert!((bottom_margin(&classic) - bottom_margin(&modern)).abs() < 0.001);
+            let tap_bottom = modern.timeline().y - modern.timeline().half - 32.0 * modern.fit;
+            let control_bottom = classic.drum_y() - classic.drum_radius() - 52.0 * classic.fit;
+            let modern_gap = tap_bottom - modern.drum_meter_y() - 4.0 * modern.fit;
+            let classic_gap = control_bottom - classic.drum_meter_y() - 4.0 * classic.fit;
+            assert!((classic_gap - modern_gap).abs() < classic.fit);
+            assert!(classic_gap > 10.0 * classic.fit);
+            let toolbar = classic.toolbar();
+            let (style, sh) = classic.emulation(Switch::Style, classic.title_y);
+            let load_left = nice_common::presets::positions(&toolbar)[0][0] - toolbar.touch;
+            assert!(style[0] + sh[0] < load_left);
+        }
+    }
+
+    #[test]
+    fn classic_style_invalidates_cached_geometry_and_is_undoable() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let (layout, _, modern_rows) = ui.cached_geometry(&plugin.params, 620.0, 264.0, true);
+        assert!(!layout.compact);
+        let params = EchoParams {
+            drum_style: IntParam::new(
+                "Drum Style",
+                0,
+                nice_plug::prelude::IntRange::Linear { min: 0, max: 1 },
+            ),
+            ..EchoParams::default()
+        };
+        let (compact, _, classic_rows) = ui.cached_geometry(&params, 620.0, 264.0, true);
+        assert!(compact.compact);
+        assert!(!Arc::ptr_eq(&modern_rows, &classic_rows));
+        ui.set_switch(&plugin.params, Switch::Style, 0);
+        assert_eq!(plugin.shared.drum_style.load(), 0);
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert_eq!(plugin.shared.drum_style.load(), 1);
+        ui.apply_history(&plugin.params, Direction::Redo);
+        assert_eq!(plugin.shared.drum_style.load(), 0);
+    }
+
+    #[test]
+    fn maximized_rectangles_fit_both_styles_using_the_limiting_dimension() {
+        for compact in [false, true] {
+            for (width, height) in [
+                (1440.0, 850.0),
+                (1920.0, 1080.0),
+                (3440.0, 1440.0),
+                (1280.0, 1024.0),
+            ] {
+                let layout = Layout::for_view(width, height, compact);
+                let minimum_height = if compact {
+                    crate::CLASSIC_MIN_HEIGHT
+                } else {
+                    crate::MIN_SIZE.height
+                };
+                let scale = (width / 620.0).min(height / minimum_height);
+                assert!((layout.chrome_scale() - scale).abs() < 1e-5);
+                let toolbar = layout.toolbar();
+                assert!(toolbar.redo()[0] + toolbar.touch < width / 2.0);
+                let (rhythm, half) = layout.header_field(4, layout.title_y);
+                let load_left = nice_common::presets::positions(&toolbar)[0][0] - toolbar.touch;
+                assert!(rhythm[0] + half[0] < load_left);
+                for slot in 0..7 {
+                    assert!(layout.drum_x(slot).abs() + layout.drum_radius() * 1.3 < width / 2.0);
+                }
+                let lowest_control = layout.drum_y() - layout.drum_radius() - 52.0 * layout.fit;
+                assert!(lowest_control > layout.drum_meter_y() + 4.0 * layout.fit);
+                if !compact {
+                    let timeline = layout.timeline();
+                    assert!(timeline.y + timeline.half < lowest_control);
+                    assert!(
+                        timeline.y - timeline.half - 32.0 * layout.fit
+                            > layout.drum_meter_y() + 4.0 * layout.fit
+                    );
+                }
+                assert!(layout.drum_meter_y() - 34.0 * layout.fit > -height / 2.0);
+            }
         }
     }
 
@@ -3169,7 +3331,7 @@ mod tests {
                 .iter()
                 .filter(|switch| switch.slot().is_none())
                 .count();
-        assert_eq!(outside, 12);
+        assert_eq!(outside, 13);
     }
 
     #[test]
@@ -3359,11 +3521,11 @@ mod tests {
                 );
             }
         }
-        // And at the size the row was designed for, nothing was given up to make
-        // room: the bars are the 250 px they have always been.
+        // The minimum layout has an 89px half-bar; the same proportions
+        // should be retained at a 900px window width.
         let design = Layout::new(900.0, 520.0).meter_row(21.0, 30.0, 15.0);
         assert!(
-            (design.half - 125.0).abs() < 0.01,
+            (design.half - 89.0 * 900.0 / 620.0).abs() < 0.01,
             "the design width lost meter length: {}",
             design.half
         );
@@ -3583,11 +3745,11 @@ mod tests {
             // Clear of the cog's plate and of the box a press is accepted over, so
             // a pointer aimed at the one never asks for the other.
             assert!(
-                arrows.redo()[0] + arrows.touch <= cog_x - 16.0 * width / crate::MIN_SIZE.width,
+                arrows.redo()[0] + arrows.touch <= cog_x - 16.0 * layout.chrome_scale(),
                 "the redo's box reaches the cog at {width} x {height}: it ends at {}, \
                  the cog's box starts at {}",
                 arrows.redo()[0] + arrows.touch,
-                cog_x - 16.0 * width / crate::MIN_SIZE.width
+                cog_x - 16.0 * layout.chrome_scale()
             );
             // Inside the window with its box, both ways: a target hanging off the
             // edge is a target the pointer leaves.

@@ -26,3 +26,5 @@ pub fn font() -> Arc<[u8]> {
     })
     .clone()
 }
+
+mod sizing;
