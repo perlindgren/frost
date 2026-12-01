@@ -1459,21 +1459,31 @@ impl EchoUi {
         } else {
             format!("{:.1}", self.dial_value(params, Dial::Tempo))
         };
-        self.text(
-            ctx,
-            tempo[0],
-            tempo[1],
-            draft,
-            14.0 * fit,
-            if focused { AMBER } else { TEXT },
-        );
+        // The caret columns below measure from the draft's advance box, so
+        // the drawn glyphs belong in that box too: `Canvas::text` centers
+        // visible ink, and a draft edged with spaces would otherwise slide
+        // its digits out from under the caret (the preset name field's
+        // anchor has the identical treatment).
+        let left = tempo[0] - self.text_width(ctx, &draft, 14.0 * fit) / 2.0;
+        let lead = draft.chars().take_while(|&c| c == ' ').count();
+        let body = draft[lead..].trim_end();
+        if !body.is_empty() {
+            let lead_w = self.text_width(ctx, &draft[..lead], 14.0 * fit);
+            let body_w = self.text_width(ctx, body, 14.0 * fit);
+            self.text(
+                ctx,
+                left + lead_w + body_w / 2.0,
+                tempo[1],
+                body.to_owned(),
+                14.0 * fit,
+                if focused { AMBER } else { TEXT },
+            );
+        }
         if focused {
-            let shown: String = self.tempo_input.buffer().chars().take(8).collect();
-            let left = tempo[0] - self.text_width(ctx, &shown, 14.0 * fit) / 2.0;
             let columns: [f32; 9] = std::array::from_fn(|index| {
                 left + self.text_width(
                     ctx,
-                    &shown.chars().take(index).collect::<String>(),
+                    &draft.chars().take(index).collect::<String>(),
                     14.0 * fit,
                 )
             });
