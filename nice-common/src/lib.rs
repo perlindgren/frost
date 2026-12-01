@@ -37,6 +37,8 @@ pub mod fonts;
 #[cfg(feature = "widgets")]
 pub mod knob;
 pub mod meter;
+#[cfg(feature = "widgets")]
+pub mod modal;
 pub mod oversample;
 #[cfg(feature = "widgets")]
 pub mod presets;
