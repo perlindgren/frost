@@ -41,6 +41,12 @@ use nice_common::ui::{AudioPanel, Event};
 /// gets.
 const TEXT_WEIGHT: f32 = 700.0;
 
+/// The header's name, and the size it is drawn at. The layout measures it —
+/// the dropdown group's margin is set from its right edge — so the string
+/// and the size live where both the drawing and the measuring can see them.
+const TITLE: &str = "NICE ECHO";
+const TITLE_SIZE: f32 = 21.0;
+
 /// How long the audio thread may have gone quiet before the meters are
 /// considered dead: a suspended host would otherwise keep the last frame lit
 /// forever.
@@ -211,6 +217,34 @@ impl Dial {
         }
     }
 
+    /// The id the host sees this dial under — and so does a saved preset,
+    /// which stores the panel by exactly the names `param_map()` publishes.
+    /// The test at the bottom of this file keeps this table and the parameter
+    /// declarations from ever drifting apart.
+    fn id(self) -> &'static str {
+        match self {
+            Dial::DrumInput => "drum_input",
+            Dial::DrumSwell => "drum_swell",
+            Dial::DrumVolume => "drum_volume",
+            Dial::DrumTone => "drum_tone",
+            Dial::Tempo => "drum_tempo",
+            Dial::TapGain(0) => "drum_gain_1",
+            Dial::TapGain(1) => "drum_gain_2",
+            Dial::TapGain(2) => "drum_gain_3",
+            Dial::TapGain(3) => "drum_gain_4",
+            Dial::TapPosition(0) => "drum_position_1",
+            Dial::TapPosition(1) => "drum_position_2",
+            Dial::TapPosition(2) => "drum_position_3",
+            Dial::TapGain(_) | Dial::TapPosition(_) => "",
+            Dial::RepeatRate => "repeat_rate",
+            Dial::Intensity => "intensity",
+            Dial::EchoVolume => "echo_volume",
+            Dial::Treble => "treble",
+            Dial::Bass => "bass",
+            Dial::ReverbVolume => "reverb_volume",
+        }
+    }
+
     fn readout(self, value: f32) -> String {
         match self {
             // The far playback head in milliseconds: the number the machine's
@@ -359,6 +393,22 @@ impl Switch {
             Switch::Mode => &shared.mode,
             Switch::Echo => &shared.echo_switch,
             Switch::OutputLevel => &shared.output_level,
+        }
+    }
+
+    /// The id the host sees this switch under, as [`Dial::id`] for the dials.
+    fn id(self) -> &'static str {
+        match self {
+            Switch::Mode => "mode",
+            Switch::Echo => "echo_switch",
+            Switch::OutputLevel => "output_level",
+            Switch::Type => "echo_type",
+            Switch::Style => "drum_style",
+            Switch::Division => "drum_division",
+            Switch::Selector => "drum_selector",
+            Switch::Heads => "drum_heads",
+            Switch::Oversampling => "drum_oversampling",
+            Switch::InputModel => "drum_input_model",
         }
     }
 
@@ -645,6 +695,17 @@ pub struct EchoUi {
     division_open: bool,
     emulation_open: Option<Switch>,
     tempo_input: frost::TextInput,
+    /// The save icon's list and name field; the whole behaviour is the
+    /// shared module's (see nice-common's presets docs), and this panel only
+    /// hands it the picture and, on a save, its emptied undo stack.
+    saver: nice_common::presets::Saver,
+    save_hot: bool,
+    load_hot: bool,
+    /// A/B against the picture the panel last kept: Space walks out to it
+    /// and home, Escape and Enter belong to the away leg — nice-common's
+    /// presets docs own the whole behaviour.
+    compare: nice_common::presets::Compare,
+    was_space: bool,
     was_right: bool,
     tap_dragged: bool,
     last_tap_press: Option<(usize, Instant, [f32; 2])>,
@@ -707,6 +768,11 @@ impl EchoUi {
             division_open: false,
             emulation_open: None,
             tempo_input: frost::TextInput::default(),
+            saver: nice_common::presets::Saver::new("nice-echo-presets.ron"),
+            save_hot: false,
+            load_hot: false,
+            compare: nice_common::presets::Compare::default(),
+            was_space: false,
             was_right: false,
             tap_dragged: false,
             last_tap_press: None,
@@ -807,7 +873,8 @@ impl EchoUi {
     /// written down as: the number the pointer asked for may never have existed on
     /// the parameter, and a step holding it would move the dial somewhere it
     /// cannot go.
-    fn write_dial(&self, params: &EchoParams, dial: Dial, value: f32) -> f32 {
+    fn write_dial(&mut self, params: &EchoParams, dial: Dial, value: f32) -> f32 {
+        self.maybe_depart(params);
         controls::write(self.context.as_ref(), dial.param(params), value, |value| {
             dial.cell(&self.shared).store(value)
         })
@@ -834,7 +901,8 @@ impl EchoUi {
     /// was actually written, clamped into the parameter's own range so a stale
     /// cell or a hand-edited file cannot put a switch in a position it does not
     /// have.
-    fn write_switch(&self, params: &EchoParams, switch: Switch, position: i32) -> i32 {
+    fn write_switch(&mut self, params: &EchoParams, switch: Switch, position: i32) -> i32 {
+        self.maybe_depart(params);
         controls::write(
             self.context.as_ref(),
             switch.param(params),
@@ -843,11 +911,14 @@ impl EchoUi {
         )
     }
 
-    /// Write a step down, unless it was the history that moved the value: a step
-    /// that recorded itself would leave the operator undoing an undo, and the step
-    /// back they asked for would be the thing that got taken back.
+    /// Write a step down, unless it was the history that moved the value: a
+    /// step that recorded itself would leave the operator undoing an undo,
+    /// and the step back they asked for would be the thing that got taken
+    /// back. Nor while the comparison is showing the remembered picture: the
+    /// excursion writes nothing down, so stepping back off it leaves the
+    /// stack exactly as the step into it found it.
     fn record(&mut self, step: Step) {
-        if !self.replaying {
+        if !self.replaying && !self.compare.comparing() {
             self.history.record_control(step, self.drag.is_some());
         }
     }
@@ -935,6 +1006,104 @@ impl EchoUi {
     /// Standalone persistence: what the player sets is what the next launch
     /// seeds from. The audio fields ride along untouched because this only ever
     /// reads and writes the flattened preferences half of the file.
+    /// The panel's whole picture, in the vocabulary a preset is written in:
+    /// every dial at its plain value and every switch at its position, each
+    /// under the id the host sees — and `apply_picture` below is the same
+    /// vocabulary read back.
+    fn capture_picture(&self, params: &EchoParams) -> nice_common::presets::Values {
+        let mut values: nice_common::presets::Values = Dial::ALL
+            .iter()
+            .map(|dial| (dial.id().to_owned(), self.dial_value(params, *dial) as f64))
+            .collect();
+        values.extend(Switch::ALL.iter().map(|switch| {
+            (
+                switch.id().to_owned(),
+                self.switch_value(params, *switch) as f64,
+            )
+        }));
+        values
+    }
+
+    /// The panel as it was born: every control at the value it is constructed
+    /// with, in the preset vocabulary. This is what the load list's `new` row
+    /// means — the factory picture, which belongs to no slot.
+    fn default_picture(&self) -> nice_common::presets::Values {
+        let born = crate::EchoPlugin::default();
+        let mut values: nice_common::presets::Values = Dial::ALL
+            .iter()
+            .map(|dial| (dial.id().to_owned(), dial.cell(&born.shared).load() as f64))
+            .collect();
+        values.extend(Switch::ALL.iter().map(|switch| {
+            (
+                switch.id().to_owned(),
+                switch.cell(&born.shared).load() as f64,
+            )
+        }));
+        values
+    }
+
+    /// Write a whole picture in one go — a load, or either leg of the A/B
+    /// comparison. Every control travels the same door an operator edit uses,
+    /// so the host hears each parameter move; the panel records no undo steps
+    /// for a jump across the whole board and saves its preferences once, at
+    /// the end. Ids it does not own it leaves alone.
+    fn apply_picture(&mut self, params: &EchoParams, values: &nice_common::presets::Values) {
+        self.replaying = true;
+        for (id, value) in values {
+            if let Some(dial) = Dial::ALL.iter().find(|dial| dial.id() == id) {
+                controls::set(
+                    self.context.as_ref(),
+                    dial.param(params),
+                    *value as f32,
+                    |value| dial.cell(&self.shared).store(value),
+                );
+            } else if let Some(switch) = Switch::ALL.iter().find(|switch| switch.id() == id) {
+                controls::set(
+                    self.context.as_ref(),
+                    switch.param(params),
+                    *value as i32,
+                    |value| switch.cell(&self.shared).store(value),
+                );
+            }
+        }
+        self.replaying = false;
+        self.save_preferences();
+    }
+
+    /// The comparison's memory is the picture the panel gave up, and an edit
+    /// is one of the two ways a panel gives one up: the first touch after a
+    /// settle writes down the untouched picture it is walking away from,
+    /// before that touch lands. Later touches in the same excursion say
+    /// nothing — the picture given up was the one the first touch left — and
+    /// while a remembered picture is being shown an edit belongs to that
+    /// picture, which the comparison keeps on its own side of the step.
+    fn maybe_depart(&mut self, params: &EchoParams) {
+        if self.replaying || self.compare.anchored() {
+            return;
+        }
+        let abandoned = self.stored_preset(params);
+        let values = self.capture_picture(params);
+        self.compare.replaced(abandoned, values);
+    }
+
+    /// The slot name the plugin's state carries: a DAW or the rack restored
+    /// it with the session, the standalone seeded it from the settings file.
+    /// `None` until the first save or load — the panel belongs to no slot.
+    fn stored_preset(&self, params: &EchoParams) -> Option<String> {
+        match params.current_preset.read() {
+            Ok(name) => name.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Say which slot this picture is kept under, where the host can save it.
+    fn store_preset(&self, params: &EchoParams, name: Option<String>) {
+        match params.current_preset.write() {
+            Ok(mut slot) => *slot = name,
+            Err(poisoned) => *poisoned.into_inner() = name,
+        }
+    }
+
     fn save_preferences(&mut self) {
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
@@ -969,6 +1138,9 @@ impl EchoUi {
             settings.bass = Some(shared.bass.load());
             settings.echo_switch = Some(shared.echo_switch.load());
             settings.output_level = Some(shared.output_level.load());
+            if let Some(params) = self.params.as_ref() {
+                settings.current_preset = self.stored_preset(params);
+            }
             if let Err(error) = settings.save() {
                 self.message = error;
             }
@@ -1079,6 +1251,7 @@ impl EchoUi {
         width: f32,
         height: f32,
         drum: bool,
+        measure: &mut dyn FnMut(&str, f32) -> f32,
     ) -> (Layout, Timeline, Arc<Vec<Row>>) {
         let compact = drum && self.switch_value(params, Switch::Style) == 0;
         if self.geometry.as_ref().is_none_or(|cache| {
@@ -1087,7 +1260,7 @@ impl EchoUi {
                 || cache.drum != drum
                 || cache.layout.compact != compact
         }) {
-            let layout = Layout::for_view(width, height, compact);
+            let layout = Layout::for_view(width, height, compact, measure);
             self.geometry = Some(GeometryCache {
                 rows: Arc::new(self.rows(params, &layout, drum)),
                 timeline: layout.timeline(),
@@ -1350,40 +1523,22 @@ impl EchoUi {
             );
         }
         let (at, half) = line.division();
-        ctx.rectangle(at[0], at[1], half[0], half[1], PANEL, 0.4);
-        self.text(
+        nice_common::dropdown::draw_field(
             ctx,
-            at[0] - 5.0 * fit,
-            at[1],
+            &self.font,
+            at,
+            half,
+            fit,
+            0.4,
             Switch::Division.readout(params, self.switch_value(params, Switch::Division)),
-            12.0 * fit,
-            TEXT,
-        );
-        let x = at[0] + half[0] - 9.0 * fit;
-        ctx.line(
-            x - 3.0 * fit,
-            at[1] + 2.0 * fit,
-            x,
-            at[1] - 2.0 * fit,
-            MUTED,
-            fit,
-            0.5,
-        );
-        ctx.line(
-            x,
-            at[1] - 2.0 * fit,
-            x + 3.0 * fit,
-            at[1] + 2.0 * fit,
-            MUTED,
-            fit,
-            0.5,
+            field_text_size(Switch::Division) * fit,
         );
         self.text(
             ctx,
             at[0],
             at[1] + 18.0 * fit,
             "RHYTHM".into(),
-            9.0 * fit,
+            FIELD_CAPTION_SIZE * fit,
             MUTED,
         );
     }
@@ -1403,7 +1558,7 @@ impl EchoUi {
         }
     }
 
-    fn write_tap(&self, params: &EchoParams, head: usize, value: TapValue) -> TapValue {
+    fn write_tap(&mut self, params: &EchoParams, head: usize, value: TapValue) -> TapValue {
         TapValue {
             gain: self.write_dial(params, Dial::TapGain(head), value.gain),
             time: self.write_dial(params, Self::tap_time_dial(head), value.time),
@@ -1555,15 +1710,83 @@ struct Layout {
     /// stack a readout, so the geometry lives with the rest of the geometry.
     mode_radius: f32,
     mode_y: f32,
+    fields: HeaderFields,
+    /// The right edge of the "NICE ECHO" title, measured in the face that
+    /// draws it. The dropdown group hangs off this rather than off a fixed
+    /// number: title and group are the header's two halves, and one margin
+    /// keeps them apart at every size.
+    title_end: f32,
+}
+
+/// The header dropdowns' half-widths, each measured from the widest option
+/// its field can ever show, at the size that field draws it. A field
+/// therefore grows to its own content: nothing clips, nothing floats, and
+/// adding an option to a switch resizes its field with no layout edit
+/// anywhere. The BPM field is not here: it is typed into, and holds the
+/// tempo's digits whatever the window asks them to say.
+#[derive(Clone, Copy)]
+struct HeaderFields {
+    model: f32,
+    input: f32,
+    oversampling: f32,
+    style: f32,
+    rhythm: f32,
+}
+
+/// The size at which each header dropdown draws its value, unscaled — one
+/// place, so a field's measured width and the drawing of its text can never
+/// disagree about how big that field's words are.
+fn field_text_size(switch: Switch) -> f32 {
+    match switch {
+        Switch::Type => 16.0,
+        Switch::InputModel | Switch::Oversampling => 13.0,
+        Switch::Style | Switch::Division => 12.0,
+        _ => 13.0,
+    }
+}
+
+const FIELD_CAPTION_SIZE: f32 = 9.0;
+
+/// The strings one field must hold — its options, at the field's own size,
+/// already `fit`-scaled — for [`nice_common::dropdown::field_half_width`].
+/// The caption is deliberately absent: it is what the field *is*, not what it
+/// can say, and a name longer than the longest option (OVERSAMPLING) borrows
+/// the inter-field air rather than stretching every box to the header's
+/// loudest word.
+fn field_strings(options: &'static [&'static str], size: f32) -> Vec<(&'static str, f32)> {
+    options.iter().map(|option| (*option, size)).collect()
+}
+
+/// The face's own advance: `FiraCode-VariableFont_wght.ttf` is monospace at
+/// 0.6 em, so a test with no window measures exactly what the view will
+/// measure from the real face — no padding for a glyph wider than the one
+/// shipped. If the embedded face ever changes, this constant changes with it.
+#[cfg(test)]
+fn estimate_text_width(text: &str, size: f32) -> f32 {
+    0.6 * size * text.chars().count() as f32
 }
 
 impl Layout {
     #[cfg(test)]
     fn new(width: f32, height: f32) -> Self {
-        Self::for_view(width, height, false)
+        Self::for_view(width, height, false, &mut estimate_text_width)
     }
 
-    fn for_view(width: f32, height: f32, compact: bool) -> Self {
+    #[cfg(test)]
+    fn for_view_test(width: f32, height: f32, compact: bool) -> Self {
+        Self::for_view(width, height, compact, &mut estimate_text_width)
+    }
+
+    /// `measure` turns a string and a size into a width: the real face from
+    /// the view, a monospace estimate from a test with no window. The header's
+    /// dropdown fields measure their own options and captions through it
+    /// ([`HeaderFields`]), which is the whole of why they need measuring.
+    fn for_view(
+        width: f32,
+        height: f32,
+        compact: bool,
+        measure: &mut dyn FnMut(&str, f32) -> f32,
+    ) -> Self {
         let minimum_height = if compact {
             crate::CLASSIC_MIN_HEIGHT
         } else {
@@ -1576,6 +1799,23 @@ impl Layout {
                 .min(height / minimum_height)
                 .max(0.01);
         let span = width / 2.0 - 22.0 * fit;
+        let words =
+            |switch: Switch| field_strings(switch.positions(), field_text_size(switch) * fit);
+        let fields = HeaderFields {
+            model: nice_common::dropdown::field_half_width(measure, &words(Switch::Type), fit),
+            input: nice_common::dropdown::field_half_width(
+                measure,
+                &words(Switch::InputModel),
+                fit,
+            ),
+            oversampling: nice_common::dropdown::field_half_width(
+                measure,
+                &words(Switch::Oversampling),
+                fit,
+            ),
+            style: nice_common::dropdown::field_half_width(measure, &words(Switch::Style), fit),
+            rhythm: nice_common::dropdown::field_half_width(measure, &words(Switch::Division), fit),
+        };
         Self {
             title_y: height / 2.0 - 26.0 * fit,
             width,
@@ -1588,11 +1828,9 @@ impl Layout {
             mode_radius: 34.0 * fit,
             // Tape's mode dial must still clear its grid in the shorter window.
             mode_y: (-height / 2.0 + 190.0 * fit).min(height / 2.0 - 312.0 * fit),
+            fields,
+            title_end: -width / 2.0 + 22.0 * fit + measure(TITLE, TITLE_SIZE * fit),
         }
-    }
-
-    fn chrome_scale(&self) -> f32 {
-        self.fit / 0.66
     }
 
     fn extra_height(&self) -> f32 {
@@ -1604,22 +1842,47 @@ impl Layout {
         (self.height - design_height * self.fit).max(0.0)
     }
 
-    fn toolbar(&self) -> Pair {
-        let scale = self.chrome_scale();
+    /// The header's right-hand chrome: folder, save, undo, redo — and the
+    /// cog, where the app owns its audio. These ride the same centre line as
+    /// the dropdown boxes to their left — frost anchors text at its centre,
+    /// so sharing `title_y` is sharing the visual middle — and stand two
+    /// larger than the 24·fit boxes, 26·fit glyphs packed at a 32·fit pitch
+    /// and hugging the window's right margin: a supporting line, quiet
+    /// against controls the player reads. The cog takes the rightmost slot
+    /// and extra air before it: another kind of control earns its own space.
+    fn toolbar(&self, cog: bool) -> Pair {
+        const ICON: f32 = 26.0;
+        const PITCH: f32 = 32.0;
+        const TOUCH: f32 = 14.0;
+        const COG_AIR: f32 = 10.0;
+        // The face ships one weight, and the engine declines to fake another:
+        // an ask of 700 draws exactly what 400 does. The ink keeps the default.
         let mut pair = Pair::toolbar(
-            [
-                self.width / 2.0 - 26.0 * self.fit - 84.0 * scale,
-                self.title_y,
-            ],
+            [0.0, self.title_y],
             Ink {
                 z: 1.0,
                 ..Default::default()
             },
         );
-        pair.pitch *= scale;
-        pair.size *= scale;
-        pair.touch *= scale;
+        pair.pitch = PITCH * self.fit;
+        pair.size = ICON * self.fit;
+        pair.touch = TOUCH * self.fit;
+        let right = self.chrome_right();
+        pair.at[0] = right
+            - pair.pitch
+            - if cog {
+                COG_AIR * self.fit + pair.pitch
+            } else {
+                0.0
+            };
         pair
+    }
+
+    /// The centre of the header's rightmost icon slot: a 26·fit margin to
+    /// the window's edge, then half of the 26·fit glyph. The cog stands here
+    /// when it exists; the redo takes it when it does not.
+    fn chrome_right(&self) -> f32 {
+        self.width / 2.0 - (26.0 + 13.0) * self.fit
     }
 
     fn meter_y(&self, height: f32) -> f32 {
@@ -1658,18 +1921,42 @@ impl Layout {
     fn drum_radius(&self) -> f32 {
         30.0 * self.fit
     }
-    /// Compact header fields after Type, with room for the fixed-size toolbar
-    /// even at the minimum window width. Shared by drawing, popup and hits.
+    /// The dropdown fields after Type, each as wide as its own content
+    /// ([`HeaderFields`]) and walked at a constant gap, with room for the
+    /// chrome even at the minimum window width. Shared by drawing, popup
+    /// and hits.
     fn header_field(&self, slot: usize, title_y: f32) -> ([f32; 2], [f32; 2]) {
-        let halves = [43.0, 34.0, 34.0, 24.0, 26.0];
-        let mut left = -self.width / 2.0 + 252.0 * self.fit;
+        // The BPM field is typed into, not dropped down: it holds the tempo's
+        // digits — five of them at its fourteen-point size — and no caret,
+        // so its box is the one the digits need, not a measured string.
+        const TEMPO: f32 = 24.0;
+        let halves = [
+            self.fields.input,
+            self.fields.oversampling,
+            self.fields.style,
+            TEMPO * self.fit,
+            self.fields.rhythm,
+        ];
+        // The group walks from the model selector's own right edge, so the
+        // selector's measured width moves the whole row with it.
+        let mut left = self.group_left() + 2.0 * self.fields.model + 8.0 * self.fit;
         for half in &halves[..slot] {
-            left += (2.0 * half + 6.0) * self.fit;
+            left += 2.0 * half + 6.0 * self.fit;
         }
         (
-            [left + halves[slot] * self.fit, title_y],
-            [halves[slot] * self.fit, 12.0 * self.fit],
+            [left + halves[slot], title_y],
+            [
+                halves[slot],
+                nice_common::dropdown::FIELD_HALF_HEIGHT * self.fit,
+            ],
         )
+    }
+
+    /// Where the dropdown group begins: a fixed margin past the title's
+    /// measured right edge, so the title may be reworded and the group keeps
+    /// its distance without anyone re-picking a constant.
+    fn group_left(&self) -> f32 {
+        self.title_end + 16.0 * self.fit
     }
     fn emulation(&self, switch: Switch, title_y: f32) -> ([f32; 2], [f32; 2]) {
         self.header_field(
@@ -1685,8 +1972,11 @@ impl Layout {
 
     fn type_selector(&self, title_y: f32) -> ([f32; 2], [f32; 2]) {
         (
-            [-self.width / 2.0 + 212.0 * self.fit, title_y],
-            [32.0 * self.fit, 12.0 * self.fit],
+            [self.group_left() + self.fields.model, title_y],
+            [
+                self.fields.model,
+                nice_common::dropdown::FIELD_HALF_HEIGHT * self.fit,
+            ],
         )
     }
 
@@ -1810,7 +2100,11 @@ impl Process for EchoUi {
         // on its event stream, or by a click on the arrows at the panel's right
         // hand end. It runs here, above everything the frame reads, so the picture
         // drawn below is the picture after the walk. Requests are handled in event order.
-        let ask = if self.tempo_input.focused() {
+        // The undo chords keep their old rule about fields that own the keys,
+        // and stand down outright while the comparison shows a remembered
+        // picture: an undo pressed there would spend a step of the stack the
+        // excursion promised to leave untouched.
+        let ask = if self.tempo_input.focused() || self.saver.naming() || self.compare.comparing() {
             self.chords.clear();
             None
         } else {
@@ -1822,7 +2116,15 @@ impl Process for EchoUi {
         }
         let (w, h) = ctx.size();
         let drum = self.switch_value(&params, Switch::Type) == 1;
-        let (layout, timeline, rows) = self.cached_geometry(&params, w, h, drum);
+        // The header's fields measure their own strings in the face they will
+        // be drawn in — a rebuild of the cached geometry is the one time per
+        // window size this costs anything, and a wider option in a switch is
+        // the only thing that can make a field grow.
+        let font = Arc::clone(&self.font);
+        let (layout, timeline, rows) =
+            self.cached_geometry(&params, w, h, drum, &mut |text, size| {
+                ctx.text_width(&font, text, size, TEXT_WEIGHT)
+            });
         let fit = layout.fit;
         let compact = layout.compact;
         if self.shared.editor_compact.swap(compact, Ordering::Relaxed) != compact {
@@ -1842,7 +2144,7 @@ impl Process for EchoUi {
             layout.meter_y(h)
         };
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
-        let cog_x = w / 2.0 - 26.0 * fit;
+        let cog_x = layout.chrome_right();
         let mode_x = if drum { layout.drum_x(6) } else { 0.0 };
         let mode_y = if drum { layout.drum_y() } else { layout.mode_y };
         let mode_radius = if drum {
@@ -1851,10 +2153,8 @@ impl Process for EchoUi {
             layout.mode_radius
         };
 
-        // Preserve the toolbar's size at the minimum editor width, then scale
-        // its glyphs, spacing and hit boxes with the rest of the panel.
-        let chrome_scale = layout.chrome_scale();
-        let arrows = layout.toolbar();
+        // The header's chrome scales with the panel, as the dropdowns do.
+        let arrows = layout.toolbar(cog);
 
         let rotary = if drum { Switch::Heads } else { Switch::Mode };
         let rotary_value = self.switch_value(&params, rotary);
@@ -1864,7 +2164,12 @@ impl Process for EchoUi {
             Some(rotary_value.clamp(0, 11) as usize)
         };
         let (type_at, type_half) = layout.type_selector(y_title);
-        let popup_was_open = self.type_open || self.division_open || self.emulation_open.is_some();
+        // The preset list and its name field hold the panel exactly as a
+        // dropdown does: nothing behind them answers a press while they are up.
+        let popup_was_open = self.type_open
+            || self.division_open
+            || self.emulation_open.is_some()
+            || self.saver.active();
         let (tempo_at, tempo_half) = timeline.tempo();
         let (division_at, division_half) = timeline.division();
 
@@ -1898,7 +2203,79 @@ impl Process for EchoUi {
             self.chords.note(direction);
         }
 
+        // The icons answer next: the disk only while there is work to keep,
+        // the folder always — there is always a picture to come back to. Both
+        // open the module's list, and the module runs everything after that
+        // — the naming, the file, the contract. `popup_was_open` above already
+        // hid `mouse` while a list is up, so this cannot fire into itself.
+        if pressed
+            && self.history.can_undo()
+            && let Some(at) = mouse
+            && nice_common::presets::Saver::save_hit(&arrows, at)
+        {
+            self.saver.open();
+        } else if pressed
+            && let Some(at) = mouse
+            && nice_common::presets::Saver::load_hit(&arrows, at)
+        {
+            self.saver.open_load();
+        }
+
+        // The A/B comparison. Space walks between the live picture and the
+        // one the panel last kept — by a save or a load; Escape, while away,
+        // returns to the current picture; Enter settles the shown one down as
+        // current, with a load's contract: the undo stack goes with the road
+        // travelled. None of the three belongs to the panel while a list, a
+        // name field or the tempo box has the keys, or a drag is on its way.
+        // The saver's own flows own their keys outright: a space typed into
+        // a half-named preset belongs to the name, not to the comparison.
+        let space = ctx.key_down(frost::KeyCode::Space);
+        if !popup_was_open
+            && !self.saver.active()
+            && !self.tempo_input.focused()
+            && self.drag.is_none()
+        {
+            if space && !self.was_space {
+                let live = self.capture_picture(&params);
+                let name = self.stored_preset(&params);
+                if let Some(values) = self.compare.toggle(name, live) {
+                    self.apply_picture(&params, &values);
+                }
+            } else if ctx.key_down(frost::KeyCode::Enter) && self.compare.comparing() {
+                // Enter on a remembered picture: it becomes the current one,
+                // under its own name, and the comparison settles — the load's
+                // contract, discharged the load's way.
+                if let Some(name) = self.compare.commit() {
+                    self.store_preset(&params, name.clone());
+                    self.history = History::default();
+                    #[cfg(feature = "standalone")]
+                    {
+                        self.message = match &name {
+                            Some(name) => format!("Selected preset {name}"),
+                            None => "Selected the factory defaults".into(),
+                        };
+                    }
+                    #[cfg(not(feature = "standalone"))]
+                    let _ = name;
+                }
+            } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
+                // Escape is a way back, not a way out: the current picture
+                // goes on the controls and the memory stays for the next
+                // step, carrying whatever was edited while it was shown.
+                let live = self.capture_picture(&params);
+                if let Some(values) = self.compare.escape(live) {
+                    self.apply_picture(&params, &values);
+                }
+            }
+        }
+        self.was_space = space;
+
         let mut hover = None;
+        self.save_hot = self.history.can_undo()
+            && !popup_was_open
+            && mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
+        self.load_hot = !popup_was_open
+            && mouse.is_some_and(|at| nice_common::presets::Saver::load_hit(&arrows, at));
         if let Some([mx, my]) = mouse {
             for row in rows.iter() {
                 if if drum {
@@ -1914,8 +2291,8 @@ impl Process for EchoUi {
             }
             if cog
                 && hover.is_none()
-                && (mx - cog_x).abs() <= 16.0 * chrome_scale
-                && (my - y_title).abs() <= 16.0 * chrome_scale
+                && (mx - cog_x).abs() <= 16.0 * fit
+                && (my - y_title).abs() <= 16.0 * fit
             {
                 hover = Some(Hit::Cog);
             }
@@ -2269,115 +2646,90 @@ impl Process for EchoUi {
         self.was_down = down;
 
         // ---- drawing, back to front ----
-        let title_size = 21.0 * fit;
-        let title = "NICE ECHO";
-        let title_w = self.text_width(ctx, title, title_size);
+        let title_size = TITLE_SIZE * fit;
+        let title_w = self.text_width(ctx, TITLE, title_size);
         self.text(
             ctx,
             -w / 2.0 + 22.0 * fit + title_w / 2.0,
             y_title,
-            title.into(),
+            TITLE.into(),
             title_size,
             TEXT,
         );
         let subtitle = if drum {
-            "INSPIRED BY THE BINSON ECHOREC"
+            "INSPIRED BY THE BINSON ECHOREC 2 T7E"
         } else {
             "INSPIRED BY THE ROLAND RE-201 SPACE ECHO"
         };
-        let subtitle_w = self.text_width(ctx, subtitle, 12.0 * fit);
+        let subtitle_w = self.text_width(ctx, subtitle, 16.0 * fit);
         self.text(
             ctx,
             -w / 2.0 + 22.0 * fit + subtitle_w / 2.0,
-            y_title - 22.0 * fit,
+            y_title - 28.0 * fit,
             subtitle.into(),
-            12.0 * fit,
+            16.0 * fit,
             MUTED,
         );
-
-        ctx.rectangle(
-            type_at[0],
-            type_at[1],
-            type_half[0],
-            type_half[1],
-            PANEL,
-            0.4,
-        );
-        self.text(
+        // The kept picture's name, riding the credit's baseline to the right
+        // margin: the slot this panel last saved into or loaded from — or
+        // the module's word for what belongs to no slot. While comparing,
+        // both names with the side not on the controls dimmed, and whatever
+        // cannot fit between the credit and the margin ends in dots.
+        let current_name = self
+            .stored_preset(&params)
+            .unwrap_or_else(|| nice_common::presets::LIVE.to_owned());
+        nice_common::presets::draw_name(
             ctx,
-            type_at[0] - 5.0 * fit,
-            type_at[1],
-            if drum { "Drum" } else { "Tape" }.into(),
+            &self.font,
+            -w / 2.0 + 22.0 * fit + subtitle_w + 14.0 * fit,
+            w / 2.0 - 22.0 * fit,
+            y_title - 28.0 * fit,
+            0.5,
             16.0 * fit,
-            TEXT,
+            &current_name,
+            self.compare.sides(),
+            self.compare.showing_b(),
         );
 
+        nice_common::dropdown::draw_field(
+            ctx,
+            &self.font,
+            type_at,
+            type_half,
+            fit,
+            0.4,
+            if drum { "Drum" } else { "Tape" }.into(),
+            field_text_size(Switch::Type) * fit,
+        );
         self.text(
             ctx,
             type_at[0],
             type_at[1] + 18.0 * fit,
             "MODEL".into(),
-            9.0 * fit,
+            FIELD_CAPTION_SIZE * fit,
             MUTED,
-        );
-        let caret_x = type_at[0] + type_half[0] - 9.0 * fit;
-        ctx.line(
-            caret_x - 3.0 * fit,
-            type_at[1] + 2.0 * fit,
-            caret_x,
-            type_at[1] - 2.0 * fit,
-            MUTED,
-            fit,
-            0.5,
-        );
-        ctx.line(
-            caret_x,
-            type_at[1] - 2.0 * fit,
-            caret_x + 3.0 * fit,
-            type_at[1] + 2.0 * fit,
-            MUTED,
-            fit,
-            0.5,
         );
 
         if drum {
             for switch in [Switch::InputModel, Switch::Oversampling, Switch::Style] {
                 let (at, half) = layout.emulation(switch, y_title);
-                ctx.rectangle(at[0], at[1], half[0], half[1], PANEL, 0.4);
-                self.text(
+                nice_common::dropdown::draw_field(
                     ctx,
-                    at[0] - 5.0 * fit,
-                    at[1],
+                    &self.font,
+                    at,
+                    half,
+                    fit,
+                    0.4,
                     switch.readout(&params, self.switch_value(&params, switch)),
-                    if switch == Switch::Style { 12.0 } else { 13.0 } * fit,
-                    TEXT,
+                    field_text_size(switch) * fit,
                 );
                 self.text(
                     ctx,
                     at[0],
                     at[1] + 18.0 * fit,
                     switch.label().into(),
-                    9.0 * fit,
+                    FIELD_CAPTION_SIZE * fit,
                     MUTED,
-                );
-                let x = at[0] + half[0] - 9.0 * fit;
-                ctx.line(
-                    x - 3.0 * fit,
-                    at[1] + 2.0 * fit,
-                    x,
-                    at[1] - 2.0 * fit,
-                    MUTED,
-                    fit,
-                    0.5,
-                );
-                ctx.line(
-                    x,
-                    at[1] - 2.0 * fit,
-                    x + 3.0 * fit,
-                    at[1] + 2.0 * fit,
-                    MUTED,
-                    fit,
-                    0.5,
                 );
             }
         }
@@ -2684,20 +3036,13 @@ impl Process for EchoUi {
         // The cog: a plate, an icon, and — the one door the plugin build does not
         // have — the app's own audio.
         if cog {
-            ctx.rectangle(
-                cog_x,
-                y_title,
-                16.0 * chrome_scale,
-                16.0 * chrome_scale,
-                PANEL,
-                0.5,
-            );
+            ctx.rectangle(cog_x, y_title, 16.0 * fit, 16.0 * fit, PANEL, 0.5);
             ctx.text(
                 cog_x,
                 y_title,
                 &self.icon_font,
                 "\u{f6aa}",
-                nice_common::fonts::TOOLBAR_ICON_SIZE * chrome_scale,
+                24.0 * fit,
                 400.0,
                 if hover == Some(Hit::Cog) {
                     AMBER
@@ -2713,8 +3058,9 @@ impl Process for EchoUi {
         // that a player who wound the Intensity into a howl has a thing to point
         // at. They stand on the title's line beside the cog, and they are painted
         // here, after every plate, so nothing comes over them.
-        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
+        // The two preset icons are painted at the end of the frame, with the
+        // list and name field they belong to — see the save chrome below.
 
         // The app's one line of news, and its drops counter: the two things a
         // host would otherwise be the player's only channel for.
@@ -2796,9 +3142,9 @@ impl Process for EchoUi {
                 &self.font,
                 [w, h],
                 fit,
-                // The compact field is narrower than a menu row: leave room
-                // for five-character rhythms (1/16t), padding and scrollbar.
-                nice_common::dropdown::Placement::Row(division_at, [64.0 * fit, division_half[1]]),
+                // The field's own box, at the field's size; the popup answers
+                // for its larger menu text itself, and for its scrollbar.
+                nice_common::dropdown::Placement::Row(division_at, division_half),
                 0.95,
                 pressed && popup_was_open,
                 &choices,
@@ -2830,7 +3176,7 @@ impl Process for EchoUi {
                 &self.font,
                 [w, h],
                 fit,
-                nice_common::dropdown::Placement::Row(at, [80.0 * fit, half[1]]),
+                nice_common::dropdown::Placement::Row(at, half),
                 0.95,
                 pressed && popup_was_open,
                 &choices,
@@ -2878,6 +3224,86 @@ impl Process for EchoUi {
             {
                 self.type_open = false;
             }
+        }
+
+        // The save chrome, last of all so its list and its name field stand
+        // over every control on the panel. The picture is read on the frames
+        // the save is on offer; a save writes it away, and the panel then
+        // discharges the module's contract itself: the kept picture ends the
+        // road taken to it, so the undo stack goes with it and the icon
+        // darkens with the emptied stack.
+        // The current slot lives in the plugin's state — a DAW or the rack
+        // saves it with the parameters, the standalone with the settings —
+        // and the lists read it back from there, so a restored panel opens
+        // knowing its own name.
+        self.saver.remember(self.stored_preset(&params));
+        let picture = if self.saver.active() {
+            self.capture_picture(&params)
+        } else {
+            Vec::new()
+        };
+        let outcome = self.saver.chrome(
+            ctx,
+            &self.font,
+            &self.icon_font,
+            [w, h],
+            fit,
+            &arrows,
+            self.history.can_undo(),
+            self.save_hot,
+            self.load_hot,
+            pressed,
+            dt,
+            move || picture,
+        );
+        match outcome {
+            Some(nice_common::presets::Outcome::Saved { name }) => {
+                // The contract, discharged by the panel: the picture is kept,
+                // the road to it is behind the player — and it is the B side
+                // for the next spacebar.
+                self.history = History::default();
+                self.store_preset(&params, Some(name.clone()));
+                // The picture just saved IS the current one: nothing was
+                // given up, so there is nothing to remember — the panel
+                // settles, and the first edit after this starts the memory.
+                self.compare.settled();
+                #[cfg(feature = "standalone")]
+                {
+                    self.message = format!("Saved preset {name}");
+                }
+                #[cfg(not(feature = "standalone"))]
+                let _ = name;
+            }
+            Some(nice_common::presets::Outcome::Loaded { name, values }) => {
+                // A load is a save read backwards; `new` carries neither name
+                // nor numbers, and the panel's own factory picture answers.
+                // The picture this load displaces is the one the space will
+                // recall: read it while the controls still hold it.
+                let displaced_name = self.stored_preset(&params);
+                let displaced = self.capture_picture(&params);
+                let values = if values.is_empty() {
+                    self.default_picture()
+                } else {
+                    values
+                };
+                self.apply_picture(&params, &values);
+                self.history = History::default();
+                let stored = name
+                    .clone()
+                    .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
+                self.store_preset(&params, Some(stored));
+                self.compare.replaced(displaced_name, displaced);
+                #[cfg(feature = "standalone")]
+                {
+                    self.message = match &name {
+                        Some(name) => format!("Loaded preset {name}"),
+                        None => "Loaded the factory defaults".into(),
+                    };
+                }
+                #[cfg(not(feature = "standalone"))]
+                let _ = name;
+            }
+            None => {}
         }
     }
 }
@@ -3041,16 +3467,25 @@ mod tests {
         use super::*;
         let plugin = crate::EchoPlugin::default();
         let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
-        let (_, _, rows) = ui.cached_geometry(&plugin.params, 900.0, 400.0, true);
+        let (_, _, rows) =
+            ui.cached_geometry(&plugin.params, 900.0, 400.0, true, &mut estimate_text_width);
         let original = Arc::as_ptr(&rows);
         drop(rows);
-        let (_, _, rows) = ui.cached_geometry(&plugin.params, 900.0, 400.0, true);
+        let (_, _, rows) =
+            ui.cached_geometry(&plugin.params, 900.0, 400.0, true, &mut estimate_text_width);
         assert_eq!(original, Arc::as_ptr(&rows));
         let old_x = rows[0].x;
-        let (_, _, resized) = ui.cached_geometry(&plugin.params, 620.0, 264.0, true);
+        let (_, _, resized) =
+            ui.cached_geometry(&plugin.params, 620.0, 264.0, true, &mut estimate_text_width);
         assert_ne!(rows[0].x, resized[0].x);
         assert_ne!(old_x, resized[0].x);
-        let (_, _, tape) = ui.cached_geometry(&plugin.params, 620.0, 264.0, false);
+        let (_, _, tape) = ui.cached_geometry(
+            &plugin.params,
+            620.0,
+            264.0,
+            false,
+            &mut estimate_text_width,
+        );
         assert!(
             tape.iter()
                 .all(|row| !matches!(row.hit, Hit::Dial(dial) if dial.is_drum()))
@@ -3067,7 +3502,8 @@ mod tests {
         use super::*;
         let plugin = crate::EchoPlugin::default();
         let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
-        let (layout, _, before) = ui.cached_geometry(&plugin.params, 900.0, 400.0, true);
+        let (layout, _, before) =
+            ui.cached_geometry(&plugin.params, 900.0, 400.0, true, &mut estimate_text_width);
         let changed = EchoParams {
             drum_input: FloatParam::new(
                 "Drum Input Control",
@@ -3076,7 +3512,8 @@ mod tests {
             ),
             ..EchoParams::default()
         };
-        let (_, _, after) = ui.cached_geometry(&changed, 900.0, 400.0, true);
+        let (_, _, after) =
+            ui.cached_geometry(&changed, 900.0, 400.0, true, &mut estimate_text_width);
         let fresh = ui.rows(&changed, &layout, true);
         assert_ne!(before[0].fill, after[0].fill);
         for (cached, fresh) in after.iter().zip(fresh) {
@@ -3118,8 +3555,8 @@ mod tests {
                     close(half[axis], old_half[axis]);
                 }
             }
-            let large_toolbar = enlarged.toolbar();
-            let small_toolbar = base.toolbar();
+            let large_toolbar = enlarged.toolbar(true);
+            let small_toolbar = base.toolbar(true);
             close(large_toolbar.size, small_toolbar.size);
             close(large_toolbar.pitch, small_toolbar.pitch);
             close(large_toolbar.touch, small_toolbar.touch);
@@ -3141,8 +3578,9 @@ mod tests {
     #[test]
     fn classic_compacts_height_without_shrinking_controls_or_meter_margins() {
         for scale in [1.0, 1.5, 2.0] {
-            let modern = Layout::for_view(620.0 * scale, 264.0 * scale, false);
-            let classic = Layout::for_view(620.0 * scale, crate::CLASSIC_MIN_HEIGHT * scale, true);
+            let modern = Layout::for_view_test(620.0 * scale, 264.0 * scale, false);
+            let classic =
+                Layout::for_view_test(620.0 * scale, crate::CLASSIC_MIN_HEIGHT * scale, true);
             assert!((classic.fit - modern.fit).abs() < 1e-5);
             assert!((classic.drum_radius() - modern.drum_radius()).abs() < 1e-5);
             let bottom_margin = |l: &Layout| l.drum_meter_y() - 34.0 * l.fit + l.height / 2.0;
@@ -3153,7 +3591,7 @@ mod tests {
             let classic_gap = control_bottom - classic.drum_meter_y() - 4.0 * classic.fit;
             assert!((classic_gap - modern_gap).abs() < classic.fit);
             assert!(classic_gap > 10.0 * classic.fit);
-            let toolbar = classic.toolbar();
+            let toolbar = classic.toolbar(true);
             let (style, sh) = classic.emulation(Switch::Style, classic.title_y);
             let load_left = nice_common::presets::positions(&toolbar)[0][0] - toolbar.touch;
             assert!(style[0] + sh[0] < load_left);
@@ -3165,7 +3603,8 @@ mod tests {
         use super::*;
         let plugin = crate::EchoPlugin::default();
         let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
-        let (layout, _, modern_rows) = ui.cached_geometry(&plugin.params, 620.0, 264.0, true);
+        let (layout, _, modern_rows) =
+            ui.cached_geometry(&plugin.params, 620.0, 264.0, true, &mut estimate_text_width);
         assert!(!layout.compact);
         let params = EchoParams {
             drum_style: IntParam::new(
@@ -3175,7 +3614,8 @@ mod tests {
             ),
             ..EchoParams::default()
         };
-        let (compact, _, classic_rows) = ui.cached_geometry(&params, 620.0, 264.0, true);
+        let (compact, _, classic_rows) =
+            ui.cached_geometry(&params, 620.0, 264.0, true, &mut estimate_text_width);
         assert!(compact.compact);
         assert!(!Arc::ptr_eq(&modern_rows, &classic_rows));
         ui.set_switch(&plugin.params, Switch::Style, 0);
@@ -3195,15 +3635,15 @@ mod tests {
                 (3440.0, 1440.0),
                 (1280.0, 1024.0),
             ] {
-                let layout = Layout::for_view(width, height, compact);
+                let layout = Layout::for_view_test(width, height, compact);
                 let minimum_height = if compact {
                     crate::CLASSIC_MIN_HEIGHT
                 } else {
                     crate::MIN_SIZE.height
                 };
                 let scale = (width / 620.0).min(height / minimum_height);
-                assert!((layout.chrome_scale() - scale).abs() < 1e-5);
-                let toolbar = layout.toolbar();
+                assert!((layout.fit - 0.66 * scale).abs() < 1e-5);
+                let toolbar = layout.toolbar(true);
                 assert!(toolbar.redo()[0] + toolbar.touch < width / 2.0);
                 let (rhythm, half) = layout.header_field(4, layout.title_y);
                 let load_left = nice_common::presets::positions(&toolbar)[0][0] - toolbar.touch;
@@ -3724,7 +4164,7 @@ mod tests {
         let mut layout = Layout::new(w, 400.0);
         layout.fit = fit;
         layout.title_y = y_title;
-        layout.toolbar()
+        layout.toolbar(true)
     }
 
     #[test]
@@ -3733,23 +4173,24 @@ mod tests {
         // title's line at `w/2 − 26·fit`, and it is the one control here that only
         // exists in a standalone build, while the arrows are drawn in both. So the
         // pair counts back from the cog's plate, and the numbers it counts are the
-        // ones this test re-states — the cog's own ±16 box, the pair's twelve of
-        // touch box, the twenty-six between the two arrows, and four of air — at
-        // every size the window can be resized to, the smallest of them first.
+        // ones this test re-states — the cog's own ±16 box, the pair's fourteen
+        // of touch box, the thirty of pitch between the arrows, and ten of air
+        // before the cog — at every size the window can be resized to, the
+        // smallest of them first.
         for (width, height) in [(620.0f32, 400.0), (900.0, 520.0), (2_000.0, 1_200.0)] {
             let layout = Layout::new(width, height);
             let fit = layout.fit;
             let y_title = height / 2.0 - 26.0 * fit;
-            let cog_x = width / 2.0 - 26.0 * fit;
+            let cog_x = layout.chrome_right();
             let arrows = arrows(width, fit, y_title);
             // Clear of the cog's plate and of the box a press is accepted over, so
             // a pointer aimed at the one never asks for the other.
             assert!(
-                arrows.redo()[0] + arrows.touch <= cog_x - 16.0 * layout.chrome_scale(),
+                arrows.redo()[0] + arrows.touch <= cog_x - 16.0 * fit,
                 "the redo's box reaches the cog at {width} x {height}: it ends at {}, \
                  the cog's box starts at {}",
                 arrows.redo()[0] + arrows.touch,
-                cog_x - 16.0 * layout.chrome_scale()
+                cog_x - 16.0 * fit
             );
             // Inside the window with its box, both ways: a target hanging off the
             // edge is a target the pointer leaves.
@@ -3788,6 +4229,183 @@ mod tests {
                 arrows.at[0] - arrows.touch
             );
         }
+    }
+
+    #[test]
+    fn the_preset_names_every_control_by_the_id_the_host_sees() {
+        // A preset is only portable if it stores the panel by the same names
+        // the host publishes: a private id would read back as a stranger's
+        // numbers after any rename. Both directions, or the table is a lie.
+        use super::*;
+        use nice_plug::prelude::Params;
+
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let picture = ui.capture_picture(&plugin.params);
+        assert_eq!(picture.len(), Dial::ALL.len() + Switch::ALL.len());
+        assert!(
+            picture
+                .iter()
+                .all(|(id, value)| !id.is_empty() && value.is_finite()),
+            "every control is named and numbered"
+        );
+        let ids: std::collections::HashSet<&str> =
+            picture.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), picture.len(), "two controls share one id");
+        let map = plugin.params.param_map();
+        let seen: std::collections::HashSet<&str> =
+            map.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(
+            ids, seen,
+            "the picture and the host do not speak the same ids"
+        );
+    }
+
+    #[test]
+    fn the_picture_is_the_picture_the_panel_shows() {
+        // What the player can see is exactly what the save writes: every dial
+        // and switch, in order, under its own id, at the number on the panel.
+        use super::*;
+
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let picture = ui.capture_picture(&plugin.params);
+        for ((id, value), dial) in picture.iter().take(Dial::ALL.len()).zip(Dial::ALL) {
+            assert_eq!(id, dial.id(), "a dial arrived at the picture out of order");
+            assert_eq!(
+                *value,
+                f64::from(ui.dial_value(&plugin.params, dial)),
+                "{} is not captured as the panel shows it",
+                dial.label()
+            );
+        }
+        for ((id, value), switch) in picture.iter().skip(Dial::ALL.len()).zip(Switch::ALL) {
+            assert_eq!(
+                id,
+                switch.id(),
+                "a switch arrived at the picture out of order"
+            );
+            assert_eq!(
+                *value,
+                f64::from(ui.switch_value(&plugin.params, switch)),
+                "{} is not captured as the panel shows it",
+                switch.label()
+            );
+        }
+        // And the file keeps exactly what it was given.
+        let path = frost::scratch::claim("echo-picture").join("nice-echo-presets.ron");
+        let mut collection = nice_common::presets::Collection::default();
+        collection.insert("loud".into(), picture.clone());
+        collection.save(&path).unwrap();
+        let (again, problem) = nice_common::presets::Collection::load(&path);
+        assert!(problem.is_none());
+        assert_eq!(again.name(0), Some("loud"));
+    }
+
+    #[test]
+    fn the_host_state_carries_the_current_preset_name() {
+        // The name in the header must survive the only persistence a DAW or
+        // the rack has: the plugin's own state blob, fields included.
+        use super::*;
+        use nice_plug::prelude::Params;
+
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        assert_eq!(ui.stored_preset(&plugin.params), None);
+        ui.store_preset(&plugin.params, Some("warm".into()));
+        let fields = plugin.params.serialize_fields();
+        assert_eq!(
+            fields.get("current_preset").map(String::as_str),
+            Some("\"warm\""),
+            "the name must ride in the host's state"
+        );
+
+        // And a restored instance wakes knowing its own name, as the host
+        // hands state back after deserialize_fields.
+        let again = crate::EchoPlugin::default();
+        let mut restored = std::collections::BTreeMap::new();
+        restored.insert(
+            "current_preset".to_owned(),
+            fields["current_preset"].clone(),
+        );
+        again.params.deserialize_fields(&restored);
+        assert_eq!(
+            again.params.current_preset.read().unwrap().as_deref(),
+            Some("warm")
+        );
+    }
+
+    #[test]
+    fn an_applied_picture_moves_every_control_it_names() {
+        use super::*;
+
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let jump: nice_common::presets::Values =
+            vec![("intensity".into(), 0.25), ("echo_switch".into(), 1.0)];
+        ui.apply_picture(&plugin.params, &jump);
+        assert!((plugin.shared.intensity.load() - 0.25).abs() < 1e-6);
+        assert_eq!(plugin.shared.echo_switch.load(), 1);
+        // Ids the panel does not own are left alone, not guessed at.
+        let stray: nice_common::presets::Values = vec![("no_such_thing".into(), 0.5)];
+        ui.apply_picture(&plugin.params, &stray);
+        assert!((plugin.shared.intensity.load() - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_factory_picture_is_the_picture_a_fresh_panel_shows() {
+        // `new` on the load list means "as it was born"; the panel's own idea
+        // of its defaults (its parameters, read live) and the shared state a
+        // fresh instance is constructed with must be the same picture.
+        use super::*;
+
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let born = ui.default_picture();
+        let fresh = ui.capture_picture(&plugin.params);
+        assert_eq!(
+            born, fresh,
+            "the factory picture and a fresh panel disagree"
+        );
+        assert_eq!(born.len(), Dial::ALL.len() + Switch::ALL.len());
+    }
+
+    #[test]
+    fn the_first_touch_after_a_settle_remembers_the_picture_it_leaves() {
+        use super::*;
+
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        ui.store_preset(&plugin.params, Some("warm".into()));
+        assert!(!ui.compare.anchored(), "a fresh panel has given up nothing");
+
+        ui.set_dial(&plugin.params, Dial::Intensity, 0.9);
+        assert!(
+            ui.compare.anchored(),
+            "the first edit remembers the picture it walked away from"
+        );
+
+        // Later edits belong to the same excursion: a space steps onto the
+        // untouched picture, intensity back at the value it was born with.
+        ui.set_dial(&plugin.params, Dial::Intensity, 0.3);
+        ui.set_switch(&plugin.params, Switch::Type, 1);
+        let live = ui.capture_picture(&plugin.params);
+        let back = ui
+            .compare
+            .toggle(Some("warm".into()), live)
+            .expect("the untouched picture is remembered");
+        let born = crate::EchoPlugin::default();
+        let intensity = back
+            .iter()
+            .find(|(id, _)| id == "intensity")
+            .map(|(_, value)| *value)
+            .expect("the picture names its dials by id");
+        assert_eq!(intensity, born.shared.intensity.load() as f64);
+
+        // Enter settles it: the shown picture is the current one and the
+        // next touch starts a fresh memory.
+        assert_eq!(ui.compare.commit(), Some(Some("warm".into())));
+        assert!(!ui.compare.anchored());
     }
 }
 

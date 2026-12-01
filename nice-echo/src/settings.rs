@@ -41,6 +41,9 @@ pub struct EchoPreferences {
     pub bass: Option<f32>,
     pub echo_switch: Option<i32>,
     pub output_level: Option<i32>,
+    /// The slot the panel last saved into or loaded from — the host keeps
+    /// this in the plugin's state; here it is the standalone's equivalent.
+    pub current_preset: Option<String>,
 }
 
 impl nice_common::Preferences for EchoPreferences {
@@ -71,6 +74,7 @@ impl nice_common::Preferences for EchoPreferences {
             && self.bass.is_none()
             && self.echo_switch.is_none()
             && self.output_level.is_none()
+            && self.current_preset.is_none()
     }
 }
 

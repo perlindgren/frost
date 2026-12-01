@@ -396,6 +396,14 @@ pub struct EchoParams {
     /// The output-level selector: H, M, L, the service manual's jacks.
     #[id = "output_level"]
     pub output_level: IntParam,
+
+    /// The slot this panel last saved into or loaded from — the name the
+    /// header shows. Not a parameter no host turns: it is the plugin's own
+    /// state, written down beside the parameters by every DAW and the rack
+    /// and brought back with the session, so a reopened panel opens knowing
+    /// its own name. The standalone keeps the same name in its settings file.
+    #[persist = "current_preset"]
+    pub current_preset: std::sync::RwLock<Option<String>>,
 }
 
 impl Default for EchoParams {
@@ -507,6 +515,7 @@ impl Default for EchoParams {
             bass: knob("Bass", 0.5),
             echo_switch: stepped("Echo/Normal", 0, 0, &ECHO_SWITCH_LABELS),
             output_level: stepped("Output Level", 0, 0, &OUTPUT_LEVEL_LABELS),
+            current_preset: std::sync::RwLock::new(None),
         }
     }
 }
@@ -670,6 +679,14 @@ pub(crate) fn seed_standalone_params(
         &params.output_level,
         prefs.output_level,
     );
+    // The preset's name is state rather than a control: nothing to seed in
+    // the cells, only the name for the header to show.
+    if let Some(name) = prefs.current_preset.clone() {
+        *params
+            .current_preset
+            .write()
+            .expect("Poisoned RwLock on write") = Some(name);
+    }
 }
 
 impl Default for EchoPlugin {
