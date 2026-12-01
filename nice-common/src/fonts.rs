@@ -92,12 +92,12 @@ mod tests {
     /// Read by hand rather than with a JSON parser because the map is a flat
     /// object of `"name": number` pairs, and this is the only thing in the
     /// workspace that reads it.
-    fn code_point(name: &str) -> u32 {
+    fn code_point(map: &str, name: &str) -> u32 {
         let key = format!("\"{name}\": ");
-        let at = NAMES
+        let at = map
             .find(&key)
             .unwrap_or_else(|| panic!("the name map has no '{name}'"));
-        NAMES[at + key.len()..]
+        map[at + key.len()..]
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect::<String>()
@@ -119,7 +119,7 @@ mod tests {
         ] {
             assert_eq!(
                 glyph as u32,
-                code_point(name),
+                code_point(NAMES, name),
                 "'{name}' is not the glyph this constant names"
             );
         }

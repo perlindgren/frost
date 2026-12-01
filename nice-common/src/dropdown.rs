@@ -52,6 +52,14 @@ impl Frame {
     }
 }
 
+/// The size a popup's rows speak at: larger than the closed field that
+/// opened it, shortened so a low window still shows them whole. Exposed
+/// because anything drawn flush with a popup — the selector below, a name
+/// field under a preset list — must measure what the popup will draw.
+pub fn menu_size(layout: &DropdownLayout, fit: f32) -> f32 {
+    (18.7 * fit).min(layout.item_half[1] * (18.7 / 13.0))
+}
+
 impl DropdownLayout {
     /// Below `anchor` when the list fits there, otherwise on the roomier side of
     /// it — the behaviour a settings row has always had.
@@ -100,6 +108,33 @@ impl DropdownLayout {
         );
         layout.move_to([0.0, 0.0]);
         layout
+    }
+
+    /// Widen the box until a row can say the widest of its strings — `widest`
+    /// measured by the caller at the size the rows are drawn at — and then
+    /// keep the promise every placement makes: the box grows only as wide as
+    /// the window allows, and an edge keeps no part of it. A popup that grew
+    /// against an edge slides back inside, taking its items, its track and
+    /// its rows with it. `draw_dropdown` does this itself; anything drawn
+    /// flush with a popup — a name field under it, say — calls it with the
+    /// same strings, so it lands on the box that is actually drawn.
+    pub fn fit_to(&mut self, window: [f32; 2], fit: f32, widest: f32, scrollbar: f32) {
+        let room = widest / 2.0 + 4.0 * fit + scrollbar;
+        if room > self.item_half[0] {
+            let margin = (6.0 * fit).min(window[0].min(window[1]) / 4.0);
+            let grown = (self.half[0] + room - self.item_half[0]).min(window[0] / 2.0 - margin);
+            let extra = (grown - self.half[0]).max(0.0);
+            self.half[0] += extra;
+            self.item_half[0] += extra;
+            self.track_x += extra;
+        }
+        let limit = (window[0] / 2.0 - self.half[0]).max(0.0);
+        let shift = self.center[0].clamp(-limit, limit) - self.center[0];
+        if shift != 0.0 {
+            self.center[0] += shift;
+            self.item_x += shift;
+            self.track_x += shift;
+        }
     }
 
     /// Everything that does not depend on where the popup goes: how many rows fit
@@ -263,9 +298,51 @@ mod tests {
             anchored.visible
         );
     }
+    #[test]
+    fn a_wide_row_grows_a_popup_without_ever_leaving_the_window() {
+        // The preset list hangs off an icon near the window's right edge and
+        // carries names wider than the field that opened it. The box may grow
+        // to say them — but the edge keeps no part of it, and the items and
+        // the track ride along with the slide, so nothing points at ink that
+        // is not there.
+        for [w, h] in [
+            [620.0f32, 320.0],
+            [900.0, 520.0],
+            [240.0, 120.0],
+            [300.0, 900.0],
+        ] {
+            let fit = (w / 720.0).min(h / 440.0).max(0.45);
+            let anchor = [w / 2.0 - 40.0 * fit, h / 4.0];
+            for widest in [0.0, 60.0 * fit, 240.0 * fit, 4000.0] {
+                for scrollbar in [0.0, 10.0 * fit] {
+                    let mut layout =
+                        DropdownLayout::new([w, h], anchor, [14.0 * fit, 14.0 * fit], fit, 6);
+                    layout.fit_to([w, h], fit, widest, scrollbar);
+                    let right = layout.center[0] + layout.half[0];
+                    let left = layout.center[0] - layout.half[0];
+                    assert!(
+                        right <= w / 2.0 + 0.001 && left >= -w / 2.0 - 0.001,
+                        "a {widest}-wide popup left the {w}x{h} window: [{left}, {right}]"
+                    );
+                    assert!(
+                        layout.item_x + layout.item_half[0] <= right + 0.001
+                            && layout.item_x - layout.item_half[0] >= left - 0.001,
+                        "the items stayed behind the slide"
+                    );
+                    assert!(
+                        layout.track_x + layout.track_half[0] <= right + 0.001,
+                        "the track stayed behind the slide"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "widgets")]
 mod selector;
 #[cfg(feature = "widgets")]
-pub use selector::{DropdownResponse, Placement, draw_dropdown};
+pub use selector::{
+    DropdownResponse, FIELD_CARET, FIELD_HALF_HEIGHT, Placement, draw_dropdown, draw_field,
+    field_half_width,
+};
