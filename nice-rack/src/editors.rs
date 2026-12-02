@@ -23,6 +23,83 @@ enum Frame {
     #[cfg(target_os = "linux")]
     X11(x11::Frame),
 }
+/// The editor frame's size pump: move the plugin's GUI child to the
+/// rectangle the sizing loop is about to give the frame, before that
+/// rectangle is shown.
+///
+/// The frame has no content of its own — the plugin's child window *is*
+/// the content — so pumping the frame means pumping the child: `MoveWindow`
+/// takes effect synchronously, the child's `WM_SIZE` makes the plugin
+/// resize and paint there and then, and when the frame's rectangle lands
+/// on screen the child already fills it drawn. Without this the news
+/// travels the long way (`frame → host → CLAP → plugin → child`), one
+/// event-loop beat behind the compositor's stretched picture of the old
+/// one — the black edge at a drag's growing border.
+///
+/// `context` is the frame's own `HWND`, the integer attach was handed.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "the `Pump` contract requires an `unsafe fn`")]
+// SAFETY: called only from the frame's own window procedure, on the
+// thread that owns it, with the `HWND` this module attached; moving the
+// frame's children is exactly what the `Resized` arm below does, one
+// message earlier.
+unsafe extern "system" fn fill_ahead(context: *mut std::ffi::c_void, width: u32, height: u32) {
+    let moved = rack_window_input::fill_plugin_child_at(context as isize, width, height);
+    // The trace of the one line the pump pays per mouse message: the
+    // feature gates the call itself, so a shipped build does not even
+    // format inside the sizing loop.
+    #[cfg(feature = "trace")]
+    pump_trace(&format!("fill_ahead {width:>4}x{height:<4} moved={moved}"));
+    #[cfg(not(feature = "trace"))]
+    let _ = moved;
+}
+
+/// One line to the `NICE_TRACE` file when the `trace` feature is compiled
+/// in and the variable names one; silent otherwise. The pump calls run
+/// inside a sizing loop, where an unasked-for file write is a stall nobody
+/// wanted. The cold call sites — once per frame open — format for this
+/// even with the feature off; the hot one above gates its own call.
+#[cfg(windows)]
+fn pump_trace(line: &str) {
+    #[cfg(feature = "trace")]
+    {
+        use std::io::Write;
+        let Ok(path) = std::env::var("NICE_TRACE") else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    #[cfg(not(feature = "trace"))]
+    let _ = line;
+}
+
+/// Whether the system's sizing loop holds this frame right now — the
+/// user is dragging its border or title bar at this moment. The frame's
+/// pump watches the loop's enter and exit messages, so its table is the
+/// nearest thing to a direct answer; and it is exactly the frames that
+/// pump watches whose `Resized` events arrive mid-drag, interleaved
+/// with the loop's own steps.
+#[cfg(windows)]
+fn frame_is_sizing(window: &Window) -> bool {
+    rack_window_input::window_hwnd(window).is_some_and(frost::embedded::is_sizing)
+}
+
+/// Nowhere but Windows does a border drag keep a window's messages from
+/// the event loop, so everywhere else every `Resized` is a settled one
+/// and negotiation always runs.
+#[cfg(not(windows))]
+fn frame_is_sizing(_window: &Window) -> bool {
+    false
+}
 #[derive(Default)]
 pub(crate) struct Windows {
     windows: BTreeMap<NodeId, Frame>,
@@ -50,6 +127,11 @@ pub(crate) struct Windows {
     /// to hand them back to, which keeps a plugin from being asked to destroy its
     /// interface while its audio is still being pulled.
     dismissed: Vec<NodeId>,
+    /// Frames a border drag ended on while negotiation stood down (see the
+    /// `Resized` arm). The size the cursor left the frame at still has to be
+    /// agreed with the plugin — but only once the sizing loop lets the frame
+    /// go, which is what `settle_drags` waits for.
+    settle: Vec<NodeId>,
     /// The second windowing loop, up only when frost itself runs on Wayland and
     /// an editor has been asked for. A start that fails (no XWayland) is retried
     /// at the next asking rather than remembered as broken.
@@ -125,6 +207,7 @@ impl Windows {
         self.x11_pending.remove(&id);
         self.wanted.retain(|wanted| *wanted != id);
         self.pending.retain(|pending| *pending != id);
+        self.settle.retain(|dragged| *dragged != id);
         #[cfg(target_os = "linux")]
         if self.wanted.is_empty() && self.x11.is_none() {
             self.x11_starting = None;
@@ -143,6 +226,18 @@ impl Windows {
         {
             service.close(id);
         }
+        // Unarm the drag pump with the frame it pumped. The window's own
+        // destroy message would do this too (`fill_ahead`'s pump lives in
+        // a table the destroy message prunes), but asking is honest
+        // hygiene: the pump stops the moment the frame is finished with.
+        #[cfg(windows)]
+        if let Some(Frame::Winit(window)) = self.windows.get(&id)
+            && let Some(hwnd) = rack_window_input::window_hwnd(&**window)
+        {
+            frost::embedded::detach_size_pump(hwnd);
+            let _ = window_position::unlock(&**window);
+        }
+        self.settle.retain(|dragged| *dragged != id);
         self.windows.remove(&id);
     }
     /// Close every frame whose plugin no longer has an editor.
@@ -269,6 +364,10 @@ impl Windows {
         // on the queue: dropping a plugin into the rack is not a request to
         // close the editors of the plugins that were already there.
         self.requeue_wanted();
+        // Drags that ended while negotiation stood down come to terms with
+        // their plugins here — once, and only once, the sizing loop has let
+        // the frame go.
+        self.settle_drags(runtime);
         if let Some(session) = &mut runtime.session {
             for id in std::mem::take(&mut self.dismissed) {
                 session.close_editor(id);
@@ -401,6 +500,51 @@ impl Windows {
             })();
             match result {
                 Ok(window) => {
+                    // Arm the drag pump on the frame itself: its sizing
+                    // loop runs while the border is held, and every
+                    // rectangle it proposes gets its child moved before
+                    // the rectangle shows (see `fill_ahead`).
+                    //
+                    // And ask the plugin what shape it insists on, so the
+                    // frame's own sizing loop never proposes another: the
+                    // `WM_SIZING` lock edits the drag rect live, the way
+                    // the standalone plugin clamps its border drags. A
+                    // drag that stays legal never has to snap back when
+                    // it ends. The answer is asked once, here: a plugin
+                    // that changes the shape it insists on mid-session
+                    // keeps this clamp until the frame reopens — accepted,
+                    // because a plugin is either freely resizable or
+                    // locked and does not switch (see `docs/windows-size-
+                    // pump.md`, "A known edge").
+                    #[cfg(windows)]
+                    if let Some(hwnd) = rack_window_input::window_hwnd(&*window) {
+                        let armed = frost::embedded::attach_size_pump(
+                            hwnd,
+                            fill_ahead,
+                            hwnd as *mut std::ffi::c_void,
+                        );
+                        pump_trace(&format!("frame pump armed hwnd={hwnd} ok={armed}"));
+                        let shape = runtime
+                            .session
+                            .as_mut()
+                            .and_then(|session| session.editor_shape(id));
+                        pump_trace(&format!("editor shape for {id:?}: {shape:?}"));
+                        match shape.and_then(|shape| shape.ratio) {
+                            Some(ratio) => {
+                                let minimum =
+                                    shape.and_then(|shape| shape.minimum).unwrap_or([200, 100]);
+                                let locked = window_position::lock_ratio(
+                                    &*window,
+                                    ratio,
+                                    [f64::from(minimum[0]), f64::from(minimum[1])],
+                                );
+                                pump_trace(&format!("frame {hwnd} ratio lock: {locked:?}"));
+                            }
+                            None => {
+                                let _ = window_position::unlock(&*window);
+                            }
+                        }
+                    }
                     self.windows.insert(id, Frame::Winit(window));
                 }
                 // A plugin that will not open an editor should not be asked
@@ -413,6 +557,57 @@ impl Windows {
                     self.forget(id);
                     runtime.message = error;
                 }
+            }
+        }
+    }
+    /// Ask the plugin what shape a frame may be and, when the answer is not
+    /// the size asked for, ask the frame for the answer instead — which
+    /// re-enters the `Resized` arm with the corrected size and agrees it
+    /// there. True when the frame already wears the agreed size.
+    fn negotiate_size(
+        &self,
+        node: NodeId,
+        window: &Window,
+        size: [u32; 2],
+        runtime: &mut Runtime,
+    ) -> bool {
+        let mut accepted = true;
+        if let Some(session) = &mut runtime.session {
+            match session.resize_editor(node, size) {
+                Ok(adjusted) if adjusted != size => {
+                    accepted = false;
+                    let _ = window.request_inner_size(api_size(window, adjusted));
+                }
+                Ok(_) => {}
+                Err(error) => runtime.message = error,
+            }
+        }
+        accepted
+    }
+    /// Agree the sizes of frames whose drag has just ended with their
+    /// plugins (see the `Resized` arm for why a running drag is not
+    /// negotiated with). A frame still held by its sizing loop is left on
+    /// the list for the next beat; a frame that is gone has nothing left to
+    /// settle.
+    fn settle_drags(&mut self, runtime: &mut Runtime) {
+        let settling = std::mem::take(&mut self.settle);
+        for node in settling {
+            let Some(window) = (match self.windows.get(&node) {
+                Some(Frame::Winit(window)) => Some(Arc::clone(window)),
+                #[cfg(target_os = "linux")]
+                Some(Frame::X11(_)) | None => None,
+                #[cfg(not(target_os = "linux"))]
+                None => None,
+            }) else {
+                continue;
+            };
+            if frame_is_sizing(&window) {
+                self.settle.push(node);
+                continue;
+            }
+            let size = api_dimensions(&window, window.inner_size());
+            if self.negotiate_size(node, &window, size, runtime) {
+                rack_window_input::fill_plugin_child(&*window);
             }
         }
     }
@@ -445,15 +640,45 @@ impl Windows {
                 ));
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                let size = api_dimensions(window, *size);
-                if let Some(session) = &mut runtime.session {
-                    match session.resize_editor(node, size) {
-                        Ok(adjusted) if adjusted != size => {
-                            let _ = window.request_inner_size(api_size(window, adjusted));
-                        }
-                        Ok(_) => {}
-                        Err(error) => runtime.message = error,
+                let window = Arc::clone(window);
+                let size = api_dimensions(&window, *size);
+                // While the sizing loop holds the frame, the cursor is the
+                // authority and `fill_ahead` has drawn its size into the
+                // child already; the plugin's answer still describes the
+                // size from a round trip ago, and asserting it over every
+                // proposed step would rubber-band the frame back each time
+                // the user moves the border — which is the flicker this
+                // replaced. A drag is agreed with the plugin when the loop
+                // has released the frame; see `settle_drags`.
+                //
+                // Negotiating at rest happens before anything fills the
+                // frame: the answer may correct the request — a
+                // fixed-ratio plugin answers the cursor's rectangle with
+                // its own — and the correction re-enters this arm with the
+                // accepted size. Filling first would show the plugin its
+                // uncorrected shape, and the negotiation, which starts
+                // from what the plugin already is, would then agree with
+                // the stretch instead of the ratio.
+                let accepted = if frame_is_sizing(&window) {
+                    if !self.settle.contains(&node) {
+                        self.settle.push(node);
                     }
+                    true
+                } else {
+                    self.settle.retain(|dragged| *dragged != node);
+                    self.negotiate_size(node, &window, size, runtime)
+                };
+                // Stretch the plugin's GUI over the frame the beat this
+                // message arrives, without waiting for the plugin to hear
+                // about the size and move it on its own beat: until it does,
+                // the patch of frame the child does not cover is an unpainted
+                // window, and a drag shows that black at its edge for every
+                // step of the round trip. Only the accepted size fills: a
+                // frame that moved on to its correction is about to be this
+                // arm's guest again with the size the plugin agreed to, and
+                // it is that one the screen will show.
+                if accepted {
+                    rack_window_input::fill_plugin_child(&*window);
                 }
                 self.capture(runtime);
             }

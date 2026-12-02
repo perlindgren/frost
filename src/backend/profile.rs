@@ -125,6 +125,10 @@ pub(super) struct FrameProfile {
     reconfigures: u32,
     reconfigure_ms: f64,
     reconfigure_max: f64,
+    /// Who asked for each reconfigure: the count per reason since the last
+    /// report, in first-seen order. A drag that should rebuild once and
+    /// reads `settle 58` says what the settle is actually worth.
+    reconfigure_whys: Vec<(&'static str, u32)>,
     /// Acquires answered `Suboptimal`, which the app answers with a
     /// reconfigure in the same frame. This and the count above together say
     /// whether a long acquire is the display's cadence or a chain being
@@ -181,6 +185,7 @@ impl FrameProfile {
             reconfigures: 0,
             reconfigure_ms: 0.0,
             reconfigure_max: 0.0,
+            reconfigure_whys: Vec::new(),
             suboptimal: 0,
             no_texture: 0,
             idle_ms: 0.0,
@@ -206,13 +211,23 @@ impl FrameProfile {
         self.maxes[at] = self.maxes[at].max(ms);
     }
 
-    /// A swap chain configure, what it cost, and how the app describes the
-    /// chain it now has.
-    pub(super) fn reconfigured(&mut self, ms: f64, surface: impl std::fmt::Display) {
+    /// A swap chain configure, what it cost, how the app describes the
+    /// chain it now has, and the caller that asked for it (see
+    /// [`Self::reconfigure_whys`]).
+    pub(super) fn reconfigured(
+        &mut self,
+        ms: f64,
+        surface: impl std::fmt::Display,
+        why: &'static str,
+    ) {
         self.reconfigures += 1;
         self.reconfigure_ms += ms;
         self.reconfigure_max = self.reconfigure_max.max(ms);
         self.surface = surface.to_string();
+        match self.reconfigure_whys.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, count)) => *count += 1,
+            None => self.reconfigure_whys.push((why, 1)),
+        }
     }
 
     /// An acquire the surface answered `Suboptimal` to.
@@ -301,8 +316,18 @@ impl FrameProfile {
             self.idle_waited,
             self.idle_pumped,
         ));
+        let whys = if self.reconfigure_whys.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = self
+                .reconfigure_whys
+                .iter()
+                .map(|(why, count)| format!("{why} {count}"))
+                .collect();
+            format!(" ({})", parts.join(", "))
+        };
         line.push_str(&format!(
-            "  chain       reconfigured {:5}x avg {:7.3}  max {:7.3} | suboptimal {:5} | no texture {:5}\n",
+            "  chain       reconfigured {:5}x{whys} avg {:7.3}  max {:7.3} | suboptimal {:5} | no texture {:5}\n",
             self.reconfigures,
             if self.reconfigures > 0 {
                 self.reconfigure_ms / f64::from(self.reconfigures)
@@ -331,6 +356,7 @@ impl FrameProfile {
         self.reconfigures = 0;
         self.reconfigure_ms = 0.0;
         self.reconfigure_max = 0.0;
+        self.reconfigure_whys.clear();
         self.suboptimal = 0;
         self.no_texture = 0;
         self.idle_ms = 0.0;

@@ -10,6 +10,11 @@ description = "Project-owned nice-plug/baseview/Frost editor and standalone adap
 default = []
 standalone = ["nice-common/audio-io", "nice-common/asio-host", "dep:plugin-buffer", "dep:crossbeam"]
 unsafe = ["dep:window-position", "window-position/unsafe"]
+# Compiles the size pump's `NICE_TRACE` diagnostics (see `src/window.rs`).
+# Off by default: the pump answers messages inside a sizing loop, where a
+# file write — or even the formatting and environment read that feed one —
+# is a stall nobody asked for.
+trace = []
 
 [dependencies]
 plugin-buffer = { path = "../nice-tuner/crates/plugin-buffer", optional = true }
@@ -27,3 +32,7 @@ macos-metal-view = { path = "../nice-common/crates/macos-metal-view" }
 
 [target.'cfg(windows)'.dependencies]
 window-position = { path = "../nice-tuner/crates/window-position", optional = true }
+# The handle type read off `baseview::PlatformHandle::window_handle` to
+# name this window to frost's size pump, which takes an HWND integer
+# (see `frost::embedded::attach_size_pump`).
+raw-window-handle = "0.6"

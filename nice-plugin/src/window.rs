@@ -27,6 +27,12 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
 
     /// Last geometry successfully written; size changes persist on every OS.
     geom_saved: Cell<Option<WindowGeom>>,
+    /// The geometry the persist path last saw, and when it last wrote:
+    /// a size still changing mid-drag throttles the disk to one write per
+    /// quarter second, while the same size seen twice means the window has
+    /// come to rest and is written at once.
+    geom_pending: Cell<Option<WindowGeom>>,
+    persisted_at: Cell<Option<std::time::Instant>>,
 }
 
 struct Engine<U: frost::Process + 'static> {
@@ -40,6 +46,175 @@ struct Engine<U: frost::Process + 'static> {
     /// repaired with `replace_surface(fresh, format)`.
     embedded: Embedded<U>,
     format: wgpu::TextureFormat,
+    /// The window's scale factor, as the last resize reported it: the
+    /// size pump gets physical pixels and no scale, and answers with
+    /// `Embedded::resize`, which asks for both.
+    scale: f64,
+    /// The window this engine's surface was built on, as an integer
+    /// HWND, when a size pump is armed on it: `Engine::drop` — which runs
+    /// the moment the device-loss path replaces the engine — disarms
+    /// there, because the pump's context is this engine's own address
+    /// and outliving the detach would be a dangling one.
+    #[cfg(windows)]
+    pump_hwnd: Option<isize>,
+    /// The last client size the size pump drew and presented. The `WM_SIZE`
+    /// that reports that rectangle finds `resized()` with this equal to
+    /// the size it carries: the frame that message exists to paint is
+    /// already on screen, and a synchronous repaint there would draw the
+    /// same pixels a second time.
+    #[cfg(windows)]
+    pumped: Option<(u32, u32)>,
+}
+
+impl<U: frost::Process + 'static> Drop for Engine<U> {
+    fn drop(&mut self) {
+        // The pump's context is `*mut Engine` — disarm before this
+        // engine's memory goes, on every path that ends the engine:
+        // teardown, and the device-lost rebuild that swaps in a new one.
+        #[cfg(windows)]
+        if let Some(hwnd) = self.pump_hwnd {
+            frost::embedded::detach_size_pump(hwnd);
+        }
+    }
+}
+
+/// The HWND of a baseview window, for the size-pump calls, which name a
+/// window by handle rather than by a handle-holding trait this crate
+/// does not import everywhere.
+#[cfg(windows)]
+fn pump_target(window: &WindowContext) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    // The temporary `PlatformHandle` lives to the end of the statement,
+    // and `as_raw` copies the handle out of it.
+    window
+        .platform_handle()
+        .window_handle()
+        .ok()
+        .and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        })
+}
+
+/// The size pump's answer for a guest engine: the border drag is about
+/// to give the window a client size — take it, and put a frame of it on
+/// the screen before the rectangle exists. `Embedded::resize` adopts the
+/// size (chain rebuild included), `Embedded::frame` draws and presents,
+/// all synchronously, inside the window's `WM_WINDOWPOSCHANGING`; the
+/// compositor then scales a picture that already is the rectangle's own
+/// to the rectangle, which is the stretch the drag used to show.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the body's single unsafe act.
+unsafe extern "system" fn pump_guest<U: frost::Process + 'static>(
+    context: *mut std::ffi::c_void,
+    width: u32,
+    height: u32,
+) {
+    let _trace = PumpTrace::new(width, height);
+    // SAFETY: `context` is the address of the boxed engine `spawn_engine`
+    // registered it for, and `Engine::drop` disarms before the box dies;
+    // the call arrives on the window's GUI thread — the thread that
+    // built this engine — from inside the window's own message, while no
+    // baseview handler call, the engine's only other borrower, is on the
+    // stack (the sizing loop runs between dispatches, never within one).
+    let engine = unsafe { &mut *(context.cast::<Engine<U>>()) };
+    engine.embedded.resize((width, height), engine.scale);
+    let drawn = engine.embedded.frame();
+    // A failed frame is the engine's own recovery story — surface loss
+    // and device loss are answered by the next `tick`; the pump asks
+    // again at the next mouse move either way. A frame that *landed*
+    // leaves its size for `resized()`: the `WM_SIZE` reporting this
+    // rectangle has nothing left to paint.
+    let drew = drawn.is_ok();
+    engine.pumped = drew.then_some((width, height));
+    _trace.done(drew);
+}
+
+/// One line per pumped frame when the `trace` feature compiled tracing in
+/// and `NICE_TRACE` names a file: proof of exactly which pumped steps drew
+/// and which did not, with the sizes and wall clock to line up against the
+/// probe's samples. With the feature off the type is a fieldless stand-in
+/// and the pump's two instrumented lines compile away — the pump runs
+/// inside a sizing loop, where an unasked-for clock, format or file write
+/// is a stall nobody wanted.
+#[cfg(all(windows, feature = "trace"))]
+struct PumpTrace {
+    begun: std::time::Instant,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(all(windows, feature = "trace"))]
+impl PumpTrace {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            begun: std::time::Instant::now(),
+            width,
+            height,
+        }
+    }
+
+    fn done(self, drew: bool) {
+        pump_trace(&format!(
+            "{:>9.3} s  pump_guest {:>4}x{:<4} {} {:>6.2} ms",
+            process_seconds(),
+            self.width,
+            self.height,
+            if drew { "drew" } else { "skipped" },
+            self.begun.elapsed().as_secs_f64() * 1000.0,
+        ));
+    }
+}
+
+#[cfg(all(windows, not(feature = "trace")))]
+struct PumpTrace;
+
+#[cfg(all(windows, not(feature = "trace")))]
+impl PumpTrace {
+    fn new(_width: u32, _height: u32) -> Self {
+        Self
+    }
+
+    fn done(self, _drew: bool) {}
+}
+
+/// One line to the `NICE_TRACE` file when the `trace` feature is compiled
+/// in and the variable names one; silent otherwise. The cold call sites —
+/// once per engine, never per pumped step — may format unconditionally:
+/// a line is cheap there, and the sink is what costs. The per-frame line
+/// is [`PumpTrace`], whose off form neither formats nor reads anything.
+#[cfg(windows)]
+pub(crate) fn pump_trace(line: &str) {
+    #[cfg(feature = "trace")]
+    {
+        use std::io::Write;
+        let Ok(path) = std::env::var("NICE_TRACE") else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    #[cfg(not(feature = "trace"))]
+    let _ = line;
+}
+
+/// Seconds since some fixed point in this process's life, for stamping
+/// trace lines so a rack's lines and a plugin's lines sort together.
+#[cfg(all(windows, feature = "trace"))]
+fn process_seconds() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
 }
 
 impl<U: frost::Process + 'static> PluginWindow<U> {
@@ -69,6 +244,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             chord: Cell::new(Chord::default()),
             chords,
             geom_saved: Cell::new(None),
+            geom_pending: Cell::new(None),
+            persisted_at: Cell::new(None),
         };
         this.frame.spawn_engine()?;
         #[cfg(all(windows, feature = "unsafe"))]
@@ -78,9 +255,45 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
                 this.state.pending_position(),
             );
         }
+        // Arm the drag lock before the first border drag: the sizing loop
+        // asks WM_SIZING before it has ever sent a WM_SIZE, so waiting for
+        // resized() would leave the first drag's first step unclamped.
+        #[cfg(all(windows, feature = "unsafe"))]
+        this.update_drag_lock();
         this.state.resized(this.window.size());
         this.persist_geometry();
         Ok(this)
+    }
+
+    /// Keep the Windows border-drag loop locked to the current hint. A
+    /// failed lock is not worth an error: resized()'s correction still
+    /// keeps the window on its ratio, just less smoothly.
+    #[cfg(all(windows, feature = "unsafe"))]
+    fn update_drag_lock(&self) {
+        if !self.standalone {
+            return;
+        }
+        let hint = self
+            .state
+            .resize_hint()
+            .unwrap_or(self.frame.config.resize_hint);
+        let minimum = self
+            .state
+            .minimum_size()
+            .unwrap_or(self.frame.config.min_size);
+        let locked = if hint.preserve_aspect_ratio
+            && hint.aspect_ratio_width > 0
+            && hint.aspect_ratio_height > 0
+        {
+            window_position::lock_ratio(
+                &self.window.platform_handle(),
+                hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64,
+                [minimum.width as f64, minimum.height as f64],
+            )
+        } else {
+            window_position::unlock(&self.window.platform_handle())
+        };
+        let _ = locked;
     }
 
     /// Poll placement where the platform wrapper exposes it. Size persistence
@@ -117,12 +330,35 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         if self.geom_saved.get() == Some(geometry) {
             return;
         }
+        if self.geom_pending.get() != Some(geometry) {
+            self.geom_pending.set(Some(geometry));
+            if self
+                .persisted_at
+                .get()
+                .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(250))
+            {
+                return; // Mid-resize flood: write when the size comes to rest.
+            }
+        }
         match self.state.save_geometry(geometry) {
             Ok(()) => self.geom_saved.set(Some(geometry)),
             Err(error) => eprintln!(
                 "{}: could not save window geometry: {error}",
                 self.frame.config.title
             ),
+        }
+        self.persisted_at.set(Some(std::time::Instant::now()));
+    }
+}
+
+#[cfg(all(windows, feature = "unsafe"))]
+impl<U: frost::Process + 'static> Drop for PluginWindow<U> {
+    fn drop(&mut self) {
+        if self.standalone {
+            // The subclass dies with the window, but dropping the lock-table
+            // entry keeps a later window that reuses the HWND number from
+            // inheriting a stale aspect ratio.
+            let _ = window_position::unlock(&self.window.platform_handle());
         }
     }
 }
@@ -192,6 +428,13 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
             .state
             .minimum_size()
             .unwrap_or(self.frame.config.min_size);
+        // On Windows an interactive border drag is driven by the OS's modal
+        // sizing loop, which re-asserts its own rect every mouse message;
+        // correcting from resized() afterwards makes it rubber-band. Lock the
+        // drag at its source instead (WM_SIZING) so WM_SIZE arrives on the
+        // ratio and the correction below only answers programmatic resizes.
+        #[cfg(all(windows, feature = "unsafe"))]
+        self.update_drag_lock();
         if self.standalone && hint.preserve_aspect_ratio {
             let previous = self.state.logical_size();
             if let Some([width, height]) = crate::sizing::aspect_size(
@@ -212,16 +455,53 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         macos_metal_view::prepare(&self.window.platform_handle(), new_size.scale_factor)
             .map_err(|error| HandlerError::from(std::io::Error::other(error)))?;
 
-        let Ok(mut guard) = self.frame.engine.try_borrow_mut() else {
+        // The size pump may have drawn this message's frame inside the
+        // message that proposed its rectangle; if it did, the synchronous
+        // paint below would draw the same pixels a second time — a full
+        // frame's cost, once per drag step.
+        #[cfg(windows)]
+        let mut painted_by_pump = false;
+        {
+            let Ok(mut guard) = self.frame.engine.try_borrow_mut() else {
+                return Ok(());
+            };
+            if let Some(engine) = guard.as_mut() {
+                // The embedded engine takes a size at once off macOS —
+                // layout and chain both (see `Embedded::resize`) — and
+                // the synchronous paint below lands content on it before
+                // the next composite. During a border drag the size pump
+                // has usually drawn this exact rectangle already, inside
+                // the message that proposed it; this call answers the
+                // resizes the pump does not see — a host panel moved by
+                // its DAW, a programmatic size — and reduces to a
+                // no-op comparison when the pump got there first.
+                engine.scale = new_size.scale_factor;
+                engine.embedded.resize(
+                    (new_size.physical.width, new_size.physical.height),
+                    new_size.scale_factor,
+                );
+                // The record belongs to the pumped size, and this is the
+                // message that reports it: consumed here, matched or not.
+                #[cfg(windows)]
+                {
+                    let now = (new_size.physical.width, new_size.physical.height);
+                    painted_by_pump = engine.pumped == Some(now);
+                    engine.pumped = None;
+                }
+            }
+        }
+        #[cfg(windows)]
+        if painted_by_pump {
             return Ok(());
-        };
-        if let Some(engine) = guard.as_mut() {
-            // Embedded debounces swap-chain rebuilds internally (settles 100ms
-            // after the last size event; scale changes apply instantly).
-            engine.embedded.resize(
-                (new_size.physical.width, new_size.physical.height),
-                new_size.scale_factor,
-            );
+        }
+        // Windows's modal sizing loop keeps mouse messages queued for the
+        // whole drag, starving WM_PAINT and baseview's redraw timer alike:
+        // the border would trail nothing while the content caught up only
+        // at pointer pauses. Paint the just-resized surface synchronously.
+        // The engine borrow above is released: this re-enters draw().
+        #[cfg(all(windows, feature = "unsafe"))]
+        if self.standalone {
+            let _ = window_position::redraw_now(&self.window.platform_handle());
         }
         Ok(())
     }
@@ -231,7 +511,9 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
 // when the editor closes.
 struct FrameDriver<U: frost::Process + 'static> {
     window: WindowContext,
-    engine: RefCell<Option<Engine<U>>>,
+    /// Boxed so the size pump can hold the engine's address across the
+    /// handler's own relocations (see `spawn_engine`).
+    engine: RefCell<Option<Box<Engine<U>>>>,
     factory: Factory<U>,
     config: WindowConfig,
     gui_context: Option<nice_plug::context::gui::GuiContext>,
@@ -360,11 +642,31 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
             EmbeddedConfig::default(),
         );
 
-        *self.engine.borrow_mut() = Some(Engine {
+        // The engine lives in a box: the size pump is armed on the box's
+        // address, and a box's contents do not move when anything else
+        // does — the `RefCell`, the `FrameDriver`, the window handler
+        // itself may be relocated freely without disturbing it.
+        let mut engine = Box::new(Engine {
             instance,
             embedded,
             format,
+            scale,
+            #[cfg(windows)]
+            pump_hwnd: pump_target(&self.window),
+            #[cfg(windows)]
+            pumped: None,
         });
+        // A border drag of this window will now draw each size it is
+        // about to show before showing it (`frost::embedded`'s size
+        // pump); a panel inside a host has no border to drag, but every
+        // rectangle the host proposes for it gets the same answer.
+        #[cfg(windows)]
+        if let Some(hwnd) = engine.pump_hwnd {
+            let engine_ptr: *mut Engine<U> = std::ptr::from_mut(&mut *engine);
+            let armed = frost::embedded::attach_size_pump(hwnd, pump_guest::<U>, engine_ptr.cast());
+            crate::window::pump_trace(&format!("guest pump armed hwnd={hwnd} ok={armed}"));
+        }
+        *self.engine.borrow_mut() = Some(engine);
         Ok(())
     }
 

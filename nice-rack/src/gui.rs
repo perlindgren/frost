@@ -2275,9 +2275,14 @@ pub fn run(
         scene,
         ui,
         frost::Config {
-            // Prefer lower presentation latency for the rack without changing
-            // the buffering default used by games and other Frost applications.
-            frame_latency: 1,
+            // The default depth, after trying `frame_latency: 1` for
+            // presentation latency: with vsync on, a depth-1 chain waits on
+            // the display inside `present` every frame — and during a border
+            // drag that wait happens inside the drag pump's own message
+            // handling, on the thread the pump needs to move the window. The
+            // extra buffer trades one frame of mouse-to-photon latency for a
+            // UI thread free to keep up with the drag.
+            frame_latency: 2,
             window_size: Some(size),
             escape_exits: false,
             close_exits: false,

@@ -402,9 +402,14 @@ impl Canvas {
     ///
     /// The shaping is the memoized one (`text::shaped`): a UI that measures
     /// a label to place it and then draws that same label pays for the
-    /// shaping once, not once for the ruler and once for the pixels.
+    /// shaping once, not once for the ruler and once for the pixels. The
+    /// shaping happens at the whole-pixel raster size the draw path uses
+    /// (see `expand_text_list`), so measure and draw agree — and a UI that
+    /// rescales its fonts while resizing sees the same cached shape until
+    /// the raster size crosses a pixel.
     pub fn text_width(&self, font: &Arc<[u8]>, text: &str, size: f32, weight: f32) -> f32 {
-        text::shaped(font, text, size, weight).map_or(0.0, |l| l.width)
+        let raster = (size * self.scale).round().max(1.0);
+        text::shaped(font, text, raster, weight).map_or(0.0, |l| l.width / self.scale)
     }
 
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call
@@ -1519,8 +1524,18 @@ fn expand_text_list(
             } => {
                 // The physical raster size: what `text::layout` and
                 // `text::rasterize` bake, so the atlas's texels are the
-                // panel pixels a glyph will cover.
-                let raster = size * scale;
+                // panel pixels a glyph will cover — rounded to whole
+                // pixels. A panel that rescales its fonts smoothly (a
+                // resized editor's fit factor) would otherwise mint a
+                // fresh float size on every mouse message, and every
+                // fresh size is a fresh atlas: the whole glyph set
+                // re-rasterizes per drag step, and text — normally the
+                // frame's cheapest phase at a tenth of a millisecond —
+                // stalls the resize loop for tens of them. Two sizes
+                // half a pixel apart rasterize identically for the eye
+                // and are indistinguishable in the atlas, so rounding
+                // the key costs nothing the drag takes back.
+                let raster = (size * scale).round().max(1.0);
                 // A broken font leaves the text undrawn; `Shape::text`
                 // validates the font up front, so this only guards a buffer
                 // that turned out unreadable.
@@ -1669,7 +1684,11 @@ mod tests {
                     let anchor = [258.0, 182.0];
                     canvas.text(anchor[0], anchor[1], &font, label, 19.8, 650.0, WHITE, 0.0);
                     let mut expected = canvas.user_to_pixel().apply(anchor);
-                    let raster = 19.8 * scale;
+                    // The expansion shapes and rasters at the whole-pixel
+                    // size (see `expand_text_list`), so the expectation
+                    // quantizes the same way — the metrics to match are the
+                    // ones the drawn glyphs actually have.
+                    let raster = (19.8 * scale).round().max(1.0);
                     let layout = text::layout(&font, label, raster, 650.0).unwrap();
                     let (lo, hi) = text_ink_bounds(&layout, |id| {
                         let r = text::rasterize(&font, id, raster, 650.0)?;

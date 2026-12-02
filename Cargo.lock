@@ -1210,6 +1210,7 @@ dependencies = [
  "wayland-client",
  "web-sys",
  "wgpu",
+ "windows-sys 0.52.0",
  "winit",
 ]
 
@@ -2233,6 +2234,7 @@ dependencies = [
  "nice-plug",
  "plugin-buffer",
  "pollster",
+ "raw-window-handle",
  "wgpu",
  "window-position",
 ]
@@ -2249,6 +2251,7 @@ dependencies = [
  "rack-window-input",
  "rtrb 0.4.1",
  "serde",
+ "window-position",
  "winit",
  "x11-dl",
 ]

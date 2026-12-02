@@ -286,5 +286,134 @@ mod tests {
     }
 }
 
+/// Stretch a plugin GUI that is a child of `parent` over that parent's client
+/// area, and report whether one moved.
+///
+/// The rack's editor frames are windows with no content of their own: what
+/// the user sees is the plugin's GUI window sitting on top of the frame, and
+/// an uncovered patch of frame is an unpainted window, which renders black.
+/// The frame learns its new size before the plugin does — the news travels
+/// `frame → host → CLAP → plugin → child window`, arriving on the plugin's
+/// own beat — so a drag that outgrows the child shows a black edge for as
+/// long as that round trip takes, every step of the drag. Moving the child
+/// to fill the frame the moment the frame's own resize message arrives takes
+/// the round trip out of the picture: the child receives its `WM_SIZE`
+/// synchronously, in this call, and a baseview window paints that message's
+/// answer before it returns — so no frame of black ever reaches the screen.
+///
+/// Only children whose window class is a baseview GUI move: that is a window
+/// a plugin of this process created, in the geometry the host is laying out.
+/// A foreign toolkit sizes its own windows on the resize it is told about,
+/// and a host moving its windows behind the toolkit's back is two owners of
+/// one rectangle — which is how a plugin ends up drawing an editor into a
+/// corner of the panel.
+#[cfg(windows)]
+pub fn fill_plugin_child(parent: &impl HasWindowHandle) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    let Some(frame) = window_hwnd(parent) else {
+        return false;
+    };
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: hwnd comes from the borrowed handle of a live window; `client`
+    // is an initialized local the call fills synchronously.
+    if unsafe { GetClientRect(frame, &mut client) } == 0 || client.right <= 0 || client.bottom <= 0
+    {
+        return false;
+    }
+    fill_plugin_child_at(frame, client.right as u32, client.bottom as u32)
+}
+
+/// Nothing to stretch a child over where there is no child window to move.
+#[cfg(not(windows))]
+pub fn fill_plugin_child(_parent: &impl HasWindowHandle) -> bool {
+    false
+}
+
+/// The Win32 window handle behind a window handle, as a bare integer;
+/// `None` for anything that is not a Win32 window.
+pub fn window_hwnd(window: &impl HasWindowHandle) -> Option<isize> {
+    let Ok(borrowed) = window.window_handle() else {
+        return None;
+    };
+    let raw_window_handle::RawWindowHandle::Win32(handle) = borrowed.as_raw() else {
+        return None;
+    };
+    Some(handle.hwnd.get())
+}
+
+/// [`fill_plugin_child`] at a named size instead of the parent's current
+/// one.
+///
+/// The size is what a resize *proposes*, not yet what the parent has: a
+/// size pump on the parent's `WM_WINDOWPOSCHANGING` calls this while the
+/// client area is still the old rectangle, and every child moved here
+/// answers with its `WM_SIZE` synchronously — so when the parent's
+/// rectangle becomes real on screen, the child already fills it, drawn.
+/// The same fill one message later, after the rectangle landed, is what
+/// [`fill_plugin_child`] is for.
+#[cfg(windows)]
+pub fn fill_plugin_child_at(frame: isize, width: u32, height: u32) -> bool {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW, MoveWindow};
+
+    if width == 0 || height == 0 {
+        return false;
+    }
+    // The child's own class name is how the frame pump names it too: baseview
+    // registers one class per window, every one of them `Baseview-…`.
+    let mut moved = false;
+    let mut child = 0isize;
+    loop {
+        // SAFETY: enumeration accepts a live or stale parent; a destroyed
+        // window yields no child. The name buffer below is sized.
+        let next = unsafe { FindWindowExW(frame, child, null(), null()) };
+        if next == 0 {
+            break;
+        }
+        child = next;
+        let mut name = [0u16; 64];
+        // SAFETY: the buffer is writable for its declared length.
+        let len = unsafe { GetClassNameW(child, name.as_mut_ptr(), name.len() as i32) }
+            .clamp(0, name.len() as i32) as usize;
+        if !name[..len].starts_with(&[
+            b'B' as u16,
+            b'a' as u16,
+            b's' as u16,
+            b'e' as u16,
+            b'v' as u16,
+            b'i' as u16,
+            b'e' as u16,
+            b'w' as u16,
+        ]) {
+            continue;
+        }
+        // SAFETY: `child` is a live handle from this enumeration, same
+        // thread. A child window's position is its parent's client
+        // coordinates, so the fill is the origin and the size given —
+        // screen coordinates here would slide the child down-right by the
+        // frame's own place on the screen, and a child is clipped to its
+        // parent: the editor would vanish and the bare frame show through.
+        // No repaint flag: the child answers `WM_SIZE` synchronously, and
+        // that answer is the repaint.
+        if unsafe { MoveWindow(child, 0, 0, width as i32, height as i32, 0) } != 0 {
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// Nothing to stretch a child over where there is no child window to move.
+#[cfg(not(windows))]
+pub fn fill_plugin_child_at(_frame: isize, _width: u32, _height: u32) -> bool {
+    false
+}
+
 mod thread_cpu;
 pub use thread_cpu::current_thread_cpu_time;

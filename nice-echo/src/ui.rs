@@ -1183,7 +1183,7 @@ impl EchoUi {
             }
             let value = self.switch_value(params, Switch::Selector).clamp(0, 2);
             rows.push(Row {
-                label: "ECHO / REP / SWELL",
+                label: "ECHO/REP/SWELL",
                 readout: ["ECHO", "REP", "SWELL"][value as usize].into(),
                 x: layout.drum_x(5),
                 y: layout.drum_y(),
@@ -1338,7 +1338,7 @@ impl EchoUi {
             row.x,
             row.y - r - 14.0 * fit,
             row.label.into(),
-            9.0 * fit,
+            13.0 * fit,
             MUTED,
         );
         self.text(

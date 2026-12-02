@@ -259,18 +259,20 @@ impl LiveSession {
         let gui = handle
             .get_extension::<PluginGui>()
             .ok_or("Plugin has no editor")?;
-        if gui
-            .get_size(&handle)
-            .is_some_and(|current| [current.width, current.height] == size)
-        {
-            return Ok(size);
-        }
         if !gui.can_resize(&handle) {
             return gui
                 .get_size(&handle)
                 .map(|size| [size.width, size.height])
                 .ok_or("Plugin did not report editor size".into());
         }
+        // `adjust_size` is the plugin's own answer to "what shape may this
+        // be" — its aspect ratio, its size step — so it is asked whatever
+        // the plugin currently claims, not skipped when the request matches
+        // that claim. A host that laid a panel out at an uncorrected size
+        // (a frame stretched to the cursor, a child window filled over the
+        // frame before the negotiation ran) otherwise hears "already that
+        // size" and never says otherwise, and the ratio it insists on goes
+        // missing exactly for the host that asked most recently.
         let size = gui
             .adjust_size(
                 &handle,
@@ -280,8 +282,70 @@ impl LiveSession {
                 },
             )
             .ok_or("Plugin rejected editor size")?;
+        if gui
+            .get_size(&handle)
+            .is_some_and(|current| [current.width, current.height] == [size.width, size.height])
+        {
+            return Ok([size.width, size.height]);
+        }
         gui.set_size(&handle, size).map_err(|e| e.to_string())?;
         Ok([size.width, size.height])
+    }
+    /// What this plugin insists about its editor's shape: an aspect ratio
+    /// it clings to and a minimum size it refuses to go below, for a host
+    /// that wants to clamp its own resize loop.
+    ///
+    /// A pure question: the plugin's own `adjust_size` is asked with three
+    /// probes of deliberately impossible shape — one wide and short, one
+    /// tall and narrow, one tiny. A plugin that clings to a ratio answers
+    /// the first two with its own sizes, and those two answers agree on
+    /// one shape; the wide probe comes back short. A plugin that takes any
+    /// size answers with the probes themselves, and a plugin that only
+    /// steps its size quantizes each probe in its own dimension — neither
+    /// makes the two broken probes agree. The tiny probe comes back at the
+    /// plugin's floor if it has one. `adjust_size` changes nothing in the
+    /// plugin, so the probes are invisible.
+    ///
+    /// `None` means the plugin has no resizable editor to ask about.
+    /// Otherwise `ratio` is its shape if it has one and `minimum` is its
+    /// floor if it reported one, both in the same units `adjust_size`
+    /// speaks.
+    pub fn editor_shape(&mut self, id: NodeId) -> Option<EditorShape> {
+        let owner = self.owners.get_mut(&id)?;
+        let handle = owner.instance.plugin_handle();
+        let gui = handle.get_extension::<PluginGui>()?;
+        if !gui.can_resize(&handle) {
+            return None;
+        }
+        let wide = gui.adjust_size(
+            &handle,
+            GuiSize {
+                width: 1000,
+                height: 611,
+            },
+        )?;
+        let tall = gui.adjust_size(
+            &handle,
+            GuiSize {
+                width: 611,
+                height: 1000,
+            },
+        )?;
+        let tiny = gui.adjust_size(
+            &handle,
+            GuiSize {
+                width: 1,
+                height: 1,
+            },
+        )?;
+        Some(EditorShape {
+            ratio: common_ratio(
+                [wide.width, wide.height],
+                [tall.width, tall.height],
+                [[1000, 611], [611, 1000]],
+            ),
+            minimum: reported_minimum([tiny.width, tiny.height], [1, 1]),
+        })
     }
     pub fn editor_events(&self) -> Vec<(NodeId, EditorEvent)> {
         let mut events = Vec::new();
@@ -393,6 +457,85 @@ impl LiveSession {
         Ok(())
     }
 }
+/// What a plugin insists about its editor's shape, as probed by
+/// [`LiveSession::editor_shape`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorShape {
+    /// `width / height` the plugin bends every proposal onto, if it does.
+    pub ratio: Option<f64>,
+    /// The smallest size it answers with, if refusing the tiny probe told.
+    pub minimum: Option<[u32; 2]>,
+}
+
+/// The floor a plugin refused to go below: an `adjust_size` answer larger
+/// than the probe it was given is the plugin's own minimum, not the size
+/// that was asked for.
+fn reported_minimum(answer: [u32; 2], probe: [u32; 2]) -> Option<[u32; 2]> {
+    (answer[0] > probe[0] || answer[1] > probe[1]).then_some(answer)
+}
+
+/// The ratio two `adjust_size` answers agree on, if they agree on one
+/// rather than merely echoing the probes they were given. See
+/// [`LiveSession::editor_shape`].
+fn common_ratio(wide: [u32; 2], tall: [u32; 2], probes: [[u32; 2]; 2]) -> Option<f64> {
+    if wide == probes[0] || tall == probes[1] || wide[1] == 0 || tall[1] == 0 {
+        return None;
+    }
+    let a = f64::from(wide[0]) / f64::from(wide[1]);
+    let b = f64::from(tall[0]) / f64::from(tall[1]);
+    ((a - b).abs() <= 0.01 * a.max(b)).then_some(a)
+}
+
+#[cfg(test)]
+mod ratio_tests {
+    use super::{EditorShape, common_ratio, reported_minimum};
+
+    const PROBES: [[u32; 2]; 2] = [[1000, 611], [611, 1000]];
+
+    #[test]
+    fn a_plugin_that_answers_both_probes_with_its_own_shape_has_that_ratio() {
+        assert!(
+            common_ratio([899, 383], [899, 383], PROBES)
+                .is_some_and(|r| (r - 899.0 / 383.0).abs() < 1e-9)
+        );
+        assert!(common_ratio([1000, 426], [611, 260], PROBES).is_some());
+    }
+
+    #[test]
+    fn a_plugin_that_takes_the_probes_back_has_no_ratio() {
+        assert!(common_ratio([1000, 611], [611, 1000], PROBES).is_none());
+    }
+
+    #[test]
+    fn a_plugin_that_only_steps_its_size_has_no_ratio() {
+        assert!(common_ratio([1000, 610], [610, 1000], PROBES).is_none());
+    }
+
+    #[test]
+    fn an_answer_larger_than_the_tiny_probe_is_the_plugins_floor() {
+        assert_eq!(
+            reported_minimum([480, 205], [1, 1]),
+            Some([480, 205]),
+            "a plugin that will not go below 480x205 answers the 1x1 probe with its floor"
+        );
+    }
+
+    #[test]
+    fn an_answer_at_the_tiny_probe_reported_no_floor() {
+        assert_eq!(reported_minimum([1, 1], [1, 1]), None);
+    }
+
+    #[test]
+    fn a_shape_can_have_a_floor_without_a_ratio() {
+        let shape = EditorShape {
+            ratio: None,
+            minimum: Some([320, 180]),
+        };
+        assert_eq!(shape.minimum, Some([320, 180]));
+        assert_eq!(shape.ratio, None);
+    }
+}
+
 fn platform_api() -> GuiApiType<'static> {
     #[cfg(target_os = "macos")]
     {

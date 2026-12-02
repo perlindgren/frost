@@ -216,6 +216,15 @@ pub(crate) struct Frost<P: Process> {
     /// A size the window asked for that the engine has not accepted yet, with
     /// the moment it was asked. See [`Frost::note_resize`].
     resize_pending: PendingResize,
+    /// The physical client size the size pump last drew ahead of the
+    /// window's own rectangle, for a border drag's
+    /// `WM_WINDOWPOSCHANGING` answers (see [`size_pump`]). While it
+    /// equals [`Self::pixel_size`], the records are not wrong — they are
+    /// the proposal the window is about to become — and the truth check
+    /// in [`Self::render`], which reads the rectangle the window still
+    /// has, leaves them alone.
+    #[cfg(windows)]
+    pump_px: Option<(u32, u32)>,
     line_pipeline: Option<RenderPipeline>,
     polyline_pipeline: Option<RenderPipeline>,
     circle_pipeline: Option<RenderPipeline>,
@@ -444,6 +453,19 @@ pub(crate) struct Frost<P: Process> {
     /// has moved to since then is content no drawn frame has shown yet, so it
     /// rules a frame out as redundant.
     frame_size: PhysicalSize<u32>,
+    /// The pixel size the swap chain is actually configured at — which,
+    /// while a drag is in flight, is deliberately not the window's: the
+    /// frames drawn between the two are rendered at the window's live size,
+    /// carried onto this chain by the blit pass, and scaled to the window by
+    /// the compositor (see [`RESIZE_SETTLE_MS`]). `(0, 0)` until the first
+    /// configure lands.
+    chain_px: (u32, u32),
+    /// Whether a resize's frame is being drawn inside its own event (see the
+    /// `Resized` arm): Windows draws a new size before its compositor composites
+    /// it, and a size correction owed by that frame's `snap_aspect` must not
+    /// re-enter the draw it is standing inside.
+    #[cfg(windows)]
+    resize_drawing: bool,
     /// Whether a `RedrawRequested` is owed to this app: one request is
     /// outstanding at a time, cleared when the event arrives and set again
     /// when a frame is drawn or when the loop is about to wait with nothing
@@ -939,6 +961,8 @@ impl<P: Process> Frost<P> {
             surface_unconfigured: true,
             resize_logged: (0, 0, 0, 0),
             resize_pending: PendingResize::default(),
+            #[cfg(windows)]
+            pump_px: None,
             line_pipeline: None,
             polyline_pipeline: None,
             circle_pipeline: None,
@@ -992,6 +1016,9 @@ impl<P: Process> Frost<P> {
             input_seen: false,
             last_moved: None,
             frame_size: PhysicalSize::new(0, 0),
+            chain_px: (0, 0),
+            #[cfg(windows)]
+            resize_drawing: false,
             redraw_requested: false,
             last_redraw: now_millis(),
             frame_end: 0.0,
@@ -1075,7 +1102,7 @@ impl<P: Process> Frost<P> {
             self.logical_size.1,
             self.scale
         );
-        match self.reconfigure_surface() {
+        match self.reconfigure_surface("host attach") {
             Some(config) => log::info!(
                 "host surface configured at {}x{}, format {:?}, present_mode {:?}",
                 config.width,
@@ -1237,12 +1264,42 @@ impl<P: Process> Frost<P> {
             .is_some_and(|window| window.inner_size() == self.frame_size)
     }
 
-    /// A size the host reports, taken the way a live resize has always been
-    /// taken: noted, and honoured once it comes to rest (see
-    /// [`Self::note_resize`]).
+    /// A size the host reports for the panel this app is embedded in.
+    ///
+    /// Off macOS this is the drag question with a different asker: a host
+    /// steers a live resize too (Tracktion drags a plugin panel, the rack
+    /// drags its window and lays its editors out per step), every step
+    /// arrives while the pointer moves. The chain follows each report at
+    /// once, because a chain that trails the window is not a cheap chain:
+    /// the compositor scales it to the window, and a dragged panel then
+    /// alternates between the scaled old picture and the new drawing — the
+    /// very flicker this whole path exists to remove — while the driver
+    /// forces a rebuild of its own at `acquire` the moment the mismatch
+    /// reaches it ([`RESIZE_SETTLE_MS`] holds the measurements of what the
+    /// rebuild actually costs, and of that flicker). The one thing that
+    /// still waits for the pause is the aspect correction: it answers a
+    /// size by moving the window, and moving a window the host is dragging
+    /// is the rubber-band this file was written to prevent.
+    ///
+    /// On macOS the host's size is honoured at once, as it always was: Metal
+    /// creates each drawable at the layer's size, there is no teardown to
+    /// defer, and a host that states a final rectangle sees it the same beat.
     pub(crate) fn host_resize(&mut self, physical: (u32, u32)) {
-        if physical.0 > 0 && physical.1 > 0 {
-            self.note_resize(PhysicalSize::new(physical.0, physical.1));
+        if physical.0 == 0 || physical.1 == 0 {
+            return;
+        }
+        let size = PhysicalSize::new(physical.0, physical.1);
+        self.adopt_live_size(size);
+        self.resize_if_changed("host");
+        if cfg!(target_os = "macos") {
+            // The host has spoken: nothing is pending any more, and a later
+            // event is just another settled size. macOS also takes its
+            // aspect correction the same beat, as it always has.
+            self.resize_pending = PendingResize::default();
+            self.snap_aspect(size);
+        } else {
+            self.resize_pending
+                .note(physical.0, physical.1, now_millis());
         }
     }
 
@@ -1255,7 +1312,7 @@ impl<P: Process> Frost<P> {
             return;
         }
         self.scale = scale_factor;
-        self.resize();
+        self.resize("host scale");
     }
 
     /// Whether acquisition reported an actual lost native surface. Temporary
@@ -1601,15 +1658,81 @@ impl<P: Process> ApplicationHandler for Frost<P> {
                 }
             }
             WindowEvent::Resized(size) => {
-                // Recorded, not applied: see `note_resize`. `size` is the
+                // Layout at once (off macOS), chain deferred: see
+                // `note_resize` and `adopt_live_size`. `size` is the
                 // physical client size.
                 if size.width > 0 && size.height > 0 {
+                    // The rectangle has landed: whatever the pump was
+                    // drawing ahead of is now simply the window's size,
+                    // and the truth check in `render` reads the same
+                    // rectangle the records do again. If the pump's last
+                    // answer was *this* rectangle, its frame is already
+                    // presented — the draw below would paint the same
+                    // pixels a second time, a full frame's cost at every
+                    // step of a pumped drag.
+                    #[cfg(windows)]
+                    let painted_by_pump = self.pump_px == Some((size.width, size.height));
+                    #[cfg(windows)]
+                    {
+                        self.pump_px = None;
+                    }
                     self.note_resize(size);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.adopt_live_size(size);
+                        self.resize_if_changed("resized");
+                    }
+                    // Windows draws a resized window inside the resize
+                    // message, not after it — and it must be answered that
+                    // way, because DWM composites the new rectangle the
+                    // moment the message ends. A frame drawn afterwards
+                    // reaches a compositor that has already composed the
+                    // chain's old content across the fresh pixels, and at a
+                    // drag's rate of a size every 8–16 ms those two pictures
+                    // alternate visibly: a strip beside the cursor flickering
+                    // between sizes. Drawing here — render and present, both
+                    // before returning — costs the frame it costs, on a chain
+                    // this message just resized to the window's pixels (see
+                    // [`RESIZE_SETTLE_MS`] for why it waits for nothing), and
+                    // means the new rectangle is composed with the live
+                    // layout in it from its first frame. (`resize_drawing`
+                    // keeps a correction this frame's own `snap_aspect` asks
+                    // for from re-entering the draw; that size lands on the
+                    // next regular frame, one beat late in a message the user
+                    // never sees.)
+                    #[cfg(windows)]
+                    if !self.resize_drawing && self.surface.is_some() {
+                        self.resize_drawing = true;
+                        self.input_seen = false;
+                        if let Some(window) = self.window.as_ref() {
+                            self.frame_size = window.inner_size();
+                        }
+                        // The bookkeeping runs either way; only the frame
+                        // is owed, and a pump that drew this exact size
+                        // already paid it.
+                        if !painted_by_pump {
+                            self.step();
+                        }
+                        self.resize_drawing = false;
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
-                self.resize();
+                // The scale moved, so every pixel the layout holds was
+                // divided by the wrong factor — re-derive it from the
+                // window before the rebuild, and drop a pending physical
+                // size measured against the old one (its window, not its
+                // maths, may still be right; the settle will hear a fresh
+                // report if not). macOS keeps the path it has always run.
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if let Some(window) = self.window.as_ref() {
+                        self.adopt_live_size(window.inner_size());
+                    }
+                    self.resize_pending = PendingResize::default();
+                }
+                self.resize("scale factor");
             }
             // Whether the window is on a screen at all. A window macOS has
             // parked on another Space keeps being driven by its own redraw
@@ -1746,13 +1869,41 @@ fn drag_is_ours<Id: PartialEq>(moved: Option<(Id, f64)>, window_id: Id, now: f64
     moved.is_some_and(|(moved, at)| moved == window_id && now - at <= DRAG_QUIET_MS)
 }
 
-/// How long a window's size must hold still before the engine rebuilds for
-/// it. It has to outlast the gap between two ticks of a platform animation —
-/// macOS flies a window into its fullscreen Space at display rate, so its
-/// intermediate sizes arrive some 16 ms apart — and stay short enough that a
-/// dragged window still feels nailed to the pointer. The measured transition
-/// spans under a second and its sizes arrive inside a single one.
-const RESIZE_SETTLE_MS: f64 = 100.0;
+/// How long a window's size must hold still before the engine corrects the
+/// aspect ratio it owes that size — and, on macOS only, how long a reported
+/// size waits before the layout and the chain take it at all.
+///
+/// Off macOS this clock no longer gates the swap chain. An earlier design
+/// deferred the rebuild across a drag and drew the drag's frames onto the
+/// last settled chain, betting that one teardown per pause beat one per
+/// step; the drag that bet lost twice over. A chain behind its window is
+/// scaled by the compositor, and during a drag the scaled old picture —
+/// whose rightmost column is the app's own background, so the exposed
+/// strip reads as a bare fill — alternates with the drawn frames at the
+/// pointer's own rate: the flicker this design was supposed to remove.
+/// And the deferral saved nothing to spend: `acquire` answers a window that
+/// has outgrown its chain with `Outdated`, and repairing that is the same
+/// `surface.configure`, measured here at ~6 ms and arriving at most of a
+/// real drag's steps whether or not the engine asks for it. So the chain
+/// follows every reported size the beat it arrives on, like macOS always
+/// did, and what remains for this clock is the one correction that must
+/// not chase the pointer: `snap_aspect` answers a size by moving the
+/// window, and a window moved mid-drag is the rubber-band.
+///
+/// The Mac's longer settle guards a second thing: it flies a window into its
+/// fullscreen Space at display rate and reports every frame of the flight as
+/// a new size, and those sizes belong to no window. Measured on the Mac of
+/// `docs/benchmarking.md` §17: four events inside a second — 2056×1286,
+/// 1329, 1286, then **1357**, taller than the 1329-point display — and
+/// 1286 again, where it sat. Honouring each one allocates drawables for
+/// pixels nobody will ever see, so on the Mac the layout waits out the
+/// settle as well, and the truth check in `render` lands the flight only
+/// once it has landed.
+const RESIZE_SETTLE_MS: f64 = if cfg!(target_os = "macos") {
+    100.0
+} else {
+    60.0
+};
 
 /// The size a window last asked for, and when: the half of a resize that has
 /// not been believed yet. See [`Frost::note_resize`] for the reason it is
@@ -1774,8 +1925,16 @@ impl PendingResize {
     /// The size worth rebuilding for, once the window has been still for
     /// [`RESIZE_SETTLE_MS`]. Consumed on delivery: one rebuild per settle.
     fn due(&mut self, now: f64) -> Option<(u32, u32)> {
+        self.due_after(now, RESIZE_SETTLE_MS)
+    }
+
+    /// [`Self::due`] with the settle spelled out, so a test on any platform
+    /// can ask about both the Mac's fullscreen flight (100 ms) and the
+    /// rebuild settle every other platform runs on (short, because there it
+    /// defers only the chain — the layout is already at the reported size).
+    fn due_after(&mut self, now: f64, settle_ms: f64) -> Option<(u32, u32)> {
         let (width, height) = self.size?;
-        if now - self.since < RESIZE_SETTLE_MS {
+        if now - self.since < settle_ms {
             return None;
         }
         self.size = None;
@@ -1897,6 +2056,7 @@ impl<P: Process> Frost<P> {
         surface.configure(&self.device, &config);
         // There is a swap chain now, so the guard in `acquire_frame` opens.
         self.surface_unconfigured = false;
+        self.chain_px = (config.width, config.height);
         self.surface_vsync = self.vsync;
         log::info!(
             "surface configured at {}x{}, format {:?}, present_mode {:?}, latency {}",
@@ -1946,10 +2106,75 @@ impl<P: Process> Frost<P> {
         self.surface = Some(surface);
         // Commit the first frame immediately so the compositor maps the window.
         self.render();
+        // Arm the size pump now that the window has a chain and a first
+        // frame: from here on, a border drag draws the size it is about
+        // to show before showing it (see [`size_pump`]). The context is
+        // this `Frost` — it lives exactly as long as the window it is
+        // attached from, `run_configured`'s frame, which outlives the
+        // event loop whose messages the pump answers, and a window
+        // recreated mid-run re-attaches from this same stable address.
+        #[cfg(windows)]
+        if let Some(window) = self.window.as_ref() {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            if let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                crate::backend::size_pump::attach(
+                    Some(win32.hwnd.get()),
+                    Self::pump_size_raw,
+                    std::ptr::from_mut(self).cast(),
+                );
+            }
+        }
         // On the web, the page shows a "Loading frost…" placeholder until the
         // first frame lands; remove it now that it has.
         #[cfg(target_arch = "wasm32")]
         hide_fallback();
+    }
+
+    /// The size pump's answer for a windowed app — draw the frame the
+    /// border drag is about to show, inside the message proposing it
+    /// (see [`size_pump`]).
+    ///
+    /// # Safety
+    ///
+    /// `context` is the `Self` pointer [`Self::attach_window`] registered
+    /// for the window the call arrives on: live whenever a message can
+    /// carry it (see the attach site), and unborrowed at the moment of
+    /// the call, because the sizing loop that produces it runs between
+    /// handler dispatches, never inside one — the module doc walks the
+    /// stack this argument rests on.
+    #[cfg(windows)]
+    unsafe extern "system" fn pump_size_raw(
+        context: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) {
+        // SAFETY: the contract above.
+        let frost = unsafe { &mut *(context.cast::<Self>()) };
+        frost.pump_size((width, height));
+    }
+
+    /// Take the size the sizing loop is about to show and put a frame of
+    /// it on the screen: the layout adopts it, the chain follows, and
+    /// [`Self::render`] draws and presents before returning — while the
+    /// rectangle is still only proposed. The same conversions the event
+    /// paths apply, so the ordinary `Resized` that arrives once the
+    /// rectangle lands finds everything already in place and rebuilds
+    /// nothing a second time.
+    #[cfg(windows)]
+    fn pump_size(&mut self, physical: (u32, u32)) {
+        if self.surface.is_none() {
+            return;
+        }
+        let scale = (self.scale as f64).max(0.01);
+        self.logical_size = (
+            (physical.0 as f64 / scale).max(1.0).round() as u32,
+            (physical.1 as f64 / scale).max(1.0).round() as u32,
+        );
+        self.pump_px = Some(physical);
+        self.resize_if_changed("drag lead");
+        self.render();
     }
 
     fn pixel_size(&self) -> (u32, u32) {
@@ -1977,7 +2202,7 @@ impl<P: Process> Frost<P> {
     /// change requires. Shared by the resize path and a runtime vsync flip
     /// (see `apply_vsync_change`); returns the configuration the surface
     /// now runs with, or `None` while no surface exists.
-    fn reconfigure_surface(&mut self) -> Option<SurfaceConfiguration> {
+    fn reconfigure_surface(&mut self, why: &'static str) -> Option<SurfaceConfiguration> {
         let t_chain = now_millis();
         let pixel_size = self.pixel_size();
         let configured = self.surface.as_ref().and_then(|surface| {
@@ -2024,11 +2249,15 @@ impl<P: Process> Frost<P> {
         let Some(config) = configured else {
             self.surface_unconfigured = true;
             if let Some(profile) = self.profile.as_mut() {
-                profile.reconfigured(now_millis() - t_chain, "chain unavailable");
+                profile.reconfigured(now_millis() - t_chain, "chain unavailable", why);
             }
             return None;
         };
         self.surface_unconfigured = false;
+        // The chain now holds exactly these pixels: the frame renderer reads
+        // this to tell a settled surface from a drag in flight (see
+        // [`Self::chain_px`]).
+        self.chain_px = (config.width, config.height);
         self.surface_vsync = self.vsync;
         // Pipelines depend only on the surface format, not the size, so they
         // are rebuilt only if the format actually changed.
@@ -2045,7 +2274,7 @@ impl<P: Process> Frost<P> {
             let took = now_millis() - t_chain;
             let chain = self.chain_summary(&config);
             if let Some(profile) = self.profile.as_mut() {
-                profile.reconfigured(took, chain);
+                profile.reconfigured(took, chain, why);
             }
         }
         Some(config)
@@ -2079,34 +2308,49 @@ impl<P: Process> Frost<P> {
         )
     }
 
-    /// Take a resize from the platform without honouring it yet.
+    /// Take a resize from the platform: the record the aspect correction
+    /// waits on, stamped with when the size was last heard.
     ///
-    /// A resize is not one event: macOS animates a window into and out of its
-    /// fullscreen Space and reports every frame of the flight as a new size,
-    /// and the sizes it flies through are not sizes anything has. Measured on
-    /// the Mac of `docs/benchmarking.md` §17, entering fullscreen once: four
-    /// events inside a second — 2056×1286, 1329, 1286, then **1357**, a window
-    /// taller than the 1329-point display it was being animated into — and
-    /// 1286 again, where it sat for the next four minutes. Honouring each one
-    /// means rebuilding a swap chain for pixels nobody will ever see: a
-    /// 4112×2714 set of drawables, allocated because a window was in the air.
-    ///
-    /// So the engine accepts a size only once the platform has stopped
-    /// changing its mind, on the next frame past [`RESIZE_SETTLE_MS`]. In a
-    /// window drag that is the difference between following the pointer and
-    /// lagging it by a tenth of a second, during which the old surface is
-    /// stretched to the new window by the compositor — the same thing a
-    /// dragged window already looks like for the frame the engine misses on
-    /// any platform. In an animation it is the whole difference, because the
-    /// flight emits nothing worth rebuilding for.
+    /// Off macOS this no longer defers the chain — the caller adopts the
+    /// size and rebuilds for it the same beat (see
+    /// [`Self::adopt_live_size`] and [`Self::resize_if_changed`]); what the
+    /// record holds is the aspect debt, which only the pause may settle,
+    /// and on macOS the whole resize, layout included, because the
+    /// platform reports sizes there that belong to no window — a
+    /// fullscreen flight reports every frame of its animation as a new
+    /// size, and none of them is the window's home until the flight lands
+    /// (see [`RESIZE_SETTLE_MS`]).
     fn note_resize(&mut self, size: PhysicalSize<u32>) {
         self.resize_pending
             .note(size.width, size.height, now_millis());
     }
 
+    /// Move the layout to a size the platform reported, right now.
+    ///
+    /// This is what makes a drag track its pointer: from this beat the app
+    /// lays out, animates and draws at the window's live size, and — since
+    /// the chain follows the same beat off macOS — that frame reaches the
+    /// screen as the window's own pixels, not as a scaled picture of
+    /// nearby ones. `pixel_size()` follows the adopted size.
+    ///
+    /// `size` is the physical client size; the stored size is the logical
+    /// one, so `pixel_size()` reproduces the true physical pixels.
+    fn adopt_live_size(&mut self, size: PhysicalSize<u32>) {
+        let scale = (self.scale as f64).max(0.01);
+        self.logical_size = (
+            (size.width as f64 / scale).max(1.0).round() as u32,
+            (size.height as f64 / scale).max(1.0).round() as u32,
+        );
+    }
+
     /// The deferred half of [`Self::note_resize`], asked on every frame: the
-    /// window's size changes, the swap chain follows, and the aspect lock
-    /// corrects the request a fixed render-size window is owed.
+    /// aspect lock corrects the request a fixed render-size window is owed,
+    /// once the window has been still long enough for the correction to land
+    /// on a rectangle nobody is holding. Off macOS the chain and layout
+    /// already followed the size when it arrived ([`Self::adopt_live_size`]),
+    /// so the rebuild below is usually nothing; it is the settle's own
+    /// chance to repair a size no live path took. On macOS this is where
+    /// both halves land, after the flight.
     fn apply_pending_resize(&mut self) {
         let Some((width, height)) = self.resize_pending.due(now_millis()) else {
             return;
@@ -2118,12 +2362,24 @@ impl<P: Process> Frost<P> {
             (width as f64 / scale).max(1.0).round() as u32,
             (height as f64 / scale).max(1.0).round() as u32,
         );
-        self.resize();
+        self.resize_if_changed("settle");
         self.snap_aspect(PhysicalSize::new(width, height));
     }
 
-    fn resize(&mut self) {
-        let Some(config) = self.reconfigure_surface() else {
+    /// Rebuild the chain unless it already has the pixels the layout asks
+    /// for. Windows repeat size messages that change nothing (a snap, a
+    /// restore, a correction of their own), and a teardown that fixes
+    /// nothing still costs the ~6 ms it takes; the paths that must rebuild
+    /// whatever the records say — a format change, the driver's own
+    /// `Outdated`, a fresh surface — call [`Self::resize`] for that.
+    fn resize_if_changed(&mut self, why: &'static str) {
+        if self.chain_px != self.pixel_size() {
+            self.resize(why);
+        }
+    }
+
+    fn resize(&mut self, why: &'static str) {
+        let Some(config) = self.reconfigure_surface(why) else {
             return;
         };
         let size = (
@@ -2197,7 +2453,7 @@ impl<P: Process> Frost<P> {
         {
             self.surface = Some(surface);
         }
-        if self.reconfigure_surface().is_some() {
+        if self.reconfigure_surface("vsync").is_some() {
             log::info!(
                 "vsync turned {} (present mode {:?})",
                 if self.vsync { "on" } else { "off" },
@@ -2759,13 +3015,21 @@ impl<P: Process> Frost<P> {
                 self.tone_map,
             ),
         );
-        let bind_group = self.blit_bind_group(&view, &sampler, &fit_buffer, &bloom);
-        log::info!(
-            "fixed render size: frames render to a {}x{} buffer, stretched to the window with {:?} sampling",
-            size[0],
-            size[1],
-            self.blit_filter
+        // A fixed render size is a fact about the application, worth saying
+        // once at an `info`. A buffer that exists because the shaders' frame
+        // is not the chain's size — a drag in flight, an HDR surface — is
+        // routine housekeeping, and a drag would rebuild one at every step
+        // of itself.
+        let message = format!(
+            "frames render to a {}x{} buffer, stretched to the window with {:?} sampling",
+            size[0], size[1], self.blit_filter
         );
+        if self.render_size.is_some() {
+            log::info!("fixed render size: {message}");
+        } else {
+            log::debug!("{message}");
+        }
+        let bind_group = self.blit_bind_group(&view, &sampler, &fit_buffer, &bloom);
         BlitTarget {
             size,
             filter: self.blit_filter,
@@ -3292,12 +3556,13 @@ impl<P: Process> Frost<P> {
         // compositor configure that matches a wish we already sent
         // through `request_inner_size` (source: `new_size !=
         // self.inner_size()`), so a `Resized` event is not owed to
-        // us for every real move — yet the window HAS moved, and a
-        // surface behind it is a stretched picture inside a
-        // correct frame. Every frame therefore starts by checking
-        // the window's reported size against the surface's belief
-        // and reconfigures on disagreement; events stay the fast
-        // path, the loop stops trusting them alone.
+        // us for every real move — yet the window HAS moved, and the
+        // frame about to be drawn must be the new size's. Every frame
+        // therefore starts by checking the window's reported size
+        // against the layout's belief and adopting on disagreement (on
+        // macOS, where the layout waits for the settle, landing the
+        // chain too); events stay the fast path, the loop stops
+        // trusting them alone.
         // The shader tier, first among equals: one poll per frame —
         // ten stats — before the surface is even asked, so a saved
         // shader lands whether or not a window is compositing. A
@@ -3319,8 +3584,38 @@ impl<P: Process> Frost<P> {
                     (size.height as f64 / scale).max(1.0).round() as u32,
                 );
                 if logical != self.logical_size && self.surface.is_some() {
-                    self.logical_size = logical;
-                    self.resize();
+                    // A size pump that drew the drag's next size runs
+                    // ahead of the rectangle by design: the message
+                    // asking for that size has not applied it yet, so
+                    // the rectangle this check can read is the one the
+                    // window is leaving, not the one it is taking. The
+                    // records match the pump's own last answer — leave
+                    // them; the `Resized` that follows confirms them.
+                    #[cfg(windows)]
+                    let ahead = self.pump_px == Some(self.pixel_size());
+                    #[cfg(not(windows))]
+                    let ahead = false;
+                    if ahead {
+                        // Nothing to correct, and nothing to note: the
+                        // size the pump is drawing for is already the
+                        // pending one as far as any settle cares.
+                    } else {
+                        // The window is somewhere its records never heard of,
+                        // and both halves of the engine follow it on this beat
+                        // wherever the platform is: off macOS this check is a
+                        // dropped event repaired (the note below is only the
+                        // aspect debt the pause settles), and on macOS it is
+                        // the landing of a flight whose sizes waited.
+                        self.logical_size = logical;
+                        #[cfg(target_os = "macos")]
+                        self.resize("landing");
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            self.resize_if_changed("landing");
+                            self.resize_pending
+                                .note(size.width, size.height, now_millis());
+                        }
+                    }
                 }
             }
         }
@@ -3329,7 +3624,7 @@ impl<P: Process> Frost<P> {
         // window had a size. Once one configures, the guard in
         // `acquire_frame` opens and the frames resume on their own.
         if self.surface_unconfigured {
-            self.reconfigure_surface();
+            self.reconfigure_surface("unconfigured");
         }
         let t_acquire = now_millis();
         let (output, reconfigure) = self.acquire_frame();
@@ -3343,7 +3638,7 @@ impl<P: Process> Frost<P> {
         let mut output = output;
         if reconfigure {
             drop(output.take());
-            self.resize();
+            self.resize("suboptimal");
             output = self.acquire_frame().0;
         }
         let Some(output) = output else {
@@ -3362,16 +3657,35 @@ impl<P: Process> Frost<P> {
         // scale factor — or, in fixed render size mode (`Config::render_size`),
         // the render buffer's pixels one-for-one, the stretch pass carrying
         // them to whatever the window is.
-        let surface_px = self.pixel_size();
+        //
+        // Three sizes matter from here. `live_px` is what the window is
+        // now, the layout having just adopted it; `surface_px` is what the
+        // chain is configured at — off macOS the chain follows the window
+        // every step, so they agree except for the beat between a
+        // `ScaleFactorChanged` and its configure, and on macOS during the
+        // flight of a fullscreen move (see [`RESIZE_SETTLE_MS`]); and
+        // `buffer_px` is what the shaders will write this frame — the
+        // window's own pixels, unless a fixed render size has that role.
+        // Whenever buffer and chain do disagree, the blit pass below carries
+        // the frame onto the chain and the compositor scales it, which is
+        // the same rescaling the compositor performs on any window caught
+        // mid-flight (see [`Self::chain_px`]).
+        let live_px = self.pixel_size();
+        let surface_px = self.chain_px;
+        let buffer_px = self.render_size.unwrap_or([live_px.0, live_px.1]);
         let (user_size, user_scale) = match self.render_size {
             Some([w, h]) => ((w, h), 1.0f32),
             None => (self.logical_size, self.scale),
         };
-        // The fraction of the surface the render fills once its aspect is
+        // The fraction of the picture the render fills once its aspect is
         // preserved: (1, 1) unless fixed render size mode meets a window of
         // a different shape, in which case the content is letterboxed and
-        // both the cursor mapping and the blit pass account for it.
-        let fit = content_fit(self.render_size, surface_px);
+        // both the cursor mapping and the blit pass account for it. Weighed
+        // against the window's *live* pixels: the blit scales its quad on
+        // the chain, the chain covers the window, and the product is a
+        // letterbox that reads right on screen however stale the chain
+        // under it has become.
+        let fit = content_fit(self.render_size, live_px);
         let mut canvas = Canvas::new(user_size, user_scale);
         let now = now_millis();
         let dt = self
@@ -3381,17 +3695,19 @@ impl<P: Process> Frost<P> {
         self.last_millis = Some(now);
         // Flip the cursor from window pixels (upper-left, y-down, physical)
         // to user coordinates (origin at the window's center, y up): the
-        // surface-to-user ratio maps the density away in the default mode
-        // (1/scale) and the surface-to-buffer ratio in fixed render size
+        // window-to-user ratio maps the density away in the default mode
+        // (1/scale) and the window-to-buffer ratio in fixed render size
         // mode, and one formula covers both. Dividing by the letterbox fit
         // maps the cursor across the content rectangle, not the whole
-        // surface, so a pointer over a bar reads past the play edge.
+        // window, so a pointer over a bar reads past the play edge. The
+        // divisor is the window's *live* pixels, not the chain's: the
+        // pointer is on the window, and during a drag — when the chain
+        // lags — only the window's size says where on the screen a pixel
+        // the cursor sits on actually is.
         let mouse = self.mouse.map(|[mx, my]| {
             [
-                (mx - surface_px.0 as f32 / 2.0) * user_size.0 as f32
-                    / (surface_px.0 as f32 * fit.0),
-                (surface_px.1 as f32 / 2.0 - my) * user_size.1 as f32
-                    / (surface_px.1 as f32 * fit.1),
+                (mx - live_px.0 as f32 / 2.0) * user_size.0 as f32 / (live_px.0 as f32 * fit.0),
+                (live_px.1 as f32 / 2.0 - my) * user_size.1 as f32 / (live_px.1 as f32 * fit.1),
             ]
         });
         let process = &mut self.process;
@@ -3567,20 +3883,25 @@ impl<P: Process> Frost<P> {
         let surface_view = output
             .texture
             .create_view(&TextureViewDescriptor::default());
-        let mut target = match self.render_size {
-            Some(size) if size != [surface_px.0, surface_px.1] => {
-                // A cached target serves only while size and filter match;
-                // a runtime filter flip rebuilds the sampler once, on the
-                // frame that flips (or the next one that stretches).
-                let cached = self
-                    .blit_target
-                    .take()
-                    .filter(|t| t.size == size && t.filter == self.blit_filter);
-                match cached {
-                    Some(t) => Some(t),
-                    None => Some(self.new_blit_target(size)),
-                }
+        let mut target = if buffer_px != [surface_px.0, surface_px.1] {
+            // The frame was not written at the chain's size: either a fixed
+            // render size drew at its own extent, or a drag is in flight and
+            // it drew at the window's live one. Either way the frame is
+            // parked in the offscreen buffer and the blit pass carries it
+            // to the chain. A cached target serves only while size and
+            // filter match; a runtime filter flip rebuilds the sampler once,
+            // on the frame that flips (or the next one that stretches), and
+            // a drag outgrowing its buffer rebuilds it on each step — at a
+            // texture creation's cost, not a swap chain's.
+            let cached = self
+                .blit_target
+                .take()
+                .filter(|t| t.size == buffer_px && t.filter == self.blit_filter);
+            match cached {
+                Some(t) => Some(t),
+                None => Some(self.new_blit_target(buffer_px)),
             }
+        } else if self.linear_surface || self.hdr_frames {
             // A surface that cannot hold the frame as the shaders wrote it
             // gets the frame carried to it: a linear surface has no hardware
             // encoding, so the gamma pass supplies one, and an 8-bit surface
@@ -3588,21 +3909,18 @@ impl<P: Process> Frost<P> {
             // frame is parked in the offscreen buffer, at the window's own
             // size, and the blit pass writes it down. (The buffer is built
             // lazily below when no render size asked for one.)
-            _ if self.linear_surface || self.hdr_frames => {
-                let size = [surface_px.0, surface_px.1];
-                let cached = self
-                    .blit_target
-                    .take()
-                    .filter(|t| t.size == size && t.filter == self.blit_filter);
-                match cached {
-                    Some(t) => Some(t),
-                    None => Some(self.new_blit_target(size)),
-                }
+            let size = [surface_px.0, surface_px.1];
+            let cached = self
+                .blit_target
+                .take()
+                .filter(|t| t.size == size && t.filter == self.blit_filter);
+            match cached {
+                Some(t) => Some(t),
+                None => Some(self.new_blit_target(size)),
             }
-            _ => {
-                self.blit_target = None;
-                None
-            }
+        } else {
+            self.blit_target = None;
+            None
         };
         // The look knobs are live, and both land on the frame that asked for
         // them: `Context::set_bloom` and `Context::set_tone_map` write these
@@ -4339,11 +4657,12 @@ mod tests {
     /// `docs/benchmarking.md` §17: five sizes inside a second, one of them
     /// taller than the display the window is being animated into, and the
     /// engine must rebuild once, for the size the window actually keeps.
+    /// Asked with the Mac's settle, on every platform.
     #[test]
     fn an_animation_through_sizes_rebuilds_once_for_the_last_one() {
         let mut pending = PendingResize::default();
         // A quiet window asks and is given nothing.
-        assert_eq!(pending.due(0.0), None);
+        assert_eq!(pending.due_after(0.0, 100.0), None);
 
         // The flight, at display rate: 16 ms apart, and four of these five
         // sizes are positions in an animation rather than a window's home.
@@ -4355,34 +4674,83 @@ mod tests {
             (64.0, (4112, 2572)),
         ] {
             pending.note(w, h, t);
-            assert_eq!(pending.due(t), None, "the window is still in the air");
+            assert_eq!(
+                pending.due_after(t, 100.0),
+                None,
+                "the window is still in the air"
+            );
         }
 
         // Frames tick past while it settles; none of them rebuilds.
         for t in [70.0, 100.0, 140.0] {
-            assert_eq!(pending.due(t), None);
+            assert_eq!(pending.due_after(t, 100.0), None);
         }
 
         // A hundred ms after the last event: once, and only once.
-        assert_eq!(pending.due(164.0), Some((4112, 2572)));
-        assert_eq!(pending.due(200.0), None, "one rebuild per settle");
+        assert_eq!(pending.due_after(164.0, 100.0), Some((4112, 2572)));
+        assert_eq!(
+            pending.due_after(200.0, 100.0),
+            None,
+            "one rebuild per settle"
+        );
     }
 
-    /// The other half of the promise: a dragged window lags the pointer by at
-    /// most the settle window, and lands on the size the pointer was left at.
+    /// The other half of the Mac's promise: a dragged window lags the pointer
+    /// by at most the settle window, and lands on the size the pointer was
+    /// left at.
     #[test]
     fn a_drag_settles_at_the_size_it_was_left_at() {
         let mut pending = PendingResize::default();
         pending.note(1280, 720, 0.0);
-        assert_eq!(pending.due(99.0), None, "just short is not settled");
-        assert_eq!(pending.due(100.0), Some((1280, 720)));
+        assert_eq!(
+            pending.due_after(99.0, 100.0),
+            None,
+            "just short is not settled"
+        );
+        assert_eq!(pending.due_after(100.0, 100.0), Some((1280, 720)));
 
         // A new drag is a new question: the clock restarts and whatever was
         // pending is forgotten rather than delivered late.
         pending.note(800, 600, 120.0);
         pending.note(640, 480, 130.0);
-        assert_eq!(pending.due(230.0), Some((640, 480)));
-        assert_eq!(pending.due(300.0), None);
+        assert_eq!(pending.due_after(230.0, 100.0), Some((640, 480)));
+        assert_eq!(pending.due_after(300.0, 100.0), None);
+    }
+
+    /// What the record holds off macOS: the aspect correction, and a repair
+    /// no live path took, owed one short settle after the pointer stops —
+    /// long enough that a drag's 8–16 ms of pointer rhythm pays no window
+    /// move, short enough that the correction lands a blink after the drag.
+    /// The chain and layout themselves do not wait (they follow the size in
+    /// the reported event, ahead of this record); on the Mac the same clock
+    /// still defers the whole resize, the flight's sizes and all.
+    #[test]
+    fn off_macos_the_record_holds_the_correction_for_the_pause() {
+        let mut pending = PendingResize::default();
+        pending.note(1280, 720, 50.0);
+        assert_eq!(pending.due_after(50.0, 0.0), Some((1280, 720)));
+        assert_eq!(pending.due_after(51.0, 0.0), None, "and only once");
+
+        // The shipped `due`: the Mac waits out the long settle of its
+        // flight, everyone else the short settle of a correction nobody is
+        // holding.
+        let mut pending = PendingResize::default();
+        pending.note(640, 480, 10.0);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                pending.due(60.0),
+                None,
+                "the Mac still waits out the flight"
+            );
+            assert_eq!(pending.due(110.0), Some((640, 480)));
+        } else {
+            assert_eq!(
+                pending.due(69.0),
+                None,
+                "mid-drag nothing corrects the window: it is being held"
+            );
+            assert_eq!(pending.due(70.0), Some((640, 480)));
+        }
     }
 
     /// Whose drag a burst of pump frames belongs to. A rack and its plugin

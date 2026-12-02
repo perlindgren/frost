@@ -120,6 +120,18 @@ wayland-client = { version = "0.31", features = ["system"] }
 # in the graph — winit 0.30.13 re-exports its impls from this very crate.
 raw-window-handle = "0.6"
 
+[target.'cfg(windows)'.dependencies]
+# The size pump (src/backend/size_pump.rs) answers the border-drag loop's
+# own messages — it subclasses the window procedure, reads `WINDOWPOS`,
+# and asks the window its own client rectangle. Those are the window
+# manager's declarations and nothing else; the same binding crate and
+# version the workspace's other window-level code already names.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The handle type behind `winit::window::Window`'s `HasWindowHandle` impl,
+# named to read the HWND off it for the size pump — the same arrangement
+# the Linux block above documents for the Wayland drop module.
+raw-window-handle = "0.6"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Wall-clock access for `Rng::new` (`Date.now()`): `std::time` is not
 # implemented on wasm32-unknown-unknown and calling it aborts the module.

@@ -25,6 +25,10 @@ pub mod embed;
 mod frame;
 pub(crate) use frame::*;
 
+/// The size pump: Windows border drags draw the size they are about to
+/// show, inside the message that proposes it. See the module doc.
+mod size_pump;
+
 mod windowing;
 
 /// Native Wayland drop receiving, because winit 0.30's `DroppedFile` is
