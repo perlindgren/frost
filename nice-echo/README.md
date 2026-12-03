@@ -41,10 +41,20 @@ preset: the drum machine starts from **position 4** (one head, one tap) and the
 **Full** tube model, with **8×** oversampling and **Modern** style, and the tape
 machine starts as it was built. Only the machine being looked at is reset, so the
 other one's controls keep their numbers instead of moving out of sight, and the
-title says what the reset chose — `Nice Echo - Default - INPUT TUBE Full,
+panel says what the reset chose: `Nice Echo - Default - INPUT TUBE Full,
 SELECTOR SWITCH 4`.
 Echo disables repeat feedback, Repeat enables it, and Swell blends selected
 heads with all-head diffusion.
+
+What the machine just did - an undo step, a saved, loaded or merely selected
+preset, an audio device that refused - is said once, wherever the player can
+read it. The standalone owns its window, so those words ride its title after
+the kept preset's name (`Nice Echo - Drum Classic 2 - Saved preset Drum Classic
+2`). A hosted panel has no title to speak of, and a host prints its own caption
+and says nothing about a plugin it invited in, so the panel draws the same words
+itself, amber at the right-hand end of the band between the kept preset's name
+and the controls under it. It is shrunk to fit rather than cut short, and it is
+cleared by leaving the settings page.
 
 The digital emulation choices **Input Tube**, **Oversampling** and **Style** are compact
 dropdowns on the top row. Their values still use the same host parameters,

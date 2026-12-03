@@ -82,9 +82,9 @@ const TAP_READOUT: f32 = 15.0;
 /// What a saved picture says about one control, asked by the id the host sees.
 /// Pictures are keyed by id and hold the plain values as the panel showed them;
 /// a control written twice answers with its last writing, which is the only one
-/// a panel can act on. Asked of it today by the standalone panel's Default, and
-/// by the tests that read a picture back to check one.
-#[cfg(any(test, feature = "standalone"))]
+/// a panel can act on. Asked of it today by the words the `Default` row earns
+/// (see [`EchoUi::default_tidings`], which needs it in either host) and by the
+/// tests that read a picture back to check one.
 fn value_in(picture: &nice_common::presets::Values, id: &str) -> Option<f64> {
     picture
         .iter()
@@ -827,8 +827,13 @@ pub struct EchoUi {
     replaying: bool,
     #[cfg(feature = "standalone")]
     settings_page: bool,
-    #[cfg(feature = "standalone")]
-    message: String,
+    /// What the machine has just done, in the player's language: which undo
+    /// step was taken back, which picture was saved, loaded or merely
+    /// selected, and the audio owner's refusals. Kept whatever the host,
+    /// because the panel is the only thing that will ever say these words for
+    /// a player in someone else's window. See [`Self::set_status`] for where
+    /// they are read out.
+    status: Option<String>,
     /// The settings page keeps its own button edge: the page is drawn (and the
     /// main view's bookkeeping skipped) before `was_down` is next read.
     #[cfg(feature = "standalone")]
@@ -878,8 +883,7 @@ impl EchoUi {
             replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
-            #[cfg(feature = "standalone")]
-            message: String::new(),
+            status: None,
             #[cfg(feature = "standalone")]
             pressed: false,
             #[cfg(feature = "standalone")]
@@ -909,6 +913,22 @@ impl EchoUi {
     /// reads it once a frame, at the top, before it reads anything else.
     pub fn set_chords(&mut self, chords: Arc<Chords>) {
         self.chords = chords;
+    }
+
+    /// Tell the player what the machine just did, or stop telling them.
+    ///
+    /// The words are kept in either arrangement; only where they are read out
+    /// differs, and neither arrangement shows them twice. Where this process
+    /// owns its window they ride the title, after the kept preset's name, which
+    /// is the family's rule: `Nice Echo - <preset> - <news>`. Where a host owns
+    /// the window they are drawn on the panel itself, because a host prints its
+    /// own caption and has nothing to say about a picture inside a plugin it
+    /// invited in - a hosted player would otherwise learn of a load only from
+    /// the numbers that moved under them. That is why the news is not a
+    /// standalone-only field: it used to be, and a rack's player saw none of
+    /// it.
+    pub fn set_status(&mut self, news: Option<String>) {
+        self.status = news;
     }
 
     fn text(&self, ctx: &mut Context, x: f32, y: f32, text: String, size: f32, color: Color) {
@@ -1077,22 +1097,20 @@ impl EchoUi {
             Direction::Redo => self.history.redo(),
         }
         .copied() else {
-            #[cfg(feature = "standalone")]
-            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-                self.message = match direction {
-                    Direction::Undo => "Nothing left to undo".into(),
-                    Direction::Redo => "Nothing to redo".into(),
-                };
-            }
+            // The empty answer is news too: a player who reached for a step
+            // that is not there should hear that, not watch nothing happen.
+            self.set_status(Some(match direction {
+                Direction::Undo => "Nothing left to undo".into(),
+                Direction::Redo => "Nothing to redo".into(),
+            }));
             if had_drag {
                 self.save_preferences();
             }
             return;
         };
-        #[cfg(feature = "standalone")]
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            self.message = format!("{} — {}", direction.word(), step.label());
-        }
+        // A step taken is worth naming, whichever host this is: it is the
+        // answer to the chord the player just played.
+        self.set_status(Some(format!("{} — {}", direction.word(), step.label())));
         self.replaying = true;
         match (step, direction) {
             (Step::Tap4Reset { from, division }, Direction::Undo) => {
@@ -1178,13 +1196,11 @@ impl EchoUi {
         self.apply_picture(params, &picture);
     }
 
-    /// What the `Default` row is worth to the player, in the few words a title
-    /// has room for: the choices it makes that are not the machine's factory
-    /// ones, each spelled as the panel prints it. A machine whose Default is
-    /// simply how it was built says that instead, which is the honest thing to
-    /// answer a reset with. The standalone panel's title is the only place the
-    /// panel gets to say anything, so this is its own.
-    #[cfg(feature = "standalone")]
+    /// What the `Default` row is worth to the player, in the few words a
+    /// caption has room for: the choices it makes that are not the machine's
+    /// factory ones, each spelled as the panel prints it. A machine whose
+    /// Default is simply how it was built says that instead, which is the
+    /// honest thing to answer a reset with.
     fn default_tidings(&self, params: &EchoParams, drum: bool) -> String {
         let picture = self.default_picture(drum);
         let born = crate::EchoPlugin::default();
@@ -1266,25 +1282,43 @@ impl EchoUi {
         }
     }
 
-    /// Standalone: mirror the kept slot's name into the shared state so the
-    /// window title can carry it — `Nice Echo - Drum Classic 1`, a picture
-    /// belonging to no slot under the module's live word. The app's news
-    /// rides behind the name while it lasts — `Nice Echo - Drum Classic 2 -
-    /// Saved preset Drum Classic 2`, capped at the 75 characters the panel's
-    /// old amber line capped it at; the title replaced that line. The hosted
-    /// window belongs to the host, title included, so hosted players get the
-    /// host's own channels and nothing is mirrored.
+    /// The caption this panel would like, preset first and news behind it:
+    /// `Drum Classic 1`, or `Drum Classic 2 - Saved preset Drum Classic 2`,
+    /// with a picture belonging to no slot under the module's live word. The
+    /// standalone mirrors this into the shared state
+    /// ([`Self::sync_window_title`]), `nice-plugin` reads it back through the
+    /// window state's `title_suffix` and prefixes the plugin's name, which is
+    /// the family's rule for a caption.
+    ///
+    /// A caption is no place for a paragraph, so the news is capped at the 75
+    /// characters the panel's old amber line capped it at. The panel's own
+    /// drawing of [`Self::status`] is not capped this way: it shrinks to its
+    /// band instead, which keeps a long refusal legible rather than cutting it
+    /// mid-word.
     #[cfg(feature = "standalone")]
-    fn sync_window_title(&self, params: &EchoParams) {
+    fn caption(&self) -> String {
         let name = self
-            .stored_preset(params)
+            .params
+            .as_ref()
+            .and_then(|params| self.stored_preset(params.as_ref()))
             .unwrap_or_else(|| nice_common::presets::LIVE.to_owned());
-        let suffix = if self.message.is_empty() {
-            name
-        } else {
-            let message: String = self.message.chars().take(75).collect();
-            format!("{name} - {message}")
-        };
+        match &self.status {
+            None => name,
+            Some(news) => {
+                let news: String = news.chars().take(75).collect();
+                format!("{name} - {news}")
+            }
+        }
+    }
+
+    /// Standalone: mirror the wanted caption into the shared state, which is
+    /// how it reaches the window's title (see [`Self::caption`] for the words
+    /// and the window rule that prefixes them). The hosted window belongs to
+    /// the host, title included, so a hosted player reads the same news off
+    /// the panel instead and nothing is mirrored here.
+    #[cfg(feature = "standalone")]
+    fn sync_window_title(&self) {
+        let suffix = self.caption();
         let mut title = self.shared.window_title.lock().unwrap();
         if title.as_deref() != Some(suffix.as_str()) {
             *title = Some(suffix);
@@ -1330,7 +1364,7 @@ impl EchoUi {
                 settings.current_preset = self.stored_preset(params);
             }
             if let Err(error) = settings.save() {
-                self.message = error;
+                self.set_status(Some(error));
             }
         }
     }
@@ -1874,7 +1908,7 @@ impl EchoUi {
                 !Settings::exists(),
             );
             panel.refresh();
-            panel.note = (!self.message.is_empty()).then(|| self.message.clone());
+            panel.note = self.status.clone();
             panel
         });
         panel.live_frames = Some(self.shared.buffer_frames.load(Ordering::Relaxed));
@@ -1901,7 +1935,9 @@ impl EchoUi {
         self.applied = panel.applied.clone();
         if matches!(event, Some(Event::Back | Event::Applied)) {
             self.settings_page = false;
-            self.message.clear();
+            // Whatever the page had to say was the page's business; leaving it
+            // retires the sentence, title and panel alike.
+            self.set_status(None);
         }
         self.panel = Some(panel);
     }
@@ -2104,6 +2140,25 @@ impl Layout {
     /// when it exists; the redo takes it when it does not.
     fn chrome_right(&self) -> f32 {
         self.width / 2.0 - (26.0 + 13.0) * self.fit
+    }
+
+    /// The band the one line of news is centred in, when a host owns the window
+    /// and the panel has to say it itself: from the ink of the row above - the
+    /// credit and the kept name, 16 type standing 28 under the title line - down
+    /// to the highest ink of the controls below.
+    ///
+    /// Below is whichever reaches higher, the rotary's outermost tick (drawn at
+    /// 1.22 radii) or the top row of dials, because the two trade places between
+    /// the machines and between the two heights of window: on the drum the
+    /// selector's ticks stand barely a line above the news' old fixed row, on the
+    /// tape the first dial row is far lower. Centring in the band is therefore
+    /// the only rule that reads the same in all four.
+    fn news_band(&self, rotary: (f32, f32), rows: &[Row]) -> (f32, f32) {
+        let above = self.title_y - (28.0 + 8.0) * self.fit;
+        let below = rows.iter().fold(rotary.0 + rotary.1 * 1.22, |top, row| {
+            top.max(row.y + row.half)
+        });
+        (above, below)
     }
 
     fn meter_y(&self, height: f32) -> f32 {
@@ -2315,7 +2370,7 @@ impl Process for EchoUi {
         // nothing to; it belongs to the view until the view shows it.
         #[cfg(feature = "standalone")]
         if let Some(error) = crate::standalone::control::take_error() {
-            self.message = error;
+            self.set_status(Some(error));
             self.applied = Settings::default();
             self.panel = None;
         }
@@ -2490,18 +2545,10 @@ impl Process for EchoUi {
                 if let Some(name) = self.compare.commit() {
                     self.store_preset(&params, name.clone());
                     self.history = History::default();
-                    #[cfg(feature = "standalone")]
-                    {
-                        match &name {
-                            Some(name) => self.message = format!("Selected preset {name}"),
-                            // The remembered picture belonged to no slot, so
-                            // there is no name to report: the name row already
-                            // reads `live`, and the title says no more than it.
-                            None => self.message.clear(),
-                        }
-                    }
-                    #[cfg(not(feature = "standalone"))]
-                    let _ = name;
+                    // The remembered picture may have belonged to no slot, in
+                    // which case there is no name to report: the name row
+                    // already reads `live`, and the news says no more than it.
+                    self.set_status(name.as_ref().map(|name| format!("Selected preset {name}")));
                 }
             } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
                 // Escape is a way back, not a way out: the current picture
@@ -2984,11 +3031,11 @@ impl Process for EchoUi {
             self.compare.sides(),
             self.compare.showing_b(),
         );
-        // The same name rides the standalone window's title bar, written
-        // through the shared state; hosted, the caption above is the whole
-        // announcement and nothing is mirrored.
+        // The same words ride the standalone window's title bar, written
+        // through the shared state; hosted, the panel is the channel — see the
+        // news drawn further down this frame.
         #[cfg(feature = "standalone")]
-        self.sync_window_title(&params);
+        self.sync_window_title();
 
         nice_common::dropdown::draw_field(
             ctx,
@@ -3410,11 +3457,40 @@ impl Process for EchoUi {
         // The two preset icons are painted at the end of the frame, with the
         // list and name field they belong to — see the save chrome below.
 
+        // The machine's one line of news, for a player whose window belongs to
+        // somebody else. A host prints its own caption and has nothing to say
+        // about a picture inside a plugin it invited in, so the panel says it
+        // here instead: the same words the standalone puts in its title, at the
+        // right-hand end of the band between the kept name and the controls, in
+        // the amber the family keeps for a word addressed to the operator rather
+        // than drawn as part of the machine. `cog` is the same question the
+        // settings button asks - where this panel has a cog, it has a title of
+        // its own and needs no line.
+        if !cog && let Some(news) = &self.status {
+            let band = w - 44.0 * fit;
+            let asked = 12.0 * fit;
+            let measured = self.text_width(ctx, news, asked);
+            let (size, width) = if measured > band {
+                (asked * band / measured, band)
+            } else {
+                (asked, measured)
+            };
+            let (above, below) = layout.news_band((mode_y, mode_radius), &rows);
+            self.text(
+                ctx,
+                w / 2.0 - 22.0 * fit - width / 2.0,
+                (above + below) / 2.0,
+                news.clone(),
+                size,
+                AMBER,
+            );
+        }
+
         // The app's drops counter. The one line of news that stood beside it
-        // now rides the window title, where the kept preset's name stands
-        // next to it; the drops count stays on the panel, as no title rule
-        // carries it and a player who is losing frames should see it while
-        // looking at the sound.
+        // rides the window title where this process owns one, and the line
+        // above where a host does; the drops count stays on the panel either
+        // way, as no title rule carries it and a player who is losing frames
+        // should see it while looking at the sound.
         #[cfg(feature = "standalone")]
         {
             let drops = self.shared.dropped.load(Ordering::Relaxed);
@@ -3608,12 +3684,7 @@ impl Process for EchoUi {
                 // given up, so there is nothing to remember — the panel
                 // settles, and the first edit after this starts the memory.
                 self.compare.settled();
-                #[cfg(feature = "standalone")]
-                {
-                    self.message = format!("Saved preset {name}");
-                }
-                #[cfg(not(feature = "standalone"))]
-                let _ = name;
+                self.set_status(Some(format!("Saved preset {name}")));
             }
             Some(nice_common::presets::Outcome::Loaded { name, values }) => {
                 // A load is a save read backwards; the Default row carries
@@ -3633,20 +3704,16 @@ impl Process for EchoUi {
                     .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
                 self.store_preset(&params, Some(stored));
                 self.compare.replaced(displaced_name, displaced);
-                #[cfg(feature = "standalone")]
-                {
-                    self.message = match &name {
-                        Some(name) => format!("Loaded preset {name}"),
-                        // The name row reads `Default` by then, so what the
-                        // title adds is what that word turns out to mean here.
-                        None => {
-                            let drum = self.drum_machine(&params);
-                            self.default_tidings(&params, drum)
-                        }
-                    };
-                }
-                #[cfg(not(feature = "standalone"))]
-                let _ = name;
+                let news = match &name {
+                    Some(name) => Some(format!("Loaded preset {name}")),
+                    // The name row reads `Default` by then, so what the news
+                    // adds is what that word turns out to mean here.
+                    None => {
+                        let drum = self.drum_machine(&params);
+                        Some(self.default_tidings(&params, drum))
+                    }
+                };
+                self.set_status(news);
             }
             None => {}
         }
@@ -3807,35 +3874,97 @@ mod tests {
 
     #[test]
     #[cfg(feature = "standalone")]
-    fn the_window_title_carries_the_kept_name() {
-        // The title bar mirrors the panel's caption: the kept slot's name,
-        // or the module's word for a picture that belongs to no slot.
+    fn the_window_title_carries_the_kept_name_and_the_news() {
+        // The title bar mirrors the panel's caption: the kept slot's name, or
+        // the module's word for a picture that belongs to no slot, with what
+        // the machine just did behind it while that lasts.
         let plugin = crate::EchoPlugin::default();
         let mut ui = super::EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
-        ui.sync_window_title(&plugin.params);
+        ui.set_params(std::sync::Arc::clone(&plugin.params));
+        ui.sync_window_title();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some(nice_common::presets::LIVE)
         );
         *plugin.params.current_preset.write().unwrap() = Some("Drum Classic 1".into());
-        ui.sync_window_title(&plugin.params);
+        ui.sync_window_title();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some("Drum Classic 1")
         );
-        // The amber status line rides behind the name while the panel shows it.
-        ui.message = "Saved preset Drum Classic 1".into();
-        ui.sync_window_title(&plugin.params);
+        // The news rides behind the name while it lasts - the same words a
+        // hosted player reads off the panel.
+        ui.set_status(Some("Saved preset Drum Classic 1".into()));
+        ui.sync_window_title();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some("Drum Classic 1 - Saved preset Drum Classic 1")
         );
-        ui.message.clear();
-        ui.sync_window_title(&plugin.params);
+        ui.set_status(None);
+        ui.sync_window_title();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some("Drum Classic 1")
         );
+    }
+
+    #[test]
+    fn a_hosted_panel_keeps_the_news_a_host_will_not_print() {
+        use super::*;
+        // A host owns its caption, so nothing outside this panel will ever say
+        // that a load happened or that there was nothing left to undo. The
+        // words are therefore kept whether or not this process owns a window:
+        // the panel draws them itself, which is the hosted player's only
+        // channel for them. Nothing here needs the standalone feature.
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        ui.set_params(Arc::clone(&plugin.params));
+        assert_eq!(ui.status, None);
+        // The empty answer to `Ctrl-Z` is news: a step that is not there should
+        // say so rather than leave the player watching a still panel.
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert_eq!(ui.status.as_deref(), Some("Nothing left to undo"));
+        ui.set_status(Some("Loaded preset Drum Classic 2".into()));
+        assert_eq!(ui.status.as_deref(), Some("Loaded preset Drum Classic 2"));
+        ui.set_status(None);
+        assert_eq!(ui.status, None);
+    }
+
+    #[test]
+    fn the_news_line_has_room_between_the_row_above_and_the_controls_below() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        for (w, h, compact) in [
+            (620.0, 192.0, true),
+            (1000.0, 310.0, true),
+            (620.0, 288.0, false),
+            (1000.0, 465.0, false),
+            (1400.0, 650.0, false),
+        ] {
+            let l = if compact {
+                Layout::for_view_test(w, h, true)
+            } else {
+                Layout::new(w, h)
+            };
+            for drum in [false, true] {
+                let rotary = if drum {
+                    (l.drum_y(), l.drum_radius())
+                } else {
+                    (l.mode_y, l.mode_radius)
+                };
+                let rows = ui.rows(&plugin.params, &l, drum);
+                let (above, below) = l.news_band(rotary, &rows);
+                // The line stands in the middle of the band, and is 12 tall: the
+                // band has to hold it with air on both sides, or the centring is
+                // a line drawn over whatever it was meant to sit between.
+                assert!(
+                    above - below >= 16.0 * l.fit,
+                    "the news band is only {:.1} wide at {w}x{h} compact {compact} drum {drum}",
+                    above - below
+                );
+            }
+        }
     }
 
     #[test]
