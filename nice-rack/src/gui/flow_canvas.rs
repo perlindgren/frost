@@ -486,7 +486,7 @@ impl Canvas {
             on_mark,
             gate,
         } = input;
-        let color = rgb(107, 114, 128);
+        let color = style::WIRE;
         if broke && !on_mark {
             let owner = self.cables.iter().find_map(|cable| {
                 self.segments(cable)

@@ -21,6 +21,8 @@ use crate::history::{Command, Direction, History};
 use frost::{Color, Context};
 use std::sync::Arc;
 
+// One helper survives here for the single art value below; the two colours the
+// census found copied across seven crates are roles now.
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
         r: r as f32 / 255.0,
@@ -50,9 +52,11 @@ impl Default for Ink {
     /// that way.
     fn default() -> Self {
         Self {
+            // One shade under every role it could be confused with, and
+            // staying home: an empty arrow reads as *absent*, not as *idle*.
             empty: rgb(88, 84, 102),
-            live: rgb(180, 174, 193),
-            hot: crate::knob::GREEN,
+            live: crate::style::LIVE,
+            hot: crate::style::GREEN,
             weight: 400.0,
             z: 0.2,
         }

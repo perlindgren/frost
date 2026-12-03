@@ -1233,21 +1233,17 @@ fn clip(text: &str, max: usize) -> String {
         text.into()
     }
 }
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-const FG: Color = rgb(235, 230, 241);
-const DIM: Color = rgb(170, 164, 183);
-const GREEN: Color = rgb(103, 237, 175);
-const AMBER: Color = rgb(250, 190, 115);
-const TRACK: Color = rgb(65, 57, 82);
-const HOVER: Color = rgb(83, 73, 106);
-const MENU_BG: Color = rgb(45, 39, 59);
+// The settings page draws with palette roles now (`style`); these names stay
+// as the file heard them, bound to what they are. `MENU_BG` moves to `FLOAT`:
+// the popup ground this page guessed at a page-tint, and every dropdown the
+// operator actually opens was already the near-black the floating layer uses.
+const FG: Color = crate::style::TEXT;
+const DIM: Color = crate::style::CAPTION;
+const GREEN: Color = crate::style::GREEN;
+const AMBER: Color = crate::style::AMBER;
+const TRACK: Color = crate::style::PANEL;
+const HOVER: Color = crate::style::PANEL_HOVER;
+const MENU_BG: Color = crate::style::FLOAT;
 
 fn clip_port(s: &str, n: usize) -> String {
     let chars: Vec<char> = s.chars().collect();

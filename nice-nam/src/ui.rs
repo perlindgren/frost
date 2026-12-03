@@ -155,20 +155,23 @@ fn wrap(measure: impl Fn(&str) -> f32, text: &str, available: f32) -> Vec<String
     lines
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
+// This panel had carried its colours as bare literals since its first frame,
+// without even a name to point at. The palette collects them now, under the
+// names the rest of the family already uses.
+const BG: Color = nice_common::style::STAGE;
+const PANEL: Color = nice_common::style::PANEL;
+const GREEN: Color = nice_common::style::GREEN;
+const AMBER: Color = nice_common::style::AMBER;
+const TEXT: Color = nice_common::style::TEXT;
+/// The cog at rest: ready, untouched — the same ink an undo arrow wears when
+/// there is something to undo.
+const LIVE: Color = nice_common::style::LIVE;
+/// A button label that answers nothing: the dialog's disabled default.
+const DISABLED: Color = nice_common::style::DISABLED;
 pub fn static_scene() -> Scene {
     Scene {
         root: SceneNode {
-            shape: Some(Shape::Background {
-                color: rgb(32, 28, 44),
-            }),
+            shape: Some(Shape::Background { color: BG }),
             ..Default::default()
         },
         ..Default::default()
@@ -393,18 +396,18 @@ impl NamUi {
         ctx.text(0.0, -y, &self.font, text, size, TEXT_WEIGHT, color, 1.0);
     }
     fn button(&self, ctx: &mut Context, y: f32, label: &str, enabled: bool, default: bool) {
-        ctx.rectangle(0.0, -y, 285.0, 18.0, rgb(65, 57, 82), 0.5);
+        ctx.rectangle(0.0, -y, 285.0, 18.0, PANEL, 0.5);
         self.text(
             ctx,
             y,
             label,
             17.0,
             if !enabled {
-                rgb(115, 111, 123)
+                DISABLED
             } else if default {
-                rgb(103, 237, 175)
+                GREEN
             } else {
-                rgb(235, 230, 241)
+                TEXT
             },
         );
     }
@@ -644,7 +647,7 @@ impl Process for NamUi {
         if let Some(direction) = ask {
             self.apply_history(direction);
         }
-        self.text(ctx, -260.0, "NICE NAM", 32.0, rgb(235, 230, 241));
+        self.text(ctx, -260.0, "NICE NAM", 32.0, TEXT);
         let mut rows: Vec<(String, bool, bool)> = Vec::new();
         {
             rows.push(("LOAD MODEL".into(), true, false));
@@ -684,8 +687,8 @@ impl Process for NamUi {
                         .collect::<Vec<String>>(),
                 )
             };
-            self.text(ctx, 15.0, &model_shown, 18.0, rgb(103, 237, 175));
-            self.text(ctx, 48.0, &cabinet_shown, 18.0, rgb(235, 230, 241));
+            self.text(ctx, 15.0, &model_shown, 18.0, GREEN);
+            self.text(ctx, 48.0, &cabinet_shown, 18.0, TEXT);
             // Only the standalone owns a device, so only it has gaps to report.
             if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
                 let gaps = crate::DROP_OUTS.load(Ordering::Relaxed);
@@ -694,15 +697,11 @@ impl Process for NamUi {
                     71.0,
                     &format!("X-runs: {gaps}"),
                     15.0,
-                    if gaps == 0 {
-                        rgb(103, 237, 175)
-                    } else {
-                        rgb(250, 190, 115)
-                    },
+                    if gaps == 0 { GREEN } else { AMBER },
                 );
             }
             for (i, line) in status_shown.iter().enumerate() {
-                self.text(ctx, 95.0 + i as f32 * 23.0, line, 15.0, rgb(235, 230, 241));
+                self.text(ctx, 95.0 + i as f32 * 23.0, line, 15.0, TEXT);
             }
         }
         let (w, h) = ctx.size();
@@ -713,22 +712,11 @@ impl Process for NamUi {
             .tick(&mut self.input_meter, &mut self.output_meter, now);
         let meter_y = -h / 2.0 + 48.0 * fit;
         let half = w * 0.20;
-        let input_hover = self.input_meter.draw(
-            ctx,
-            &self.font,
-            [-w / 4.0, meter_y],
-            half,
-            fit,
-            rgb(103, 237, 175),
-        );
-        self.output_meter.draw(
-            ctx,
-            &self.font,
-            [w / 4.0, meter_y],
-            half,
-            fit,
-            rgb(103, 237, 175),
-        );
+        let input_hover =
+            self.input_meter
+                .draw(ctx, &self.font, [-w / 4.0, meter_y], half, fit, GREEN);
+        self.output_meter
+            .draw(ctx, &self.font, [w / 4.0, meter_y], half, fit, GREEN);
         for (x, label) in [(-w / 4.0, "INPUT"), (w / 4.0, "OUTPUT")] {
             ctx.text(
                 x,
@@ -737,7 +725,7 @@ impl Process for NamUi {
                 label,
                 14.0 * fit,
                 TEXT_WEIGHT,
-                rgb(235, 230, 241),
+                TEXT,
                 1.0,
             );
         }
@@ -759,7 +747,7 @@ impl Process for NamUi {
                 .mouse_position()
                 .is_some_and(|[x, y]| (x - gx).abs() <= 16.0 && (y - gy).abs() <= 16.0);
         if cog {
-            ctx.rectangle(gx, gy, 16.0, 16.0, rgb(65, 57, 82), 0.5);
+            ctx.rectangle(gx, gy, 16.0, 16.0, PANEL, 0.5);
             ctx.text(
                 gx,
                 gy,
@@ -767,11 +755,7 @@ impl Process for NamUi {
                 "\u{f6aa}",
                 nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
-                if cog_hover {
-                    rgb(250, 190, 115)
-                } else {
-                    rgb(180, 174, 193)
-                },
+                if cog_hover { AMBER } else { LIVE },
                 1.0,
             );
         }
@@ -905,7 +889,7 @@ impl Process for NamUi {
             h / 2.0 - 105.0,
             &self.message.chars().take(75).collect::<String>(),
             14.0,
-            rgb(250, 190, 115),
+            AMBER,
         );
         // The two arrows, painted last of the chrome, so no row, plate or
         // popup comes over them, and first to answer a press. What the

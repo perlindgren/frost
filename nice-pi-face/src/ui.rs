@@ -51,20 +51,10 @@ const DIAL_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 /// be left out of the layout by forgetting to add it to a table.
 const GROUPS: [&str; 3] = ["SWEEP GENERATORS", "PHASOR A", "PHASOR B"];
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
-/// The window's ground — the one colour in this file `knob` does not hand out,
-/// because the family paints its backgrounds its own way. `rgb` stays for this
-/// and for the cog's resting tint, a hand-mixed third of the way from MUTED to
-/// TEXT that no name in the palette covers.
-const BG: Color = rgb(32, 28, 44);
+/// The window's ground and the cog's resting tint are palette roles now:
+/// `STAGE`, the ground every plugin's own window paints, and `LIVE`, the tint
+/// of a control that is ready and untouched.
+const BG: Color = nice_common::style::STAGE;
 
 /// The continuous controls. Each names itself, the parameter it owns and its
 /// place in the layout, and nothing else about a dial lives here — value, range
@@ -1244,7 +1234,7 @@ impl Process for PiFaceUi {
                 if hover == Some(Hit::Cog) {
                     AMBER
                 } else {
-                    rgb(180, 174, 193)
+                    nice_common::style::LIVE
                 },
                 1.0,
             );

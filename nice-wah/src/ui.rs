@@ -36,32 +36,18 @@ const TEXT_WEIGHT: f32 = 700.0;
 const KNOB_TRAVEL: f32 = knob::TRAVEL;
 const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
-const BG: Color = {
-    Color {
-        r: 32.0 / 255.0,
-        g: 28.0 / 255.0,
-        b: 44.0 / 255.0,
-        a: 1.0,
-    }
-};
+// The palette collects the colours now; the names here are the ones the panel
+// grew up with, each bound to the role it was always drawing.
+const BG: Color = nice_common::style::STAGE;
 /// The face of every knob, button and rail.
-const PANEL: Color = rgb(65, 57, 82);
+const PANEL: Color = nice_common::style::PANEL;
 /// The house green: the position the pedal and envelope actually put the
 /// filter at.
-const GREEN: Color = rgb(103, 237, 175);
+const GREEN: Color = nice_common::style::GREEN;
 /// The house amber: held peaks, the active voice, a grabbed control.
-const AMBER: Color = rgb(250, 190, 115);
-const TEXT: Color = rgb(235, 230, 241);
-const MUTED: Color = rgb(150, 142, 166);
+const AMBER: Color = nice_common::style::AMBER;
+const TEXT: Color = nice_common::style::TEXT;
+const MUTED: Color = nice_common::style::MUTED;
 
 /// The six knobs, in the order the eye meets them left to right. Each names
 /// itself and the parameter it owns, and nothing else about a knob lives
@@ -1195,7 +1181,7 @@ impl Process for WahUi {
                 if matches!(hover, Some(Hover::Cog)) {
                     AMBER
                 } else {
-                    rgb(180, 174, 193)
+                    nice_common::style::LIVE
                 },
                 1.0,
             );

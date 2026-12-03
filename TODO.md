@@ -470,29 +470,41 @@ table rather than an edit spread across every panel in the workspace.
   could not drift apart. That works for one colour and one crate; it is not a
   theme, and the next such colour will be argued again.
 
-**What already stands.** Colour is already a parameter in exactly one place, and
-it is the shape the rest wants: `PeakMeter::draw` takes `main` and its
-`MeterColors` (`nice-common/src/meter.rs:177`) puts it in the bar slot, so a
-meter's level colour is supplied rather than known — the rack passes `LEVEL`,
-which is `nice_common::knob::GREEN`. `nice-common/src/knob.rs:34-47` is a public
-palette, seven names shared by the whole knob family, and it is the only place a
-colour has been promoted out of the file that uses it. The immediate-mode
+**The census landed (December 2026).** The roles exist: `nice_common::style` is a
+`Palette` of nineteen fields, the dark skin is one const value of it, and the
+nineteen names are published as consts bound to that skin so today's call sites
+— which live in `const` contexts — compile unchanged while the seam stays open.
+`knob`'s seven names (`nice-common/src/knob.rs`) forward through it, and the
+sweep went crate by crate: nice-common's four private tables resolved to the
+majority value (the settings page's popup ground moved to the near-black every
+real dropdown already used; the dropdown's and tuner's second-generation green,
+amber and off-white retired to the house pair), the tuner's whole hex palette
+became role bindings, nice-nam's eighteen unnamed literals got names and lost
+their runtime `rgb`, the rack rebound 48 of its 58 — dropping two of its three
+ambers into one voice on the way — and every ruling and every merged near-miss
+is written in the module's own docs. Eleven copy-pasted helpers are three: the
+rack keeps its expanded-meter track family and its paused/dragged card faces,
+eq keeps the analyser grid and plot ground, echo keeps the CRT face — art
+values with one owner, commented as such at both ends. The table tests what
+words cannot: the inks rank, the surfaces climb, the signals are three glances
+apart, and the one deliberate tie (`BORE` and `CARD` pitch as one number in the
+dark skin) is pinned so the skin that separates them must say so in the diff.
+`LEVEL` stays as the rack's name for the level slot, now spelled
+`nice_common::style::GREEN`; the colour a stub brightens to and the bar it
+stands for cannot drift, which was the point of naming it. The immediate-mode
 discipline does the rest of the work: a skin is data read once per frame, so
 nothing cached has to be invalidated when the table changes.
 
-**What to build.** First the roles, before any second theme: one struct of names
-a widget can ask for — surface, bore, ink, dim, level, warning, clip, menu —
-living beside `knob`'s constants, with those constants re-exported through it so
-existing callers keep compiling. Then the boring census, one crate at a time:
-every literal becomes a role, and the four private tables inside nice-common are
-resolved as they are found, keeping whichever value the screen actually shows and
-saying so in the commit. Then a theme is a second value of that struct, chosen in
-the settings panel that already hosts the rack preferences and persisted by the
-`Settings<P>` that already carries them. The test writes itself once the table
-exists: build two themes whose roles are all distinct numbers and assert that a
-widget asked for the role it used, which no amount of per-file `rgb` can be made
-to answer. Nothing here needs a dependency — a palette is a struct of `Color`,
-and `Color` is already one of ours.
+**What to build.** A theme is now a second value of `Palette` — but a live one,
+not a second const: the settings panel that already hosts the rack preferences
+picks it, `Settings<P>` persists it, and the drawing code reads the chosen value
+where it today reads the consts (the consts' definition site is the one seam the
+census deliberately left standing). The test writes itself once two skins exist:
+build two themes whose roles are all distinct numbers and assert that a widget
+asked for the role it used, which no amount of per-file `rgb` can be made to
+answer. An accessible skin and a host-chrome skin are then tables, not sweeps.
+Nothing here needs a dependency — a palette is a struct of `Color`, and `Color`
+is already one of ours.
 
 ## Panel plumbing the plugins still copy (the survey after the meter feed)
 

@@ -21,30 +21,24 @@ pub const TRAVEL_FINE: f32 = 800.0;
 /// it gets.
 const TEXT_WEIGHT: f32 = 700.0;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
+// The seven names the family drew its panels with before `style` collected the
+// full set. They stay published — every plugin already calls them this
+// tonight — but they are the palette's words now, not a second table.
 /// The face of every knob, button and rail in the family.
-pub const PANEL: Color = rgb(65, 57, 82);
+pub const PANEL: Color = crate::style::PANEL;
 /// The bore of a knob, a shade under its face so the pointer has
 /// something to sit on.
-pub const BORE: Color = rgb(46, 40, 60);
+pub const BORE: Color = crate::style::BORE;
 /// The house green: a value at rest.
-pub const GREEN: Color = rgb(103, 237, 175);
+pub const GREEN: Color = crate::style::GREEN;
 /// The house amber: a grabbed control, a held peak, an active choice.
-pub const AMBER: Color = rgb(250, 190, 115);
+pub const AMBER: Color = crate::style::AMBER;
 /// The house red: a true peak over full scale. Deliberately not the amber of
 /// a held peak — the two sit side by side on a meter and have to be told
 /// apart at a glance, one meaning "loud", the other "this does not fit".
-pub const RED: Color = rgb(248, 81, 73);
-pub const TEXT: Color = rgb(235, 230, 241);
-pub const MUTED: Color = rgb(150, 142, 166);
+pub const RED: Color = crate::style::RED;
+pub const TEXT: Color = crate::style::TEXT;
+pub const MUTED: Color = crate::style::MUTED;
 
 /// One knob, one call. `t` is the value normalized to `0.0..=1.0` — the
 /// caller has the parameter and its range, and formats `readout` in its

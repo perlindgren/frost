@@ -65,26 +65,23 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-const BG: Color = {
-    Color {
-        r: 32.0 / 255.0,
-        g: 28.0 / 255.0,
-        b: 44.0 / 255.0,
-        a: 1.0,
-    }
-};
+// The palette collects the colours now; the names here are the ones the panel
+// grew up with, each bound to the role it was always drawing. The analyser's
+// `GRID` stays home: it belongs to this panel's picture the way the echo's
+// CRT belongs to its eye.
+const BG: Color = nice_common::style::STAGE;
 /// The face of every cap, plate and button.
-const PANEL: Color = rgb(65, 57, 82);
+const PANEL: Color = nice_common::style::PANEL;
 /// The groove a cap travels in.
-const BORE: Color = rgb(46, 40, 60);
+const BORE: Color = nice_common::style::BORE;
 /// The house green: the input, and everything that is where the player left
 /// it.
-const GREEN: Color = rgb(103, 237, 175);
+const GREEN: Color = nice_common::style::GREEN;
 /// The house amber: the output, a grabbed control, a held peak.
-const AMBER: Color = rgb(250, 190, 115);
-const RED: Color = rgb(248, 81, 73);
-const TEXT: Color = rgb(235, 230, 241);
-const MUTED: Color = rgb(150, 142, 166);
+const AMBER: Color = nice_common::style::AMBER;
+const RED: Color = nice_common::style::RED;
+const TEXT: Color = nice_common::style::TEXT;
+const MUTED: Color = nice_common::style::MUTED;
 /// The grid's own ink: the dB lines across the analyser, the decade steps of
 /// its frequency axis, and — at half of it, which is all `Color` has for
 /// faintness — the minors between them.
@@ -1741,7 +1738,7 @@ impl Process for EqUi {
                 if matches!(hover, Some(Hover::Cog)) {
                     AMBER
                 } else {
-                    rgb(180, 174, 193)
+                    nice_common::style::LIVE
                 },
                 1.0,
             );
@@ -1941,7 +1938,9 @@ impl EqUi {
                 if self.axis.marks[index].2 {
                     MUTED
                 } else {
-                    rgb(112, 106, 128)
+                    // A caption the ruler does not print: ink that cannot be
+                    // used right now.
+                    nice_common::style::DISABLED
                 },
             );
         }

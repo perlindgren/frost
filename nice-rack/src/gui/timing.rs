@@ -1,6 +1,6 @@
 //! One block-budget meter per rack card. Purple is time already consumed;
 //! green is this card, amber is approaching the deadline, red is over budget.
-use frost::{Color, Context};
+use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
 
@@ -97,19 +97,7 @@ impl TimingMeter {
         let half = (w / 2.0 - 16.0).min(250.0);
         let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
         let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
-        ctx.rectangle(
-            tx,
-            ty,
-            half,
-            52.0,
-            Color {
-                r: 13.0 / 255.0,
-                g: 10.0 / 255.0,
-                b: 22.0 / 255.0,
-                a: 1.0,
-            },
-            0.9,
-        );
+        ctx.rectangle(tx, ty, half, 52.0, nice_common::style::FLOAT, 0.9);
         let rows = if self.paused {
             [
                 "PAUSED: DSP 0.0%".into(),

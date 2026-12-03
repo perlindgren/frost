@@ -105,11 +105,10 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-/// The window's ground — the one colour in this file `knob` does not hand out,
-/// because the family paints its backgrounds its own way. `rgb` stays for this
-/// and for the cog's resting tint, a hand-mixed third of the way from MUTED to
-/// TEXT that no name in the palette covers.
-const BG: Color = rgb(32, 28, 44);
+/// The window's ground is a palette role now — `STAGE`, the ground every
+/// plugin's own window paints. `rgb` stays for the eye's CRT face, the one
+/// colour in this file that belongs to the art and not to the palette.
+const BG: Color = nice_common::style::STAGE;
 
 /// The continuous controls. Each names itself, the parameter it owns and its
 /// place in the layout, and nothing else about a dial lives here — value, range
@@ -3418,7 +3417,7 @@ impl Process for EchoUi {
                 if hover == Some(Hit::Cog) {
                     AMBER
                 } else {
-                    rgb(180, 174, 193)
+                    nice_common::style::LIVE
                 },
                 1.0,
             );

@@ -327,28 +327,23 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
+// The dropdown drew a generation of its own under the house names; each line
+// below says which palette role it turns out to have been doing. The two
+// re-tinted signals and the second off-white retire to the house values —
+// the rulings, with their witnesses, are recorded in `style`.
 /// The closed field's face, value and caret — the panel, text and muted tones
 /// every plugin's header draws, kept here so a field looks the same wherever
 /// one opens.
-const FIELD_FACE: Color = rgb(0x41, 0x39, 0x52);
-const FIELD_TEXT: Color = rgb(0xeb, 0xe6, 0xf1);
-const FIELD_MUTED: Color = rgb(0x96, 0x8e, 0xa6);
+const FIELD_FACE: Color = crate::style::PANEL;
+const FIELD_TEXT: Color = crate::style::TEXT;
+const FIELD_MUTED: Color = crate::style::MUTED;
 
-const AMBER: Color = rgb(0xe8, 0xa3, 0x3d);
-const GREEN: Color = rgb(0x4a, 0xde, 0x80);
-const DIM: Color = rgb(0x6b, 0x72, 0x80);
-const TRACK: Color = rgb(0x2a, 0x24, 0x3d);
+const AMBER: Color = crate::style::AMBER;
+const GREEN: Color = crate::style::GREEN;
+const DIM: Color = crate::style::WIRE;
+const TRACK: Color = crate::style::BORE;
 /// Dropdown well: distinctly darker than the page so the open list reads as
 /// a cut-in surface; a near-page tint was invisible against the background.
-const MENU_BG: Color = rgb(0x0d, 0x0a, 0x16);
-const HOVER: Color = rgb(0x3a, 0x33, 0x4f);
-const FG: Color = rgb(0xe6, 0xe6, 0xea);
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
+const MENU_BG: Color = crate::style::FLOAT;
+const HOVER: Color = crate::style::CARD_HOVER;
+const FG: Color = crate::style::TEXT;

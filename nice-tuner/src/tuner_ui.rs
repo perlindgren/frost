@@ -125,21 +125,19 @@ const WAVE_HH: f32 = 38.0;
 /// and let the canvas grow on both sides so the margins held.
 const RING_R: f32 = 142.5;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-const BG: Color = rgb(0x17, 0x12, 0x26); // deep indigo, frost-style
-const AMBER: Color = rgb(0xe8, 0xa3, 0x3d);
-const GREEN: Color = rgb(0x4a, 0xde, 0x80);
-const DIM: Color = rgb(0x6b, 0x72, 0x80);
-const TRACK: Color = rgb(0x2a, 0x24, 0x3d);
-const HOVER: Color = rgb(0x3a, 0x33, 0x4f);
-const FG: Color = rgb(0xe6, 0xe6, 0xea);
+// The tuner grew its own palette the year it learned to paint, in hex and
+// beside the house one — "deep indigo, frost-style" is what its ground
+// comment said all along. The census found the surfaces were the rack's
+// chrome value for value; only its three signal colours were a second
+// generation, and those retire to the house pair (the gauge's in-tune and
+// out-of-tune hues shift a shade — the one visible ruling in `style`).
+const BG: Color = nice_common::style::BACKDROP; // deep indigo, frost-style
+const AMBER: Color = nice_common::style::AMBER;
+const GREEN: Color = nice_common::style::GREEN;
+const DIM: Color = nice_common::style::WIRE;
+const TRACK: Color = nice_common::style::BORE;
+const HOVER: Color = nice_common::style::CARD_HOVER;
+const FG: Color = nice_common::style::TEXT;
 
 /// Static chrome: the background only. Gauge ticks are NOT here — they
 /// follow the panel-adjustable curve and are drawn per frame in

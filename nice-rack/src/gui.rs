@@ -13,6 +13,7 @@ use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_clap_host::{Descriptor, Entry};
 use nice_common::{
     meter::PeakMeter,
+    style,
     ui::{AudioPanel, Event, PageScope},
 };
 use std::{
@@ -239,6 +240,11 @@ struct RackUi {
     history_pending: nice_common::chord::Chords,
     replay_pointer: nice_common::chord::ReplayPointer,
 }
+/// The rack draws with the family palette (`nice_common::style`) now; the
+/// literals that stay below are the rack's own art — the expanded meter's
+/// four-track family, the paused and dragged card faces, the soft red of a
+/// delete cross — numbers that belong to this canvas the way the echo's CRT
+/// belongs to its eye.
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
         r: r as f32 / 255.0,
@@ -254,7 +260,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 /// rectangle, because a minimised meter colours itself with it (see
 /// [`stub_color`]) and the two colours have to stay one colour: a stub that
 /// brightens is saying what its own bar would say if it were drawn.
-const LEVEL: Color = nice_common::knob::GREEN;
+const LEVEL: Color = style::GREEN;
 fn hit(mouse: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     mouse.is_some_and(|p| (p[0] - x).abs() <= w && (p[1] - y).abs() <= h)
 }
@@ -2267,7 +2273,7 @@ pub fn run(
     };
     let scene = Scene::new(SceneNode {
         shape: Some(Shape::Background {
-            color: rgb(23, 18, 38),
+            color: style::BACKDROP,
         }),
         ..Default::default()
     });
@@ -2962,7 +2968,7 @@ impl RackUi {
                     gy,
                     GAIN_HALF_W,
                     GAIN_HALF_H,
-                    rgb(24, 20, 38),
+                    style::BACKDROP,
                     if editing { 0.35 } else { 0.3 },
                 );
             }
@@ -2983,7 +2989,7 @@ impl RackUi {
                     if clip {
                         nice_common::knob::RED
                     } else {
-                        rgb(226, 232, 240)
+                        style::TEXT
                     },
                     0.3,
                 );
@@ -3004,7 +3010,7 @@ impl RackUi {
                 let bottom = gy - GAIN_HALF_H;
                 let right = gx + GAIN_HALF_W;
                 let top = gy + GAIN_HALF_H;
-                let accent = rgb(103, 237, 175);
+                let accent = style::GREEN;
                 let committed = self.gain_input.process_keys(ctx, dt);
                 self.gain_input
                     .process_mouse(mouse, down, [left, bottom, right, top]);
@@ -3042,7 +3048,7 @@ impl RackUi {
                         visible,
                         GAIN_TEXT,
                         500.0,
-                        rgb(226, 232, 240),
+                        style::TEXT,
                         0.35,
                     );
                 }
@@ -3171,11 +3177,7 @@ impl RackUi {
                 track[1] - 56.0 + 14.0 * step as f32,
                 bg_half,
                 0.5,
-                if clip {
-                    rgb(188, 62, 56)
-                } else {
-                    rgb(107, 114, 128)
-                },
+                if clip { rgb(188, 62, 56) } else { style::WIRE },
                 0.3,
             );
         }
@@ -3665,7 +3667,7 @@ impl Process for RackUi {
             "NICE RACK",
             28.0,
             650.0,
-            rgb(235, 230, 241),
+            style::TEXT,
             0.2,
         );
         let gx = w / 2.0 - 30.0;
@@ -3697,7 +3699,7 @@ impl Process for RackUi {
                 load_label,
                 14.0 * label_scale,
                 600.0,
-                rgb(190, 185, 204),
+                style::LIVE,
                 0.25,
             );
             if self.choosing.is_none()
@@ -3716,7 +3718,7 @@ impl Process for RackUi {
                     .map(|line| ctx.text_width(&self.font, line, 11.0, 550.0))
                     .fold(1.0_f32, f32::max);
                 let tip_size = 11.0 * ((2.0 * half - 12.0) / widest).min(1.0);
-                ctx.rectangle(0.0, gy - 55.0, half, 36.0, rgb(23, 18, 38), 0.9);
+                ctx.rectangle(0.0, gy - 55.0, half, 36.0, style::BACKDROP, 0.9);
                 for (row, line) in lines.iter().enumerate() {
                     ctx.text(
                         0.0,
@@ -3725,7 +3727,7 @@ impl Process for RackUi {
                         *line,
                         tip_size,
                         550.0,
-                        rgb(230, 230, 234),
+                        style::TEXT,
                         0.91,
                     );
                 }
@@ -3751,11 +3753,7 @@ impl Process for RackUi {
             nice_common::fonts::ICON_SETTINGS,
             nice_common::fonts::TOOLBAR_ICON_SIZE,
             400.0,
-            if cog {
-                rgb(232, 163, 61)
-            } else {
-                rgb(180, 174, 193)
-            },
+            if cog { style::AMBER } else { style::LIVE },
             0.2,
         );
         if clicked && cog && self.choosing.is_none() {
@@ -4026,9 +4024,9 @@ impl Process for RackUi {
                 CARD_WIDTH / 2.0,
                 56.0,
                 if in_hover {
-                    rgb(58, 51, 79)
+                    style::CARD_HOVER
                 } else {
-                    rgb(42, 36, 61)
+                    style::CARD
                 },
                 0.2,
             );
@@ -4039,7 +4037,7 @@ impl Process for RackUi {
                 "IN",
                 18.0,
                 650.0,
-                rgb(103, 237, 175),
+                style::GREEN,
                 0.2,
             );
             ctx.text(
@@ -4053,7 +4051,7 @@ impl Process for RackUi {
                 ),
                 12.0,
                 500.0,
-                rgb(150, 145, 164),
+                style::MUTED,
                 0.21,
             );
         }
@@ -4081,10 +4079,10 @@ impl Process for RackUi {
             "Card top/bottom: split    Above/below a wire: parallel    Left/right: chain",
             14.0,
             500.0,
-            rgb(150, 145, 164),
+            style::MUTED,
             0.2,
         );
-        let wire = rgb(107, 114, 128);
+        let wire = style::WIRE;
         // One gate for the whole rack, read once a frame: every stub box on
         // every wire is measured against the same number.
         let gate = self.runtime.meter_gate();
@@ -4523,7 +4521,7 @@ impl Process for RackUi {
                 wire
             };
             ctx.circle(x, y, MARK_RADIUS, color, 0.15);
-            ctx.circle(x, y, MARK_RADIUS - 2.0, rgb(23, 18, 38), 0.16);
+            ctx.circle(x, y, MARK_RADIUS - 2.0, style::BACKDROP, 0.16);
             // The pins start just inside the ring and run past it, onto the
             // wire they count, so a pin and the lane it belongs to meet.
             for (pins, ahead) in [(mark.inputs, -mark.forward), (mark.outputs, mark.forward)] {
@@ -4571,9 +4569,9 @@ impl Process for RackUi {
                 CARD_WIDTH / 2.0,
                 56.0,
                 if out_hover {
-                    rgb(58, 51, 79)
+                    style::CARD_HOVER
                 } else {
-                    rgb(42, 36, 61)
+                    style::CARD
                 },
                 0.2,
             );
@@ -4584,7 +4582,7 @@ impl Process for RackUi {
                 "OUT",
                 18.0,
                 650.0,
-                rgb(103, 237, 175),
+                style::GREEN,
                 0.2,
             );
             ctx.text(
@@ -4610,7 +4608,7 @@ impl Process for RackUi {
                 },
                 12.0,
                 500.0,
-                rgb(150, 145, 164),
+                style::MUTED,
                 0.21,
             );
             // The rack's whole audio budget, drawn exactly like a card's
@@ -4712,9 +4710,9 @@ impl Process for RackUi {
                 } else if self.drag == Some(card.id) {
                     rgb(75, 62, 100)
                 } else if hover {
-                    rgb(58, 51, 79)
+                    style::CARD_HOVER
                 } else {
-                    rgb(42, 36, 61)
+                    style::CARD
                 },
                 0.2,
             );
@@ -4728,7 +4726,7 @@ impl Process for RackUi {
                 if paused {
                     nice_common::knob::MUTED
                 } else {
-                    rgb(235, 230, 241)
+                    style::TEXT
                 },
                 0.21,
             );
@@ -4743,7 +4741,7 @@ impl Process for RackUi {
                 },
                 12.0,
                 500.0,
-                rgb(150, 145, 164),
+                style::MUTED,
                 0.21,
             );
             let timing_hover = hit(mouse, x, y - 54.0, CARD_WIDTH / 2.0, 5.0);
@@ -4802,7 +4800,7 @@ impl Process for RackUi {
                 "Drop a CLAP file here",
                 23.0,
                 550.0,
-                rgb(160, 154, 175),
+                style::CAPTION,
                 0.2,
             );
         }
@@ -4909,14 +4907,14 @@ impl Process for RackUi {
                                 && mark.side == target.side
                         }) {
                             let [x, y] = fork_drop_point(mark);
-                            ctx.rectangle(x, y, 2.0, 70.0, rgb(103, 237, 175), 0.5);
+                            ctx.rectangle(x, y, 2.0, 70.0, style::GREEN, 0.5);
                         }
                     }
                     Side::Left | Side::Right => {
                         let [x, y] = aimed
                             .map(|(_, at)| at)
                             .unwrap_or_else(|| serial_drop_point(&target, slot, &runs));
-                        ctx.rectangle(x, y, 2.0, 70.0, rgb(103, 237, 175), 0.5);
+                        ctx.rectangle(x, y, 2.0, 70.0, style::GREEN, 0.5);
                     }
                     Side::Above | Side::Below => {
                         let [x, y] = parallel_drop_point(
@@ -4925,7 +4923,7 @@ impl Process for RackUi {
                             &layout.slots,
                             self.drop_cache.as_ref().map(|cache| &cache.targets),
                         );
-                        ctx.rectangle(x, y, 130.0, 2.0, rgb(103, 237, 175), 0.5);
+                        ctx.rectangle(x, y, 130.0, 2.0, style::GREEN, 0.5);
                     }
                 }
                 if let Some([x, y]) = preview_mouse {
@@ -4942,7 +4940,7 @@ impl Process for RackUi {
                         },
                         15.0,
                         550.0,
-                        rgb(103, 237, 175),
+                        style::GREEN,
                         0.6,
                     );
                 }
@@ -5174,7 +5172,7 @@ impl Process for RackUi {
                 label,
                 13.0,
                 550.0,
-                rgb(180, 174, 193),
+                style::LIVE,
                 0.2,
             );
         }
@@ -5188,7 +5186,7 @@ impl Process for RackUi {
                 chunk.iter().collect::<String>(),
                 14.0,
                 500.0,
-                rgb(232, 163, 61),
+                style::AMBER,
                 0.2,
             );
         }
@@ -5238,7 +5236,7 @@ impl RackUi {
             h / 2.0,
             Color {
                 a: 0.94,
-                ..rgb(22, 18, 32)
+                ..style::BACKDROP
             },
             0.7,
         );
@@ -5256,7 +5254,7 @@ impl RackUi {
             format!("{} — controls", short(name, 36)),
             22.0,
             650.0,
-            rgb(235, 230, 241),
+            style::TEXT,
             0.8,
         );
         ctx.text(
@@ -5266,7 +5264,7 @@ impl RackUi {
             "×",
             24.0,
             600.0,
-            rgb(235, 230, 241),
+            style::TEXT,
             0.8,
         );
         if ctx.key_down(frost::KeyCode::Escape)
@@ -5301,7 +5299,7 @@ impl RackUi {
                 "No exposed parameters",
                 20.0,
                 500.0,
-                rgb(170, 164, 185),
+                style::CAPTION,
                 0.8,
             );
         }
@@ -5321,7 +5319,7 @@ impl RackUi {
                 short(&label, 22),
                 15.0,
                 550.0,
-                rgb(220, 215, 232),
+                style::TEXT,
                 0.8,
             );
             let normalized = if param.max > param.min {
@@ -5329,7 +5327,7 @@ impl RackUi {
             } else {
                 0.0
             };
-            ctx.rectangle(x, y - 10.0, half, 3.0, rgb(65, 57, 82), 0.8);
+            ctx.rectangle(x, y - 10.0, half, 3.0, style::PANEL, 0.8);
             ctx.circle(
                 x - half + 2.0 * half * normalized,
                 y - 10.0,
@@ -5337,7 +5335,7 @@ impl RackUi {
                 if param.readonly {
                     rgb(120, 115, 130)
                 } else {
-                    rgb(103, 237, 175)
+                    style::GREEN
                 },
                 0.81,
             );
@@ -5348,7 +5346,7 @@ impl RackUi {
                 short(&param.text, 42),
                 14.0,
                 500.0,
-                rgb(220, 215, 232),
+                style::TEXT,
                 0.81,
             );
             if down
@@ -5374,7 +5372,7 @@ impl RackUi {
             short(&self.runtime.message, 85),
             14.0,
             500.0,
-            rgb(232, 163, 61),
+            style::AMBER,
             0.8,
         );
     }
@@ -5395,7 +5393,7 @@ fn draw_details(ctx: &mut Context, font: &Arc<[u8]>, card: &Card) {
     let half = (w / 2.0 - 16.0).min(330.0);
     let x = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
     let y = (my + 75.0).clamp(-h / 2.0 + 70.0, h / 2.0 - 70.0);
-    ctx.rectangle(x, y, half, 65.0, rgb(13, 10, 22), 0.9);
+    ctx.rectangle(x, y, half, 65.0, style::FLOAT, 0.9);
     for (i, row) in rows.iter().enumerate() {
         ctx.text(
             x,
@@ -5404,7 +5402,7 @@ fn draw_details(ctx: &mut Context, font: &Arc<[u8]>, card: &Card) {
             short(row, (half / 4.6) as usize),
             14.0,
             550.0,
-            rgb(230, 230, 234),
+            style::TEXT,
             0.91,
         );
     }
@@ -6697,7 +6695,7 @@ mod tests {
     #[test]
     fn a_minimised_meter_colours_itself_against_the_gate() {
         use std::collections::BTreeMap;
-        let wire = rgb(107, 114, 128);
+        let wire = style::WIRE;
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
         watch_wires(&mut meters, [5], |_, _| None, |_| None, |_, _| false, 0);
         // Nothing has been played through the rack: a meter that never heard a
@@ -6813,7 +6811,7 @@ mod tests {
     #[test]
     fn a_wire_left_open_wears_amber_and_a_clip_outranks_it() {
         use std::collections::BTreeMap;
-        let wire = rgb(107, 114, 128);
+        let wire = style::WIRE;
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
         watch_wires(&mut meters, [5], |_, _| None, |_| None, |_, side| !side, 0);
         // Grey is what a wire that is passing nothing has always looked like, so

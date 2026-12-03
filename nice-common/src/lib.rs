@@ -29,6 +29,10 @@ pub mod history;
 pub mod resample;
 pub mod settings;
 pub use settings::{OutputChannels, Preferences, Settings, WindowGeom};
+/// The family's one palette, every colour named for what it does. Gated with
+/// the widgets that draw it, because its only dependency is `frost`'s `Color`.
+#[cfg(feature = "widgets")]
+pub mod style;
 
 #[cfg(feature = "devices")]
 pub mod devices;

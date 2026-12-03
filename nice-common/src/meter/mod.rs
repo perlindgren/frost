@@ -289,49 +289,27 @@ impl PeakMeter {
         })
     }
 }
+// The meter's draw palette is palette roles now: the rail under the bar is a
+// `BORE`, its scale ink is the machine's `WIRE`, its held marker is `TEXT`
+// carried at a translucent alpha by the drawing code.
 #[cfg(feature = "widgets")]
-const TRACK: frost::Color = frost::Color {
-    r: 42.0 / 255.0,
-    g: 36.0 / 255.0,
-    b: 61.0 / 255.0,
-    a: 1.0,
-};
+const TRACK: frost::Color = crate::style::BORE;
 #[cfg(feature = "widgets")]
-const DIM: frost::Color = frost::Color {
-    r: 107.0 / 255.0,
-    g: 114.0 / 255.0,
-    b: 128.0 / 255.0,
-    a: 1.0,
-};
+const DIM: frost::Color = crate::style::WIRE;
 #[cfg(feature = "widgets")]
-const FG: frost::Color = frost::Color {
-    r: 230.0 / 255.0,
-    g: 230.0 / 255.0,
-    b: 234.0 / 255.0,
-    a: 1.0,
-};
+const FG: frost::Color = crate::style::TEXT;
 /// The house red, so a meter that is over full scale is the same red as
 /// anything else in the family that says so.
 #[cfg(feature = "widgets")]
-const CLIP: frost::Color = crate::knob::RED;
+const CLIP: frost::Color = crate::style::RED;
 /// `TRACK` turned red: the rail still has to sit under the bar, and a bright
 /// track would leave the bar nothing to be darker than.
 #[cfg(feature = "widgets")]
-const CLIP_TRACK: frost::Color = frost::Color {
-    r: 78.0 / 255.0,
-    g: 28.0 / 255.0,
-    b: 36.0 / 255.0,
-    a: 1.0,
-};
+const CLIP_TRACK: frost::Color = crate::style::CLIP_TRACK;
 /// `FG` turned hot: the marker is the one element carrying the number, so it
 /// keeps its brightness and takes only the hue.
 #[cfg(feature = "widgets")]
-const CLIP_MARKER: frost::Color = frost::Color {
-    r: 1.0,
-    g: 154.0 / 255.0,
-    b: 146.0 / 255.0,
-    a: 1.0,
-};
+const CLIP_MARKER: frost::Color = crate::style::CLIP_MARKER;
 
 #[cfg(test)]
 mod tests {

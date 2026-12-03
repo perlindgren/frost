@@ -24,28 +24,12 @@ const TEXT_WEIGHT: f32 = 700.0;
 const KNOB_TRAVEL: f32 = knob::TRAVEL;
 const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
-const BG: Color = {
-    Color {
-        r: 32.0 / 255.0,
-        g: 28.0 / 255.0,
-        b: 44.0 / 255.0,
-        a: 1.0,
-    }
-};
-
-const GREEN: Color = rgb(103, 237, 175);
-
-const TEXT: Color = rgb(235, 230, 241);
-const MUTED: Color = rgb(150, 142, 166);
+// The palette collects the colours now: the panel's ground is the family's
+// `STAGE`, and the meters and ink are the roles every other panel draws with.
+const BG: Color = nice_common::style::STAGE;
+const GREEN: Color = nice_common::style::GREEN;
+const TEXT: Color = nice_common::style::TEXT;
+const MUTED: Color = nice_common::style::MUTED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knob {
