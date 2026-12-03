@@ -93,6 +93,10 @@ impl nice_plugin::WindowState for EchoSharedState {
     fn save_geometry(&self, geometry: nice_common::WindowGeom) -> Result<(), String> {
         crate::settings::Settings::save_window(geometry)
     }
+    #[cfg(feature = "standalone")]
+    fn title_suffix(&self) -> Option<String> {
+        self.window_title.lock().unwrap().clone()
+    }
 }
 
 #[cfg(test)]
@@ -115,7 +119,7 @@ mod tests {
             let hint = shared.resize_hint().unwrap();
             assert!(hint.preserve_aspect_ratio);
             assert_eq!(hint.aspect_ratio_width, 620);
-            assert_eq!(hint.aspect_ratio_height, if compact { 192 } else { 264 });
+            assert_eq!(hint.aspect_ratio_height, if compact { 192 } else { 288 });
         }
     }
 }

@@ -32,6 +32,7 @@ pub struct EchoPreferences {
     pub drum_heads: Option<i32>,
     pub drum_oversampling: Option<u32>,
     pub drum_input_model: Option<i32>,
+    pub drum_output_volume: Option<f32>,
 
     pub repeat_rate: Option<f32>,
     pub intensity: Option<f32>,
@@ -57,6 +58,7 @@ impl nice_common::Preferences for EchoPreferences {
             && self.drum_input.is_none()
             && self.drum_swell.is_none()
             && self.drum_volume.is_none()
+            && self.drum_output_volume.is_none()
             && self.drum_tone.is_none()
             && self.drum_tempo.is_none()
             && self.drum_division.is_none()
@@ -107,6 +109,7 @@ mod tests {
                 drum_tap_positions: Some([0.2, 0.5, 0.8]),
                 drum_oversampling: Some(8),
                 drum_input_model: Some(2),
+                drum_output_volume: Some(3.5),
                 intensity: Some(0.8),
                 echo_switch: Some(1),
                 ..Default::default()

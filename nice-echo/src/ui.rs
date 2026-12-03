@@ -59,6 +59,40 @@ const METER_LIVE_MS: u64 = 250;
 const DIAL_TRAVEL: f32 = knob::TRAVEL;
 const DIAL_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 
+/// The Drum panel's Selector Switch position a double click lands on, numbered
+/// the way the panel numbers them: four, which is the fourth head alone - a
+/// single delay tap, the sound a player reaches for first.
+const SINGLE_TAP_POSITION: i32 = 4;
+
+/// How far the pointer must carry a dial before the press behind it counts as a
+/// turn rather than the first half of a double click: a twenty-fifth of the
+/// knob's travel, four percent of its range. Under that the number has barely
+/// moved, which is what a hand resting on a button looks like; over it the
+/// player was turning the knob and does not want it moved from under them.
+const TURN_OF_A_DIAL: f32 = 1.0 / 25.0;
+
+/// The lane's own type: which head is which, how many milliseconds it is from
+/// the record head, what gain it sits at, and where the lane's zero is. These
+/// are the numbers a player reads off the Drum panel from across a rack, so
+/// they are set larger than the captions beside the knobs, and stated once so
+/// the rows under the lane can be spaced from them.
+const TAP_NUMERAL: f32 = 16.5;
+const TAP_READOUT: f32 = 15.0;
+
+/// What a saved picture says about one control, asked by the id the host sees.
+/// Pictures are keyed by id and hold the plain values as the panel showed them;
+/// a control written twice answers with its last writing, which is the only one
+/// a panel can act on. Asked of it today by the standalone panel's Default, and
+/// by the tests that read a picture back to check one.
+#[cfg(any(test, feature = "standalone"))]
+fn value_in(picture: &nice_common::presets::Values, id: &str) -> Option<f64> {
+    picture
+        .iter()
+        .rev()
+        .find(|(key, _)| key == id)
+        .map(|(_, value)| *value)
+}
+
 /// The three groups across the window. The controls name their own slot, so
 /// this list is only the captions — a control cannot be left out of the layout
 /// by forgetting to add it to a table. Reverb Volume sits in the output column
@@ -92,6 +126,9 @@ enum Dial {
     DrumSwell,
     DrumVolume,
     DrumTone,
+    /// The trim standing between the two meters: outside the control grid,
+    /// placed on the meter row by `rows`.
+    DrumOutput,
     Tempo,
     TapGain(usize),
     TapPosition(usize),
@@ -105,11 +142,12 @@ enum Dial {
 }
 
 impl Dial {
-    const ALL: [Dial; 18] = [
+    const ALL: [Dial; 19] = [
         Dial::DrumInput,
         Dial::DrumSwell,
         Dial::DrumVolume,
         Dial::DrumTone,
+        Dial::DrumOutput,
         Dial::Tempo,
         Dial::TapGain(0),
         Dial::TapGain(1),
@@ -133,6 +171,7 @@ impl Dial {
                 | Self::DrumSwell
                 | Self::DrumVolume
                 | Self::DrumTone
+                | Self::DrumOutput
                 | Self::Tempo
                 | Self::TapGain(_)
                 | Self::TapPosition(_)
@@ -144,7 +183,8 @@ impl Dial {
             Dial::DrumInput => "INPUT CONTROL",
             Dial::DrumSwell => "LENGTH OF SWELL",
             Dial::DrumVolume => "VOLUME",
-            Dial::DrumTone => "BASS / TREBLE",
+            Dial::DrumTone => "BASS/TREBLE",
+            Dial::DrumOutput => "OUTPUT",
             Dial::Tempo => "TEMPO",
             Dial::TapGain(_) => "TAP GAIN",
             Dial::TapPosition(_) => "TAP TIMING",
@@ -163,6 +203,9 @@ impl Dial {
             Dial::DrumSwell => "Length of Swell: repeat feedback; Echo mode has no feedback",
             Dial::DrumVolume => "Volume Echo: delayed signal mixed with the dry signal",
             Dial::DrumTone => "Bass/Treble: one tone balance on the delayed signal",
+            Dial::DrumOutput => {
+                "Output trim after the machine: -12 to +12 dB, centred at unity; the OUT meter reads the result"
+            }
             Dial::Tempo => "Tempo in BPM; the rhythm is a fraction of a 4/4 bar",
             Dial::TapGain(_) => {
                 "Vertical drag: gain; double-click: reset gain/timing; right-click: on/off"
@@ -187,6 +230,7 @@ impl Dial {
             Dial::DrumSwell => &params.drum_swell,
             Dial::DrumVolume => &params.drum_volume,
             Dial::DrumTone => &params.drum_tone,
+            Dial::DrumOutput => &params.drum_output_volume,
             Dial::Tempo => &params.drum_tempo,
             Dial::TapGain(i) => params.drum_gains()[*i],
             Dial::TapPosition(i) => params.drum_positions()[*i],
@@ -205,6 +249,7 @@ impl Dial {
             Dial::DrumSwell => &shared.drum_swell,
             Dial::DrumVolume => &shared.drum_volume,
             Dial::DrumTone => &shared.drum_tone,
+            Dial::DrumOutput => &shared.drum_output_volume,
             Dial::Tempo => &shared.drum_tempo,
             Dial::TapGain(i) => &shared.drum_tap_gain_db[*i],
             Dial::TapPosition(i) => &shared.drum_tap_positions[*i],
@@ -227,6 +272,7 @@ impl Dial {
             Dial::DrumSwell => "drum_swell",
             Dial::DrumVolume => "drum_volume",
             Dial::DrumTone => "drum_tone",
+            Dial::DrumOutput => "drum_output_volume",
             Dial::Tempo => "drum_tempo",
             Dial::TapGain(0) => "drum_gain_1",
             Dial::TapGain(1) => "drum_gain_2",
@@ -252,9 +298,25 @@ impl Dial {
             // slowest speed), so the knob reads in the unit the talk is in.
             Dial::Tempo => format!("{value:.1} BPM"),
             Dial::TapGain(_) => format!("{value:+.1} dB"),
+            Dial::DrumOutput => format!("{value:+.1} dB"),
             Dial::TapPosition(_) => format!("{:.1}%", value * 100.0),
             Dial::RepeatRate => format!("{:.0} ms", crate::dsp::tap_seconds(value, 2) * 1000.0),
             _ => format!("{:.0}%", value * 100.0),
+        }
+    }
+
+    /// The value a double click hands this dial back to, and the number the load
+    /// list's `Default` row gives it: the middle of its own range, because a
+    /// knob's middle is what a hand reads as "back to where it started", and the
+    /// range is the parameter's own — a change there moves this with it.
+    ///
+    /// Tempo is the exception, by name: its range runs 20 to 400 BPM, so its
+    /// middle is 210, which is nobody's idea of a place to come back to. It
+    /// returns to the tempo the machine is built with — 100.
+    fn home(self, params: &EchoParams) -> f32 {
+        match self {
+            Dial::Tempo => crate::DEFAULT_TEMPO,
+            dial => dial.param(params).range().unnormalize(0.5),
         }
     }
 }
@@ -337,13 +399,13 @@ impl Switch {
                 "Tape: RE-201-inspired tape and spring; Drum: Echorec-inspired four-head magnetic drum"
             }
             Switch::Heads => {
-                "Switch: head combinations; faders also allow combinations between dial positions"
+                "Switch: head combinations; faders also allow combinations between dial positions; double-click: position 4, one tap"
             }
             Switch::Selector => {
-                "Echo: one repeat; Repeat: feedback; Swell: adds all-head diffusion, without a spring"
+                "Echo: one repeat; Repeat: feedback; Swell: adds all-head diffusion, without a spring; double-click: Repeat"
             }
             Switch::Mode => {
-                "Which playback heads and whether the spring reach the output, on the panel's own twelve positions"
+                "Which playback heads and whether the spring reach the output, on the panel's own twelve positions; double-click: position 11"
             }
             Switch::Echo => "NORMAL keeps the dry signal in with the echo; ECHO is 100 % echo",
             Switch::OutputLevel => "The three output jacks, trimmed eight dB apart: H, M, L",
@@ -363,6 +425,27 @@ impl Switch {
             Switch::Mode => &crate::MODE_LABELS[..],
             Switch::Echo => &crate::ECHO_SWITCH_LABELS[..],
             Switch::OutputLevel => &crate::OUTPUT_LEVEL_LABELS[..],
+        }
+    }
+
+    /// The position this switch's Default is: the value the machine was built
+    /// with, except where a player has asked the reset machine for a different
+    /// starting point. Two are: the Selector Switch on its fourth position -
+    /// one head, one tap, the sound the drum machine is built around - and the
+    /// Input Tube on the modelled tube rather than the simpler one the machine
+    /// is shipped with. Oversampling and Style need no saying: the machine is
+    /// born at 8x and Modern, which is what the player asks to come back to.
+    ///
+    /// Both the double click and the load list's `Default` row answer with this.
+    /// The column switches are never asked for a double click - a click there
+    /// already means "the next one", and two of those is what a double click
+    /// there has always been - but they are asked for a home, and this is it.
+    fn home(self) -> i32 {
+        match self {
+            Switch::Heads => crate::dsp::drum_mask(SINGLE_TAP_POSITION - 1),
+            // The last of the three names the tube is offered under.
+            Switch::InputModel => 2,
+            switch => switch.cell(&crate::EchoPlugin::default().shared).load(),
         }
     }
 
@@ -589,7 +672,7 @@ impl Placement for Dial {
             Dial::DrumSwell => Some((0, 1)),
             Dial::DrumVolume => Some((0, 2)),
             Dial::DrumTone => Some((1, 0)),
-            Dial::Tempo | Dial::TapGain(_) | Dial::TapPosition(_) => None,
+            Dial::Tempo | Dial::TapGain(_) | Dial::TapPosition(_) | Dial::DrumOutput => None,
             Dial::RepeatRate => Some((0, 0)),
             Dial::Intensity => Some((0, 1)),
             Dial::EchoVolume => Some((0, 2)),
@@ -709,6 +792,11 @@ pub struct EchoUi {
     was_right: bool,
     tap_dragged: bool,
     last_tap_press: Option<(usize, Instant, [f32; 2])>,
+    /// The control a press last landed on, with its moment. A dial answers a
+    /// single press with a drag waiting to happen and a rotary with nothing at
+    /// all, so a second press of the same one is free to mean something else:
+    /// it goes home (see [`EchoUi::double_click`]).
+    last_press: Option<(Hit, Instant)>,
     type_scroll: f32,
     type_dragging: bool,
     replay_pointer: nice_common::chord::ReplayPointer,
@@ -776,6 +864,7 @@ impl EchoUi {
             was_right: false,
             tap_dragged: false,
             last_tap_press: None,
+            last_press: None,
             type_scroll: 0.0,
             type_dragging: false,
             replay_pointer: Default::default(),
@@ -850,6 +939,14 @@ impl EchoUi {
         )
     }
 
+    /// Which machine the panel is showing: the drum machine, or the tape one.
+    /// Nearly everything below the header hangs on this — which controls exist,
+    /// which of them a Default is allowed to touch, and what the tap lane has to
+    /// say about itself.
+    fn drum_machine(&self, params: &EchoParams) -> bool {
+        self.switch_value(params, Switch::Type) == 1
+    }
+
     /// A dial write worth remembering: the door the wheel walks and the door a
     /// replay of the history walks, with the value the control held read *before*
     /// the write so that the step carries both of its values. The settings file
@@ -861,6 +958,27 @@ impl EchoUi {
         let to = self.write_dial(params, dial, value);
         self.record(Step::Dial { dial, from, to });
         self.save_preferences();
+    }
+
+    /// Decide what a press of `hit` means for the double click, and remember it
+    /// so the next press can be compared with this one.
+    ///
+    /// Two presses of the same control inside half a second are a double click,
+    /// and the memory is spent on it; anything else starts the pair again. The
+    /// window is the one Windows itself counts a double click at rather than the
+    /// tap lane's shorter one, and no place is compared, because a hand aiming
+    /// at a knob the width of a fingertip lands less exactly than one hitting a
+    /// lane - and because the control's own identity, the thing under the
+    /// pointer twice, is the whole question. What a *turn* is, the drag's frames
+    /// answer: they forget the press the moment the pointer has carried the
+    /// control (see the `Drag::Dial` and `Drag::Mode` arms).
+    fn double_click(&mut self, hit: Hit, now: Instant) -> bool {
+        let window = Duration::from_millis(500);
+        let double = self
+            .last_press
+            .is_some_and(|(last, when)| last == hit && now.duration_since(when) < window);
+        self.last_press = if double { None } else { Some((hit, now)) };
+        double
     }
 
     /// The write on its own: clamp through the parameter's own range, ride the
@@ -1024,22 +1142,66 @@ impl EchoUi {
         values
     }
 
-    /// The panel as it was born: every control at the value it is constructed
-    /// with, in the preset vocabulary. This is what the load list's `new` row
-    /// means — the factory picture, which belongs to no slot.
-    fn default_picture(&self) -> nice_common::presets::Values {
+    /// The picture the load list's `Default` row means for one of the two
+    /// machines: every control at the place this machine starts from. Most
+    /// controls start where they were built; the switches of the machine in
+    /// question start at their own home, and its TYPE at itself, because a reset
+    /// is nobody asking to become the other machine.
+    fn default_picture(&self, drum: bool) -> nice_common::presets::Values {
         let born = crate::EchoPlugin::default();
         let mut values: nice_common::presets::Values = Dial::ALL
             .iter()
             .map(|dial| (dial.id().to_owned(), dial.cell(&born.shared).load() as f64))
             .collect();
         values.extend(Switch::ALL.iter().map(|switch| {
-            (
-                switch.id().to_owned(),
-                switch.cell(&born.shared).load() as f64,
-            )
+            let at = match switch {
+                // Which machine this is, is not up for a reset to decide.
+                Switch::Type => drum as i32,
+                // The switches this machine owns start at home; the other one's
+                // keep the numbers they were built with, so a reset never moves
+                // controls the player cannot see.
+                _ if switch.visible(drum) => switch.home(),
+                _ => switch.cell(&born.shared).load(),
+            };
+            (switch.id().to_owned(), at as f64)
         }));
         values
+    }
+
+    /// Load the defaults for the machine the player is looking at: the Tape
+    /// panel's Default is the tape machine's, the Drum panel's is the drum
+    /// machine's with one tap selected and the tube worked hard. A single flat
+    /// picture for both would either move the player to another model under
+    /// their hand or leave half of its controls off-screen.
+    fn load_default(&mut self, params: &EchoParams) {
+        let picture = self.default_picture(self.drum_machine(params));
+        self.apply_picture(params, &picture);
+    }
+
+    /// What the `Default` row is worth to the player, in the few words a title
+    /// has room for: the choices it makes that are not the machine's factory
+    /// ones, each spelled as the panel prints it. A machine whose Default is
+    /// simply how it was built says that instead, which is the honest thing to
+    /// answer a reset with. The standalone panel's title is the only place the
+    /// panel gets to say anything, so this is its own.
+    #[cfg(feature = "standalone")]
+    fn default_tidings(&self, params: &EchoParams, drum: bool) -> String {
+        let picture = self.default_picture(drum);
+        let born = crate::EchoPlugin::default();
+        let moved: Vec<String> = Switch::ALL
+            .iter()
+            .filter(|switch| switch.visible(drum) && **switch != Switch::Type)
+            .filter_map(|switch| {
+                let at = value_in(&picture, switch.id())? as i32;
+                (at != switch.cell(&born.shared).load())
+                    .then(|| format!("{} {}", switch.label(), switch.readout(params, at)))
+            })
+            .collect();
+        if moved.is_empty() {
+            "As this machine was built".to_owned()
+        } else {
+            moved.join(", ")
+        }
     }
 
     /// Write a whole picture in one go — a load, or either leg of the A/B
@@ -1104,6 +1266,31 @@ impl EchoUi {
         }
     }
 
+    /// Standalone: mirror the kept slot's name into the shared state so the
+    /// window title can carry it — `Nice Echo - Drum Classic 1`, a picture
+    /// belonging to no slot under the module's live word. The app's news
+    /// rides behind the name while it lasts — `Nice Echo - Drum Classic 2 -
+    /// Saved preset Drum Classic 2`, capped at the 75 characters the panel's
+    /// old amber line capped it at; the title replaced that line. The hosted
+    /// window belongs to the host, title included, so hosted players get the
+    /// host's own channels and nothing is mirrored.
+    #[cfg(feature = "standalone")]
+    fn sync_window_title(&self, params: &EchoParams) {
+        let name = self
+            .stored_preset(params)
+            .unwrap_or_else(|| nice_common::presets::LIVE.to_owned());
+        let suffix = if self.message.is_empty() {
+            name
+        } else {
+            let message: String = self.message.chars().take(75).collect();
+            format!("{name} - {message}")
+        };
+        let mut title = self.shared.window_title.lock().unwrap();
+        if title.as_deref() != Some(suffix.as_str()) {
+            *title = Some(suffix);
+        }
+    }
+
     fn save_preferences(&mut self) {
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
@@ -1114,6 +1301,7 @@ impl EchoUi {
             settings.drum_input = Some(shared.drum_input.load());
             settings.drum_swell = Some(shared.drum_swell.load());
             settings.drum_volume = Some(shared.drum_volume.load());
+            settings.drum_output_volume = Some(shared.drum_output_volume.load());
             settings.drum_tone = Some(shared.drum_tone.load());
             settings.drum_style = Some(shared.drum_style.load());
             settings.drum_tempo = Some(shared.drum_tempo.load());
@@ -1181,6 +1369,27 @@ impl EchoUi {
                     hit: Hit::Dial(dial),
                 });
             }
+            // The output trim stands between the two meters: centred on the
+            // row at the same size as every other dial, its sweep clearing
+            // the bars by the centre reservation `meter_geometry` makes, and
+            // its caption and readout hanging in the strip the row's raised
+            // bottom margin now provides.
+            let value = self.dial_value(params, Dial::DrumOutput);
+            rows.push(Row {
+                label: Dial::DrumOutput.label(),
+                readout: Dial::DrumOutput.readout(value),
+                x: 0.0,
+                y: layout.drum_meter_y(),
+                half: layout.drum_radius(),
+                fill: Dial::DrumOutput
+                    .param(params)
+                    .range()
+                    .normalize(value)
+                    .clamp(0.0, 1.0),
+                positions: None,
+                active: 0,
+                hit: Hit::Dial(Dial::DrumOutput),
+            });
             let value = self.switch_value(params, Switch::Selector).clamp(0, 2);
             rows.push(Row {
                 label: "ECHO/REP/SWELL",
@@ -1368,12 +1577,14 @@ impl EchoUi {
             fit,
             0.36,
         );
+        // The lane's zero, spelled as the milliseconds it counts from and set
+        // on the row they are written on, so it reads as that row's own start.
         self.text(
             ctx,
             line.left,
-            line.y - 48.0 * fit,
-            "0".into(),
-            11.0 * fit,
+            line.y - line.half - 31.0 * fit,
+            "0 ms".into(),
+            TAP_READOUT * fit,
             MUTED,
         );
         // Fixed reference ticks stay put when a head is dragged away.
@@ -1429,25 +1640,25 @@ impl EchoUi {
             self.text(
                 ctx,
                 x,
-                line.y + line.half + 13.0 * fit,
+                line.y + line.half + 14.0 * fit,
                 format!("{gain:+.1} dB"),
-                10.0 * fit,
+                TAP_READOUT * fit,
                 ink,
             );
             self.text(
                 ctx,
                 x,
-                line.y - line.half - 13.0 * fit,
+                line.y - line.half - 14.0 * fit,
                 (head + 1).to_string(),
-                11.0 * fit,
+                TAP_NUMERAL * fit,
                 ink,
             );
             self.text(
                 ctx,
                 x,
-                line.y - line.half - 27.0 * fit,
+                line.y - line.half - 31.0 * fit,
                 format!("{:.0} ms", seconds * position * 1000.0),
-                10.0 * fit,
+                TAP_READOUT * fit,
                 ink,
             );
         }
@@ -1900,16 +2111,26 @@ impl Layout {
     }
 
     fn drum_meter_y(&self) -> f32 {
-        // Anchor the scale to the bottom, with room for its numerals and
-        // a 14px scaled margin below them.
-        -self.height / 2.0 + 48.0 * self.fit
+        // Anchor the scale to the bottom, with room for its numerals and the
+        // output trim's caption and readout hanging under it — the knob stands
+        // centred on this row at full dial size — and a margin below them.
+        -self.height / 2.0 + 72.0 * self.fit
     }
 
     fn timeline(&self) -> Timeline {
         Timeline {
             left: self.drum_x(0),
             right: self.drum_x(6),
-            y: self.drum_y() - 140.0 * self.fit - 0.35 * self.extra_height(),
+            // The lane hangs from the meter row rather than the space
+            // between the dial rows: the gain text (`-2.6 dB`), the lane's
+            // own ink, the head numerals and `ms` text, the meters and their
+            // numerals all ride this one anchor, so the block moves as one.
+            // A shorter window now lifts the whole lower half toward the
+            // analog row instead of leaving a gap over the lane. The reach
+            // makes the gain text's gap under the analog readouts equal to
+            // the `ms` row's gap down to the trim knob's ticked crown at
+            // every window keeping the 620:288 aspect.
+            y: self.drum_meter_y() + 113.0 * self.fit,
             tempo_field: self.header_field(3, self.title_y),
             division_field: self.header_field(4, self.title_y),
             half: 20.0 * self.fit,
@@ -1923,10 +2144,10 @@ impl Layout {
     }
     fn drum_y(&self) -> f32 {
         // Keep the analog row close to the header; the tap lane follows it
-        // rather than opening an expanding gap across the middle of the view.
-        self.title_y
-            - 100.0 * self.fit
-            - self.extra_height() * if self.compact { 0.5 } else { 0.25 }
+        // rather than opening an expanding gap across the middle of the
+        // view. The 91 puts the row's ink 27·fit under the subtitle's —
+        // a quarter off the 36 this line used to keep.
+        self.title_y - 91.0 * self.fit - self.extra_height() * if self.compact { 0.5 } else { 0.25 }
     }
     fn drum_radius(&self) -> f32 {
         30.0 * self.fit
@@ -2007,7 +2228,12 @@ impl Layout {
     /// at the other reach half a numeral past the bar. A bar drawn to the border
     /// therefore hangs outside the window, so the row is built from the borders
     /// in and what does not fit comes off the bars, never over the edge.
-    fn meter_row(&self, in_label: f32, out_label: f32, numeral: f32) -> MeterRow {
+    ///
+    /// `dial` is the width to reserve at the row's centre for the drum's output
+    /// trim — its sweep and the caption and readout hanging under it — and the
+    /// bars shorten for it before they come near it. The tape row passes
+    /// nothing; the strip is empty there.
+    fn meter_row(&self, in_label: f32, out_label: f32, numeral: f32, dial: f32) -> MeterRow {
         // The control columns' own gutter, so `IN` starts where the first
         // column starts.
         let edge = 22.0 * self.fit;
@@ -2018,7 +2244,8 @@ impl Layout {
         // screen instead of over the edge.
         let wanted = self.width / 4.0 - 100.0 * self.fit;
         let available =
-            (self.width - 2.0 * edge - 3.0 * gap - in_label - out_label - 4.0 * numeral) / 4.0;
+            (self.width - 2.0 * edge - 3.0 * gap - in_label - out_label - 4.0 * numeral - dial)
+                / 4.0;
         let half = wanted.min(available).max(0.0);
         let left = -self.width / 2.0 + edge;
         let right = self.width / 2.0 - edge;
@@ -2149,7 +2376,12 @@ impl Process for EchoUi {
         // ---- geometry, once, shared by drawing and hit testing ----
         let y_title = layout.title_y;
         let y_meter = if drum {
-            layout.drum_meter_y()
+            // The meters ride on the trim's caption line rather than the
+            // knob's: the knob widget hangs `OUTPUT` at radius + 14·fit =
+            // 44·fit under the centre, which stands on the row line, so the
+            // bar — and the `IN` and `OUT` labels that ride it — drop by
+            // that much to join it.
+            layout.drum_meter_y() - 44.0 * fit
         } else {
             layout.meter_y(h)
         };
@@ -2260,10 +2492,13 @@ impl Process for EchoUi {
                     self.history = History::default();
                     #[cfg(feature = "standalone")]
                     {
-                        self.message = match &name {
-                            Some(name) => format!("Selected preset {name}"),
-                            None => "Selected the factory defaults".into(),
-                        };
+                        match &name {
+                            Some(name) => self.message = format!("Selected preset {name}"),
+                            // The remembered picture belonged to no slot, so
+                            // there is no name to report: the name row already
+                            // reads `live`, and the title says no more than it.
+                            None => self.message.clear(),
+                        }
                     }
                     #[cfg(not(feature = "standalone"))]
                     let _ = name;
@@ -2368,8 +2603,20 @@ impl Process for EchoUi {
             self.commit_tempo(&params);
         }
         if pressed && hover == Some(Hit::Tempo) {
-            self.tempo_input
-                .adopt(format!("{:.1}", self.dial_value(&params, Dial::Tempo)));
+            // A press here focuses the field, which is what a hand reaching for
+            // the tempo means to do. A second press on it is the same ask every
+            // other control answers with a reset, and the tempo's home is the
+            // machine's own 100 BPM rather than the 210 its range is half; the
+            // field stays focused with the number written in it, so a player who
+            // meant to type has only to type.
+            if self.double_click(Hit::Tempo, Instant::now()) {
+                let home = Dial::Tempo.home(&params);
+                self.set_dial(&params, Dial::Tempo, home);
+                self.tempo_input.adopt(format!("{home:.1}"));
+            } else {
+                self.tempo_input
+                    .adopt(format!("{:.1}", self.dial_value(&params, Dial::Tempo)));
+            }
             for _ in 0..self.tempo_input.buffer().chars().count() {
                 self.tempo_input.select_left();
             }
@@ -2404,6 +2651,12 @@ impl Process for EchoUi {
         if pressed {
             if !matches!(hover, Some(Hit::Tap(_))) {
                 self.last_tap_press = None;
+            }
+            // A press on anything else - the lane, the cog, a dropdown - is a
+            // different act, and ends any pair being counted. The tempo field
+            // counts its own pair, being reset like the rest.
+            if !matches!(hover, Some(Hit::Dial(_) | Hit::Switch(_) | Hit::Tempo)) {
+                self.last_press = None;
             }
             self.armed = hover.filter(|hit| {
                 !matches!(
@@ -2447,24 +2700,46 @@ impl Process for EchoUi {
                     }
                 }
             } else if let Some(Hit::Dial(dial)) = hover {
-                self.drag_start = self.dial_value(&params, dial);
-                self.drag = Some(Drag::Dial(dial));
-                controls::begin(self.context.as_ref(), dial.param(&params));
+                if self.double_click(Hit::Dial(dial), Instant::now()) {
+                    // Two presses, no turn between them: the dial goes back to
+                    // its home through the door a hand edit uses, so the undo
+                    // stack holds the number that was given up. The press is
+                    // spent, so it will not also click on the way out; and no
+                    // drag is opened, because holding the button down after a
+                    // reset and wandering off turns nothing.
+                    self.armed = None;
+                    let home = dial.home(&params);
+                    self.set_dial(&params, dial, home);
+                } else {
+                    self.drag_start = self.dial_value(&params, dial);
+                    self.drag = Some(Drag::Dial(dial));
+                    controls::begin(self.context.as_ref(), dial.param(&params));
+                }
             } else if let Some(Hit::Switch(switch)) = hover
                 && (switch == rotary || (drum && switch == Switch::Selector))
             {
-                let last = if switch == Switch::Selector {
-                    2
+                if self.double_click(Hit::Switch(switch), Instant::now()) {
+                    // The same for a rotary, which a single press leaves where
+                    // it was: the pointer asks for the position the control
+                    // likes to live in, and the twelve-position Selector Switch
+                    // is answered with one tap.
+                    self.armed = None;
+                    let home = switch.home();
+                    self.set_switch(&params, switch, home);
                 } else {
-                    crate::dsp::MODES as i32 - 1
-                };
-                let detent = if switch == Switch::Selector {
-                    self.switch_value(&params, switch)
-                } else {
-                    mode_index.unwrap_or(0) as i32
-                };
-                self.drag = Some(Drag::Mode(switch, detent.clamp(0, last)));
-                controls::begin(self.context.as_ref(), switch.param(&params));
+                    let last = if switch == Switch::Selector {
+                        2
+                    } else {
+                        crate::dsp::MODES as i32 - 1
+                    };
+                    let detent = if switch == Switch::Selector {
+                        self.switch_value(&params, switch)
+                    } else {
+                        mode_index.unwrap_or(0) as i32
+                    };
+                    self.drag = Some(Drag::Mode(switch, detent.clamp(0, last)));
+                    controls::begin(self.context.as_ref(), switch.param(&params));
+                }
             }
         }
         // A drag is a delta from where the press started, in normalised space,
@@ -2513,6 +2788,12 @@ impl Process for EchoUi {
                     // a drag that had changed nothing.
                     let from = self.dial_value(&params, dial);
                     let to = self.write_dial(&params, dial, value);
+                    if (t - param.range().normalize(self.drag_start)).abs() > TURN_OF_A_DIAL {
+                        // The pointer carried the dial further than a hand
+                        // resting on a button does: this was a turn, and the
+                        // press it grew out of is not half of a double click.
+                        self.last_press = None;
+                    }
                     self.record(Step::Dial { dial, from, to });
                 }
                 Drag::Mode(switch, from) => {
@@ -2543,6 +2824,9 @@ impl Process for EchoUi {
                             || (mx - self.drag_anchor).abs() > 2.0 * fit)
                     {
                         let to = self.write_switch(&params, switch, value);
+                        // A detent crossed is a turn of the rotary, and a turn
+                        // is not half of a double click.
+                        self.last_press = None;
                         self.record(Step::Switch {
                             switch,
                             from: previous,
@@ -2700,6 +2984,11 @@ impl Process for EchoUi {
             self.compare.sides(),
             self.compare.showing_b(),
         );
+        // The same name rides the standalone window's title bar, written
+        // through the shared state; hosted, the caption above is the whole
+        // announcement and nothing is mirrored.
+        #[cfg(feature = "standalone")]
+        self.sync_window_title(&params);
 
         nice_common::dropdown::draw_field(
             ctx,
@@ -2778,25 +3067,52 @@ impl Process for EchoUi {
         let row = if let Some(row) = self.meter_geometry {
             row
         } else {
+            // On the drum row the middle is not empty: the full-size trim
+            // knob standing on the line, wider of its sweep and the caption
+            // and readout hanging under it, plus a breathing margin, is what
+            // `meter_row` now shortens the bars for. Tape reserves nothing.
+            let dial = if drum {
+                2.0 * ((30.0 * fit * 1.3)
+                    .max(self.text_width(ctx, Dial::DrumOutput.label(), 13.0 * fit) / 2.0)
+                    .max(self.text_width(ctx, "+12.0 dB", 14.0 * fit) / 2.0)
+                    + 16.0 * fit)
+            } else {
+                0.0
+            };
             let row = layout.meter_row(
                 self.text_width(ctx, in_label, scale),
                 self.text_width(ctx, out_label, scale),
                 self.text_width(ctx, "-48", 16.0 * fit) / 2.0,
+                dial,
             );
             self.meter_geometry = Some(row);
             row
         };
         self.text(ctx, row.in_label, y_meter, in_label.into(), scale, MUTED);
-        self.input_meter
-            .draw(ctx, &self.font, [row.in_bar, y_meter], row.half, fit, GREEN);
+        // The meters now ride 44·fit under the knob's centre; the trim's dB
+        // readout hangs 60·fit under it. Ask the widget for the difference,
+        // 16·fit under the bar, and the `-48..0` rows stay on the readout's
+        // line — while tape, whose bar sits where it always has, keeps the
+        // house row 26·fit under its own.
+        let numerals_below = if drum { 16.0 } else { 26.0 };
+        self.input_meter.draw_at(
+            ctx,
+            &self.font,
+            [row.in_bar, y_meter],
+            row.half,
+            fit,
+            GREEN,
+            numerals_below,
+        );
         self.text(ctx, row.out_label, y_meter, out_label.into(), scale, MUTED);
-        self.output_meter.draw(
+        self.output_meter.draw_at(
             ctx,
             &self.font,
             [row.out_bar, y_meter],
             row.half,
             fit,
             AMBER,
+            numerals_below,
         );
 
         if !drum {
@@ -2999,54 +3315,76 @@ impl Process for EchoUi {
                 0.55,
             );
         }
-        // The panel number, then what the position routes — the caption
-        // built from the mask the mixer itself reads, so label and sound
-        // cannot disagree.
-        self.text(
-            ctx,
-            mode_x,
-            if drum {
-                mode_y - mode_radius - 30.0 * fit
-            } else {
-                mode_y - mode_radius - 18.0 * fit
-            },
-            if drum {
-                mode_index
-                    .map(|value| (value + 1).to_string())
-                    .unwrap_or_else(|| {
-                        if rotary_value == 0 {
-                            "Off".into()
-                        } else {
-                            "Custom".into()
-                        }
-                    })
-            } else {
-                Switch::Mode.readout(&params, mode_value as i32)
-            },
-            16.0 * fit,
-            if mode_hot { AMBER } else { TEXT },
-        );
-        self.text(
-            ctx,
-            mode_x,
-            if drum {
-                mode_y - mode_radius - 47.0 * fit
-            } else {
-                mode_y - mode_radius - 36.0 * fit
-            },
-            if drum {
-                crate::dsp::drum_caption(rotary_value).replace("Heads ", "")
-            } else {
-                crate::dsp::mode_caption(mode_value as i32)
-            },
-            if drum { 10.0 } else { 12.0 } * fit,
-            if mode_hot { AMBER } else { MUTED },
-        );
+        // The panel number and what the position routes — the caption built
+        // from the mask the mixer itself reads, so label and sound cannot
+        // disagree. On the drum the two share one line under the knob: the
+        // number keeps its size and colour, the routing rides beside it at
+        // the smaller one, the pair centred.
+        let number = if drum {
+            mode_index
+                .map(|value| (value + 1).to_string())
+                .unwrap_or_else(|| {
+                    if rotary_value == 0 {
+                        "Off".into()
+                    } else {
+                        "Custom".into()
+                    }
+                })
+        } else {
+            Switch::Mode.readout(&params, mode_value as i32)
+        };
+        let routes = if drum {
+            crate::dsp::drum_caption(rotary_value).replace("Heads ", "")
+        } else {
+            crate::dsp::mode_caption(mode_value as i32)
+        };
+        if drum {
+            let y = mode_y - mode_radius - 30.0 * fit;
+            let gap = 8.0 * fit;
+            let w_number = self.text_width(ctx, &number, 16.0 * fit);
+            let w_routes = self.text_width(ctx, &routes, 12.0 * fit);
+            let left = mode_x - (w_number + gap + w_routes) / 2.0;
+            self.text(
+                ctx,
+                left + w_number / 2.0,
+                y,
+                number,
+                16.0 * fit,
+                if mode_hot { AMBER } else { TEXT },
+            );
+            self.text(
+                ctx,
+                left + w_number + gap + w_routes / 2.0,
+                // Frost centres text on its anchor, so the smaller routing
+                // drops a little to sit its baseline on the number's.
+                y - 1.4 * fit,
+                routes,
+                12.0 * fit,
+                if mode_hot { AMBER } else { MUTED },
+            );
+        } else {
+            self.text(
+                ctx,
+                mode_x,
+                mode_y - mode_radius - 18.0 * fit,
+                number,
+                16.0 * fit,
+                if mode_hot { AMBER } else { TEXT },
+            );
+            self.text(
+                ctx,
+                mode_x,
+                mode_y - mode_radius - 36.0 * fit,
+                routes,
+                12.0 * fit,
+                if mode_hot { AMBER } else { MUTED },
+            );
+        }
 
-        // The cog: a plate, an icon, and — the one door the plugin build does not
-        // have — the app's own audio.
+        // The cog: the icon on its own, as the two arrows beside it are, with no
+        // plate under it — and the one door the plugin build does not have: the
+        // app's own audio.
         if cog {
-            ctx.rectangle(cog_x, y_title, 16.0 * fit, 16.0 * fit, PANEL, 0.5);
             ctx.text(
                 cog_x,
                 y_title,
@@ -3072,21 +3410,13 @@ impl Process for EchoUi {
         // The two preset icons are painted at the end of the frame, with the
         // list and name field they belong to — see the save chrome below.
 
-        // The app's one line of news, and its drops counter: the two things a
-        // host would otherwise be the player's only channel for.
+        // The app's drops counter. The one line of news that stood beside it
+        // now rides the window title, where the kept preset's name stands
+        // next to it; the drops count stays on the panel, as no title rule
+        // carries it and a player who is losing frames should see it while
+        // looking at the sound.
         #[cfg(feature = "standalone")]
         {
-            let message: String = self.message.chars().take(75).collect();
-            if !message.is_empty() {
-                self.text(
-                    ctx,
-                    cog_x - 140.0 * fit,
-                    h / 2.0 - 85.0 * fit,
-                    message,
-                    12.0 * fit,
-                    AMBER,
-                );
-            }
             let drops = self.shared.dropped.load(Ordering::Relaxed);
             if drops > 0 {
                 self.text(
@@ -3110,7 +3440,7 @@ impl Process for EchoUi {
         {
             let tip = match hover {
                 Some(Hit::Dial(dial)) => Some(format!(
-                    "{}: {}",
+                    "{}: {} - double-click centres",
                     dial.tip(),
                     dial.readout(self.dial_value(&params, dial))
                 )),
@@ -3132,9 +3462,10 @@ impl Process for EchoUi {
                     "Tap {}: click on/off; drag gain/timing; double-click resets; right-click also toggles",
                     head + 1
                 )),
-                Some(Hit::Tempo) => {
-                    Some("Click to type tempo in BPM; wheel adjusts by 1 BPM".into())
-                }
+                Some(Hit::Tempo) => Some(format!(
+                    "Click to type tempo in BPM; wheel adjusts by 1 BPM; double-click to {}",
+                    Dial::Tempo.readout(Dial::Tempo.home(&params))
+                )),
                 Some(Hit::Cog) => Some("Audio settings — devices, rates and buffers".into()),
                 None => None,
             };
@@ -3285,18 +3616,17 @@ impl Process for EchoUi {
                 let _ = name;
             }
             Some(nice_common::presets::Outcome::Loaded { name, values }) => {
-                // A load is a save read backwards; `new` carries neither name
-                // nor numbers, and the panel's own factory picture answers.
-                // The picture this load displaces is the one the space will
-                // recall: read it while the controls still hold it.
+                // A load is a save read backwards; the Default row carries
+                // neither name nor numbers, and the panel's own default picture
+                // answers. The picture this load displaces is the one the space
+                // bar will recall: read it while the controls still hold it.
                 let displaced_name = self.stored_preset(&params);
                 let displaced = self.capture_picture(&params);
-                let values = if values.is_empty() {
-                    self.default_picture()
+                if values.is_empty() {
+                    self.load_default(&params);
                 } else {
-                    values
-                };
-                self.apply_picture(&params, &values);
+                    self.apply_picture(&params, &values);
+                }
                 self.history = History::default();
                 let stored = name
                     .clone()
@@ -3307,7 +3637,12 @@ impl Process for EchoUi {
                 {
                     self.message = match &name {
                         Some(name) => format!("Loaded preset {name}"),
-                        None => "Loaded the factory defaults".into(),
+                        // The name row reads `Default` by then, so what the
+                        // title adds is what that word turns out to mean here.
+                        None => {
+                            let drum = self.drum_machine(&params);
+                            self.default_tidings(&params, drum)
+                        }
                     };
                 }
                 #[cfg(not(feature = "standalone"))]
@@ -3323,7 +3658,8 @@ impl Process for EchoUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Dial, Direction, History, Layout, Pair, Placement, Step, Switch, mode_detent,
+        Command, Dial, Direction, History, Layout, Pair, Placement, Step, Switch, TAP_READOUT,
+        mode_detent,
     };
 
     #[test]
@@ -3331,12 +3667,18 @@ mod tests {
         for (w, h) in [(620.0, 400.0), (900.0, 520.0), (1400.0, 800.0)] {
             let layout = Layout::new(w, h);
             let line = layout.timeline();
+            // The gain readout rides above the lane, the head numerals and
+            // their milliseconds below it, all in the lane's own larger type:
+            // what is guarded is how far that type reaches up toward the analog
+            // dials and down toward the meters, at the small end of the window
+            // where there is least to spare.
             assert!(
-                line.y + line.half + 19.0 * layout.fit
+                line.y + line.half + (14.0 + TAP_READOUT) * layout.fit
                     < layout.drum_y() - layout.drum_radius() - 35.0 * layout.fit
             );
             assert!(
-                line.y - line.half - 33.0 * layout.fit > layout.drum_meter_y() + 10.0 * layout.fit
+                line.y - line.half - (31.0 + 6.0) * layout.fit
+                    > layout.drum_meter_y() + layout.drum_radius() * 1.3
             );
             assert!(
                 layout.drum_x(3) - 37.0 * layout.fit
@@ -3350,10 +3692,41 @@ mod tests {
     }
 
     #[test]
+    fn the_tap_lane_rides_the_meter_row_and_balances_its_gaps() {
+        // The lane, the meters, the numerals: one rigid block anchored to
+        // the bottom. The player's law — the gain text's gap under the
+        // analog readouts equals the `ms` row's gap down to the trim knob's
+        // ticked crown — holds at every window that keeps the aspect.
+        for (w, h) in [
+            (620.0, 288.0),
+            (900.0, 418.0),
+            (1_240.0, 576.0),
+            (2_000.0, 929.0),
+        ] {
+            let l = Layout::new(w, h);
+            let line = l.timeline();
+            assert!(
+                ((line.y - l.drum_meter_y()) - 113.0 * l.fit).abs() < 0.001,
+                "the lane slipped off its anchor at {w}x{h}"
+            );
+            let readout_bottom = l.drum_y() - 65.0 * l.fit;
+            let gain_top = line.y + 36.0 * l.fit;
+            let ms_bottom = line.y - 50.0 * l.fit;
+            let trim_crown = l.drum_meter_y() + 39.0 * l.fit;
+            assert!(
+                ((readout_bottom - gain_top) - (ms_bottom - trim_crown)).abs() < 0.5 * l.fit,
+                "the lane sits crooked at {w}x{h}: {:.1} above, {:.1} below",
+                readout_bottom - gain_top,
+                ms_bottom - trim_crown,
+            );
+        }
+    }
+
+    #[test]
     fn drum_meter_clears_the_taps_and_keeps_a_scaled_bottom_margin() {
         for (w, h) in [
-            (620.0, 264.0),
-            (900.0, 264.0),
+            (620.0, 288.0),
+            (900.0, 418.0),
             (620.0, 400.0),
             (900.0, 400.0),
             (900.0, 520.0),
@@ -3362,12 +3735,107 @@ mod tests {
             let l = Layout::new(w, h);
             let lane = l.timeline();
             let tap_bottom = lane.y - lane.half - 32.0 * l.fit;
-            let meter_top = l.drum_meter_y() + 4.0 * l.fit;
+            // The trim stands centred on the row at full dial size: it is
+            // the top of the strip now, and the lane above keeps clear of
+            // its reach.
+            let meter_top = l.drum_meter_y() + l.drum_radius() * 1.3;
             let gap = tap_bottom - meter_top;
-            assert!(gap > 10.0 * l.fit);
-            let bottom_margin = l.drum_meter_y() - 34.0 * l.fit + h / 2.0;
-            assert!((bottom_margin - 14.0 * l.fit).abs() < 0.001);
+            assert!(gap > 2.0 * l.fit, "the lane crowds the trim at {w}x{h}");
+            // And the deepest hanging ink — the scale numerals, dropped to
+            // the trim's readout line at 60·fit under the row, plus their
+            // own height — keeps a scaled margin from the window's bottom.
+            let bottom_margin = l.drum_meter_y() - 68.0 * l.fit + h / 2.0;
+            assert!((bottom_margin - 4.0 * l.fit).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn the_drum_meter_row_makes_room_for_the_trim_between_the_bars() {
+        // The trim stands at the row's centre. The bars are what give way to
+        // it — never the dial, never the window's edge.
+        for (w, h) in [
+            (405.0, 400.0),
+            (620.0, 288.0),
+            (900.0, 418.0),
+            (620.0, 400.0),
+            (900.0, 520.0),
+            (2_000.0, 1_200.0),
+        ] {
+            let l = Layout::new(w, h);
+            let numeral = 15.0 * l.fit;
+            // The caller's reservation: the full-size knob's sweep, wider of
+            // that and the caption and readout hanging under it, plus the
+            // breathing margin. 30·fit overstates the measured `OUTPUT`
+            // half-width, so this is the pessimism test.
+            let reach = 2.0 * ((30.0 * l.fit * 1.3).max(30.0 * l.fit) + 16.0 * l.fit);
+            let plain = l.meter_row(21.0 * l.fit, 30.0 * l.fit, numeral, 0.0);
+            let room = l.meter_row(21.0 * l.fit, 30.0 * l.fit, numeral, reach);
+            assert!(
+                room.half <= plain.half + 0.001,
+                "a reserved centre let the bars grow at {w}"
+            );
+            let knob = 30.0 * l.fit * 1.3 + 1.0;
+            assert!(
+                room.in_bar + room.half + knob <= 0.0 && room.out_bar - room.half - knob >= 0.0,
+                "the trim stands on a bar at {w}: ends at {:.1} and {:.1}, knob reaches {knob:.1}",
+                room.in_bar + room.half,
+                room.out_bar - room.half,
+            );
+            assert!(
+                room.in_bar + room.half < room.out_bar - room.half,
+                "the two bars cross at {w}"
+            );
+        }
+        // And the knob's top keeps clear of the tap lane that crowds the
+        // row from above — the sizes the lane is measured at elsewhere.
+        for (w, h) in [
+            (620.0, 288.0),
+            (900.0, 418.0),
+            (620.0, 400.0),
+            (900.0, 400.0),
+            (900.0, 520.0),
+            (1400.0, 800.0),
+        ] {
+            let l = Layout::new(w, h);
+            let lane = l.timeline();
+            assert!(
+                lane.y - lane.half - 32.0 * l.fit > l.drum_meter_y() + 30.0 * l.fit * 1.3,
+                "the tap lane crowds the trim at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "standalone")]
+    fn the_window_title_carries_the_kept_name() {
+        // The title bar mirrors the panel's caption: the kept slot's name,
+        // or the module's word for a picture that belongs to no slot.
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = super::EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.sync_window_title(&plugin.params);
+        assert_eq!(
+            plugin.shared.window_title.lock().unwrap().as_deref(),
+            Some(nice_common::presets::LIVE)
+        );
+        *plugin.params.current_preset.write().unwrap() = Some("Drum Classic 1".into());
+        ui.sync_window_title(&plugin.params);
+        assert_eq!(
+            plugin.shared.window_title.lock().unwrap().as_deref(),
+            Some("Drum Classic 1")
+        );
+        // The amber status line rides behind the name while the panel shows it.
+        ui.message = "Saved preset Drum Classic 1".into();
+        ui.sync_window_title(&plugin.params);
+        assert_eq!(
+            plugin.shared.window_title.lock().unwrap().as_deref(),
+            Some("Drum Classic 1 - Saved preset Drum Classic 1")
+        );
+        ui.message.clear();
+        ui.sync_window_title(&plugin.params);
+        assert_eq!(
+            plugin.shared.window_title.lock().unwrap().as_deref(),
+            Some("Drum Classic 1")
+        );
     }
 
     #[test]
@@ -3393,8 +3861,26 @@ mod tests {
                 (4, Hit::Dial(Dial::DrumTone)),
                 (5, Hit::Switch(Switch::Selector)),
             ];
-            assert_eq!(rows.len(), expected.len());
-            for (row, (slot, hit)) in rows.iter().zip(expected) {
+            // The analog row, apart from the trim: that one stands on the
+            // meter row at the centre, not on the row of dials.
+            let analog: Vec<_> = rows
+                .iter()
+                .filter(|row| row.hit != Hit::Dial(Dial::DrumOutput))
+                .collect();
+            assert_eq!(analog.len(), expected.len());
+            let trim = rows
+                .iter()
+                .filter(|row| row.hit == Hit::Dial(Dial::DrumOutput))
+                .count();
+            assert_eq!(trim, 1, "the meter row carries exactly one trim");
+            let trim = rows
+                .iter()
+                .find(|row| row.hit == Hit::Dial(Dial::DrumOutput))
+                .unwrap();
+            assert_eq!(trim.x, 0.0);
+            assert_eq!(trim.y, l.drum_meter_y());
+            assert_eq!(trim.half, l.drum_radius());
+            for (row, (slot, hit)) in analog.iter().zip(expected) {
                 assert_eq!(row.x, l.drum_x(slot));
                 assert!(row.hit == hit);
                 assert_eq!(row.y, l.drum_y());
@@ -3428,9 +3914,13 @@ mod tests {
             let header_gap = y - (l.drum_y() + l.drum_radius() * 1.3);
             assert!(header_gap >= 20.0 * f);
             let lane = l.timeline();
+            // The lane hangs from the meter row, so the strip under the
+            // analog readouts is a fixed reach at the aspect and opens only
+            // with the window's extra height — three quarters of it, since
+            // the readouts themselves sink half as much.
             let tap_gap =
                 (l.drum_y() - l.drum_radius() - 53.0 * f) - (lane.y + lane.half + 19.0 * f);
-            assert!(tap_gap >= 8.0 * f && tap_gap <= 35.0 * f + 0.35 * l.extra_height());
+            assert!(tap_gap >= 3.0 * f && tap_gap <= 5.0 * f + 0.75 * l.extra_height());
             assert!(bpm[1] - bh[1] > l.drum_y() + l.drum_radius() * 1.3 + 10.0 * f);
         }
     }
@@ -3573,11 +4063,13 @@ mod tests {
             for axis in 0..2 {
                 close(large_toolbar.at[axis], small_toolbar.at[axis]);
             }
-            let small_meter = base.meter_row(21.0 * base.fit, 30.0 * base.fit, 15.0 * base.fit);
+            let small_meter =
+                base.meter_row(21.0 * base.fit, 30.0 * base.fit, 15.0 * base.fit, 0.0);
             let large_meter = enlarged.meter_row(
                 21.0 * enlarged.fit,
                 30.0 * enlarged.fit,
                 15.0 * enlarged.fit,
+                0.0,
             );
             close(large_meter.half, small_meter.half);
             close(large_meter.in_bar, small_meter.in_bar);
@@ -3588,19 +4080,24 @@ mod tests {
     #[test]
     fn classic_compacts_height_without_shrinking_controls_or_meter_margins() {
         for scale in [1.0, 1.5, 2.0] {
-            let modern = Layout::for_view_test(620.0 * scale, 264.0 * scale, false);
+            let modern = Layout::for_view_test(620.0 * scale, 300.0 * scale, false);
             let classic =
                 Layout::for_view_test(620.0 * scale, crate::CLASSIC_MIN_HEIGHT * scale, true);
             assert!((classic.fit - modern.fit).abs() < 1e-5);
             assert!((classic.drum_radius() - modern.drum_radius()).abs() < 1e-5);
-            let bottom_margin = |l: &Layout| l.drum_meter_y() - 34.0 * l.fit + l.height / 2.0;
+            let bottom_margin = |l: &Layout| l.drum_meter_y() - 68.0 * l.fit + l.height / 2.0;
             assert!((bottom_margin(&classic) - bottom_margin(&modern)).abs() < 0.001);
+            // The trim stands centred on the row in both styles. Modern
+            // must keep the tap lane off the knob's reach; classic has no
+            // centre column at all — the slot above the trim is empty — so
+            // what must clear there is the neighbour dials' own sweep.
+            let knob_top = |l: &Layout| l.drum_meter_y() + l.drum_radius() * 1.3;
             let tap_bottom = modern.timeline().y - modern.timeline().half - 32.0 * modern.fit;
-            let control_bottom = classic.drum_y() - classic.drum_radius() - 52.0 * classic.fit;
-            let modern_gap = tap_bottom - modern.drum_meter_y() - 4.0 * modern.fit;
-            let classic_gap = control_bottom - classic.drum_meter_y() - 4.0 * classic.fit;
-            assert!((classic_gap - modern_gap).abs() < classic.fit);
-            assert!(classic_gap > 10.0 * classic.fit);
+            assert!(tap_bottom - knob_top(&modern) > 2.0 * modern.fit);
+            assert!(
+                classic.drum_x(2).abs() - classic.drum_radius() * 1.3 > classic.drum_radius() * 1.3,
+                "the neighbour dial leans on the trim"
+            );
             let toolbar = classic.toolbar(true);
             let (style, sh) = classic.emulation(Switch::Style, classic.title_y);
             let load_left = nice_common::presets::positions(&toolbar)[0][0] - toolbar.touch;
@@ -3672,6 +4169,10 @@ mod tests {
                     );
                 }
                 assert!(layout.drum_meter_y() - 34.0 * layout.fit > -height / 2.0);
+                // The trim's readout line, which now also carries the meter
+                // numerals, hangs deeper than the bare numerals used to: even
+                // that ink stays inside the window.
+                assert!(layout.drum_meter_y() - 68.0 * layout.fit > -height / 2.0);
             }
         }
     }
@@ -3771,8 +4272,9 @@ mod tests {
             slots.dedup();
             assert_eq!(slots.len(), count, "overlapping controls in drum={drum}");
         }
-        // The Mode knob is the one control outside the grid, and it is drawn
-        // by name — so exactly one control may opt out.
+        // The controls the grid does not place are drawn by name: the Mode
+        // rotary, the tempo and tap lane's members, and the output trim
+        // standing on the meter row — so exactly that many may opt out.
         let outside = Dial::ALL
             .iter()
             .filter(|dial| dial.slot().is_none())
@@ -3781,7 +4283,7 @@ mod tests {
                 .iter()
                 .filter(|switch| switch.slot().is_none())
                 .count();
-        assert_eq!(outside, 13);
+        assert_eq!(outside, 14);
     }
 
     #[test]
@@ -3949,7 +4451,7 @@ mod tests {
             let layout = Layout::new(width, height);
             for wide in [1.0, 3.0] {
                 let numeral = 15.0 * wide * layout.fit;
-                let row = layout.meter_row(21.0 * layout.fit, 30.0 * layout.fit, numeral);
+                let row = layout.meter_row(21.0 * layout.fit, 30.0 * layout.fit, numeral, 0.0);
                 let right = row.out_bar + row.half + numeral;
                 let left = row.in_bar - row.half - numeral;
                 assert!(
@@ -3973,7 +4475,7 @@ mod tests {
         }
         // The minimum layout has an 89px half-bar; the same proportions
         // should be retained at a 900px window width.
-        let design = Layout::new(900.0, 520.0).meter_row(21.0, 30.0, 15.0);
+        let design = Layout::new(900.0, 520.0).meter_row(21.0, 30.0, 15.0, 0.0);
         assert!(
             (design.half - 89.0 * 900.0 / 620.0).abs() < 0.01,
             "the design width lost meter length: {}",
@@ -4049,6 +4551,138 @@ mod tests {
             Some(dial(Dial::Intensity, 0.4, 0.8)),
             "so Ctrl-Z still takes back the drag, not the wobble"
         );
+    }
+
+    #[test]
+    fn two_presses_of_one_control_make_a_double_click_and_every_other_pair_does_not() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        let at = |ms: u64| Instant::now() + Duration::from_millis(ms);
+        let tone = Hit::Dial(Dial::DrumTone);
+        // A dial answers a press with a drag waiting to happen, never with a
+        // number: the first press of a pair is nothing on its own.
+        assert!(!ui.double_click(tone, at(0)));
+        // The window is the half second a double click is counted at rather
+        // than the tap lane's shorter one, so a deliberate pair on a knob the
+        // width of a fingertip lands however steadily the hand was held.
+        assert!(
+            ui.double_click(tone, at(480)),
+            "the same dial, in the window"
+        );
+        assert!(
+            !ui.double_click(tone, at(500)),
+            "a third press starts a new pair rather than resetting twice"
+        );
+        assert!(
+            !ui.double_click(tone, at(1040)),
+            "and half a second after the last press is a new click, not a pair"
+        );
+        assert!(
+            ui.double_click(tone, at(1100)),
+            "which is then the first of the next pair"
+        );
+        // A pair belongs to one control, and to two presses of it in a row: a
+        // dial does not answer for the rotary beside it, and a press of the one
+        // spends the pair being counted on the other.
+        assert!(!ui.double_click(Hit::Switch(Switch::Heads), at(1200)));
+        assert!(
+            !ui.double_click(tone, at(1240)),
+            "that press was the Selector Switch's, so nothing is a pair yet"
+        );
+        assert!(
+            !ui.double_click(Hit::Switch(Switch::Heads), at(1280)),
+            "and the rotary's earlier press was spent by the dial in between"
+        );
+        assert!(
+            ui.double_click(Hit::Switch(Switch::Heads), at(1320)),
+            "two presses in a row on the rotary are"
+        );
+    }
+
+    #[test]
+    fn a_double_clicked_dial_lands_in_the_middle_of_its_own_range() {
+        use super::*;
+        // The middle a dial goes back to is the parameter's own, read through
+        // its range - so a range change in `lib.rs` moves this with it and no
+        // table of constants can go stale. Turn a dial away and hand it back,
+        // and the shared cell, which is what the standalone panel reads, says
+        // the middle again. The tempo is apart: see below.
+        let plugin = crate::EchoPlugin::default();
+        let mut ui = EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        for dial in Dial::ALL {
+            let centre = dial.home(&plugin.params);
+            if dial != Dial::Tempo {
+                assert_eq!(
+                    centre,
+                    dial.param(&plugin.params).range().unnormalize(0.5),
+                    "{}: the middle of its own range",
+                    dial.label()
+                );
+            }
+            let aside = dial.param(&plugin.params).range().unnormalize(0.9);
+            ui.set_dial(&plugin.params, dial, aside);
+            assert_ne!(dial.cell(&plugin.shared).load(), centre, "{}", dial.label());
+            ui.set_dial(&plugin.params, dial, centre);
+            assert_eq!(dial.cell(&plugin.shared).load(), centre, "{}", dial.label());
+        }
+        // Three of them spelled out, because these are the numbers a player
+        // reads off the panel: the trim at unity, a tap at its own level, and a
+        // tone with nothing added to it.
+        assert_eq!(Dial::DrumOutput.home(&plugin.params), 0.0);
+        assert_eq!(Dial::TapGain(0).home(&plugin.params), 0.0);
+        assert_eq!(Dial::DrumTone.home(&plugin.params), 0.5);
+    }
+
+    #[test]
+    fn the_tempo_goes_home_to_the_machines_own_tempo_not_to_half_its_range() {
+        use super::*;
+        // The tempo field's range runs 20 to 400 BPM, so the middle every other
+        // dial returns to is 210 - a dance tempo, and not the one the machine is
+        // built at. It goes to 100 instead, which is also what the load list's
+        // `Default` row gives it: one number, said the same way in both places.
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        let tempo = Dial::Tempo;
+        assert_eq!(tempo.home(&plugin.params), 100.0, "the machine's own tempo");
+        assert_ne!(
+            tempo.home(&plugin.params),
+            tempo.param(&plugin.params).range().unnormalize(0.5),
+            "and deliberately not the middle of its range"
+        );
+        assert_eq!(
+            tempo.readout(tempo.home(&plugin.params)),
+            "100.0 BPM",
+            "which is what the field will say when it gets there"
+        );
+        for drum in [true, false] {
+            assert_eq!(
+                value_in(&ui.default_picture(drum), tempo.id()),
+                Some(100.0),
+                "the Default row of the {} machine",
+                if drum { "drum" } else { "tape" }
+            );
+        }
+    }
+
+    #[test]
+    fn the_selector_switch_goes_home_to_one_tap_and_the_other_rotaries_to_theirs() {
+        use super::*;
+        // The Drum panel's twelve-position Selector Switch answers a double
+        // click with its fourth position: the fourth head alone, one delay tap.
+        // The parameter counts head masks, so it is the panel's numbering that
+        // has to be checked here - detent index three, which is the fourth
+        // position the knob is printed with.
+        let home = Switch::Heads.home();
+        assert_eq!(home, crate::dsp::drum_mask(SINGLE_TAP_POSITION - 1));
+        assert_eq!(home, 8, "the fourth head, and no other");
+        assert_eq!(crate::dsp::drum_mode(home), Some(3));
+        // The three-position Echo / Rep / Swell dial lands in the middle of its
+        // three, and the Tape's Mode Selector on the position the model ships
+        // with.
+        assert_eq!(Switch::Selector.home(), 1, "Repeat, the centre of three");
+        let born = crate::EchoPlugin::default();
+        assert_eq!(Switch::Mode.home(), born.params.mode.value());
     }
 
     #[test]
@@ -4363,21 +4997,111 @@ mod tests {
     }
 
     #[test]
-    fn the_factory_picture_is_the_picture_a_fresh_panel_shows() {
-        // `new` on the load list means "as it was born"; the panel's own idea
-        // of its defaults (its parameters, read live) and the shared state a
-        // fresh instance is constructed with must be the same picture.
+    fn the_tape_default_is_the_machine_as_it_was_built() {
+        // The panel's own idea of its defaults (its parameters, read live) and
+        // the shared state a fresh instance is constructed with must be one
+        // picture, because the tape machine asks to start nowhere else.
         use super::*;
 
         let plugin = crate::EchoPlugin::default();
         let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
-        let born = ui.default_picture();
+        let tape = ui.default_picture(false);
         let fresh = ui.capture_picture(&plugin.params);
+        assert_eq!(tape, fresh, "the Tape Default and a fresh panel disagree");
+        assert_eq!(tape.len(), Dial::ALL.len() + Switch::ALL.len());
+    }
+
+    #[test]
+    fn the_drum_default_moves_only_what_a_default_may_move() {
+        // The Drum Default is the machine as built, plus the three things a
+        // default is for: one head on the Selector Switch, the modelled tube,
+        // and still being the drum machine. Oversampling and Style need no
+        // saying, because the machine is born at 8x and Modern. Nothing else
+        // moves - least of all the tape machine's controls, which a Drum panel
+        // cannot even see.
+        use super::*;
+
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let born = ui.capture_picture(&plugin.params);
+        let drum = ui.default_picture(true);
+        let mut apart: Vec<&str> = Vec::new();
+        for dial in Dial::ALL {
+            if value_in(&drum, dial.id()) != value_in(&born, dial.id()) {
+                apart.push(dial.label());
+            }
+        }
+        for switch in Switch::ALL {
+            if value_in(&drum, switch.id()) != value_in(&born, switch.id()) {
+                apart.push(switch.label());
+            }
+        }
         assert_eq!(
-            born, fresh,
-            "the factory picture and a fresh panel disagree"
+            apart,
+            ["INPUT TUBE", "SELECTOR SWITCH", "TYPE"],
+            "the Drum Default differs from the machine as built by exactly what \
+             it has to, and by nothing it does not"
         );
-        assert_eq!(born.len(), Dial::ALL.len() + Switch::ALL.len());
+        assert_eq!(
+            value_in(&drum, Switch::Heads.id()),
+            Some(Switch::Heads.home() as f64),
+            "one head, one tap: the fourth position"
+        );
+    }
+
+    #[test]
+    fn the_defaults_are_the_choices_the_player_asked_for() {
+        use super::*;
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        let drum = ui.default_picture(true);
+        // The three the player named, each at the position the machine calls
+        // home and read the way the panel prints it - because those words are
+        // what a player looks for, here and in the title.
+        for (switch, word) in [
+            (Switch::InputModel, "Full"),
+            (Switch::Oversampling, "8×"),
+            (Switch::Style, "Modern"),
+        ] {
+            assert_eq!(
+                value_in(&drum, switch.id()),
+                Some(switch.home() as f64),
+                "{}: the Default puts it home",
+                switch.label()
+            );
+            assert_eq!(
+                switch.readout(&plugin.params, switch.home()),
+                word,
+                "{}: and home is this",
+                switch.label()
+            );
+        }
+        // And the lane's own numbers: nominal taps, silence, 100 BPM at 1/8.
+        assert_eq!(value_in(&drum, Dial::TapGain(0).id()), Some(0.0));
+        assert_eq!(value_in(&drum, Dial::TapPosition(0).id()), Some(0.25));
+        assert_eq!(value_in(&drum, Dial::Tempo.id()), Some(100.0));
+        assert_eq!(value_in(&drum, Switch::Division.id()), Some(3.0), "1/8");
+    }
+
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn the_default_says_what_it_changed_and_the_tape_machine_says_little() {
+        use super::*;
+
+        let plugin = crate::EchoPlugin::default();
+        let ui = EchoUi::new(plugin.shared.clone(), Arc::from([]));
+        // The Drum machine's Default is worth a sentence, in the panel's own
+        // words and only for the controls that actually moved.
+        assert_eq!(
+            ui.default_tidings(&plugin.params, true),
+            "INPUT TUBE Full, SELECTOR SWITCH 4"
+        );
+        // The tape machine starts where it was built, so the honest answer is
+        // that short.
+        assert_eq!(
+            ui.default_tidings(&plugin.params, false),
+            "As this machine was built"
+        );
     }
 
     #[test]
@@ -4504,7 +5228,8 @@ mod timeline_tests {
                     < layout.drum_y() - layout.drum_radius() - 53.0 * layout.fit
             );
             assert!(
-                line.y - line.half - 34.0 * layout.fit > layout.drum_meter_y() + 10.0 * layout.fit
+                line.y - line.half - 34.0 * layout.fit
+                    > layout.drum_meter_y() + layout.drum_radius() * 1.3
             );
         }
     }

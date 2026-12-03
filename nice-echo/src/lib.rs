@@ -53,14 +53,14 @@ use std::sync::Mutex;
 /// the question "who owns the numbers" changes.
 pub static STANDALONE_MODE: AtomicBool = AtomicBool::new(false);
 
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(620.0, 264.0);
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(620.0, 288.0);
 const CLASSIC_MIN_HEIGHT: f32 = 192.0;
-const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 900.0 * 264.0 / 620.0);
+const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 900.0 * 288.0 / 620.0);
 const RESIZE_HINT: ResizeHint = ResizeHint {
     preserve_aspect_ratio: true,
     ..ResizeHint::resizable()
         .with_min_logical_size(MIN_SIZE)
-        .with_aspect_ratio(620, 264)
+        .with_aspect_ratio(620, 288)
 };
 
 fn editor_minimum(compact: bool) -> LogicalSize<f32> {
@@ -132,6 +132,10 @@ pub struct EchoSharedState {
     pub drum_input: AtomicCell<f32>,
     pub drum_swell: AtomicCell<f32>,
     pub drum_volume: AtomicCell<f32>,
+    /// The trim between the two meters, in dB: applied to the drum's output
+    /// before the metering that feeds `OUT`, so the dial says what the meter
+    /// shows.
+    pub drum_output_volume: AtomicCell<f32>,
     pub drum_tone: AtomicCell<f32>,
     pub drum_tempo: AtomicCell<f32>,
     pub drum_division: AtomicCell<i32>,
@@ -170,6 +174,13 @@ pub struct EchoSharedState {
     #[cfg(feature = "standalone")]
     #[cfg_attr(not(all(windows, feature = "unsafe")), allow(dead_code))]
     pending_geom: Mutex<Option<(i32, i32)>>,
+    /// The window title's tail as the view last stated it: the kept
+    /// picture's name, with the amber status line behind it while the panel
+    /// shows one — `Drum Classic 2 - Saved preset Drum Classic 2`. A hosted
+    /// plugin says the same thing in the panel alone: its window, title
+    /// included, belongs to the host.
+    #[cfg(feature = "standalone")]
+    window_title: Mutex<Option<String>>,
 }
 
 impl EchoSharedState {
@@ -201,6 +212,7 @@ impl EchoSharedState {
                 heads: self.drum_heads.load(),
                 oversampling: self.drum_oversampling.load(),
                 input_model: self.drum_input_model.load(),
+                output_volume_db: self.drum_output_volume.load(),
             },
             repeat_rate: self.repeat_rate.load(),
             intensity: self.intensity.load(),
@@ -239,6 +251,8 @@ impl EchoSharedState {
         self.drum_heads.store(controls.drum.heads);
         self.drum_oversampling.store(controls.drum.oversampling);
         self.drum_input_model.store(controls.drum.input_model);
+        self.drum_output_volume
+            .store(controls.drum.output_volume_db);
 
         self.repeat_rate.store(controls.repeat_rate);
         self.intensity.store(controls.intensity);
@@ -298,6 +312,12 @@ fn stepped(name: &str, low: i32, default: i32, labels: Labels) -> IntParam {
     .with_value_to_string(to_text)
     .with_string_to_value(to_value)
 }
+
+/// The tempo the drum machine is built with — and the tempo a double click
+/// hands the tempo field back to. Every other dial goes to the middle of its
+/// own range, but this one runs 20 to 400 BPM, so its middle is 210, which is
+/// nobody's idea of a place to return to.
+pub const DEFAULT_TEMPO: f32 = 100.0;
 
 /// The Mode dial's names: the machine's own panel numbers, printed 1 to 12,
 /// while the integers underneath run 0 to 11. The retained sources say which
@@ -396,6 +416,13 @@ pub struct EchoParams {
     /// The output-level selector: H, M, L, the service manual's jacks.
     #[id = "output_level"]
     pub output_level: IntParam,
+    /// The drum panel's trim between its two meters: −12 to +12 dB, centred
+    /// at unity. The tape machine's own output stage stays the H/M/L
+    /// selector above; this sits on the drum's tail, ahead of the OUT
+    /// meter's tap, so the dial says what the meter shows
+    /// (see `drum::Drum::process`).
+    #[id = "drum_output_volume"]
+    pub drum_output_volume: FloatParam,
 
     /// The slot this panel last saved into or loaded from — the name the
     /// header shows. Not a parameter no host turns: it is the plugin's own
@@ -437,7 +464,7 @@ impl Default for EchoParams {
             drum_tone: knob("Drum Bass/Treble", 0.5),
             drum_tempo: FloatParam::new(
                 "Drum Tempo",
-                100.0,
+                DEFAULT_TEMPO,
                 FloatRange::Linear {
                     min: 20.0,
                     max: 400.0,
@@ -515,6 +542,14 @@ impl Default for EchoParams {
             bass: knob("Bass", 0.5),
             echo_switch: stepped("Echo/Normal", 0, 0, &ECHO_SWITCH_LABELS),
             output_level: stepped("Output Level", 0, 0, &OUTPUT_LEVEL_LABELS),
+            drum_output_volume: FloatParam::new(
+                "Drum Output Volume",
+                0.0,
+                FloatRange::Linear {
+                    min: -12.0,
+                    max: 12.0,
+                },
+            ),
             current_preset: std::sync::RwLock::new(None),
         }
     }
@@ -567,6 +602,7 @@ impl EchoParams {
                 heads: self.drum_heads.value(),
                 oversampling: self.drum_oversampling.value(),
                 input_model: self.drum_input_model.value(),
+                output_volume_db: self.drum_output_volume.value(),
             },
             repeat_rate: self.repeat_rate.value(),
             intensity: self.intensity.value(),
@@ -622,6 +658,11 @@ pub(crate) fn seed_standalone_params(
     seed(&shared.drum_input, &params.drum_input, prefs.drum_input);
     seed(&shared.drum_swell, &params.drum_swell, prefs.drum_swell);
     seed(&shared.drum_volume, &params.drum_volume, prefs.drum_volume);
+    seed(
+        &shared.drum_output_volume,
+        &params.drum_output_volume,
+        prefs.drum_output_volume,
+    );
     seed(&shared.drum_tone, &params.drum_tone, prefs.drum_tone);
     seed(&shared.drum_tempo, &params.drum_tempo, prefs.drum_tempo);
     seed_stepped(
@@ -708,6 +749,7 @@ impl Default for EchoPlugin {
             drum_input: AtomicCell::new(params.drum_input.value()),
             drum_swell: AtomicCell::new(params.drum_swell.value()),
             drum_volume: AtomicCell::new(params.drum_volume.value()),
+            drum_output_volume: AtomicCell::new(params.drum_output_volume.value()),
             drum_tone: AtomicCell::new(params.drum_tone.value()),
             drum_tempo: AtomicCell::new(params.drum_tempo.value()),
             drum_division: AtomicCell::new(params.drum_division.value()),
@@ -739,6 +781,8 @@ impl Default for EchoPlugin {
             window_pos: Mutex::new(None),
             #[cfg(feature = "standalone")]
             pending_geom: Mutex::new(None),
+            #[cfg(feature = "standalone")]
+            window_title: Mutex::new(None),
         });
         // A standalone starts where the player left it; a plugin instance
         // starts at the compiled defaults and the host loads over them.
@@ -970,6 +1014,7 @@ mod tests {
                 "drum_heads",
                 "drum_input",
                 "drum_input_model",
+                "drum_output_volume",
                 "drum_oversampling",
                 "drum_position_1",
                 "drum_position_2",
@@ -1178,7 +1223,7 @@ mod tests {
     fn classic_and_modern_editor_sizes_match_their_resize_hints() {
         for compact in [false, true] {
             let hint = editor_hint(compact);
-            let expected_height = if compact { 192.0 } else { 264.0 };
+            let expected_height = if compact { 192.0 } else { 288.0 };
             for width in [500.0, 620.0, 900.0, 1240.0] {
                 let size = editor_size(width, compact);
                 assert!(size.width >= 620.0);
@@ -1199,7 +1244,7 @@ mod tests {
         ] {
             let size = restored_editor_size(width, height);
             assert_eq!(size.width, width.max(620.0));
-            assert!((size.height / size.width - 264.0 / 620.0).abs() < 1e-6);
+            assert!((size.height / size.width - 288.0 / 620.0).abs() < 1e-6);
         }
         const { assert!(RESIZE_HINT.preserve_aspect_ratio) };
     }

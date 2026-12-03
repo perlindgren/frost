@@ -65,6 +65,10 @@ pub struct DrumControls {
     pub heads: i32,
     pub oversampling: i32,
     pub input_model: i32,
+    /// The panel's trim between the two meters: dB off the machine's output,
+    /// centred at unity. The OUT meter is metered after this, so the dial
+    /// says what the meter will show.
+    pub output_volume_db: f32,
 }
 impl Default for DrumControls {
     fn default() -> Self {
@@ -82,6 +86,7 @@ impl Default for DrumControls {
             heads: 15,
             oversampling: 3,
             input_model: 1,
+            output_volume_db: 0.0,
         }
     }
 }
@@ -410,6 +415,13 @@ impl Drum {
     pub(super) fn process(&mut self, controls: &Controls, input: &[f32], output: &mut [f32]) {
         let requested = Oversampling::from_index(controls.drum.oversampling);
         let recipe = Recipe::new(controls);
+        // The trim rides the tail: the panel's OUT meter is metered from what
+        // leaves here, so the dial standing between the two meters says what
+        // the meter shows. Clamped wide of the dial's ±12 because a host
+        // automates bare numbers, not good manners.
+        let trim = (controls.drum.output_volume_db.clamp(-24.0, 24.0) * std::f32::consts::LN_10
+            / 20.0)
+            .exp();
         for (input, output) in input.iter().zip(output.iter_mut()).take(BLOCK) {
             if requested != self.mode {
                 self.fade = (self.fade - 1.0 / 64.0).max(0.0);
@@ -435,7 +447,7 @@ impl Drum {
                     |x| core.tick(&recipe, x as f32) as f64,
                 ) as f32
             };
-            *output = sample * self.fade;
+            *output = sample * self.fade * trim;
         }
     }
 }
@@ -791,6 +803,37 @@ mod tests {
             a.process(&feedback, &[0.0; BLOCK], &mut [0.0; BLOCK]);
         }
         assert!(a.level() > 0.01);
+    }
+
+    #[test]
+    fn the_output_trim_scales_the_drums_tail_before_the_meter_sees_it() {
+        // The dial between the meters promises −12 to +12 dB on the way out.
+        // The promise is arithmetic: +6 doubles, −6 halves, and the centred
+        // position changes nothing — the same law the OUT meter will show.
+        let peak = |v: &[f32]| v.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let base = DrumControls::default();
+        let dry = render(base, 0.25);
+        let loud = render(
+            DrumControls {
+                output_volume_db: 6.0,
+                ..base
+            },
+            0.25,
+        );
+        let quiet = render(
+            DrumControls {
+                output_volume_db: -6.0,
+                ..base
+            },
+            0.25,
+        );
+        let (a, up, down) = (peak(&dry), peak(&loud), peak(&quiet));
+        assert!(
+            a > 0.01,
+            "the tail must be there for the ratio to mean anything"
+        );
+        assert!((up / a - 2.0).abs() < 0.01, "+6 dB doubled: {a} -> {up}");
+        assert!((down / a - 0.5).abs() < 0.01, "-6 dB halved: {a} -> {down}");
     }
 
     #[test]

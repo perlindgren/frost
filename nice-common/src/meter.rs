@@ -212,6 +212,26 @@ impl PeakMeter {
         fit: f32,
         main: frost::Color,
     ) -> bool {
+        self.draw_at(ctx, font, center, half_width, fit, main, 26.0)
+    }
+
+    /// [`Self::draw`] with the scale's numeral row placed `numerals_below`
+    /// fit-units under the bar instead of the house 26. A caller whose meter
+    /// shares its strip with another widget's hanging text — a knob's readout,
+    /// say — can put the two text rows on one line without moving either
+    /// widget; the bar, ticks and marker stay exactly where [`Self::draw`]
+    /// puts them.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in `knob::draw`
+    pub fn draw_at(
+        &self,
+        ctx: &mut frost::Context,
+        font: &std::sync::Arc<[u8]>,
+        center: [f32; 2],
+        half_width: f32,
+        fit: f32,
+        main: frost::Color,
+        numerals_below: f32,
+    ) -> bool {
         let c = self.colors(main);
         let [cx, y] = center;
         let half = half_width;
@@ -224,7 +244,7 @@ impl PeakMeter {
             ctx.rectangle(xv, y, 1.0 * fit, 4.0 * fit, c.tick, 0.06);
             ctx.text(
                 xv,
-                y - 26.0 * fit,
+                y - numerals_below * fit,
                 font,
                 format!("{}", -(6 * i as i32)),
                 16.0 * fit,

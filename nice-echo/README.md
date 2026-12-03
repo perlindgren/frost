@@ -25,10 +25,24 @@ is an additional operating/control reference; the PDF is linked, not bundled.
 
 The Drum main row follows the original control order, left to right:
 **Input Control**, **Length of Swell**, **Volume**, the tube **Level** indicator,
-**Bass / Treble**, a three-position **Echo / Rep / Swell** dial, and the
+**Bass/Treble**, a three-position **Echo / Rep / Swell** dial, and the
 twelve-position **Selector Switch**. Continuous controls are dials rather than
-slider rows. The function dial uses three detents; the head selector uses twelve.
+slider rows; double-click a dial to bring it back to the middle of its range, as
+one undo step — the tempo field included, where the middle of 20 to 400 BPM would
+be 210, so a double click there goes to the machine's own **100 BPM** instead.
+The function dial uses three detents; the head selector uses twelve.
 Drag or wheel either rotary to select its position; a drag is one undo step.
+Double-click a rotary to send it home: the Selector Switch to **position 4**, the
+fourth head alone for a single delay tap, and the Echo / Rep / Swell dial to
+**Repeat**. The column switches keep their own rule — a click there means the
+next position, so a double click there is two of those.
+The load list's last row is **Default**, and it is a way back rather than a
+preset: the drum machine starts from **position 4** (one head, one tap) and the
+**Full** tube model, with **8×** oversampling and **Modern** style, and the tape
+machine starts as it was built. Only the machine being looked at is reset, so the
+other one's controls keep their numbers instead of moving out of sight, and the
+title says what the reset chose — `Nice Echo - Default - INPUT TUBE Full,
+SELECTOR SWITCH 4`.
 Echo disables repeat feedback, Repeat enables it, and Swell blends selected
 heads with all-head diffusion.
 
@@ -53,7 +67,10 @@ Tap four instead stretches the complete timeline by changing tempo; the other
 heads retain their relative positions. Fixed ticks mark the nominal 25%, 50% and 75% positions. Double-click
 resets a tap to 0 dB and its nominal position; tap four restores **300 ms**
 by resetting tempo to **100 BPM** and rhythm to **1/8** as one undo step.
-The other heads retain their relative timing positions.
+The other heads retain their relative timing positions. The lane writes its own
+numbers — each head's number, its milliseconds and its gain — one and a half
+times the size of the captions around it, so they read across a rack; its zero
+reads **0 ms** on the milliseconds row.
 Clicking a fader (or its number) toggles its head; right-click also toggles.
 Dragging does not toggle. Positive gain is green, negative gain amber, and
 0 dB is neutral; disabled heads are dim. The tempo field accepts a typed BPM or

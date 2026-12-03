@@ -14,7 +14,9 @@
 //!    answers no press.
 //! 2. **Click opens the list.** The dropdown lists the saved slots from the
 //!    plugin's `<name>_presets.ron`, always followed by the one slot the file
-//!    never holds: [`NEW`] ("new"). With an empty file — or a first-ever
+//!    never holds: [`NEW`] ("new"). The load list ends with that same row under
+//!    [`DEFAULT`] ("Default"), since going back is not the same ask as naming.
+//!    With an empty file — or a first-ever
 //!    panel — `new` is the selected row. A slot the panel remembers as current
 //!    is selected instead, so the second save of a session starts on its name.
 //! 3. **A row becomes a name.** Pressing Enter on the selected row, or clicking
@@ -36,24 +38,26 @@
 //! # Loading
 //!
 //! The load icon answers every press — there is always something a panel can
-//! be restored to. Its list is the same one, and its `new` row means the
-//! panel's own factory picture: choosing it is a deliberate reset. A row is
+//! be restored to. Its list is the same one, and its last row, labelled
+//! [`DEFAULT`] ("Default"), means the panel's own default picture: choosing it
+//! is a deliberate reset. A row is
 //! applied on click or Enter with no naming step, and Escape closes the list
 //! touching nothing. And a saved row can die: Delete — or Backspace, the code
 //! a Mac keyboard's delete key answers to, or the Ctrl-X cut chord — asks the
 //! whole window: [`crate::modal::confirm`] centres `Delete preset "name"?`
 //! over a dimmed panel with yes and no, and Escape is no. Yes rewrites the
-//! file without the slot and the list goes on without it. The `new` row
-//! cannot be deleted, and a slot's disappearance never renames the panel: the
+//! file without the slot and the list goes on without it. The last row cannot
+//! be deleted, and a slot's disappearance never renames the panel: the
 //! file forgets, the session does not. [`Saver`] reports [`Outcome::Loaded`]:
-//! a slot carries its name and values, `new` carries neither, and the panel
-//! restores its defaults when it sees neither. Loading is a save in reverse: the panel clears its
+//! a slot carries its name and values, the `Default` row carries neither, and the panel
+//! restores its own defaults when it sees neither — which is why the defaults
+//! belong to the panel and not to this module. Loading is a save in reverse: the panel clears its
 //! undo stack — the picture is kept again, in the other direction — and hands
 //! [`Compare::replaced`] the picture the load just replaced, which is the one
-//! the space bar then recalls. The panel remembers `new`
-//! as its current slot under the module's word [`DEFAULT`] ("default"), so the
-//! name row says what the panel is showing even after a reset; [`NEW`] is
-//! never a stored name.
+//! the space bar then recalls. The panel remembers the reset
+//! as its current slot under the module's word [`DEFAULT`] ("Default"), so the
+//! name row says what the panel is showing even after a reset; that word is
+//! never a stored slot name.
 //!
 //! # The current slot, and the name row
 //!
@@ -138,14 +142,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The slot the file never holds. On the save list choosing it names a preset
-/// instead of replacing one; on the load list it means the panel's factory
-/// picture. It always stands last in the list.
+/// instead of replacing one; on the load list the same last row is labelled
+/// [`DEFAULT`] instead, because there it is no invitation to name anything but a
+/// request to go back to the defaults. It always stands last in the list.
 pub const NEW: &str = "new";
 
-/// The word a panel shows when its current slot is the factory picture —
-/// [`NEW`] chosen on the load list. A name for the name row, never a stored
-/// slot name.
-pub const DEFAULT: &str = "default";
+/// The word a panel shows when its current slot is the factory picture — the
+/// load list's last row, labelled with this same word so the offer and the
+/// answer read alike. A name for the name row, never a stored slot name.
+pub const DEFAULT: &str = "Default";
 
 /// The word a panel shows for a picture that belongs to no slot: the work in
 /// progress before its first save, which is what the comparison's A side
@@ -163,7 +168,8 @@ pub enum Outcome {
     /// and settle the comparison; the save icon goes dark.
     Saved { name: String },
     /// Restore this picture. `None` name and empty values mean the panel's
-    /// own factory defaults — the load list's `new` row. The same contract as
+    /// own default picture - the load list's `Default` row, whose defaults are
+    /// the panel's business, not this module's. The same contract as
     /// a save, read backwards: clear the stack and remember the name (or
     /// [`DEFAULT`] itself) as the current slot — and hand [`Compare::replaced`]
     /// the picture the load displaced, the one the space bar recalls.
@@ -567,7 +573,16 @@ impl Saver {
                 (name.clone(), name)
             })
             .collect();
-        items.push((NEW.to_owned(), NEW.to_owned()));
+        // The last row belongs to no slot, and each list calls it what it means
+        // there: the save list offers a name that does not exist yet, the load
+        // list the way back to the defaults - under the very word the name row
+        // uses afterwards, so what the list offers and what the panel then says
+        // it is showing read the same.
+        items.push(if self.stage == Stage::ChoosingLoad {
+            (DEFAULT.to_owned(), DEFAULT.to_owned())
+        } else {
+            (NEW.to_owned(), NEW.to_owned())
+        });
         // The row under the name edit belongs to the edit: the list draws no
         // text there — not the word `new`, not a slot's name — so the row and
         // the field never draw one name twice. Every reader of this list,
@@ -1392,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loaded_row_comes_back_whole_and_new_comes_back_as_nothing() {
+    fn a_loaded_row_comes_back_whole_and_the_default_comes_back_as_nothing() {
         let path = scratch("pick-load").join("file.ron");
         two_slots().save(&path).unwrap();
         let mut saver = Saver::at(path);
@@ -1418,10 +1433,13 @@ mod tests {
         saver.open_load();
         match saver.pick_load(saver.collection.len()) {
             Outcome::Loaded { name, values } => {
-                assert_eq!(name, None, "new carries no slot's identity");
-                assert!(values.is_empty(), "new carries no slot's numbers");
+                assert_eq!(name, None, "the Default row carries no slot's identity");
+                assert!(
+                    values.is_empty(),
+                    "the Default row carries no slot's numbers"
+                );
             }
-            _ => panic!("the new row must read as the factory picture"),
+            _ => panic!("the Default row must read as the panel's own defaults"),
         }
         // And the panel is left saying so in the name row.
         assert_eq!(saver.current.as_deref(), Some(DEFAULT));
@@ -1439,6 +1457,15 @@ mod tests {
                 ("bright".to_owned(), "bright".to_owned()),
                 (NEW.to_owned(), NEW.to_owned())
             ]
+        );
+        // The same last row, called what it means where it is being asked: the
+        // save list's row invites a name that does not exist yet, the load list
+        // is the way back - and it is labelled with the very word the name row
+        // uses once the panel gets there, so offer and answer read alike.
+        saver.stage = Stage::ChoosingLoad;
+        assert_eq!(
+            saver.items().last().map(|row| row.0.as_str()),
+            Some(DEFAULT)
         );
     }
 
