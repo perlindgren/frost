@@ -33,6 +33,25 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// come to rest and is written at once.
     geom_pending: Cell<Option<WindowGeom>>,
     persisted_at: Cell<Option<std::time::Instant>>,
+
+    /// Windows only: this window's own retrace clock, kept alive for the
+    /// window's life — see [`FrameClock`]. Nothing reads it; its Drop is the
+    /// use, stopping the thread when the window goes.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    frame_clock: Option<FrameClock>,
+    /// Windows only: whether the frame clock posts this window's redraws.
+    /// When it does, `draw` must not re-arm the next frame itself: that
+    /// request arrives before this one can be seen, and the clock already
+    /// makes one per retrace.
+    #[cfg(windows)]
+    retrace_paced: bool,
+    /// The title suffix last stamped onto this window, so the per-frame
+    /// glance at `WindowState::title_suffix` only reaches the platform when
+    /// the name actually changed — and only names that landed are recorded,
+    /// so a failed rename asks again next frame (see
+    /// [`PluginWindow::sync_title`]).
+    title_applied: std::cell::RefCell<Option<String>>,
 }
 
 struct Engine<U: frost::Process + 'static> {
@@ -94,6 +113,93 @@ fn pump_target(window: &WindowContext) -> Option<isize> {
             RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
             _ => None,
         })
+}
+
+/// Rename the platform window. Each desktop platform has its own door:
+/// Win32 takes the HWND, AppKit renames the `NSView`'s window on the main
+/// thread (which is the `draw` thread on macOS), and X11 addresses the
+/// window id over a fresh connection — one per rename, because renames are
+/// rare and a connection held across frames would outlive its point.
+/// A platform without a backend keeps the title it was created with.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the body's single unsafe act.
+fn set_window_title(window: &WindowContext, title: &str) -> bool {
+    let Some(hwnd) = pump_target(window) else {
+        return false;
+    };
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `hwnd` names the live window this `draw` is painting on, and
+    // `wide` is a NUL-terminated UTF-16 buffer that outlives the call;
+    // `SetWindowTextW` copies the string before it answers.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+            windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+            windows::core::PCWSTR(wide.as_ptr()),
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn set_window_title(window: &WindowContext, title: &str) -> bool {
+    macos_metal_view::set_title(window, title).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn set_window_title(window: &WindowContext, title: &str) -> bool {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, PropMode};
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+    // `WindowContext` borrows its handle as the X11 window id — the same
+    // identity baseview's own backend created. A connection to the default
+    // display is the same one that window lives on.
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let window_id = match handle.as_raw() {
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        _ => return false,
+    };
+    let Ok((conn, _screen)) = RustConnection::connect(None) else {
+        return false;
+    };
+    // `_NET_WM_NAME` is the UTF-8 name modern window managers show;
+    // `WM_NAME` is the ICCCM fallback the older ones still read.
+    let Ok(atom) = x11rb::protocol::xproto::intern_atom(&conn, false, b"UTF8_STRING".as_slice())
+    else {
+        return false;
+    };
+    let Ok(utf8) = atom.reply() else {
+        return false;
+    };
+    let Ok(atom) = x11rb::protocol::xproto::intern_atom(&conn, false, b"_NET_WM_NAME".as_slice())
+    else {
+        return false;
+    };
+    let Ok(net_wm_name) = atom.reply() else {
+        return false;
+    };
+    conn.change_property8(
+        PropMode::REPLACE,
+        window_id,
+        net_wm_name.atom,
+        utf8.atom,
+        title.as_bytes(),
+    )
+    .is_ok()
+        && conn
+            .change_property8(
+                PropMode::REPLACE,
+                window_id,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                title.as_bytes(),
+            )
+            .is_ok()
+        && conn.flush().is_ok()
 }
 
 /// The size pump's answer for a guest engine: the border drag is about
@@ -217,6 +323,86 @@ fn process_seconds() -> f64 {
         .as_secs_f64()
 }
 
+/// Paint to the display's tempo instead of a host's: once per retrace of
+/// the monitor this window is on, post a redraw through baseview's own
+/// wake API — the same call `EditorHandle` uses from elsewhere in the
+/// process — so the window's message loop stays the only painter.
+///
+/// The clock replaces two fragile rhythms. The first is a host forcing
+/// `WM_PAINT`: while this clock runs the window carries the claim mark
+/// (`retrace::claim_pacing`), and the rack's paint helper stands down from
+/// claimed windows. The second is `draw`'s own re-arm: requesting the next
+/// frame the instant this one rendered queues it before the frame can even
+/// be seen; the clock asks once per retrace instead.
+///
+/// Where no retrace can be waited for — a remote session, the basic display
+/// driver — the clock degrades to one post per fixed fifteen-millisecond
+/// beat. Posts are cheap and the window coalesces outstanding redraws into
+/// its next paint, so even the fallback cannot charge a slow frame twice.
+///
+/// Stopping is a flag, never a join: the drop runs on the window's GUI
+/// thread, which may be exactly where a paint is pending. A post that races
+/// the window's destruction lands on a dead HWND and fails in `PostMessage`
+/// harmlessly.
+///
+/// Started only for a window this process owns (`standalone`, no parent): a
+/// hosted panel that marked the window it was invited into would silence its
+/// host's paint helper and then post into a queue the host, not the plugin,
+/// pumps — which is a panel that never repaints except when the host happens
+/// to invalidate it.
+#[cfg(windows)]
+struct FrameClock {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl FrameClock {
+    fn start(window: &WindowContext) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let hwnd = pump_target(window)?;
+        let waker = window.waker();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        std::thread::Builder::new()
+            .name("nice-editor-retrace".to_owned())
+            .spawn(move || {
+                let mut clock = retrace::Clock::new();
+                loop {
+                    let ticked = match clock.as_mut().map(|clock| clock.wait(hwnd)) {
+                        Some(retrace::Beat::Ticked) => true,
+                        // A display that will not answer: stop waiting, and
+                        // let the fallback beat below carry the tempo.
+                        Some(retrace::Beat::Dead) => {
+                            clock = None;
+                            false
+                        }
+                        Some(retrace::Beat::Missed) | None => false,
+                    };
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    waker.request_redraw();
+                    if !ticked {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
+            })
+            .ok()?;
+        // The mark is best effort: without it the host paints a few frames
+        // twice, which is the old behaviour, not a fault.
+        retrace::claim_pacing(hwnd);
+        Some(Self { stopped })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
 impl<U: frost::Process + 'static> PluginWindow<U> {
     pub fn new(
         window: WindowContext,
@@ -236,6 +422,22 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             chords: Arc::clone(&chords),
             frames: std::sync::atomic::AtomicU64::new(0),
         };
+        // The retrace clock rides the window's whole life, from before the
+        // first frame to the drop that closes the editor - in a window this
+        // process owns. A hosted editor is not such a window: its paint belongs
+        // to whoever invited the panel in, and marking that window as
+        // self-pacing tells a host's paint helper to stand down while the posts
+        // that were supposed to replace it land in a queue the plugin does not
+        // pump. A hosted panel therefore keeps the host's clock, and its own
+        // `draw` goes on re-arming the next frame.
+        #[cfg(windows)]
+        let frame_clock = if standalone {
+            FrameClock::start(&window)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let retrace_paced = frame_clock.is_some();
         let this = Self {
             window,
             frame,
@@ -246,6 +448,11 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             geom_saved: Cell::new(None),
             geom_pending: Cell::new(None),
             persisted_at: Cell::new(None),
+            #[cfg(windows)]
+            frame_clock,
+            #[cfg(windows)]
+            retrace_paced,
+            title_applied: std::cell::RefCell::new(None),
         };
         this.frame.spawn_engine()?;
         #[cfg(all(windows, feature = "unsafe"))]
@@ -349,6 +556,31 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         }
         self.persisted_at.set(Some(std::time::Instant::now()));
     }
+
+    /// Standalone: stamp the panel's kept name onto the window title, as
+    /// `Nice Echo - Drum Classic 1`, settling back to the bare module title
+    /// when nothing answers. A hosted editor keeps its caption in the panel
+    /// alone — its window, title included, belongs to the host. Every
+    /// desktop platform renames through its own door (see
+    /// [`set_window_title`]); the applied stamp records only names that
+    /// landed, so a rename that fails — a mac window not yet attached, say
+    /// — simply asks again next frame.
+    fn sync_title(&self) {
+        if !self.standalone {
+            return;
+        }
+        let want = self.state.title_suffix();
+        if *self.title_applied.borrow() == want {
+            return;
+        }
+        let text = match &want {
+            Some(suffix) => format!("{} - {}", self.frame.config.title, suffix),
+            None => self.frame.config.title.to_owned(),
+        };
+        if set_window_title(&self.window, &text) {
+            *self.title_applied.borrow_mut() = want;
+        }
+    }
 }
 
 #[cfg(all(windows, feature = "unsafe"))]
@@ -367,6 +599,7 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     fn draw(&self) -> Result<(), HandlerError> {
         #[cfg(all(windows, feature = "unsafe"))]
         self.track_geometry();
+        self.sync_title();
         self.frame.tick()?;
         if let Some(size) = self.state.take_resize_request() {
             #[cfg(target_os = "macos")]
@@ -385,8 +618,17 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
             }
         }
         // Use Baseview's coalesced redraw API on every target. On macOS its
-        // own display link drives this draw callback; no second link is needed.
+        // own display link drives this draw callback; no second link is
+        // needed. On Windows the frame clock re-arms when there is one (see
+        // [`FrameClock`]): requesting the next frame here would queue it
+        // before this one can be seen, ahead of the clock's one beat per
+        // retrace.
+        #[cfg(not(windows))]
         self.window.request_redraw();
+        #[cfg(windows)]
+        if !self.retrace_paced {
+            self.window.request_redraw();
+        }
         Ok(())
     }
 

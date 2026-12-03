@@ -229,3 +229,50 @@ Said plainly, so the next reader does not mistake these for the bug:
    and is `#[ignore]`d because it needs a desktop and plugins.
 5. **`cargo test -p frost` still has a GPU test that spins** (over a thousand
    seconds of CPU, 273 threads) unrelated to any of this, still undiagnosed.
+
+## 7. Afterword, 2026-12-02: the tempo became the display's
+
+Two things changed in this pump's rhythm since the text above was written, and
+§3's mechanism is described by [`controls.rs`](../nice-clap-host/src/controls.rs)
+directly now (invalidate once, then a bounded `SendMessageTimeoutW` whose return
+proves the paint handler itself ran).
+
+**The beat is a retrace, not a guess.** A timer that fires every 15 ms guesses
+what the display can composite, and guesses out of phase with it; since the tick
+was a blocking send, the period was really *paint plus 15 ms* — an 8 ms frame
+came 23 ms late, every frame paying its overrun twice. The pump thread now
+blocks on [`retrace::Clock`](../nice-tuner/crates/retrace/src/lib.rs) before
+each paint: `IDXGIOutput::WaitForVBlank` on the monitor the editor is actually
+on, re-resolved per beat, so an editor animates at most one frame per composited
+frame, at that monitor's refresh, in phase with it. Where nothing answers the
+wait — remote desktop, the basic display driver — the clock reports itself dead
+after 60 misses and the pump falls back to a fixed-rate 15 ms beat measured
+from the *start* of each paint, so even the fallback bills an overrun once.
+
+**Our own editors need no pump at all** — the ones we own outright.
+`nice-plugin` gives such a window a `FrameClock` of its own
+([`window.rs`](../nice-plugin/src/window.rs)): a thread
+waiting the same retrace, posting a redraw through baseview's public
+`WindowWaker` — no baseview fork; nothing private is assumed. Such a window
+carries the `NiceFramePacing` property (`retrace::claim_pacing`), and the rack's
+pump stands down from claimed children: forcing `WM_PAINT` over its owner's
+clock would draw every frame twice. Third-party editors carry no mark and keep
+the full pump, now at one frame per retrace rather than 66 a second.
+
+**A hosted panel must not claim, and does not.** The first build handed the
+clock to every `nice-plugin` window, hosted ones included, and the rack obliged
+by standing down from them: the sound followed every edit, the panel did not
+change except on a resize — the one invalidation a host performs by itself. The
+reason is that a hosted editor's posts land in a queue its *host* pumps, so
+`WindowWaker` asks for frames no one in the plugin is waiting to serve, while
+the claim has just dismissed the helper that used to send the paints. The clock
+therefore starts only for a window this process owns outright
+(`state.standalone() && parent.is_none()`); a hosted panel keeps `draw`'s own
+re-arm and lets the host's clock rule. `NiceFramePacing` means "the owner posts
+one redraw per beat", which is a promise only an owner can make.
+
+This is what §6 item 2 became: self-paced editors cost the rack's thread their
+paints and nothing else, and foreign ones are capped by the display. No new
+dependency entered the tree: `windows` 0.62 was already in it (wgpu's hal
+builds on it), and `retrace` is a leaf of ours around it, because no
+`windows-sys` release binds DXGI.

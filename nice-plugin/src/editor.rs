@@ -45,6 +45,13 @@ pub trait WindowState: Send + Sync + 'static {
     fn save_geometry(&self, _geometry: WindowGeom) -> Result<(), String> {
         Ok(())
     }
+    /// The name a standalone app hangs on its window title: the platform
+    /// shows `{title} - {suffix}` and settles back to the bare `{title}`
+    /// when this is `None`. Hosted editors are never asked — a window inside
+    /// a host belongs to the host, title included.
+    fn title_suffix(&self) -> Option<String> {
+        None
+    }
 }
 #[derive(Clone, Copy)]
 pub struct WindowConfig {

@@ -102,3 +102,34 @@ pub fn window_layout(
         maximum_content_size: [content.size.width, content.size.height],
     }))
 }
+
+/// Rename the window that owns a plugin-owned view, so the standalone app's
+/// title can carry the kept preset's name and current news.
+///
+/// Call on the main thread, where AppKit renames windows. `setTitle:` copies
+/// its string argument, so nothing borrowed here outlives the call.
+#[cfg(target_os = "macos")]
+pub fn set_title(
+    window: &impl raw_window_handle::HasWindowHandle,
+    title: &str,
+) -> Result<(), String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSView;
+    use objc2_foundation::NSString;
+    use raw_window_handle::RawWindowHandle;
+    let _main = MainThreadMarker::new().ok_or("Window renaming requires the main thread")?;
+    let borrowed = window.window_handle().map_err(|error| error.to_string())?;
+    let RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+        return Err("Expected an AppKit view".into());
+    };
+    // SAFETY: the borrowed handle guarantees a live NSView for this borrow,
+    // and the rename runs on the main thread. The view's window is borrowed
+    // only for the synchronous `setTitle:`, which copies its argument; no
+    // reference escapes.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(window) = view.window() else {
+        return Err("The view has no window yet".into());
+    };
+    window.setTitle(&NSString::from_str(title));
+    Ok(())
+}
