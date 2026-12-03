@@ -644,6 +644,23 @@ impl Drop for EditorFramePump {
 /// leaves the invalidation outstanding and waits for it to be validated before
 /// attempting another. There is no periodic recovery repost to a stuck window.
 /// Hidden/minimized windows sleep, and cancellation precedes editor destruction.
+///
+/// The clock is the display: before each paint the helper waits for the
+/// retrace of the monitor the editor is seen on, so an editor animates at
+/// most one frame per composited frame, in phase with that monitor and at
+/// its rate, whatever its refresh and whatever the plugin's own present did
+/// — and a frame slower than a refresh costs its overrun once, not twice.
+/// Where no retrace can be waited for — a remote or basic display, a
+/// headless session, a wait that answers without ticking — the helper falls
+/// back to a fixed-rate fifteen-millisecond beat: the next paint starts
+/// fifteen milliseconds after the previous one started, so even the fallback
+/// never adds a frame's overrun to its own wait.
+///
+/// An editor whose owner claims its own pacing (`retrace::claim_pacing`,
+/// set by a plugin built on `nice-plugin` when it owns the window outright —
+/// never a panel hosted in someone else's window, which leaves the painting to
+/// its host) is left alone entirely: its owner posts a redraw per retrace, and
+/// forcing `WM_PAINT` on top of that clock would draw every frame twice.
 #[allow(unsafe_code)]
 fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePump> {
     #[cfg(target_os = "windows")]
@@ -671,6 +688,11 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
             .spawn(move || {
                 let mut child_seen = None;
                 let mut pending = false;
+                // The display clock is built inside this thread and used by
+                // no other: no COM object crosses a thread, and a machine
+                // with nothing to wait on simply gets `None`.
+                let mut clock = retrace::Clock::new();
+                let mut self_paced = false;
                 loop {
                     if stop.load(Ordering::Acquire) {
                         return;
@@ -703,6 +725,12 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
                             b'-' as u16,
                         ]) {
                             editor = child;
+                            // An editor whose owner drives its own paint
+                            // posts a redraw per retrace of its own; a
+                            // forced WM_PAINT over that clock would draw
+                            // every frame twice. Third-party editors carry
+                            // no mark and keep the full pump.
+                            self_paced = retrace::paced_by_owner(child);
                             break;
                         }
                         // SAFETY: as for the first enumeration call above.
@@ -736,9 +764,32 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
                         sleep(Duration::from_millis(15));
                         continue;
                     }
+                    if self_paced {
+                        // Its owner listens to the display for this window;
+                        // stand down and watch only for the editor going
+                        // away, at the same rate as an unconfirmed child.
+                        sleep(Duration::from_millis(50));
+                        continue;
+                    }
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
+                    // The display sets the tempo where it can: this paint
+                    // starts just after a retrace of the editor's monitor,
+                    // so it is composited by the next one and the beat is
+                    // that monitor's, at its refresh, not a guessed
+                    // constant. A clock lost to `Dead` costs nothing beyond
+                    // the fallback below.
+                    let mut ticked = false;
+                    match clock.as_mut().map(|clock| clock.wait(editor)) {
+                        Some(retrace::Beat::Ticked) => ticked = true,
+                        Some(retrace::Beat::Dead) => clock = None,
+                        Some(retrace::Beat::Missed) | None => {}
+                    }
+                    // The frame begins its beat here, so the fallback wait
+                    // below measures from the paint's start — never a fresh
+                    // interval laid on top of however long this one took.
+                    let begun = std::time::Instant::now();
                     // SAFETY: null rect invalidates the window's client area.
                     // WM_PAINT has no pointer parameters; timeout bounds this
                     // helper's wait even when foreign GUI code stops answering.
@@ -758,7 +809,16 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
                     if !painted && trace_on() {
                         eprintln!("[editor-paint] 0x{editor:x}: paint timed out or window closed");
                     }
-                    sleep(Duration::from_millis(15));
+                    // A beat from the display already separated this paint
+                    // from the last. Only the fallback times itself: sleep
+                    // the remainder of a fixed-rate beat, so a paint that
+                    // spent more than the beat starts the next one at once
+                    // and no frame pays its overrun twice.
+                    if !ticked
+                        && let Some(slack) = Duration::from_millis(15).checked_sub(begun.elapsed())
+                    {
+                        sleep(slack);
+                    }
                 }
             })
             .ok()?;

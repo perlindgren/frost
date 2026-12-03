@@ -14,6 +14,7 @@ harness = false
 raw-window-handle = "0.6"
 rtrb = "0.4"
 nice-rack-engine = { path = "../nice-rack-engine" }
+retrace = { path = "../nice-tuner/crates/retrace" }
 clack-host = "=0.2.0"
 clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "state", "latency", "gui", "params", "raw-window-handle_06"] }
 

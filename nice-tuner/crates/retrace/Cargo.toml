@@ -1,0 +1,21 @@
+[package]
+name = "retrace"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "The display's retrace as a paint clock, and the mark that says a window's owner is listening to it"
+
+[target.'cfg(windows)'.dependencies]
+# `windows` 0.62 is already in this workspace's tree — wgpu's hal builds its
+# DXGI surfaces on it — so this edge adds a use of a locked version, not a
+# new crate. The version matters: the retrace wait lives in DXGI, which no
+# windows-sys release binds, and a timer that guesses the refresh rate is
+# what this crate exists to replace.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
