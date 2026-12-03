@@ -480,13 +480,24 @@ majority value (the settings page's popup ground moved to the near-black every
 real dropdown already used; the dropdown's and tuner's second-generation green,
 amber and off-white retired to the house pair), the tuner's whole hex palette
 became role bindings, nice-nam's eighteen unnamed literals got names and lost
-their runtime `rgb`, the rack rebound 48 of its 58 — dropping two of its three
-ambers into one voice on the way — and every ruling and every merged near-miss
-is written in the module's own docs. Eleven copy-pasted helpers are three: the
-rack keeps its expanded-meter track family and its paused/dragged card faces,
-eq keeps the analyser grid and plot ground, echo keeps the CRT face — art
-values with one owner, commented as such at both ends. The table tests what
-words cannot: the inks rank, the surfaces climb, the signals are three glances
+their runtime `rgb`, and the rack rebound every one of its sixty — dropping two
+of its three ambers into one voice on the way. The twelve numbers the census
+first left as one crate's own art were then each asked one question — *would
+this change under a light skin?* — and eleven answered yes: a paused plate, a
+dragged card, a plot's floor and hairlines, a wire one lift for the pointer,
+even the grey of an absent undo arrow. They are roles now too (`CARD_PAUSED`,
+`CARD_DRAG`, `PLOT`, `PLOT_HOVER`, `GRID`, `WIRE_HOVER`, `TICK_CLIP`,
+`PEAK_HOLD`, `TRIM_LINE`, `CLIP_TRACK_HOVER`, `DELETE_INK`, `EMPTY`), each
+still drawn by exactly one crate but skinned with every other colour — a
+single-crate owner was never a reason to opt out of the theme. Eleven
+copy-pasted helpers are one: the echo keeps its `rgb` for the magic-eye tube's
+face, the workspace's single colour that declines every skin because it
+pictures a physical thing, commented so where it lives. The table tests what
+words cannot: the inks rank down to absence, the surfaces climb, the states sit
+where they must (a hovered wire lifts toward `LIVE` but never out-shines it, a
+dragged plate flies above every resting one and below the face the pointer
+answers to, the trim line out-shines every ink on its track), the signals are
+three glances
 apart, and the one deliberate tie (`BORE` and `CARD` pitch as one number in the
 dark skin) is pinned so the skin that separates them must say so in the diff.
 `LEVEL` stays as the rack's name for the level slot, now spelled

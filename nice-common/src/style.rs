@@ -52,14 +52,25 @@
 //! - The cog's resting tint `180,174,193`, mixed by hand in seven crates and
 //!   named in none, is finally named: `LIVE`, borrowing the history arrows'
 //!   word for the same idea — ready, untouched.
+//! - The art bucket, reviewed: the census first left twelve numbers with the
+//!   crate that draws them. Asking each one question — *would this change
+//!   under a light skin?* — found eleven that would (a paused plate, a dragged
+//!   card, an expanded meter's rails, even the grey of an absent arrow), and
+//!   they are roles now, each still drawn by exactly one crate but skinned
+//!   with every other colour. A single-crate owner was never a reason for a
+//!   colour to opt out of the theme. The twelfth answer is a glass tube; see
+//!   *What stays home*.
 //!
 //! # What stays home
 //!
-//! Colours that paint one crate's art are not palette roles and stay with the
-//! art: the echo's CRT face and phosphor, the analyser grid, the rack's
-//! expanded-meter track family and its dragged-card lift, a modal's veil. They
-//! may *derive* from palette roles (a modal dims `PANEL`, an overlay dims
-//! `BACKDROP`) — that is the arrangement this table exists to make possible.
+//! Exactly one value declines a skin: the echo's magic-eye tube — its CRT
+//! face and the phosphor glow computed from the drum's level. It is a picture
+//! of a physical device, in the way a plugin's artwork is, and a light theme
+//! that lightened the tube would be repainting an object rather than a
+//! surface. Colours that *derive* from roles — a modal's veil, its button
+//! faces scaled from `PANEL`, every translucent overlay — need no field of
+//! their own either: they follow their role into every skin on their own,
+//! which is the whole point of deriving.
 use frost::Color;
 
 /// The same eight-bit split every private helper carried, kept to one body.
@@ -91,9 +102,17 @@ pub struct Palette {
     /// The grey of the machine's drawings, not of its words: cables, meter
     /// scale ticks, an idle scrollbar thumb.
     pub wire: Color,
-    /// Ink that cannot be used right now: a disabled button's label, an axis
-    /// caption the ruler does not print.
+    /// `WIRE` one lift for the pointer: the mark on a cable saying it takes
+    /// clicks. Stays under `LIVE` — a hoverable wire never out-shines a cog
+    /// waiting untouched.
+    pub wire_hover: Color,
+    /// Ink that cannot be used right now: a disabled button's label, a knob
+    /// that only reports, an axis caption the ruler does not print.
     pub disabled: Color,
+    /// Absence, not idleness: the arrow with nothing to undo, one shade under
+    /// every ink that could pass for present. The light skin will lift it as
+    /// surely as it lifts the rest.
+    pub empty: Color,
     // — surfaces, dark to lifted —
     /// The rack's canvas and anything as deep: the ground everything else is
     /// placed on.
@@ -102,11 +121,17 @@ pub struct Palette {
     pub stage: Color,
     /// A plate lifted off the canvas: a plugin card, a selected row.
     pub card: Color,
+    /// A paused plate's face: sunk under its own ground, so a stopped plugin
+    /// reads as still placed but no longer playing.
+    pub card_paused: Color,
+    /// `CARD` one lift up, under the pointer.
+    pub card_hover: Color,
+    /// A plate in flight: a card the pointer has picked up, above every plate
+    /// at rest and below the control face the pointer answers to.
+    pub card_drag: Color,
     /// The recess a control sits in: a knob's bore, a fader's groove, a
     /// meter's rail, a scrollbar's track.
     pub bore: Color,
-    /// `CARD` one lift up, under the pointer.
-    pub card_hover: Color,
     /// The face of every control: knobs, buttons, fields, dialog boxes.
     pub panel: Color,
     /// `PANEL` one lift up, under the pointer or being dragged.
@@ -114,6 +139,14 @@ pub struct Palette {
     /// The layer that floats over everything to be read: tooltip boxes, popup
     /// menus. Near-black by choice.
     pub float: Color,
+    /// A graph's floor: the analyser's pit, the expanded meter's track —
+    /// whatever is drawn over it is meant to float.
+    pub plot: Color,
+    /// A plot's floor under the pointer.
+    pub plot_hover: Color,
+    /// The hairlines of a plot — dB lines, decade steps — dark enough to sit
+    /// behind every trace drawn over them.
+    pub grid: Color,
     // — signals —
     /// At rest, on track, at gate: a value's normal ink, a level bar, an
     /// in-tune needle.
@@ -126,8 +159,21 @@ pub struct Palette {
     pub red: Color,
     /// A meter's rail tinted while its level is clipping.
     pub clip_track: Color,
+    /// `CLIP_TRACK` one lift up, under the pointer.
+    pub clip_track_hover: Color,
     /// A held peak's marker turned hot while clipping.
     pub clip_marker: Color,
+    /// A scale tick in the clipping red: ordinary ticks are `WIRE`, these are
+    /// being crossed.
+    pub tick_clip: Color,
+    /// The held-peak line, dimmed so the trim line riding over it wins.
+    pub peak_hold: Color,
+    /// The gain/trim line riding the meter: the brightest pixel in that
+    /// picture — which a light skin will surely not keep white.
+    pub trim_line: Color,
+    /// The red of a delete affordance: destructive without alarm, one glance
+    /// softer than `RED`.
+    pub delete_ink: Color,
 }
 
 /// Tonight's skin, and every panel's default: the deep-indigo dark the family
@@ -138,20 +184,32 @@ pub const DARK: Palette = Palette {
     caption: rgb(170, 164, 183),
     muted: rgb(150, 142, 166),
     wire: rgb(107, 114, 128),
+    wire_hover: rgb(163, 169, 182),
     disabled: rgb(112, 106, 128),
+    empty: rgb(88, 84, 102),
     backdrop: rgb(23, 18, 38),
     stage: rgb(32, 28, 44),
     card: rgb(42, 36, 61),
-    bore: rgb(42, 36, 61),
+    card_paused: rgb(26, 24, 33),
     card_hover: rgb(58, 51, 79),
+    card_drag: rgb(75, 62, 100),
+    bore: rgb(42, 36, 61),
     panel: rgb(65, 57, 82),
     panel_hover: rgb(83, 73, 106),
     float: rgb(13, 10, 22),
+    plot: rgb(26, 22, 36),
+    plot_hover: rgb(45, 38, 64),
+    grid: rgb(40, 35, 52),
     green: rgb(103, 237, 175),
     amber: rgb(250, 190, 115),
     red: rgb(248, 81, 73),
     clip_track: rgb(78, 28, 36),
+    clip_track_hover: rgb(97, 35, 45),
     clip_marker: rgb(255, 154, 146),
+    tick_clip: rgb(188, 62, 56),
+    peak_hold: rgb(148, 163, 184),
+    trim_line: rgb(255, 255, 255),
+    delete_ink: rgb(220, 160, 160),
 };
 
 // The roles as they will be called at the ten call sites this table replaces.
@@ -164,20 +222,32 @@ pub const LIVE: Color = DARK.live;
 pub const CAPTION: Color = DARK.caption;
 pub const MUTED: Color = DARK.muted;
 pub const WIRE: Color = DARK.wire;
+pub const WIRE_HOVER: Color = DARK.wire_hover;
 pub const DISABLED: Color = DARK.disabled;
+pub const EMPTY: Color = DARK.empty;
 pub const BACKDROP: Color = DARK.backdrop;
 pub const STAGE: Color = DARK.stage;
 pub const CARD: Color = DARK.card;
-pub const BORE: Color = DARK.bore;
+pub const CARD_PAUSED: Color = DARK.card_paused;
 pub const CARD_HOVER: Color = DARK.card_hover;
+pub const CARD_DRAG: Color = DARK.card_drag;
+pub const BORE: Color = DARK.bore;
 pub const PANEL: Color = DARK.panel;
 pub const PANEL_HOVER: Color = DARK.panel_hover;
 pub const FLOAT: Color = DARK.float;
+pub const PLOT: Color = DARK.plot;
+pub const PLOT_HOVER: Color = DARK.plot_hover;
+pub const GRID: Color = DARK.grid;
 pub const GREEN: Color = DARK.green;
 pub const AMBER: Color = DARK.amber;
 pub const RED: Color = DARK.red;
 pub const CLIP_TRACK: Color = DARK.clip_track;
+pub const CLIP_TRACK_HOVER: Color = DARK.clip_track_hover;
 pub const CLIP_MARKER: Color = DARK.clip_marker;
+pub const TICK_CLIP: Color = DARK.tick_clip;
+pub const PEAK_HOLD: Color = DARK.peak_hold;
+pub const TRIM_LINE: Color = DARK.trim_line;
+pub const DELETE_INK: Color = DARK.delete_ink;
 
 #[cfg(test)]
 mod tests {
@@ -190,14 +260,54 @@ mod tests {
     }
 
     #[test]
-    fn the_ink_ranks_down_from_text_to_disabled() {
-        let ramp = [TEXT, LIVE, CAPTION, MUTED, WIRE, DISABLED];
+    fn the_ink_ranks_down_from_text_to_absence() {
+        let ramp = [TEXT, LIVE, CAPTION, MUTED, WIRE, DISABLED, EMPTY];
         for pair in ramp.windows(2) {
             assert!(
                 luma(pair[0]) > luma(pair[1]),
                 "an ink in the middle of the ramp out-shines the one above it: {pair:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_wire_lifts_toward_live_but_never_outshines_it() {
+        // The hoverable grey climbs toward the untouched-cog ink, so a wire
+        // inviting a click reads as ready — but chrome never out-shines the
+        // chrome that is ready untouched.
+        assert!(luma(WIRE) < luma(WIRE_HOVER));
+        assert!(luma(WIRE_HOVER) < luma(LIVE));
+    }
+
+    #[test]
+    fn a_plot_floats_above_its_floor_and_its_grid() {
+        // Whatever a graph draws sits over GRID over PLOT; the floor stays
+        // under the surface it is cut into, too, or the cut is not a cut.
+        assert!(luma(PLOT) < luma(PLOT_HOVER));
+        assert!(luma(PLOT) < luma(GRID));
+        assert!(luma(PLOT) < luma(STAGE));
+    }
+
+    #[test]
+    fn a_dragged_plate_lifts_above_every_resting_one() {
+        // A card in flight reads above the cards it passes and below the face
+        // of the control the pointer actually answers to; and a paused plate
+        // sinks the other way, under the ground it sits on.
+        assert!(luma(CARD_HOVER) < luma(CARD_DRAG));
+        assert!(luma(CARD_DRAG) < luma(PANEL_HOVER));
+        assert!(luma(BACKDROP) < luma(CARD_PAUSED));
+        assert!(luma(CARD_PAUSED) < luma(STAGE));
+    }
+
+    #[test]
+    fn the_meter_reads_in_the_right_order() {
+        // The trim line wins every argument on its track, the held peak hides
+        // under it, and a clip state lifts but never out-shines the clip ink
+        // itself.
+        assert!(luma(PEAK_HOLD) < luma(TRIM_LINE));
+        assert!(luma(TRIM_LINE) > luma(TEXT));
+        assert!(luma(CLIP_TRACK) < luma(CLIP_TRACK_HOVER));
+        assert!(luma(CLIP_TRACK_HOVER) < luma(TICK_CLIP));
     }
 
     #[test]
@@ -261,20 +371,32 @@ mod tests {
             CAPTION,
             MUTED,
             WIRE,
+            WIRE_HOVER,
             DISABLED,
+            EMPTY,
             BACKDROP,
             STAGE,
             CARD,
+            CARD_PAUSED,
             BORE,
             CARD_HOVER,
+            CARD_DRAG,
             PANEL,
             PANEL_HOVER,
             FLOAT,
+            PLOT,
+            PLOT_HOVER,
+            GRID,
             GREEN,
             AMBER,
             RED,
             CLIP_TRACK,
+            CLIP_TRACK_HOVER,
             CLIP_MARKER,
+            TICK_CLIP,
+            PEAK_HOLD,
+            TRIM_LINE,
+            DELETE_INK,
         ];
         for c in roles {
             assert_eq!(c.a, 1.0, "a role shipped translucent: {c:?}");
@@ -292,20 +414,32 @@ mod tests {
             (CAPTION, DARK.caption),
             (MUTED, DARK.muted),
             (WIRE, DARK.wire),
+            (WIRE_HOVER, DARK.wire_hover),
             (DISABLED, DARK.disabled),
+            (EMPTY, DARK.empty),
             (BACKDROP, DARK.backdrop),
             (STAGE, DARK.stage),
             (CARD, DARK.card),
-            (BORE, DARK.bore),
+            (CARD_PAUSED, DARK.card_paused),
             (CARD_HOVER, DARK.card_hover),
+            (CARD_DRAG, DARK.card_drag),
+            (BORE, DARK.bore),
             (PANEL, DARK.panel),
             (PANEL_HOVER, DARK.panel_hover),
             (FLOAT, DARK.float),
+            (PLOT, DARK.plot),
+            (PLOT_HOVER, DARK.plot_hover),
+            (GRID, DARK.grid),
             (GREEN, DARK.green),
             (AMBER, DARK.amber),
             (RED, DARK.red),
             (CLIP_TRACK, DARK.clip_track),
+            (CLIP_TRACK_HOVER, DARK.clip_track_hover),
             (CLIP_MARKER, DARK.clip_marker),
+            (TICK_CLIP, DARK.tick_clip),
+            (PEAK_HOLD, DARK.peak_hold),
+            (TRIM_LINE, DARK.trim_line),
+            (DELETE_INK, DARK.delete_ink),
         ];
         for (alias, field) in published {
             assert_eq!(alias, field);

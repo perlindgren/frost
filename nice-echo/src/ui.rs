@@ -106,9 +106,16 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 }
 
 /// The window's ground is a palette role now — `STAGE`, the ground every
-/// plugin's own window paints. `rgb` stays for the eye's CRT face, the one
-/// colour in this file that belongs to the art and not to the palette.
+/// plugin's own window paints.
 const BG: Color = nice_common::style::STAGE;
+
+/// The one colour that declines a skin: the face of the drum-echo's magic-eye
+/// tube, a dark phosphor green-black. It is a picture of a physical device —
+/// a light theme lightens the room around the tube, never the tube — so it is
+/// named here and deliberately absent from `nice_common::style`. `rgb` exists
+/// in this file only to mix it; the glow and rays over it are computed from
+/// the drum's level and need no numbers of their own.
+const CRT_FACE: Color = rgb(4, 22, 12);
 
 /// The continuous controls. Each names itself, the parameter it owns and its
 /// place in the layout, and nothing else about a dial lives here — value, range
@@ -3256,7 +3263,7 @@ impl Process for EchoUi {
                 );
             }
             ctx.circle(x, y, 26.0 * fit, PANEL, 0.4);
-            ctx.circle(x, y, 23.0 * fit, rgb(4, 22, 12), 0.41);
+            ctx.circle(x, y, 23.0 * fit, CRT_FACE, 0.41);
             let shadow = (1.0 - level) * 2.4;
             let phosphor = Color {
                 r: 0.12 + 0.2 * level,

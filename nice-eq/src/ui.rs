@@ -56,19 +56,10 @@ const DOUBLE_CLICK_MS: std::time::Duration = std::time::Duration::from_millis(35
 /// past.
 const MAX_DRAIN: usize = 32_768;
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
 // The palette collects the colours now; the names here are the ones the panel
-// grew up with, each bound to the role it was always drawing. The analyser's
-// `GRID` stays home: it belongs to this panel's picture the way the echo's
-// CRT belongs to its eye.
+// grew up with, each bound to the role it was always drawing. Even the
+// analyser's own world is a pair of roles — `GRID` and `PLOT` exist because a
+// light skin must lighten the hairlines and lift the floor like anything else.
 const BG: Color = nice_common::style::STAGE;
 /// The face of every cap, plate and button.
 const PANEL: Color = nice_common::style::PANEL;
@@ -85,7 +76,7 @@ const MUTED: Color = nice_common::style::MUTED;
 /// The grid's own ink: the dB lines across the analyser, the decade steps of
 /// its frequency axis, and — at half of it, which is all `Color` has for
 /// faintness — the minors between them.
-const GRID: Color = rgb(40, 35, 52);
+const GRID: Color = nice_common::style::GRID;
 /// The body size every numeral on this panel is set in: the sliders' own
 /// captions, the picture's dBFS column, the frequencies under the picture, and
 /// the row's ±15 scale. One numeral size down the panel is the reason the two
@@ -1859,7 +1850,7 @@ impl EqUi {
             (plot.top + plot.bottom) * 0.5,
             width * 0.5,
             height * 0.5,
-            rgb(26, 22, 36),
+            nice_common::style::PLOT,
             0.2,
         );
         let scale_size = NUMERAL_SIZE * fit;

@@ -240,19 +240,6 @@ struct RackUi {
     history_pending: nice_common::chord::Chords,
     replay_pointer: nice_common::chord::ReplayPointer,
 }
-/// The rack draws with the family palette (`nice_common::style`) now; the
-/// literals that stay below are the rack's own art — the expanded meter's
-/// four-track family, the paused and dragged card faces, the soft red of a
-/// delete cross — numbers that belong to this canvas the way the echo's CRT
-/// belongs to its eye.
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
 /// What a *level* is drawn in: the bar of an expanded track, the `main` both
 /// master meters are drawn with — and so, through the shared widget's
 /// `MeterColors`, their bars too. It is the house green, named once here
@@ -308,9 +295,9 @@ const MARK_AIR: f32 = 1.0;
 /// cover both boxes and leave the operator no way to break the wire the circle
 /// sits on.
 const MARK_HIT: f32 = MARK_RADIUS + MARK_AIR;
-/// What a circle is drawn in when the pointer is on it — the same lift the
-/// cards and stubs get, from the same family of greys.
-const MARK_HOVER: Color = rgb(163, 169, 182);
+/// What a circle is drawn in when the pointer is on it — `WIRE` one lift,
+/// the wire's way of asking for the click.
+const MARK_HOVER: Color = style::WIRE_HOVER;
 /// Radius of the mixer's ring, which the canvas draws wherever several
 /// branches are joined into one wire.
 const MIXER_RING: f32 = 8.5;
@@ -3140,14 +3127,14 @@ impl RackUi {
             56.0,
             if clip {
                 if hovered {
-                    rgb(97, 35, 45)
+                    style::CLIP_TRACK_HOVER
                 } else {
-                    rgb(78, 28, 36)
+                    style::CLIP_TRACK
                 }
             } else if hovered {
-                rgb(45, 38, 64)
+                style::PLOT_HOVER
             } else {
-                rgb(30, 25, 45)
+                style::PLOT
             },
             0.3,
         );
@@ -3177,7 +3164,7 @@ impl RackUi {
                 track[1] - 56.0 + 14.0 * step as f32,
                 bg_half,
                 0.5,
-                if clip { rgb(188, 62, 56) } else { style::WIRE },
+                if clip { style::TICK_CLIP } else { style::WIRE },
                 0.3,
             );
         }
@@ -3195,7 +3182,7 @@ impl RackUi {
                 if lane_clip {
                     nice_common::knob::RED
                 } else {
-                    rgb(148, 163, 184)
+                    style::PEAK_HOLD
                 },
                 0.3,
             );
@@ -3206,7 +3193,7 @@ impl RackUi {
                 gain_line_y(gain_db, track[1]),
                 4.5,
                 0.5,
-                rgb(255, 255, 255),
+                style::TRIM_LINE,
                 0.3,
             );
         }
@@ -4706,9 +4693,9 @@ impl Process for RackUi {
                 CARD_WIDTH / 2.0,
                 56.0,
                 if paused {
-                    rgb(26, 24, 33)
+                    style::CARD_PAUSED
                 } else if self.drag == Some(card.id) {
-                    rgb(75, 62, 100)
+                    style::CARD_DRAG
                 } else if hover {
                     style::CARD_HOVER
                 } else {
@@ -4767,7 +4754,7 @@ impl Process for RackUi {
                 "×",
                 18.0,
                 600.0,
-                rgb(220, 160, 160),
+                style::DELETE_INK,
                 0.22,
             );
             if !self.runtime.busy() && self.choosing.is_none() && !readout_press {
@@ -5333,7 +5320,7 @@ impl RackUi {
                 y - 10.0,
                 6.0,
                 if param.readonly {
-                    rgb(120, 115, 130)
+                    style::DISABLED
                 } else {
                     style::GREEN
                 },

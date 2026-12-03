@@ -21,17 +21,6 @@ use crate::history::{Command, Direction, History};
 use frost::{Color, Context};
 use std::sync::Arc;
 
-// One helper survives here for the single art value below; the two colours the
-// census found copied across seven crates are roles now.
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
 /// How the two arrows are inked at rest, when the pointer is on one, and when
 /// there is nothing left that way.
 pub struct Ink {
@@ -52,9 +41,10 @@ impl Default for Ink {
     /// that way.
     fn default() -> Self {
         Self {
-            // One shade under every role it could be confused with, and
-            // staying home: an empty arrow reads as *absent*, not as *idle*.
-            empty: rgb(88, 84, 102),
+            // The ink of absence: an empty arrow reads as *gone*, not as
+            // merely idle — one shade under every ink that could pass for
+            // present.
+            empty: crate::style::EMPTY,
             live: crate::style::LIVE,
             hot: crate::style::GREEN,
             weight: 400.0,
