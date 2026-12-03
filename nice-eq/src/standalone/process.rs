@@ -92,7 +92,7 @@ mod tests {
             4,
             "the panel should be able to read the running block size"
         );
-        assert!(shared.meter_updated.load(Ordering::Relaxed) > 0);
+        assert!(shared.meters.updated.load(Ordering::Relaxed) > 0);
     }
 
     #[test]

@@ -43,11 +43,6 @@ use nice_common::ui::{AudioPanel, Event};
 /// gets.
 const TEXT_WEIGHT: f32 = 700.0;
 
-/// How long the audio thread may have gone quiet before the meters are
-/// considered dead: a suspended host would otherwise keep the last frame lit
-/// forever.
-const METER_LIVE_MS: u64 = 250;
-
 /// How close together two presses of one rail have to be to count as one
 /// double-click: long enough for a hand that clicked twice, short enough that a player
 /// who came back to a fader after thinking about it is starting again. The same
@@ -873,8 +868,8 @@ impl EqUi {
             font,
             params: None,
             context: None,
-            input_meter: PeakMeter::new(crate::now_ms()),
-            output_meter: PeakMeter::new(crate::now_ms()),
+            input_meter: PeakMeter::new(nice_common::timing::now_ms()),
+            output_meter: PeakMeter::new(nice_common::timing::now_ms()),
             was_down: false,
             replay_pointer: Default::default(),
             drag: None,
@@ -1299,27 +1294,11 @@ impl Process for EqUi {
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a
         // suspended host) drops the meters to silence rather than freezing
-        // them lit.
-        let now = crate::now_ms();
-        let live =
-            now.saturating_sub(self.shared.meter_updated.load(Ordering::Relaxed)) < METER_LIVE_MS;
-        let db = |value: f32| {
-            if live && value > 1e-7 {
-                20.0 * value.log10()
-            } else {
-                -120.0
-            }
-        };
-        self.input_meter.tick(
-            db(self.shared.input_rms.load()),
-            db(self.shared.input_peak.load()),
-            now,
-        );
-        self.output_meter.tick(
-            db(self.shared.output_rms.load()),
-            db(self.shared.output_peak.load()),
-            now,
-        );
+        // them lit — both rules live once in `nice_common::meter::feed`.
+        let now = nice_common::timing::now_ms();
+        self.shared
+            .meters
+            .tick(&mut self.input_meter, &mut self.output_meter, now);
 
         // Pointer bookkeeping: an edge on press, a delta against the same
         // frame's position for drags, hover straight from containment.
@@ -1864,12 +1843,11 @@ impl EqUi {
         // Whether either watched end is over full scale right now. The top line
         // of this frame *is* zero dBFS, so a curve running off it is a finding,
         // and the line is drawn in the set's over-full colour while it is.
-        let now = crate::now_ms();
-        let live =
-            now.saturating_sub(self.shared.meter_updated.load(Ordering::Relaxed)) < METER_LIVE_MS;
+        let now = nice_common::timing::now_ms();
+        let live = self.shared.meters.live(now);
         let hot = live
-            && ((tap.wants_input() && self.shared.input_peak.load() > 1.0)
-                || (tap.wants_output() && self.shared.output_peak.load() > 1.0));
+            && ((tap.wants_input() && self.shared.meters.input_peak.load() > 1.0)
+                || (tap.wants_output() && self.shared.meters.output_peak.load() > 1.0));
 
         // The frame and the grid first: a picture with no axis is a shape. The
         // decibels are printed outside the frame, in the panel's own column of

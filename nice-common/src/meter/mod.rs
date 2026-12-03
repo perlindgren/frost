@@ -20,6 +20,14 @@
 //! Both levels are expected to be true peak in dBTP — what
 //! [`crate::true_peak`] reports — not the largest sample, which is a
 //! different and always lower number.
+//!
+//! The thread-crossing half — the cells an audio thread publishes through and
+//! the live-or-silent conversion a panel ticks with — lives in [`feed`],
+//! gated like the drawing below, so these rules stay nailed down by unit
+//! tests here and get travelled once everywhere.
+
+#[cfg(feature = "widgets")]
+pub mod feed;
 
 /// Peak-hold level meter. All inputs are dBFS.
 #[derive(Clone, Copy, Debug)]

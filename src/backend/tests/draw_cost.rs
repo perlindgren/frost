@@ -1121,6 +1121,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
             2 => Draw::Circle {
                 center: [x, y],
                 radius: 10.0,
+                inner: 0.0,
                 color: grey,
                 z: 0.0,
                 diagnostic: false,

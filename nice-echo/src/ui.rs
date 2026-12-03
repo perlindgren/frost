@@ -47,11 +47,6 @@ const TEXT_WEIGHT: f32 = 700.0;
 const TITLE: &str = "NICE ECHO";
 const TITLE_SIZE: f32 = 21.0;
 
-/// How long the audio thread may have gone quiet before the meters are
-/// considered dead: a suspended host would otherwise keep the last frame lit
-/// forever.
-const METER_LIVE_MS: u64 = 250;
-
 /// The pointer travel that carries a dial from one end of its range to the
 /// other, in logical pixels; Shift stretches it for fine moves. The family's
 /// numbers rather than this window's, so a drag feels the same in any of these
@@ -854,8 +849,8 @@ impl EchoUi {
             meter_geometry: None,
             params: None,
             context: None,
-            input_meter: PeakMeter::new(crate::now_ms()),
-            output_meter: PeakMeter::new(crate::now_ms()),
+            input_meter: PeakMeter::new(nice_common::timing::now_ms()),
+            output_meter: PeakMeter::new(nice_common::timing::now_ms()),
             was_down: false,
             type_open: false,
             division_open: false,
@@ -3080,30 +3075,13 @@ impl Process for EchoUi {
 
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a suspended
-        // host) drops the meters to silence rather than freezing them lit.
-        let now = crate::now_ms();
-        let live = now.saturating_sub(
-            self.shared
-                .meter_updated
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ) < METER_LIVE_MS;
-        let db = |value: f32| {
-            if live && value > 1e-7 {
-                20.0 * value.log10()
-            } else {
-                -120.0
-            }
-        };
-        self.input_meter.tick(
-            db(self.shared.input_rms.load()),
-            db(self.shared.input_peak.load()),
-            now,
-        );
-        self.output_meter.tick(
-            db(self.shared.output_rms.load()),
-            db(self.shared.output_peak.load()),
-            now,
-        );
+        // host) drops the meters to silence rather than freezing them lit —
+        // both rules live once in `nice_common::meter::feed`.
+        let now = nice_common::timing::now_ms();
+        let live = self.shared.meters.live(now);
+        self.shared
+            .meters
+            .tick(&mut self.input_meter, &mut self.output_meter, now);
         // The meter row, measured before it is placed: `PeakMeter::draw` paints
         // its scale at 16 px with `-48` as its widest numeral, and a width taken
         // from the same shaping is what the row subtracts at each end.

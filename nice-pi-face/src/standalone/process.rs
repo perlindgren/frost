@@ -83,7 +83,7 @@ mod tests {
             "the panel should be able to read the running block size"
         );
         // The meters are the audio thread's, even with no host to run it.
-        assert_eq!(shared.input_peak.load(), 0.75);
+        assert_eq!(shared.meters.input_peak.load(), 0.75);
     }
 
     #[test]

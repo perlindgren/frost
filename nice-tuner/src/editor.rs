@@ -35,6 +35,17 @@ impl nice_plugin::WindowState for TunerSharedState {
     fn scale_factor(&self) -> f64 {
         TunerSharedState::scale_factor(self)
     }
+    fn resize_hint(&self) -> Option<nice_plug::editor::ResizeHint> {
+        // Native maximize owns the outer rectangle. Normal windows stay
+        // locked to the design canvas's proportions; maximized content
+        // adapts to the limiting dimension through the `fit` letterbox.
+        let mut hint = RESIZE_HINT;
+        hint.preserve_aspect_ratio = !self.editor_maximized.load(Ordering::Relaxed);
+        Some(hint)
+    }
+    fn maximized_changed(&self, maximized: bool) {
+        self.editor_maximized.store(maximized, Ordering::Relaxed);
+    }
     fn resized(&self, size: nice_plugin::WindowSize) {
         self.logical_size.store(size.logical.cast());
         self.scale_factor.store(size.scale_factor);

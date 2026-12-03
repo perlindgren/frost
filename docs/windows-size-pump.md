@@ -122,7 +122,9 @@ hand on the locked build (2026-12-02): the hosted editor's border tracks the
 cursor diagonally on the plugin's shape, and the release agreement confirms
 the size the cursor reached instead of snapping to it.
 
-## A known edge
+## Known edges
+
+### The frame's clamp is probed once
 
 The frame's clamp is probed once, when the editor opens. A plugin that
 changes the shape it insists on later — nice-echo stops preserving the
@@ -135,6 +137,24 @@ a new size. `lock_ratio` is built for it: calling it again only updates the
 stored ratio. Accepted as-is (2026-12-02): a plugin is either freely
 resizable or aspect-locked and does not switch mid-session, and a reopened
 frame probes again.
+
+### The leading border strip can show the background for a step
+
+On a standalone window's *enlarging* drag, a few pixels at the grabbed
+border itself can show the window background for one step before the
+plugin's picture lands. Interior content cannot show it — every interior
+pixel already holds last step's present — so what escapes is only the
+newly-exposed strip, exactly where the cursor is, for one present. The
+pump draws the proposed size synchronously, so seeing the strip means the
+present arrived a beat after DWM exposed the new edge; a debug build, with
+an unoptimized swap-chain resize and panel rebuild, is where it was seen
+(nice-tuner standalone, 2026-12-03, with the ratio lock active — the drag
+itself tracked the cursor, which is the lock's job, not the pump's). Not
+measured in a release build, and accepted as-is by the user who saw it
+("no huge flickering, just at the border"): the strip is one present of
+background at the very edge, and the fix for the lagging present is the
+draw being fast, which is what the profile's `drag lead` steps already
+measure.
 
 ## Measuring it
 

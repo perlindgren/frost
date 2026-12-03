@@ -35,6 +35,7 @@ mod ui;
 use crossbeam::atomic::AtomicCell;
 use editor::EqEditor;
 use nice_common::meter::block_stats;
+use nice_common::meter::feed::MeterCells;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -88,15 +89,9 @@ pub struct View {
 /// Every field is an atomic cell of a single value — the audio thread must
 /// never block behind the UI, and a torn meter reading is not worth a lock.
 pub struct EqSharedState {
-    pub input_rms: AtomicCell<f32>,
-    /// Linear *true* peak (dBTP) of the input: the crest the DAC rebuilds
-    /// between the samples, not the loudest sample. A reading above 1.0 is a
-    /// finding, not an overflow.
-    pub input_peak: AtomicCell<f32>,
-    pub output_rms: AtomicCell<f32>,
-    /// As the input peak, of what the plugin sent out.
-    pub output_peak: AtomicCell<f32>,
-    pub meter_updated: AtomicU64,
+    /// The four meter readings and the stamp of the last publish, on the
+    /// crossing every plugin panel shares (`nice_common::meter::feed`).
+    pub meters: MeterCells,
     /// The thirteen parameters as the two threads last saw them. In a host
     /// `process()` mirrors these from the parameters each block, so they say
     /// what the filter actually ran on. In standalone the mirror is skipped
@@ -463,11 +458,7 @@ impl Default for EqPlugin {
     fn default() -> Self {
         let params = Arc::new(EqParams::default());
         let shared = Arc::new(EqSharedState {
-            input_rms: AtomicCell::new(0.0),
-            input_peak: AtomicCell::new(0.0),
-            output_rms: AtomicCell::new(0.0),
-            output_peak: AtomicCell::new(0.0),
-            meter_updated: AtomicU64::new(0),
+            meters: MeterCells::new(),
             mode: AtomicCell::new(params.mode.value()),
             bands: std::array::from_fn(|index| AtomicCell::new(params.band(index).value())),
             gain_db: AtomicCell::new(params.gain_db.value()),
@@ -653,21 +644,9 @@ impl Plugin for EqPlugin {
                 push(&mut self.ring_out, &self.shared, &output[0][..n]);
             }
         }
-        if count > 0 {
-            // The metering is the same pass the filter just ran: energy
-            // accumulated as f64 so a long block at low level still reports a
-            // truth, published only when the block loop has actually seen
-            // samples, so a zero-length call leaves the last truth standing.
-            self.shared
-                .input_rms
-                .store((input_energy / count as f64).sqrt() as f32);
-            self.shared
-                .output_rms
-                .store((output_energy / count as f64).sqrt() as f32);
-            self.shared.input_peak.store(input_peak);
-            self.shared.output_peak.store(output_peak);
-            self.shared.meter_updated.store(now_ms(), Ordering::Relaxed);
-        }
+        self.shared
+            .meters
+            .publish(count, input_energy, input_peak, output_energy, output_peak);
         ProcessStatus::Normal
     }
 }
@@ -711,13 +690,6 @@ impl Vst3Plugin for EqPlugin {
 
 nice_export_clap!(EqPlugin);
 nice_export_vst3!(EqPlugin);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 #[cfg(test)]
 mod tests {

@@ -78,6 +78,7 @@ fn light_field_packs_the_header_ambient_and_each_light_record() {
             diagnostic: false,
             center: [5.0, 5.0],
             radius: 5.0,
+            inner: 0.0,
             color: black(),
             z: 0.0,
         },

@@ -24,6 +24,7 @@ mod ui;
 use crossbeam::atomic::AtomicCell;
 use editor::PhaseEditor;
 use nice_common::meter::block_stats;
+use nice_common::meter::feed::MeterCells;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
 use std::num::NonZeroU32;
@@ -59,14 +60,9 @@ use nice_plug::prelude::*;
 /// thread must never block behind the UI, and a torn meter reading is not
 /// worth a lock.
 pub struct PhaseSharedState {
-    pub input_rms: AtomicCell<f32>,
-    /// Linear *true* peak (dBTP) of the input: the crest of the waveform the
-    /// DAC rebuilds between the samples, not the loudest sample. A reading
-    /// above 1.0 is a finding, not an overflow.
-    pub input_peak: AtomicCell<f32>,
-    pub output_rms: AtomicCell<f32>,
-    /// As the input peak, of what the plugin sent out.
-    pub output_peak: AtomicCell<f32>,
+    /// The four meter readings and the stamp of the last publish, on the
+    /// crossing every plugin panel shares (`nice_common::meter::feed`).
+    pub meters: MeterCells,
     /// Where the modulator stood, 0..1, and the stage frequency that position
     /// named — the sweep as the thread that knows the sample rate ran it.
     pub lfo: AtomicCell<f32>,
@@ -78,7 +74,6 @@ pub struct PhaseSharedState {
     /// says, and a cell the chain does not reach reads `0.0`: a two-section
     /// chain has one hole, so four of the five mark nothing.
     pub notches: [AtomicCell<f32>; dsp::MAX_NOTCHES],
-    pub meter_updated: AtomicU64,
     /// The eight parameters as the two threads last saw them. In a host
     /// `process()` mirrors these from the parameters each block, so they say
     /// what the filter actually ran on. In standalone the mirror is skipped
@@ -357,14 +352,10 @@ impl Default for PhasePlugin {
     fn default() -> Self {
         let params = Arc::new(PhaseParams::default());
         let shared = Arc::new(PhaseSharedState {
-            input_rms: AtomicCell::new(0.0),
-            input_peak: AtomicCell::new(0.0),
-            output_rms: AtomicCell::new(0.0),
-            output_peak: AtomicCell::new(0.0),
+            meters: MeterCells::new(),
             lfo: AtomicCell::new(0.5),
             center_hz: AtomicCell::new(0.0),
             notches: std::array::from_fn(|_| AtomicCell::new(0.0)),
-            meter_updated: AtomicU64::new(0),
             speed: AtomicCell::new(params.speed.value()),
             mode: AtomicCell::new(params.mode.value()),
             feedback: AtomicCell::new(params.feedback.value()),
@@ -508,18 +499,6 @@ impl Plugin for PhasePlugin {
             }
         }
         if count > 0 {
-            // The metering is the same pass the filter just ran: energy
-            // accumulated as f64 so a long block at low level still reports
-            // a truth, published only when the block loop has actually seen
-            // samples, so a zero-length call leaves the last truth standing.
-            self.shared
-                .input_rms
-                .store((input_energy / count as f64).sqrt() as f32);
-            self.shared
-                .output_rms
-                .store((output_energy / count as f64).sqrt() as f32);
-            self.shared.input_peak.store(input_peak);
-            self.shared.output_peak.store(output_peak);
             self.shared.lfo.store(self.filter.lfo_position());
             self.shared.center_hz.store(self.filter.center_hz());
             // Every cell, every block, whatever the position says: the editor
@@ -529,7 +508,11 @@ impl Plugin for PhasePlugin {
             for (index, cell) in self.shared.notches.iter().enumerate() {
                 cell.store(self.filter.notch_hz(index));
             }
-            self.shared.meter_updated.store(now_ms(), Ordering::Relaxed);
+            // The metering is the same pass the filter just ran, published
+            // through the shared `meter::feed` crossing every panel reads.
+            self.shared
+                .meters
+                .publish(count, input_energy, input_peak, output_energy, output_peak);
         }
         ProcessStatus::Normal
     }
@@ -553,13 +536,6 @@ impl Vst3Plugin for PhasePlugin {
 
 nice_export_clap!(PhasePlugin);
 nice_export_vst3!(PhasePlugin);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 #[cfg(test)]
 mod tests {

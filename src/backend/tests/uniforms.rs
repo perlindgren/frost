@@ -50,6 +50,59 @@ fn particles_uniform_bytes_follow_the_wgsl_layout() {
 }
 
 #[test]
+fn circle_uniform_bytes_follow_the_wgsl_layout() {
+    // Lock the byte layout of `circle_uniform_data` to the WGSL uniform-space
+    // layout of `CircleUniforms`: `center` spans 0..8, the 16-byte-aligned
+    // `color` vec4 starts at 16 (bytes 8..16 are padding), `radius` follows
+    // at 32, and the ring's `inner` takes what was the padding slot at 36 —
+    // the struct still spans 48 bytes, which is why disc and ring share one
+    // pipeline.
+    let data = circle_uniform_data(
+        [12.0, 34.0],
+        Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 0.4,
+        },
+        56.0,
+        50.0,
+    );
+    assert_eq!(data.len(), 48);
+
+    let f32_at = |off: usize| f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+    assert_eq!(f32_at(0), 12.0);
+    assert_eq!(f32_at(4), 34.0);
+    assert_eq!(f32_at(8), 0.0);
+    assert_eq!(f32_at(12), 0.0);
+    assert_eq!(f32_at(16), 0.1);
+    assert_eq!(f32_at(20), 0.2);
+    assert_eq!(f32_at(24), 0.3);
+    assert_eq!(f32_at(28), 0.4);
+    assert_eq!(f32_at(32), 56.0);
+    assert_eq!(f32_at(36), 50.0);
+    // A disc is the same writer with a zero hole: one slot is the whole
+    // difference between the two pictures.
+    let disc = circle_uniform_data(
+        [12.0, 34.0],
+        Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 0.4,
+        },
+        56.0,
+        0.0,
+    );
+    assert_eq!(&disc[0..36], &data[0..36]);
+    assert_eq!(
+        f32::from_le_bytes(disc[36..40].try_into().unwrap()),
+        0.0,
+        "a disc must pack a zero hole, not the previous draw's"
+    );
+}
+
+#[test]
 fn shape_uniform_bytes_follow_the_wgsl_layout() {
     // Lock the byte layout of `shape_uniform_data` to the WGSL
     // uniform-space layout of `ShapeUniforms`, so a reorder of the Wgsl

@@ -17,9 +17,23 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(480.0, 320.0);
-const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(640.0, 400.0);
-const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_SIZE);
+/// The narrowest window the tuner accepts. The editor is aspect-locked to
+/// the design canvas, so the height follows from the width — a minimum that
+/// cannot exist on that ratio would only let the lock argue with the frame.
+const MIN_SIZE: LogicalSize<f32> =
+    LogicalSize::new(480.0, 480.0 * tuner_ui::DESIGN_H / tuner_ui::DESIGN_W);
+const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(tuner_ui::DESIGN_W, tuner_ui::DESIGN_H);
+/// The editor keeps the design canvas's proportions: standalone windows hold
+/// the ratio (a native drag lock where the platform wrapper offers it, an
+/// after-the-fact correction everywhere else), hosted resize negotiation gets
+/// the same constraint through nice-plug, and a native maximize lifts the lock
+/// for as long as it lasts (`WindowState::resize_hint` in editor.rs).
+const RESIZE_HINT: ResizeHint = ResizeHint {
+    preserve_aspect_ratio: true,
+    ..ResizeHint::resizable()
+        .with_min_logical_size(MIN_SIZE)
+        .with_aspect_ratio(tuner_ui::DESIGN_W as u32, tuner_ui::DESIGN_H as u32)
+};
 
 // ---------------------------------------------------------------------------------------------------
 // GUI <-> audio-thread shared state
@@ -32,6 +46,12 @@ pub struct TunerSharedState {
     /// Whether the editor's window is currently open. The audio thread uses
     /// this to gate expensive detection work.
     open: AtomicBool,
+    /// Whether the standalone window is currently natively maximized. A
+    /// maximize owns the outer rectangle, so the aspect lock lifts for as
+    /// long as it lasts and a restore puts it back — `resize_hint` in
+    /// editor.rs reads this; nice-plugin writes it through
+    /// `WindowState::maximized_changed`.
+    editor_maximized: AtomicBool,
     scale_factor: AtomicCell<f64>,
     /// Latest pitch estimate in Hz (0.0 = no detection yet).
     pub freq_hz: AtomicCell<f64>,
@@ -107,6 +127,7 @@ impl TunerSharedState {
         Self {
             logical_size: AtomicCell::new(DEFAULT_SIZE),
             open: AtomicBool::new(false),
+            editor_maximized: AtomicBool::new(false),
             scale_factor: AtomicCell::new(1.0),
             freq_hz: AtomicCell::new(0.0),
             clarity: AtomicCell::new(0.0),
@@ -214,6 +235,47 @@ pub fn seed_standalone_params(shared: &TunerSharedState, s: &settings::Settings)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_locked_to_the_design_canvas_ratio() {
+        // The editor's proportions live in one place: `DESIGN_W`/`DESIGN_H`
+        // are the default size, the resize hint's ratio, and the ratio the
+        // minimum height is derived from, so a layout change moves the
+        // window's proportions with the canvas instead of letterboxing it.
+        const { assert!(RESIZE_HINT.preserve_aspect_ratio) };
+        assert_eq!(
+            (
+                RESIZE_HINT.aspect_ratio_width,
+                RESIZE_HINT.aspect_ratio_height
+            ),
+            (tuner_ui::DESIGN_W as u32, tuner_ui::DESIGN_H as u32)
+        );
+        assert_eq!(
+            (DEFAULT_SIZE.width, DEFAULT_SIZE.height),
+            (tuner_ui::DESIGN_W, tuner_ui::DESIGN_H)
+        );
+        let ratio = tuner_ui::DESIGN_W / tuner_ui::DESIGN_H;
+        assert!((MIN_SIZE.height - MIN_SIZE.width / ratio).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_native_maximize_lifts_the_aspect_lock_until_it_is_restored() {
+        use nice_plugin::WindowState;
+        let shared = TunerSharedState::new();
+        assert!(
+            shared.resize_hint().unwrap().preserve_aspect_ratio,
+            "a normal window keeps its proportions"
+        );
+        shared.maximized_changed(true);
+        assert!(
+            !shared.resize_hint().unwrap().preserve_aspect_ratio,
+            "a maximized window owns its rectangle"
+        );
+        shared.maximized_changed(false);
+        let hint = shared.resize_hint().unwrap();
+        assert!(hint.preserve_aspect_ratio);
+        assert_eq!(hint.aspect_ratio_width, tuner_ui::DESIGN_W as u32);
+    }
 
     #[test]
     fn output_mute_silences_the_channel_and_metering() {

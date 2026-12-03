@@ -161,6 +161,33 @@ impl Canvas {
         self.draws.push(Draw::Circle {
             center: self.user_to_pixels(cx, cy),
             radius: radius.max(0.0) * self.scale,
+            inner: 0.0,
+            color,
+            z,
+            // An immediate canvas draw is not owned by any scene node.
+            diagnostic: false,
+        });
+    }
+
+    /// Draws a ring centered at `(cx, cy)`: the circular band of `thickness`
+    /// pixels centered on the circle of `radius`, anti-aliased on both edges
+    /// like every other shape. A thickness of at least twice the radius
+    /// collapses the hole and covers the whole disc.
+    ///
+    /// `radius` and `thickness` are in the canvas's user space, like a
+    /// circle's radius and a line's width. `z` is the draw order: lower `z`
+    /// is drawn first (further back), as in [`Canvas::circle`](Self::circle).
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call
+    pub fn ring(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, color: Color, z: f32) {
+        let half = (thickness.max(0.0) * self.scale) * 0.5;
+        let center_line = radius.max(0.0) * self.scale;
+        self.draws.push(Draw::Circle {
+            center: self.user_to_pixels(cx, cy),
+            // The recorded `radius` is the band's outer geometric edge, so
+            // the scissor and the shader's outer AA band need no knowledge
+            // of rings at all; the hole is the leftover of the center line.
+            radius: center_line + half,
+            inner: (center_line - half).max(0.0),
             color,
             z,
             // An immediate canvas draw is not owned by any scene node.
@@ -2835,6 +2862,38 @@ mod tests {
         assert_eq!(to_pixel.apply([0.0, 0.0]), [100.0, 100.0]);
         assert_eq!(to_pixel.apply([-50.0, -50.0]), [0.0, 200.0]);
         assert_eq!(to_pixel.apply([50.0, 50.0]), [200.0, 0.0]);
+    }
+
+    #[test]
+    fn a_ring_records_its_band_as_outer_and_inner_radius() {
+        // A width-6 band on a radius-20 center line at density 2 reaches the
+        // shader as outer (20+3)*2 = 46 and inner (20−3)*2 = 34, the center
+        // doubled like every other coordinate. A band wider than twice the
+        // radius collapses the hole to zero and covers the disc.
+        let mut canvas = Canvas::new((100, 100), 2.0);
+        canvas.ring(10.0, -5.0, 20.0, 6.0, WHITE, 0.0);
+        canvas.ring(0.0, 0.0, 0.25, 1.0, WHITE, 0.0);
+        let [
+            Draw::Circle {
+                center,
+                radius,
+                inner,
+                ..
+            },
+            Draw::Circle {
+                radius: r2,
+                inner: i2,
+                ..
+            },
+        ] = &canvas.draws[..]
+        else {
+            panic!("expected two rings, got {:?}", canvas.draws);
+        };
+        assert_eq!(*center, [120.0, 110.0]);
+        assert_eq!(*radius, 46.0);
+        assert_eq!(*inner, 34.0);
+        assert_eq!(*r2, 1.5);
+        assert_eq!(*i2, 0.0);
     }
 
     #[test]

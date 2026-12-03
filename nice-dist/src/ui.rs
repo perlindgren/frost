@@ -21,8 +21,6 @@ use nice_common::ui::{AudioPanel, Event};
 
 const TEXT_WEIGHT: f32 = 700.0;
 
-const METER_LIVE_MS: u64 = 250;
-
 const KNOB_TRAVEL: f32 = knob::TRAVEL;
 const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 
@@ -234,8 +232,8 @@ impl DistUi {
             font,
             params: None,
             context: None,
-            input_meter: PeakMeter::new(crate::now_ms()),
-            output_meter: PeakMeter::new(crate::now_ms()),
+            input_meter: PeakMeter::new(nice_common::timing::now_ms()),
+            output_meter: PeakMeter::new(nice_common::timing::now_ms()),
             was_down: false,
             replay_pointer: Default::default(),
             drag: None,
@@ -869,26 +867,14 @@ impl Process for DistUi {
                 fit,
             );
         }
-        let now = crate::now_ms();
-        let live =
-            now.saturating_sub(self.shared.meter_updated.load(Ordering::Relaxed)) < METER_LIVE_MS;
-        let db = |v: f32| {
-            if live && v > 1e-7 {
-                20.0 * v.log10()
-            } else {
-                -120.0
-            }
-        };
-        self.input_meter.tick(
-            db(self.shared.input_rms.load()),
-            db(self.shared.input_peak.load()),
-            now,
-        );
-        self.output_meter.tick(
-            db(self.shared.output_rms.load()),
-            db(self.shared.output_peak.load()),
-            now,
-        );
+        // Meter values: the audio thread publishes linear readings and
+        // stamps the frame it published one; a thread that has gone quiet
+        // (a suspended host) drops the meters to silence rather than
+        // freezing them lit — both rules live once in `nice_common::meter::feed`.
+        let now = nice_common::timing::now_ms();
+        self.shared
+            .meters
+            .tick(&mut self.input_meter, &mut self.output_meter, now);
         let meter_y = -h / 2.0 + 77.0 * fit;
         self.input_meter.draw(
             ctx,

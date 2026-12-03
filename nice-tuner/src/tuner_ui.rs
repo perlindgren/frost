@@ -1,16 +1,17 @@
 //! STAGING (M4/M5): the tuner UI as a frost `Process`.
 //! Becomes `src/tuner_ui.rs` at integration. Design: docs/SCENE.md.
 //!
-//! Layout (logical px, origin center, y up), designed for 640×400 and scaled
-//! by `fit = min(w/640, h/400)`:
+//! Layout (logical px, origin center, y up), designed for 640×554 and scaled
+//! by `fit = min(w/640, h/554)`:
 //!
 //! ```text
-//!        "A2"            note,  size 96, y +95
-//!   ├───────┼────┤        gauge ticks on the needle band, asinh scale
+//!   ▂▃▅ scope ▅▃▂        A-tuned waveform, box centred y +95, ±240 × ±38
+//!     ◯                  collar ring around the scope, r 142.5 (RING_R)
+//!   ├───────┼────┤        gauge ticks on the needle band, asinh scale, y −78
 //!        ▲              needle at x = cents_to_units(smoothed cents)
-//!       +4.1¢            cents, size 28, y −5
-//!   440.0 Hz · A4=440    freq + ref, size 22 dim, y −45
-//!   ▂▃▅ level ▅▃▂        dBFS meter, y −150, halfwidth 240 (0 to −48 dB)
+//!   A2  ·  +4.1¢         note · cents row, size 39.6, y −128
+//!   440.0 Hz · A4=440    freq + ref, size 39.6 dim, y −180
+//!   ▂▃▅ level ▅▃▂        dBFS meters, y −226, halfwidth 112 (0 to −48 dB)
 //! ```
 
 use crate::TunerSharedState;
@@ -52,6 +53,39 @@ fn cents_to_units(cents: f32, knee: f32) -> f32 {
     let c = cents.clamp(-50.0, 50.0) / k;
     GAUGE_HALF * c.asinh() / (50.0 / k).asinh()
 }
+/// Clip the segment `a..b` to the disc of radius `r` centred on the origin,
+/// returning the visible part as endpoints or `None` when it misses the disc.
+/// The collar ring bounds the wave with a *circle*, which the scissor cannot
+/// cut: a scissor is the rectangle it is, so the trace clips each link here
+/// instead. Substituting `p(t) = a + t·(b−a)` into `|p| = r` gives
+/// `A t² + B t + C` with `A ≥ 0`; the disc is where that quadratic is `≤ 0`,
+/// the closed interval between its two real roots, so intersecting that
+/// interval with the segment's own `t ∈ [0,1]` is exactly the part to draw.
+fn clip_segment_to_disc(a: [f32; 2], b: [f32; 2], r: f32) -> Option<([f32; 2], [f32; 2])> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let big_a = d[0] * d[0] + d[1] * d[1];
+    if big_a == 0.0 {
+        // A collapsed link draws no ink whatever its position, so drop it.
+        return None;
+    }
+    let big_b = 2.0 * (a[0] * d[0] + a[1] * d[1]);
+    let big_c = a[0] * a[0] + a[1] * a[1] - r * r;
+    let disc = big_b * big_b - 4.0 * big_a * big_c;
+    if disc < 0.0 {
+        // The infinite line misses the circle, so with `A > 0` the quadratic
+        // is positive everywhere: no point of the segment is inside.
+        return None;
+    }
+    let sq = disc.sqrt();
+    let lo = ((-big_b - sq) / (2.0 * big_a)).max(0.0);
+    let hi = ((-big_b + sq) / (2.0 * big_a)).min(1.0);
+    if lo >= hi {
+        // Root interval disjoint from the segment, or it just grazes the edge.
+        return None;
+    }
+    let at = |t: f32| [a[0] + t * d[0], a[1] + t * d[1]];
+    Some((at(lo), at(hi)))
+}
 /// Default half-width of the in-tune band and verdict, in cents (the
 /// panel can change it live: `Settings::in_tune_cents`). Drives both the
 /// green zone behind the needle and the color lock; the band's *pixel*
@@ -60,6 +94,36 @@ fn cents_to_units(cents: f32, knee: f32) -> f32 {
 const IN_TUNE_CENTS: f64 = 3.0;
 /// ms of continuous same-note stability before latching
 const LATCH_MS: f32 = 400.0;
+
+/// The design canvas behind the main view: `process` scales everything by
+/// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the default window opens at
+/// this size. The height grew from 400 to 554 as the collar ring grew and the
+/// panel below it was lowered — see [`RING_R`]. The editor locks its window
+/// to this ratio (`RESIZE_HINT` in lib.rs), so these two numbers are the one
+/// source for the window's proportions too.
+pub(crate) const DESIGN_W: f32 = 640.0;
+pub(crate) const DESIGN_H: f32 = 554.0;
+
+/// The waveform view's box in fit units: centred on x, `WAVE_CY` up, spanning
+/// ±`WAVE_HW` and ±`WAVE_HH` around that centre. The A-tuned trace maps its
+/// samples into it; the collar ring shares it.
+const WAVE_CY: f32 = 95.0;
+const WAVE_HW: f32 = 240.0;
+const WAVE_HH: f32 = 38.0;
+/// Collar ring around the waveform view, radius in fit units, concentric with
+/// the trace box. Sized by the tightest clearances, both directly above and
+/// below the ring's vertical extremes: its lowest point rests in the free band
+/// over the needle's resting place (the needle's stroke tops out at y ≈ −61.2,
+/// the tick and band plates at y = −69.5 — the ring's outer stroke edge stops
+/// at y ≈ −48.3, thirteen units of air), and its top edge (y ≈ +238.3) stays
+/// well under the hosted summary line's ink (y ≥ +259) and 38 units clear of
+/// the top border at any window aspect. Everything else sits entirely below
+/// the ring (meter tops at y = −222) or past |x| ≈ 190, outside its ±143.25.
+/// The ring is also the trace's window — the wave is clipped to this circle —
+/// so the parts of the ±`WAVE_HW` box past the ring hold no ink. Grown twice
+/// from the original 76-unit collar; each growth moved the lower panel down
+/// and let the canvas grow on both sides so the margins held.
+const RING_R: f32 = 142.5;
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -641,7 +705,7 @@ impl Process for TunerUi {
 
         // ---- draw (Context derefs to Canvas) -------------------------------
         let (w, h) = ctx.size();
-        let fit = (w / 640.0).min(h / 400.0).max(0.35);
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.35);
 
         // Mouse edge + page routing. The settings page exists only in the
         // standalone app: inside a host, the host owns the audio system.
@@ -721,14 +785,35 @@ impl Process for TunerUi {
         // The drawn extents, named once. The click regions at the end of this
         // function use these same values, so a resized window or a steeper curve
         // moves what answers to a click along with what is on screen.
-        let gauge_y = -2.0 * fit;
+        let gauge_y = -78.5 * fit;
         let band_hh = 9.0 * fit;
         let gauge_hh = 16.0 * fit;
         let band_half = cents_to_units(in_tune_cents, knee) * fit;
         let gauge_half = cents_to_units(50.0, knee) * fit;
         let meter_half = 240.0 * fit;
-        let meter_y = -150.0 * fit;
-        let freq_y = -104.0 * fit;
+        let meter_y = -226.5 * fit;
+        let freq_y = -180.5 * fit;
+
+        // Collar ring around the waveform view, concentric with the trace
+        // box and sized by RING_R (see the constant for every clearance it
+        // keeps). The ring is also the trace's window: the wave is clipped to
+        // its circle, so the ring reads as the aperture the signal shines
+        // through rather than a line laid over it. A window squashed below
+        // the design height floors `fit` at 0.35, which can pull the top
+        // border into the ring's margin; clamping the radius to the room
+        // above the centre keeps the whole circle visible there.
+        let ring_r = (RING_R * fit).min(h / 2.0 - (WAVE_CY + 2.0) * fit).max(0.0);
+        let ring_visible = ring_r > 2.0 * fit;
+        if ring_visible {
+            ctx.ring(
+                0.0,
+                WAVE_CY * fit,
+                ring_r,
+                1.5 * fit,
+                Color { a: 0.45, ..DIM },
+                0.15,
+            );
+        }
 
         // Three periods of the ideal note frequency (including A tuning), in the free area
         // above the gauge. All sample retention and drawing stay on the UI thread.
@@ -745,11 +830,27 @@ impl Process for TunerUi {
                     main
                 };
                 for pair in points.windows(2) {
+                    // Ring-relative points — the aperture is centred on the
+                    // ring, which sits at (0, WAVE_CY·fit) — so the clip's
+                    // circle is the origin's; the offset returns on the way
+                    // to the canvas. Clipping keeps the half-stroke inside:
+                    // a link ending at the centre line has its cap riding on
+                    // the ring ink, which draws just beneath at z 0.15.
+                    let a = [pair[0][0] * WAVE_HW * fit, pair[0][1] * WAVE_HH * fit];
+                    let b = [pair[1][0] * WAVE_HW * fit, pair[1][1] * WAVE_HH * fit];
+                    let (a, b) = if ring_visible {
+                        match clip_segment_to_disc(a, b, ring_r) {
+                            Some(kept) => kept,
+                            None => continue,
+                        }
+                    } else {
+                        (a, b)
+                    };
                     ctx.line(
-                        pair[0][0] * 240.0 * fit,
-                        (95.0 + pair[0][1] * 38.0) * fit,
-                        pair[1][0] * 240.0 * fit,
-                        (95.0 + pair[1][1] * 38.0) * fit,
+                        a[0],
+                        WAVE_CY * fit + a[1],
+                        b[0],
+                        WAVE_CY * fit + b[1],
                         ink,
                         1.5 * fit,
                         0.2,
@@ -806,7 +907,7 @@ impl Process for TunerUi {
         // current note width, cents sign or number of visible digits.
         ctx.text(
             -140.0 * fit,
-            -52.0 * fit,
+            -128.5 * fit,
             font,
             label,
             39.6 * fit,
@@ -814,7 +915,7 @@ impl Process for TunerUi {
             main,
             0.2,
         );
-        ctx.text(0.0, -52.0 * fit, font, "·", 39.6 * fit, 600.0, main, 0.2);
+        ctx.text(0.0, -128.5 * fit, font, "·", 39.6 * fit, 600.0, main, 0.2);
         // cents readout: TABULAR on a fixed pitch — every glyph lands in
         // its own digit-width slot (see draw_tabular). Constant glyph
         // count alone was not enough: `ctx.text` centers the INK box,
@@ -836,7 +937,7 @@ impl Process for TunerUi {
         self.draw_tabular(
             ctx,
             140.0 * fit,
-            -52.0 * fit,
+            -128.5 * fit,
             &cents_s,
             '.',
             39.6 * fit,
@@ -3139,7 +3240,8 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, cents_to_units, fmt_rate, frequency_readout, tabular_glyphs, trim_zeros,
+        GAUGE_KNEE_OPTIONS, cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout,
+        tabular_glyphs, trim_zeros,
     };
     use crate::TunerSharedState;
     use nice_common::history::{Command, Direction};
@@ -3147,6 +3249,31 @@ mod tests {
 
     fn channel_ui() -> TunerUi {
         TunerUi::new(Arc::new(TunerSharedState::new()), Arc::from([]))
+    }
+
+    #[test]
+    fn the_wave_clip_keeps_only_the_part_of_a_link_inside_the_ring() {
+        // A disc of radius 10 on the origin — the ring-relative space the
+        // trace is mapped into. A link spanning the disc keeps its chord:
+        // both ends land exactly on the circle at y = 0, x = ±10.
+        let (a, b) = clip_segment_to_disc([-20.0, 0.0], [20.0, 0.0], 10.0).unwrap();
+        assert!((a[0] + 10.0).abs() < 1e-4 && a[1].abs() < 1e-4);
+        assert!((b[0] - 10.0).abs() < 1e-4 && b[1].abs() < 1e-4);
+        // An off-centre chord enters and leaves at the circle's own y-slices:
+        // |x| = sqrt(100 − 36) = 8 at y = ±6 — here one end inside, one out.
+        let (a, b) = clip_segment_to_disc([-8.0, 6.0], [20.0, 6.0], 10.0).unwrap();
+        assert!((a[0] + 8.0).abs() < 1e-4);
+        assert!((b[0] - 8.0).abs() < 1e-4 && (b[1] - 6.0).abs() < 1e-4);
+        // Wholly inside survives untouched; wholly outside leaves nothing.
+        let (a, b) = clip_segment_to_disc([-1.0, 2.0], [3.0, -2.0], 10.0).unwrap();
+        assert_eq!(a, [-1.0, 2.0]);
+        assert_eq!(b, [3.0, -2.0]);
+        assert!(clip_segment_to_disc([20.0, 20.0], [30.0, 25.0], 10.0).is_none());
+        // Grazes past the far side without entering: the line meets the
+        // circle, but beyond t = 1, so the segment itself misses.
+        assert!(clip_segment_to_disc([12.0, 0.0], [20.0, 0.0], 10.0).is_none());
+        // A collapsed link draws no ink and is dropped, inside or not.
+        assert!(clip_segment_to_disc([1.0, 1.0], [1.0, 1.0], 10.0).is_none());
     }
 
     #[test]
@@ -4016,7 +4143,7 @@ mod tests {
             (crate::DEFAULT_SIZE.width, crate::DEFAULT_SIZE.height),
             (1_600.0f32, 1_000.0),
         ] {
-            let fit = (w / 640.0).min(h / 400.0).max(0.35);
+            let fit = (w / super::DESIGN_W).min(h / super::DESIGN_H).max(0.35);
             let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - (22.0 * fit).max(24.0)];
             let cog_grab = (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH);
             let arrows = TunerUi::arrows(cog, cog_grab);

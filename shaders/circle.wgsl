@@ -2,6 +2,11 @@ struct CircleUniforms {
     center: vec2<f32>,
     color: vec4<f32>,
     radius: f32,
+    // The ring's inner radius, in pixels: 0 draws the filled disc, a larger
+    // value paints the band between the two radii. The f32 takes the padding
+    // slot @ 36, so the struct stays 48 bytes and disc and ring share this
+    // one pipeline.
+    inner: f32,
 };
 
 @group(0) @binding(0)
@@ -25,7 +30,13 @@ fn shade(frag_coord: vec4<f32>) -> vec4<f32> {
     // Distance in pixels from the fragment to the circle center.
     let d = length(p - u.center);
     let aa = 0.75; // ~1px anti-alias band.
-    let alpha = 1.0 - smoothstep(u.radius - aa, u.radius + aa, d);
+    // The outer edge is the disc's own coverage; a ring carves its hole out
+    // of that by multiplying in the inner edge's coverage rising from 0. A
+    // disc (inner 0) takes the untouched disc form, byte for byte the
+    // coverage it always had.
+    let outer = 1.0 - smoothstep(u.radius - aa, u.radius + aa, d);
+    let hole = smoothstep(u.inner - aa, u.inner + aa, d);
+    let alpha = select(outer, outer * hole, u.inner > 0.0);
     // Emit the circle's color and coverage; composited over the existing
     // attachment via alpha blending.
     return vec4<f32>(u.color.rgb, alpha * u.color.a);

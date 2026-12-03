@@ -91,7 +91,7 @@ mod tests {
         );
         // The meters are the audio thread's, even with no host to run it.
         assert!(
-            shared.input_peak.load() >= 0.75,
+            shared.meters.input_peak.load() >= 0.75,
             "true peak must include the sample peak"
         );
     }

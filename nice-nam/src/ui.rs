@@ -363,8 +363,8 @@ impl NamUi {
             host: None,
             font: font.clone(),
             icon_font: nice_common::fonts::icon_font(),
-            input_meter: nice_common::meter::PeakMeter::new(crate::now_ms()),
-            output_meter: nice_common::meter::PeakMeter::new(crate::now_ms()),
+            input_meter: nice_common::meter::PeakMeter::new(nice_common::timing::now_ms()),
+            output_meter: nice_common::meter::PeakMeter::new(nice_common::timing::now_ms()),
             gate_open: false,
             gate_scroll: 0.0,
             gate_drag: false,
@@ -707,25 +707,10 @@ impl Process for NamUi {
         }
         let (w, h) = ctx.size();
         let fit = (w / 900.0).clamp(0.45, 1.0);
-        let now = crate::now_ms();
-        let live = now.saturating_sub(self.shared.meter_updated.load(Ordering::Relaxed)) < 250;
-        let db = |value: f32| {
-            if live && value > 1e-7 {
-                20.0 * value.log10()
-            } else {
-                -120.0
-            }
-        };
-        self.input_meter.tick(
-            db(self.shared.input_rms.load()),
-            db(self.shared.input_peak.load()),
-            now,
-        );
-        self.output_meter.tick(
-            db(self.shared.output_rms.load()),
-            db(self.shared.output_peak.load()),
-            now,
-        );
+        let now = nice_common::timing::now_ms();
+        self.shared
+            .meters
+            .tick(&mut self.input_meter, &mut self.output_meter, now);
         let meter_y = -h / 2.0 + 48.0 * fit;
         let half = w * 0.20;
         let input_hover = self.input_meter.draw(

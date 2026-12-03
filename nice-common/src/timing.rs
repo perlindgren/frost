@@ -5,7 +5,18 @@
 //! readers never wait for the writer. Maxima and counts last until the recorder
 //! is replaced (normally when the audio session/graph is rebuilt).
 use std::sync::atomic::{AtomicU64, Ordering, fence};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Milliseconds since the Unix epoch, the wall clock every panel's meter
+/// lives by: the audio thread stamps its publishes with it and the UI asks
+/// how old the last one is. Saturating — a clock behind the epoch reads
+/// zero, which the meter treats as the stale case it already handles.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Snapshot {

@@ -16,6 +16,7 @@ mod ui;
 use crossbeam::atomic::AtomicCell;
 use editor::DistEditor;
 use nice_common::meter::block_stats;
+use nice_common::meter::feed::MeterCells;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
 use std::num::NonZeroU32;
@@ -39,11 +40,9 @@ const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MI
 use nice_plug::prelude::*;
 
 pub struct DistSharedState {
-    pub input_rms: AtomicCell<f32>,
-    pub input_peak: AtomicCell<f32>,
-    pub output_rms: AtomicCell<f32>,
-    pub output_peak: AtomicCell<f32>,
-    pub meter_updated: AtomicU64,
+    /// The four meter readings and the stamp of the last publish, on the
+    /// crossing every plugin panel shares (`nice_common::meter::feed`).
+    pub meters: MeterCells,
     pub drive: AtomicCell<f32>,
     pub tone: AtomicCell<f32>,
     pub output: AtomicCell<f32>,
@@ -159,11 +158,7 @@ impl Default for DistPlugin {
     fn default() -> Self {
         let params = Arc::new(DistParams::default());
         let shared = Arc::new(DistSharedState {
-            input_rms: AtomicCell::new(0.0),
-            input_peak: AtomicCell::new(0.0),
-            output_rms: AtomicCell::new(0.0),
-            output_peak: AtomicCell::new(0.0),
-            meter_updated: AtomicU64::new(0),
+            meters: MeterCells::new(),
             drive: AtomicCell::new(params.drive.value()),
             tone: AtomicCell::new(params.tone.value()),
             output: AtomicCell::new(params.output.value()),
@@ -315,17 +310,9 @@ impl Plugin for DistPlugin {
                 out.copy_from_slice(&output[channel][..n]);
             }
         }
-        if count > 0 {
-            self.shared
-                .input_rms
-                .store((input_energy / count as f64).sqrt() as f32);
-            self.shared
-                .output_rms
-                .store((output_energy / count as f64).sqrt() as f32);
-            self.shared.input_peak.store(input_peak);
-            self.shared.output_peak.store(output_peak);
-            self.shared.meter_updated.store(now_ms(), Ordering::Relaxed);
-        }
+        self.shared
+            .meters
+            .publish(count, input_energy, input_peak, output_energy, output_peak);
         ProcessStatus::Normal
     }
 }
@@ -350,13 +337,6 @@ impl Vst3Plugin for DistPlugin {
 
 nice_export_clap!(DistPlugin);
 nice_export_vst3!(DistPlugin);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 #[cfg(test)]
 mod parameter_tests {

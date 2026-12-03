@@ -13,6 +13,7 @@ use crossbeam::atomic::AtomicCell;
 use editor::NamEditor;
 #[cfg(feature = "standalone")]
 use editor::NamEditorHandle;
+use nice_common::meter::feed::MeterCells;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
 use std::sync::{
@@ -43,17 +44,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 pub struct NamSharedState {
-    pub input_rms: AtomicCell<f32>,
-    /// Linear *true* peak (dBTP) of the input: the crest of the waveform the
-    /// DAC rebuilds between the samples, not the loudest sample. A reading
-    /// above 1.0 is a finding, not an overflow.
-    pub input_peak: AtomicCell<f32>,
-    pub output_rms: AtomicCell<f32>,
-    /// As the input peak, of what the plugin sent out — the hotter of the two
-    /// sides, since the model copies a mono input to both.
-    pub output_peak: AtomicCell<f32>,
+    /// The four meter readings and the stamp of the last publish, on the
+    /// crossing every plugin panel shares (`nice_common::meter::feed`).
+    pub meters: MeterCells,
     pub gate_db: AtomicCell<f32>,
-    pub meter_updated: AtomicU64,
     logical_size: AtomicCell<LogicalSize<f32>>,
     scale_factor: AtomicCell<f64>,
     open: AtomicBool,
@@ -123,12 +117,8 @@ impl Default for NamPlugin {
         } = engine::start(Arc::clone(&params.paths));
         let gate_db = params.paths.lock().unwrap().gate_db.unwrap_or(-60.0);
         let shared = Arc::new(NamSharedState {
-            input_rms: AtomicCell::new(0.0),
-            input_peak: AtomicCell::new(0.0),
-            output_rms: AtomicCell::new(0.0),
-            output_peak: AtomicCell::new(0.0),
+            meters: MeterCells::new(),
             gate_db: AtomicCell::new(gate_db),
-            meter_updated: AtomicU64::new(0),
             logical_size: AtomicCell::new(DEFAULT_SIZE),
             scale_factor: AtomicCell::new(1.0),
             open: AtomicBool::new(false),
@@ -275,17 +265,9 @@ impl Plugin for NamPlugin {
                 channel.copy_from_slice(&output[..n]);
             }
         }
-        if count > 0 {
-            self.shared
-                .input_rms
-                .store((input_energy / count as f64).sqrt() as f32);
-            self.shared
-                .output_rms
-                .store((output_energy / count as f64).sqrt() as f32);
-            self.shared.input_peak.store(input_peak);
-            self.shared.output_peak.store(output_peak);
-            self.shared.meter_updated.store(now_ms(), Ordering::Relaxed);
-        }
+        self.shared
+            .meters
+            .publish(count, input_energy, input_peak, output_energy, output_peak);
         ProcessStatus::Normal
     }
 }
@@ -306,10 +288,3 @@ impl Vst3Plugin for NamPlugin {
 
 nice_export_clap!(NamPlugin);
 nice_export_vst3!(NamPlugin);
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}

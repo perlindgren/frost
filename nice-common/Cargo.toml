@@ -9,7 +9,12 @@ publish = false
 [features]
 default = []
 audio-io = ["devices", "standalone"]
-widgets = ["dep:frost"]
+# Shared view widgets: the knob, fonts and tooltips every panel draws with,
+# and the wall-clock plumbing that feeds the meters (`meter::feed`). Every
+# plugin enables this feature in hosted and standalone builds alike, so it
+# carries `crossbeam` alongside `frost` — the audio-side meter publish is an
+# `AtomicCell` story wherever a plugin runs.
+widgets = ["dep:frost", "dep:crossbeam"]
 ui = ["devices", "widgets", "dep:crossbeam"]
 devices = ["dep:cpal", "dep:jack", "dep:core-audio-device"]
 asio-host = ["devices", "dep:azo", "dep:crossbeam"]

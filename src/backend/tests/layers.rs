@@ -11,6 +11,7 @@ fn clear_color_falls_back_to_the_default_without_a_background() {
         diagnostic: false,
         center: [0.0, 0.0],
         radius: 5.0,
+        inner: 0.0,
         color: black(),
         z: 0.0,
     }];
@@ -31,6 +32,7 @@ fn clear_color_is_the_background_when_the_frame_has_one() {
             diagnostic: false,
             center: [0.0, 0.0],
             radius: 5.0,
+            inner: 0.0,
             color: black(),
             z: 0.0,
         },
