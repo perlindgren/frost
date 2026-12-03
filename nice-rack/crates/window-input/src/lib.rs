@@ -348,6 +348,53 @@ pub fn window_hwnd(window: &impl HasWindowHandle) -> Option<isize> {
     Some(handle.hwnd.get())
 }
 
+/// The plugin's own window inside `frame`: the first child whose window class
+/// is a baseview GUI, which is a window a plugin of this process created.
+///
+/// The same test [`fill_plugin_child_at`] uses to decide what it may stretch,
+/// and the same one the host's paint helper uses to decide what to poke — here
+/// it answers "whose window is this?", which is what a host asks before
+/// accepting anything from it, such as a caption (see `retrace::take_title`).
+#[cfg(windows)]
+pub fn plugin_child(frame: &impl HasWindowHandle) -> Option<isize> {
+    use std::ptr::null;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
+
+    let top = window_hwnd(frame)?;
+    let mut child = 0isize;
+    loop {
+        // SAFETY: enumeration accepts a live or stale parent; a destroyed
+        // window yields no child. The name buffer below is sized.
+        let next = unsafe { FindWindowExW(top, child, null(), null()) };
+        if next == 0 {
+            return None;
+        }
+        child = next;
+        let mut name = [0u16; 64];
+        // SAFETY: the buffer is writable for its declared length.
+        let len = unsafe { GetClassNameW(child, name.as_mut_ptr(), name.len() as i32) }
+            .clamp(0, name.len() as i32) as usize;
+        if name[..len].starts_with(&[
+            b'B' as u16,
+            b'a' as u16,
+            b's' as u16,
+            b'e' as u16,
+            b'v' as u16,
+            b'i' as u16,
+            b'e' as u16,
+            b'w' as u16,
+        ]) {
+            return Some(child);
+        }
+    }
+}
+
+/// No child window to name where there is no child window.
+#[cfg(not(windows))]
+pub fn plugin_child(_frame: &impl HasWindowHandle) -> Option<isize> {
+    None
+}
+
 /// [`fill_plugin_child`] at a named size instead of the parent's current
 /// one.
 ///

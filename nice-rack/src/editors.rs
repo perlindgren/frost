@@ -306,6 +306,39 @@ impl Windows {
             }
         }
     }
+    /// Wear each plugin's own caption on the frame we built for it.
+    ///
+    /// A panel built on `nice-plugin` states what it is showing — `Nice Echo -
+    /// Drum Classic 1` — and neither CLAP nor VST3 gives a plugin any way to ask
+    /// a host to put that on a window, so it publishes the words on its own
+    /// child window and marks them as an offer (`retrace::offer_title`).
+    /// Accepting an offer is this thread's work twice over: the frame and the
+    /// child inside it are both owned here, so reading the words and renaming the
+    /// frame are calls rather than messages sent to a thread that may be busy
+    /// with a paint.
+    ///
+    /// A third-party editor offers nothing, so nothing is taken: the frame keeps
+    /// the card's name and the plugin keeps whatever it prints inside itself —
+    /// which is also what our own panels do on a platform without the mark, or in
+    /// a host that does not know the arrangement.
+    fn sync_titles(&mut self) {
+        for frame in self.windows.values() {
+            match frame {
+                Frame::Winit(window) => {
+                    let Some(child) = rack_window_input::plugin_child(window.as_ref()) else {
+                        continue;
+                    };
+                    if let Some(caption) = retrace::take_title(child) {
+                        window.set_title(&caption);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                // The X11 shim has no window text to read, so there is nothing to
+                // take there; those frames wear the card's name.
+                Frame::X11(_) => {}
+            }
+        }
+    }
     pub fn close(&mut self, runtime: &mut Runtime) {
         #[cfg(target_os = "linux")]
         {
@@ -368,6 +401,9 @@ impl Windows {
         // their plugins here — once, and only once, the sizing loop has let
         // the frame go.
         self.settle_drags(runtime);
+        // What each panel has to say about itself, worn by the frame we built
+        // for it where the panel offers it.
+        self.sync_titles();
         if let Some(session) = &mut runtime.session {
             for id in std::mem::take(&mut self.dismissed) {
                 session.close_editor(id);

@@ -41,7 +41,6 @@ use std::sync::{
 
 #[cfg(feature = "standalone")]
 pub use nice_common::devices;
-#[cfg(feature = "standalone")]
 use std::sync::Mutex;
 
 /// Set once by the standalone binary before the plugin is built, and read on
@@ -174,13 +173,17 @@ pub struct EchoSharedState {
     #[cfg(feature = "standalone")]
     #[cfg_attr(not(all(windows, feature = "unsafe")), allow(dead_code))]
     pending_geom: Mutex<Option<(i32, i32)>>,
-    /// The window title's tail as the view last stated it: the kept
-    /// picture's name, with the amber status line behind it while the panel
-    /// shows one — `Drum Classic 2 - Saved preset Drum Classic 2`. A hosted
-    /// plugin says the same thing in the panel alone: its window, title
-    /// included, belongs to the host.
-    #[cfg(feature = "standalone")]
+    /// The caption's tail as the view last stated it: the kept picture's name,
+    /// with the one line of news behind it while there is one — `Drum Classic 2
+    /// - Saved preset Drum Classic 2`. The view states it whether or not this
+    /// process owns a window, because both arrangements have a way to show it:
+    /// the standalone's own title bar, and a Nice host's frame title, which the
+    /// host reads off the editor's window (see `retrace::offer_title`).
     window_title: Mutex<Option<String>>,
+    /// Whether the host has taken that caption and put it on the window above
+    /// the editor. False until one does, so a panel hosted by somebody who does
+    /// not know the arrangement prints its news itself.
+    title_taken: AtomicBool,
 }
 
 impl EchoSharedState {
@@ -781,8 +784,8 @@ impl Default for EchoPlugin {
             window_pos: Mutex::new(None),
             #[cfg(feature = "standalone")]
             pending_geom: Mutex::new(None),
-            #[cfg(feature = "standalone")]
             window_title: Mutex::new(None),
+            title_taken: AtomicBool::new(false),
         });
         // A standalone starts where the player left it; a plugin instance
         // starts at the compiled defaults and the host loads over them.

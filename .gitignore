@@ -98,3 +98,10 @@ nice-rack-settings.ron
 nice-rack-settings.ron.*
 
 /nice-dist-settings.ron
+
+# A list of the pictures the Space Echo has been shown, written beside the app
+# by its own load list: the operator's own collection of names, per machine like
+# the settings above, and nothing a checkout can be expected to share. Same `.*`
+# sibling rule as the settings files, for the same reason.
+nice-echo-presets.ron
+nice-echo-presets.ron.*

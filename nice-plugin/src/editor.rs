@@ -47,11 +47,22 @@ pub trait WindowState: Send + Sync + 'static {
     }
     /// The name a standalone app hangs on its window title: the platform
     /// shows `{title} - {suffix}` and settles back to the bare `{title}`
-    /// when this is `None`. Hosted editors are never asked — a window inside
-    /// a host belongs to the host, title included.
+    /// The tail this panel would like on its window's caption: the platform, or
+    /// a host that asks, shows `{title} - {suffix}` and settles back to the bare
+    /// `{title}` when this is `None`.
+    ///
+    /// Asked of every window, owned or hosted. A window this process owns is
+    /// renamed from it directly; a hosted panel offers the same words to the
+    /// host, which is a Nice one or does not know the arrangement (see
+    /// [`WindowState::host_took_title`], and `retrace`).
     fn title_suffix(&self) -> Option<String> {
         None
     }
+    /// Whether the host put the offered caption on the window above the editor.
+    /// True only where a host of this family is reading the offers — so a panel
+    /// hosted by anyone else keeps saying its news inside its own drawing, as it
+    /// always did.
+    fn host_took_title(&self, _taken: bool) {}
 }
 #[derive(Clone, Copy)]
 pub struct WindowConfig {

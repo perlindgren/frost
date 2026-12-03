@@ -276,3 +276,47 @@ paints and nothing else, and foreign ones are capped by the display. No new
 dependency entered the tree: `windows` 0.62 was already in it (wgpu's hal
 builds on it), and `retrace` is a leaf of ours around it, because no
 `windows-sys` release binds DXGI.
+
+## 8. Afterword, 2026-12-03: the caption an editor offers its host
+
+A panel on `nice-plugin` knows two things a player wants in the one place
+desktops reserve for a window's name: which picture is loaded, and what the
+machine just did — `Nice Echo - Drum Classic 2 - Saved preset Drum Classic 2`.
+Standalone that is easy, a rename of the window it owns. Hosted it looked
+impossible, and the reason is worth writing down because the obvious answers are
+all wrong:
+
+- **CLAP has no channel for this.** `clack-extensions` 0.2.0's `gui` host
+  interface has no `set_title`, and no plugin-facing request for one. A plugin
+  that renamed its *own* window would be renaming a `WS_CHILD` — the caption the
+  player reads belongs to the frame the host built, and child text is never drawn.
+- **`clap_log` is not it either.** It carries severities, not sentences meant for
+  a title bar, and displaying them is the host's choice; nice-clap-host implements
+  no log host side at all, and nothing would guarantee the operator sees one.
+
+So the two halves of this family make their own arrangement, in the shape of the
+pacing mark above, in [`retrace`](../nice-tuner/crates/retrace/src/lib.rs):
+
+1. The panel states its caption every draw (`EchoUi::state_caption` →
+   `WindowState::title_suffix`). `nice-plugin`'s window writes those words onto
+   **its own child window** with `retrace::offer_title` — text no child ever
+   draws, so nothing looks wrong where nobody reads it — and leaves
+   `NiceFrameTitle` set to *offered*, which is what separates our caption from
+   some vendor toolkit's internal window name.
+2. The rack's UI thread asks each frame for its baseview child
+   (`rack_window_input::plugin_child`) and, where the mark says *offered*, reads
+   the text and puts it on the frame (`Windows::sync_titles`, called from
+   [`editors.rs`](../nice-rack/src/editors.rs) once per service round); the mark
+   becomes *taken*. It is the UI thread's work rather than the paint helper's
+   because `GetWindowTextW` sends to the thread owning the child, and that thread
+   is the UI thread.
+3. The panel asks back — a property read, not a message — and when the answer is
+   *taken*, it stops drawing its own amber news line. One sentence, said once.
+
+Nothing here needs the other half to cooperate, in either direction. A
+third-party editor offers no mark, so its frame keeps the card's name. Our editor
+in a foreign host offers words nobody reads, so `title_taken` stays false and the
+panel prints its news itself, exactly as it did before this existed. On Linux and
+macOS there is no window property to leave behind, so both halves answer "no" and
+the panel keeps its line — the safe direction, which is the only direction a
+private arrangement is allowed to fail in.

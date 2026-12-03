@@ -52,6 +52,12 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// so a failed rename asks again next frame (see
     /// [`PluginWindow::sync_title`]).
     title_applied: std::cell::RefCell<Option<String>>,
+    /// Hosted Windows only: the caption last offered to whoever built the window
+    /// above this one (see [`PluginWindow::sync_title`] and
+    /// [`retrace::offer_title`]). An offer is a window write, so it is made only
+    /// when the words change.
+    #[cfg(windows)]
+    title_offered: std::cell::RefCell<Option<String>>,
 }
 
 struct Engine<U: frost::Process + 'static> {
@@ -453,6 +459,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             #[cfg(windows)]
             retrace_paced,
             title_applied: std::cell::RefCell::new(None),
+            #[cfg(windows)]
+            title_offered: std::cell::RefCell::new(None),
         };
         this.frame.spawn_engine()?;
         #[cfg(all(windows, feature = "unsafe"))]
@@ -557,28 +565,58 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         self.persisted_at.set(Some(std::time::Instant::now()));
     }
 
-    /// Standalone: stamp the panel's kept name onto the window title, as
-    /// `Nice Echo - Drum Classic 1`, settling back to the bare module title
-    /// when nothing answers. A hosted editor keeps its caption in the panel
-    /// alone — its window, title included, belongs to the host. Every
-    /// desktop platform renames through its own door (see
-    /// [`set_window_title`]); the applied stamp records only names that
-    /// landed, so a rename that fails — a mac window not yet attached, say
-    /// — simply asks again next frame.
+    /// Stamp the caption where the player can read it, whichever window owns
+    /// the caption: `Nice Echo - Drum Classic 1`, settling back to the bare
+    /// module title when the panel has nothing to add.
+    ///
+    /// **A window this process owns outright** is renamed here. Every desktop
+    /// platform has its own door for it (see [`set_window_title`]); the applied
+    /// stamp records only names that landed, so a rename that fails — a mac
+    /// window not yet attached, say — simply asks again next frame.
+    ///
+    /// **A panel hosted in someone else's window** cannot reach that window's
+    /// caption: neither CLAP nor VST3 gives a plugin a way to ask, and its own
+    /// window is a child, which has no caption to wear. So it offers the same
+    /// words to the host through [`retrace::offer_title`] — the child's own
+    /// window text, never drawn, with a mark saying they are a caption — and
+    /// asks back whether they were [`retrace::title_taken`], which is what tells
+    /// the panel to leave its own line of news out of the drawing. A host that
+    /// does not know the arrangement leaves that answer false, and the panel
+    /// says it out loud itself, as it did before any of this.
     fn sync_title(&self) {
-        if !self.standalone {
+        let suffix = self.state.title_suffix();
+        if self.standalone {
+            if *self.title_applied.borrow() == suffix {
+                return;
+            }
+            let text = match &suffix {
+                Some(suffix) => format!("{} - {}", self.frame.config.title, suffix),
+                None => self.frame.config.title.to_owned(),
+            };
+            if set_window_title(&self.window, &text) {
+                *self.title_applied.borrow_mut() = suffix;
+            }
             return;
         }
-        let want = self.state.title_suffix();
-        if *self.title_applied.borrow() == want {
-            return;
-        }
-        let text = match &want {
-            Some(suffix) => format!("{} - {}", self.frame.config.title, suffix),
-            None => self.frame.config.title.to_owned(),
-        };
-        if set_window_title(&self.window, &text) {
-            *self.title_applied.borrow_mut() = want;
+        // Hosted. An offer is a write to a window, so it is made only when the
+        // words changed; the answer is a property read, cheap enough to ask every
+        // frame, and it is asked even of a panel with nothing to offer: nothing
+        // offered means nothing taken, and the panel keeps its line.
+        #[cfg(windows)]
+        if let Some(hwnd) = pump_target(&self.window) {
+            let want = suffix.map(|suffix| format!("{} - {}", self.frame.config.title, suffix));
+            if want != *self.title_offered.borrow() {
+                match &want {
+                    Some(want) => {
+                        if retrace::offer_title(hwnd, want) {
+                            *self.title_offered.borrow_mut() = want.clone().into();
+                        }
+                    }
+                    None => *self.title_offered.borrow_mut() = None,
+                }
+            }
+            self.state
+                .host_took_title(want.is_some() && retrace::title_taken(hwnd));
         }
     }
 }

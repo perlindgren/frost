@@ -93,9 +93,15 @@ impl nice_plugin::WindowState for EchoSharedState {
     fn save_geometry(&self, geometry: nice_common::WindowGeom) -> Result<(), String> {
         crate::settings::Settings::save_window(geometry)
     }
-    #[cfg(feature = "standalone")]
+    /// The caption's tail the view stated last: asked by `nice-plugin` of this
+    /// window, owned or hosted, and turned into `Nice Echo - <tail>` there.
     fn title_suffix(&self) -> Option<String> {
         self.window_title.lock().unwrap().clone()
+    }
+    /// The rack's answer to that offer, kept so the panel knows whether to say
+    /// the same words inside its own drawing (see `EchoUi`'s news line).
+    fn host_took_title(&self, taken: bool) {
+        self.title_taken.store(taken, Ordering::Relaxed);
     }
 }
 

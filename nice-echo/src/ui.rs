@@ -1284,18 +1284,17 @@ impl EchoUi {
 
     /// The caption this panel would like, preset first and news behind it:
     /// `Drum Classic 1`, or `Drum Classic 2 - Saved preset Drum Classic 2`,
-    /// with a picture belonging to no slot under the module's live word. The
-    /// standalone mirrors this into the shared state
-    /// ([`Self::sync_window_title`]), `nice-plugin` reads it back through the
-    /// window state's `title_suffix` and prefixes the plugin's name, which is
-    /// the family's rule for a caption.
+    /// with a picture belonging to no slot under the module's live word.
+    /// `nice-plugin` reads it back through the window state's `title_suffix`
+    /// (see [`Self::state_caption`]) and prefixes the plugin's name, which is
+    /// the family's rule for a caption - and it asks whether the host took it,
+    /// which is how this panel knows whether to draw the news itself.
     ///
     /// A caption is no place for a paragraph, so the news is capped at the 75
     /// characters the panel's old amber line capped it at. The panel's own
     /// drawing of [`Self::status`] is not capped this way: it shrinks to its
     /// band instead, which keeps a long refusal legible rather than cutting it
     /// mid-word.
-    #[cfg(feature = "standalone")]
     fn caption(&self) -> String {
         let name = self
             .params
@@ -1311,13 +1310,12 @@ impl EchoUi {
         }
     }
 
-    /// Standalone: mirror the wanted caption into the shared state, which is
-    /// how it reaches the window's title (see [`Self::caption`] for the words
-    /// and the window rule that prefixes them). The hosted window belongs to
-    /// the host, title included, so a hosted player reads the same news off
-    /// the panel instead and nothing is mirrored here.
-    #[cfg(feature = "standalone")]
-    fn sync_window_title(&self) {
+    /// Say this panel's caption out loud, by leaving it where the window layer
+    /// reads it: `nice-plugin` asks the window state for `title_suffix` each
+    /// frame, renames its own window from it in the standalone, and offers the
+    /// same words to the host when a host owns the window instead (see
+    /// [`Self::caption`] for the words themselves).
+    fn state_caption(&self) {
         let suffix = self.caption();
         let mut title = self.shared.window_title.lock().unwrap();
         if title.as_deref() != Some(suffix.as_str()) {
@@ -3031,11 +3029,11 @@ impl Process for EchoUi {
             self.compare.sides(),
             self.compare.showing_b(),
         );
-        // The same words ride the standalone window's title bar, written
-        // through the shared state; hosted, the panel is the channel — see the
-        // news drawn further down this frame.
-        #[cfg(feature = "standalone")]
-        self.sync_window_title();
+        // The same words, stated for the window layer: renamed straight onto
+        // the standalone's title bar, offered to a host that built the frame -
+        // and drawn by this panel itself further down, until a host says it
+        // took them.
+        self.state_caption();
 
         nice_common::dropdown::draw_field(
             ctx,
@@ -3458,15 +3456,22 @@ impl Process for EchoUi {
         // list and name field they belong to — see the save chrome below.
 
         // The machine's one line of news, for a player whose window belongs to
-        // somebody else. A host prints its own caption and has nothing to say
-        // about a picture inside a plugin it invited in, so the panel says it
-        // here instead: the same words the standalone puts in its title, at the
-        // right-hand end of the band between the kept name and the controls, in
-        // the amber the family keeps for a word addressed to the operator rather
-        // than drawn as part of the machine. `cog` is the same question the
-        // settings button asks - where this panel has a cog, it has a title of
-        // its own and needs no line.
-        if !cog && let Some(news) = &self.status {
+        // somebody else. A host prints its own caption and, unless it is one of
+        // ours, has nothing to say about a picture inside a plugin it invited
+        // in, so the panel says it here instead: the same words the standalone
+        // puts in its title, at the right-hand end of the band between the kept
+        // name and the controls, in the amber the family keeps for a word
+        // addressed to the operator rather than drawn as part of the machine.
+        //
+        // Two things can put those words elsewhere, and either one retires the
+        // line: `cog` is the same question the settings button asks - where this
+        // panel has a cog, it has a title of its own - and a host of this family
+        // that took the caption onto the frame above has already said it. One
+        // sentence, said once.
+        if !cog
+            && !self.shared.title_taken.load(Ordering::Relaxed)
+            && let Some(news) = &self.status
+        {
             let band = w - 44.0 * fit;
             let asked = 12.0 * fit;
             let measured = self.text_width(ctx, news, asked);
@@ -3873,39 +3878,57 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "standalone")]
-    fn the_window_title_carries_the_kept_name_and_the_news() {
-        // The title bar mirrors the panel's caption: the kept slot's name, or
-        // the module's word for a picture that belongs to no slot, with what
-        // the machine just did behind it while that lasts.
+    fn the_caption_for_the_window_layer_carries_the_kept_name_and_the_news() {
+        // What the panel states for a window to wear: the kept slot's name, or
+        // the module's word for a picture that belongs to no slot, with what the
+        // machine just did behind it while that lasts. Stated in either host -
+        // the standalone renames its own window from it and a Nice host wears it
+        // on the frame above the editor - so nothing here needs the standalone
+        // feature.
         let plugin = crate::EchoPlugin::default();
         let mut ui = super::EchoUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
         ui.set_params(std::sync::Arc::clone(&plugin.params));
-        ui.sync_window_title();
+        ui.state_caption();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some(nice_common::presets::LIVE)
         );
         *plugin.params.current_preset.write().unwrap() = Some("Drum Classic 1".into());
-        ui.sync_window_title();
+        ui.state_caption();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some("Drum Classic 1")
         );
-        // The news rides behind the name while it lasts - the same words a
-        // hosted player reads off the panel.
+        // The news rides behind the name while it lasts, and leaves with it.
         ui.set_status(Some("Saved preset Drum Classic 1".into()));
-        ui.sync_window_title();
+        ui.state_caption();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some("Drum Classic 1 - Saved preset Drum Classic 1")
         );
         ui.set_status(None);
-        ui.sync_window_title();
+        ui.state_caption();
         assert_eq!(
             plugin.shared.window_title.lock().unwrap().as_deref(),
             Some("Drum Classic 1")
         );
+    }
+
+    #[test]
+    fn the_news_line_stands_down_only_for_a_host_that_said_it_took_the_caption() {
+        use super::*;
+        use nice_plugin::WindowState as _;
+        // The panel prints its news itself unless somebody else has promised to:
+        // a foreign host never takes the offered caption, so the line stays, and
+        // a rack of ours that has taken it retires the line rather than letting
+        // the player read one sentence twice.
+        let plugin = crate::EchoPlugin::default();
+        let shared = &plugin.shared;
+        assert!(!shared.title_taken.load(Ordering::Relaxed));
+        shared.host_took_title(true);
+        assert!(shared.title_taken.load(Ordering::Relaxed));
+        shared.host_took_title(false);
+        assert!(!shared.title_taken.load(Ordering::Relaxed));
     }
 
     #[test]

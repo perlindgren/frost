@@ -50,11 +50,12 @@ What the machine just did - an undo step, a saved, loaded or merely selected
 preset, an audio device that refused - is said once, wherever the player can
 read it. The standalone owns its window, so those words ride its title after
 the kept preset's name (`Nice Echo - Drum Classic 2 - Saved preset Drum Classic
-2`). A hosted panel has no title to speak of, and a host prints its own caption
-and says nothing about a plugin it invited in, so the panel draws the same words
-itself, amber at the right-hand end of the band between the kept preset's name
-and the controls under it. It is shrunk to fit rather than cut short, and it is
-cleared by leaving the settings page.
+2`). A hosted panel has no title of its own to wear, so it offers the same words
+to the host; a rack of ours wears them on the frame above the editor and the
+panel says nothing more. Any other host has no use for the offer, and then the
+panel draws the words itself, amber at the right-hand end of the band between the
+kept preset's name and the controls under it. It is shrunk to fit rather than cut
+short, and it is cleared by leaving the settings page.
 
 The digital emulation choices **Input Tube**, **Oversampling** and **Style** are compact
 dropdowns on the top row. Their values still use the same host parameters,

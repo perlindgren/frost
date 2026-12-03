@@ -18,6 +18,17 @@
 //! its window, and a host [`paced_by_owner`]s before pumping. Third-party
 //! windows carry no mark and keep the host's full attention.
 //!
+//! The same two halves need one more agreement, and it is the same shape. A
+//! plugin would like the window above its editor to say what the panel is
+//! showing — `Nice Echo - Drum Classic 1` — but neither CLAP nor VST3 offers a
+//! plugin any way to ask a host for a caption, and the plugin's own window is
+//! a child, which has no caption to wear. So the plugin [`offer_title`]s its
+//! wanted caption on its own child window, whose text is never drawn, and a
+//! host of the family [`take_title`]s it onto the frame it built and leaves the
+//! mark *taken*, which is how the plugin learns to stop printing the words
+//! inside the panel instead. A third-party window offers nothing, and a
+//! third-party host never looks: both keep the arrangement they had.
+//!
 //! On Windows the clock is DXGI's retrace wait. Where none can be had —
 //! a remote session, the basic display driver, a headless machine — the wait
 //! fails, and after enough failures a clock reports itself [`Beat::Dead`] so
@@ -214,6 +225,151 @@ pub fn paced_by_owner(_window: isize) -> bool {
     false
 }
 
+/// The window property carrying a wanted caption from an editor to a host of
+/// this family, and the answer back. Two values, because the conversation has
+/// two turns: an editor leaves its window marked [`OFFERED`] with the caption as
+/// the window's own text, and a host that puts those words on the window above
+/// the editor rewrites the mark to [`TAKEN`].
+///
+/// A mark rather than plain window text is the whole point. Plenty of toolkits
+/// name their own windows, and a host reading every child's text would rename a
+/// rack frame after some vendor's internal panel name. Only a window carrying
+/// this property is a Nice editor making an offer, and only the editor that made
+/// the offer reads the answer.
+#[cfg(windows)]
+const TITLE: windows::core::PCWSTR = windows::core::w!("NiceFrameTitle");
+
+/// An editor has put its wanted caption in the window's text, waiting.
+#[cfg(windows)]
+const OFFERED: usize = 1;
+
+/// A host has read those words and shown them; the editor can stop saying them
+/// inside the panel.
+#[cfg(windows)]
+const TAKEN: usize = 2;
+
+/// Read [`TITLE`]'s value, or `None` for a window that carries no offer —
+/// every third-party window, and every Nice window before it has one.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+fn title_mark(window: isize) -> Option<usize> {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetPropW};
+    // SAFETY: reading a named property cannot fail to be safe; a window without
+    // the mark answers with a null handle, which is not a value this crate ever
+    // stores.
+    let handle = unsafe { GetPropW(HWND(window as *mut _), TITLE) };
+    if handle.is_invalid() {
+        None
+    } else {
+        Some(handle.0 as usize)
+    }
+}
+
+/// Offer `caption` to whoever built the window above this one, and report
+/// whether the mark stuck.
+///
+/// The words go in the window's own text, which a child window never draws, so a
+/// host that does not know the arrangement loses nothing: the editor's panel
+/// carries on printing the news itself, as it did before any of this. Call it on
+/// the thread that owns the window — an editor's draw does — since writing
+/// another thread's window text is a message sent rather than a store made.
+///
+/// Re-offer whenever the caption changes; a host polls for a changed offer.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn offer_title(window: isize, caption: &str) -> bool {
+    use windows::Win32::{
+        Foundation::{HANDLE, HWND},
+        UI::WindowsAndMessaging::{SetPropW, SetWindowTextW},
+    };
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = HWND(window as *mut _);
+    // SAFETY: `hwnd` names a window this process owns, and `wide` is a
+    // NUL-terminated UTF-16 buffer that outlives the call; SetWindowTextW copies
+    // the string before it answers.
+    if unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) }.is_err() {
+        return false;
+    }
+    // SAFETY: the property holds one of this crate's own small sentinels, which
+    // is never dereferenced — only its value is read back.
+    unsafe {
+        SetPropW(
+            hwnd,
+            TITLE,
+            Some(HANDLE(std::ptr::without_provenance_mut(OFFERED))),
+        )
+    }
+    .is_ok()
+}
+
+/// Take the caption this editor offered, if one is waiting: the window's text,
+/// and the mark moved to [`TAKEN`] so the editor stops repeating the words in the
+/// panel. `None` means nothing was offered — leave the window's own name alone.
+///
+/// Reading a window's text sends to the thread that owns it, so a host asks from
+/// its own thread rather than from a helper that could be held up behind the very
+/// paint it is waiting on.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn take_title(window: isize) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{HANDLE, HWND},
+        UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, SetPropW},
+    };
+    if title_mark(window) != Some(OFFERED) {
+        return None;
+    }
+    let hwnd = HWND(window as *mut _);
+    // SAFETY: the handle is this process's window; the length is a plain query,
+    // and the buffer below is sized from it.
+    let length = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut wide = vec![0u16; length + 1];
+    // SAFETY: `wide` is writable for its declared length, which includes the
+    // terminator Win32 writes.
+    let written = unsafe { GetWindowTextW(hwnd, &mut wide) }.clamp(0, length as i32) as usize;
+    let caption = String::from_utf16_lossy(&wide[..written]);
+    if caption.is_empty() {
+        return None;
+    }
+    // SAFETY: as for the offer — a sentinel of this crate's own.
+    unsafe {
+        SetPropW(
+            hwnd,
+            TITLE,
+            Some(HANDLE(std::ptr::without_provenance_mut(TAKEN))),
+        )
+    }
+    .is_ok()
+    .then_some(caption)
+}
+
+/// Whether a host has shown the caption this editor last offered. False until it
+/// does, and false forever where no host knows the arrangement — which is the
+/// answer an editor wants: keep saying it inside the panel.
+#[cfg(windows)]
+pub fn title_taken(window: isize) -> bool {
+    title_mark(window) == Some(TAKEN)
+}
+
+/// No such arrangement off Windows, which is the safe direction for both halves:
+/// nothing is offered, so nothing is taken, so every Nice panel keeps its own
+/// line of news.
+#[cfg(not(windows))]
+pub fn offer_title(_window: isize, _caption: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn take_title(_window: isize) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn title_taken(_window: isize) -> bool {
+    false
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -222,5 +378,16 @@ mod tests {
         // HWND 1 is not a window; an unmarked (or absent) one reads unclaimed
         // rather than crashing or claiming itself.
         assert!(!paced_by_owner(1));
+    }
+
+    #[test]
+    fn a_window_that_offered_nothing_has_nothing_to_take() {
+        // The caption half, same witness: nothing was offered, so a host takes
+        // nothing, the editor's news reads untaken, and an offer to a window
+        // that does not exist fails instead of sticking a mark somewhere.
+        assert_eq!(title_mark(1), None);
+        assert_eq!(take_title(1), None);
+        assert!(!title_taken(1));
+        assert!(!offer_title(1, "Nice Echo - live"));
     }
 }
