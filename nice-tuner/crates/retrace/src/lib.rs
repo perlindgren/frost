@@ -29,6 +29,16 @@
 //! inside the panel instead. A third-party window offers nothing, and a
 //! third-party host never looks: both keep the arrangement they had.
 //!
+//! A third arrangement, of the same shape again, is the keyboard. Mouse needs
+//! no arrangement: its messages go to the window under the cursor, and a hosted
+//! editor's window is exactly the one the player points at. Keys are not pointed
+//! at but focused, and a click leaves the focus on the frame the host built —
+//! CLAP, baseview and neither half of an editor ever tells the window beneath.
+//! So a Nice editor [`claim_keys`] its own window, and a host of the family
+//! [`hand_keys`]s the focus to it while holding that focus itself, whereupon
+//! `WM_KEYDOWN` and `WM_CHAR` arrive at the editor's own window procedure,
+//! which is where a panel was listening all along.
+//!
 //! On Windows the clock is DXGI's retrace wait. Where none can be had —
 //! a remote session, the basic display driver, a headless machine — the wait
 //! fails, and after enough failures a clock reports itself [`Beat::Dead`] so
@@ -370,6 +380,170 @@ pub fn title_taken(_window: isize) -> bool {
     false
 }
 
+/// The window property by which an editor's window says it takes the keyboard.
+///
+/// Mouse needs no arrangement — its messages go to the window under the cursor,
+/// and a hosted editor's window is the one the player points at. Keys are not
+/// pointed at but focused, and when the player clicks it is the frame above the
+/// editor that takes the focus, with nothing in CLAP, in baseview, or in either
+/// half of an editor telling the window beneath. So a Nice editor [`claim_keys`]s
+/// its own window, and a host of the family hands that focus over while it holds
+/// it ([`hand_keys`]), whereupon the key messages arrive at the editor's own
+/// window procedure — which is where a panel was listening all along. A window
+/// carrying no mark keeps the host's keyboard exactly as before this arrangement
+/// existed, which is every third-party editor in every host, and ours in
+/// third-party hosts.
+#[cfg(windows)]
+const KEYS: windows::core::PCWSTR = windows::core::w!("NiceFrameKeys");
+
+/// Mark `window` (an HWND as an integer) as the window that should hold the
+/// keyboard while the window above it is the foreground. Returns whether the
+/// mark stuck; a host that finds no mark hands nothing over, which is the safe
+/// direction, and an editor whose window does not exist yet — every hosted
+/// window, until its host gives it a parent — claims again later.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn claim_keys(window: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the property is a non-null sentinel on a window this process
+    // owns; the handle is never dereferenced — only its being non-null is read.
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            KEYS,
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        )
+    }
+    .is_ok()
+}
+
+/// Whether [`claim_keys`] marked `window`. A host asks this before ever
+/// reaching for the keyboard, and the answer for a third-party window — and
+/// for an editor of ours in a host that never claims, whose window nothing
+/// marked — is no, which is the old behaviour kept on purpose.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn takes_keys(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without the mark answers with a null handle.
+    unsafe { !GetPropW(windows::Win32::Foundation::HWND(window as *mut _), KEYS).is_invalid() }
+}
+
+/// The thread owning `window`, or 0 for no window at all.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+fn thread_of(window: isize) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut process = 0u32;
+    // SAFETY: the process id is a plain out-parameter this call fills before
+    // answering; a stale or false HWND fills it with nothing and returns 0.
+    unsafe {
+        GetWindowThreadProcessId(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            Some(&mut process),
+        )
+    }
+}
+
+/// Whether `window` is what the thread owning it currently has the keyboard
+/// on, asked without joining any queues.
+///
+/// `GetFocus` cannot answer this: it names the focus of the *calling* thread's
+/// input queue, and an editor's window lives on its owner's queue, not the
+/// host's. `GetGUIThreadInfo` asks the owning thread what it holds instead —
+/// so a host can tell whether a hand is needed without joining the two queues
+/// merely to ask, and can verify a [`hand_keys`] by what the editor's own
+/// thread now says rather than by a return value that cannot distinguish a
+/// failure from "there was no focus before".
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn keys_held(window: isize) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo},
+    };
+    let thread = thread_of(window);
+    if thread == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure is sized to itself before the call, as the API
+    // demands, and the thread id came from a window that exists.
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+        && info.hwndFocus == HWND(window as *mut _)
+}
+
+/// Give the keyboard to `window`, whichever thread owns it.
+///
+/// `SetFocus` reaches only the calling thread's input queue, so the hand is a
+/// join for the moment of the call — the same two-queue trick every dialog
+/// that must focus a foreign control makes — undone at once, and then
+/// verified the only way that means anything across queues: [`keys_held`].
+/// A false answer therefore means the keys demonstrably did not land, which
+/// is what a host wants to know before it tries again next round.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn hand_keys(window: isize) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::Input::KeyboardAndMouse::SetFocus,
+    };
+    let hwnd = HWND(window as *mut _);
+    let theirs = thread_of(window);
+    if theirs == 0 {
+        return false;
+    }
+    let ours = unsafe { GetCurrentThreadId() };
+    if ours == theirs {
+        // The window is on this thread's own queue: no join, just the focus.
+        // SAFETY: a live HWND of this thread; the return value is read by
+        // `keys_held`, which is the only honest witness here.
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+        }
+    } else {
+        // SAFETY: joining and leaving the same pair of threads, with one
+        // `SetFocus` between, is the documented cross-thread focus pattern; a
+        // join that fails answers false and hands nothing, harmlessly.
+        let joined = unsafe { AttachThreadInput(ours, theirs, true) }.as_bool();
+        if joined {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+                let _ = AttachThreadInput(ours, theirs, false);
+            }
+        }
+    }
+    keys_held(window)
+}
+
+/// No such arrangement off Windows, in both safe directions: nothing claims
+/// the keyboard, so nothing is handed it, and every window keeps whatever
+/// focus platform and host make for it anyway.
+#[cfg(not(windows))]
+pub fn claim_keys(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn takes_keys(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn keys_held(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn hand_keys(_window: isize) -> bool {
+    false
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -389,5 +563,16 @@ mod tests {
         assert_eq!(take_title(1), None);
         assert!(!title_taken(1));
         assert!(!offer_title(1, "Nice Echo - live"));
+    }
+
+    #[test]
+    fn a_window_this_process_never_made_holds_no_keys() {
+        // The keyboard half, same witness: an absent window is unmarked, holds
+        // no focus anyone could read, cannot be handed one, and takes no claim
+        // — every answer false, none of them a crash.
+        assert!(!takes_keys(1));
+        assert!(!keys_held(1));
+        assert!(!hand_keys(1));
+        assert!(!claim_keys(1));
     }
 }
