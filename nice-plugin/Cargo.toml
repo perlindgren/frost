@@ -40,12 +40,14 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 window-position = { path = "../nice-tuner/crates/window-position", optional = true }
-# The editor's own retrace clock and the claim mark that keeps the rack's
-# paint helper from forcing a second paint over it (`retrace`).
+# The editor's own retrace clock; the claim mark that keeps the rack's paint
+# helper from forcing a second paint over it now speaks through
+# `nice_common::frame`.
 retrace = { path = "../nice-tuner/crates/retrace" }
 # The standalone window's title is renamed through the platform API:
 # baseview fixes the title at creation and never speaks of it again. The
-# same locked `windows` release as retrace's, so one set of bindings.
+# same locked `windows` release as the `frame` arrangements', so one set of
+# bindings.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",

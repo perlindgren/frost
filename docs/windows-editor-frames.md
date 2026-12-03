@@ -254,7 +254,7 @@ from the *start* of each paint, so even the fallback bills an overrun once.
 ([`window.rs`](../nice-plugin/src/window.rs)): a thread
 waiting the same retrace, posting a redraw through baseview's public
 `WindowWaker` — no baseview fork; nothing private is assumed. Such a window
-carries the `NiceFramePacing` property (`retrace::claim_pacing`), and the rack's
+carries the `NiceFramePacing` property (`nice_common::frame::claim_pacing`), and the rack's
 pump stands down from claimed children: forcing `WM_PAINT` over its owner's
 clock would draw every frame twice. Third-party editors carry no mark and keep
 the full pump, now at one frame per retrace rather than 66 a second.
@@ -295,11 +295,12 @@ all wrong:
   no log host side at all, and nothing would guarantee the operator sees one.
 
 So the two halves of this family make their own arrangement, in the shape of the
-pacing mark above, in [`retrace`](../nice-tuner/crates/retrace/src/lib.rs):
+pacing mark above, now kept together in
+[`nice_common::frame`](../nice-common/src/frame.rs):
 
 1. The panel states its caption every draw (`EchoUi::state_caption` →
    `WindowState::title_suffix`). `nice-plugin`'s window writes those words onto
-   **its own child window** with `retrace::offer_title` — text no child ever
+   **its own child window** with `nice_common::frame::offer_title` — text no child ever
    draws, so nothing looks wrong where nobody reads it — and leaves
    `NiceFrameTitle` set to *offered*, which is what separates our caption from
    some vendor toolkit's internal window name.

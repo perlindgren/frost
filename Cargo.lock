@@ -2005,6 +2005,7 @@ dependencies = [
  "allocation-counter",
  "clack-extensions",
  "clack-host",
+ "nice-common",
  "nice-rack-engine",
  "raw-window-handle",
  "retrace",
@@ -2026,6 +2027,7 @@ dependencies = [
  "ron",
  "rtrb 0.4.1",
  "serde",
+ "windows",
 ]
 
 [[package]]
@@ -2254,7 +2256,6 @@ dependencies = [
  "nice-common",
  "nice-rack-engine",
  "rack-window-input",
- "retrace",
  "rtrb 0.4.1",
  "serde",
  "window-position",

@@ -51,6 +51,15 @@ jack = { version = "0.13.5", optional = true }
 core-audio-device = { path = "../nice-tuner/crates/core-audio-device", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# The frame arrangements (`frame`) read and write window properties, thread
+# queues and focus — no COM, no allocations, just the same locked `windows`
+# release the plugin framework and the rack use, so one set of bindings.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # `azo` declares the ASIO COM interfaces itself instead of compiling Steinberg's
 # headers, so a driver can be asked what it can do and then driven with no SDK,
 # no `CPAL_ASIO_DIR`, no libclang and no C compiler — see the note in

@@ -21,13 +21,6 @@ nice-rack-engine = { path = "../nice-rack-engine" }
 serde = { version = "1", features = ["derive"] }
 
 nice-clap-host = { path = "../nice-clap-host" }
-# The rack's host adapter already settles one arrangement with our plugins over
-# a window mark (`retrace::paced_by_owner`, in `nice-clap-host`); this is the
-# second, by which a plugin offers the caption it would put on a window of its
-# own and the rack wears it on the frame it built for the editor (see
-# `sync_titles` in `src/editors.rs`). Same path edge as `window-position` below:
-# the workspace keeps these Win32 leaves under `nice-tuner/crates`.
-retrace = { path = "../nice-tuner/crates/retrace" }
 frost = { path = ".." }
 crossbeam = "0.8"
 

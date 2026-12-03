@@ -311,7 +311,7 @@ impl Windows {
     /// A panel built on `nice-plugin` states what it is showing — `Nice Echo -
     /// Drum Classic 1` — and neither CLAP nor VST3 gives a plugin any way to ask
     /// a host to put that on a window, so it publishes the words on its own
-    /// child window and marks them as an offer (`retrace::offer_title`).
+    /// child window and marks them as an offer (`nice_common::frame::offer_title`).
     /// Accepting an offer is this thread's work twice over: the frame and the
     /// child inside it are both owned here, so reading the words and renaming the
     /// frame are calls rather than messages sent to a thread that may be busy
@@ -328,7 +328,7 @@ impl Windows {
                     let Some(child) = rack_window_input::plugin_child(window.as_ref()) else {
                         continue;
                     };
-                    if let Some(caption) = retrace::take_title(child) {
+                    if let Some(caption) = nice_common::frame::take_title(child) {
                         window.set_title(&caption);
                     }
                 }
@@ -345,9 +345,10 @@ impl Windows {
     /// A frame's keys belong to nobody in the frame: the frame has no content,
     /// the plugin's child window *is* the content, and Windows sends keys to
     /// the focused window — which a click leaves here, a window with nothing
-    /// to type into. So where the child carries the [`retrace::takes_keys`]
-    /// mark, the focus goes to the child (`hand_keys` is the two-queue hand
-    /// retrace knows), and every later press arrives at the plugin's own
+    /// to type into. So where the child carries the
+    /// [`nice_common::frame::takes_keys`] mark, the focus goes to the child
+    /// (`hand_keys` is that module's two-queue hand), and every later press
+    /// arrives at the plugin's own
     /// window procedure without this loop ever touching a key event. A
     /// third-party child carries no mark and nothing is taken from the frame
     /// for it — the old silence, kept on purpose for windows whose hosts
@@ -363,12 +364,14 @@ impl Windows {
                     let Some(child) = rack_window_input::plugin_child(window.as_ref()) else {
                         continue;
                     };
-                    if retrace::takes_keys(child) && !retrace::keys_held(child) {
+                    if nice_common::frame::takes_keys(child)
+                        && !nice_common::frame::keys_held(child)
+                    {
                         // Nothing to do with the answer: a hand that failed is
                         // tried again next round by this same glance, which is
                         // also how a child that is not focusable yet (a hidden
                         // editor, say) is caught the moment it is.
-                        retrace::hand_keys(child);
+                        nice_common::frame::hand_keys(child);
                     }
                 }
                 #[cfg(target_os = "linux")]

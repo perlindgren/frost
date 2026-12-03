@@ -54,12 +54,12 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     title_applied: std::cell::RefCell<Option<String>>,
     /// Hosted Windows only: the caption last offered to whoever built the window
     /// above this one (see [`PluginWindow::sync_title`] and
-    /// [`retrace::offer_title`]). An offer is a window write, so it is made only
+    /// [`nice_common::frame::offer_title`]). An offer is a window write, so it is made only
     /// when the words change.
     #[cfg(windows)]
     title_offered: std::cell::RefCell<Option<String>>,
     /// Hosted Windows only: whether this window has been marked
-    /// [`retrace::claim_keys`] as the keyboard's home (see
+    /// [`nice_common::frame::claim_keys`] as the keyboard's home (see
     /// [`PluginWindow::sync_keys`]). A claim is a window write like an offer
     /// is, but needs no restating: it lands once, or it failed for the plain
     /// reason that there was no window yet, and `draw` tries again.
@@ -343,7 +343,7 @@ fn process_seconds() -> f64 {
 ///
 /// The clock replaces two fragile rhythms. The first is a host forcing
 /// `WM_PAINT`: while this clock runs the window carries the claim mark
-/// (`retrace::claim_pacing`), and the rack's paint helper stands down from
+/// (`nice_common::frame::claim_pacing`), and the rack's paint helper stands down from
 /// claimed windows. The second is `draw`'s own re-arm: requesting the next
 /// frame the instant this one rendered queues it before the frame can even
 /// be seen; the clock asks once per retrace instead.
@@ -403,7 +403,7 @@ impl FrameClock {
             .ok()?;
         // The mark is best effort: without it the host paints a few frames
         // twice, which is the old behaviour, not a fault.
-        retrace::claim_pacing(hwnd);
+        nice_common::frame::claim_pacing(hwnd);
         Some(Self { stopped })
     }
 }
@@ -586,9 +586,9 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
     /// **A panel hosted in someone else's window** cannot reach that window's
     /// caption: neither CLAP nor VST3 gives a plugin a way to ask, and its own
     /// window is a child, which has no caption to wear. So it offers the same
-    /// words to the host through [`retrace::offer_title`] — the child's own
+    /// words to the host through [`nice_common::frame::offer_title`] — the child's own
     /// window text, never drawn, with a mark saying they are a caption — and
-    /// asks back whether they were [`retrace::title_taken`], which is what tells
+    /// asks back whether they were [`nice_common::frame::title_taken`], which is what tells
     /// the panel to leave its own line of news out of the drawing. A host that
     /// does not know the arrangement leaves that answer false, and the panel
     /// says it out loud itself, as it did before any of this.
@@ -617,7 +617,7 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             if want != *self.title_offered.borrow() {
                 match &want {
                     Some(want) => {
-                        if retrace::offer_title(hwnd, want) {
+                        if nice_common::frame::offer_title(hwnd, want) {
                             *self.title_offered.borrow_mut() = want.clone().into();
                         }
                     }
@@ -625,12 +625,12 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
                 }
             }
             self.state
-                .host_took_title(want.is_some() && retrace::title_taken(hwnd));
+                .host_took_title(want.is_some() && nice_common::frame::title_taken(hwnd));
         }
     }
 
     /// Say, to whoever built the window above this one, that the keyboard
-    /// belongs here: mark this window [`retrace::claim_keys`], once.
+    /// belongs here: mark this window [`nice_common::frame::claim_keys`], once.
     ///
     /// The mark is the whole arrangement. A host of the family hands it the
     /// focus while its own frame holds that focus, Windows then sends
@@ -651,7 +651,7 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             return;
         }
         if let Some(hwnd) = pump_target(&self.window)
-            && retrace::claim_keys(hwnd)
+            && nice_common::frame::claim_keys(hwnd)
         {
             self.keys_claimed.set(true);
         }

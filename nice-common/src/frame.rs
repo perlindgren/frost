@@ -1,0 +1,416 @@
+//! The arrangements between a hosted editor and the frame its host built
+//! above it, all three in the shape they share: the editor marks its own
+//! child window with a window property a host of this family knows to read,
+//! and the host answers in that same mark or by acting on it. A third-party
+//! window carries no mark and keeps whatever its toolkit and host do by
+//! default; our editor in a foreign host leaves marks nobody reads, which
+//! costs nothing.
+//!
+//! - *Pacing*: an owner [`claim_pacing`]s that it drives its own paint, and
+//!   a host offering a forced-paint service [`paced_by_owner`]s before
+//!   pumping, so a self-pacing editor is never drawn twice per frame.
+//! - *Caption*: an editor [`offer_title`]s the words it wants worn above the
+//!   editor — a child window has no caption of its own — and a host
+//!   [`take_title`]s them onto the frame it built, which is how
+//!   [`title_taken`] can tell the panel to stop printing the news inside
+//!   itself.
+//! - *Keyboard*: mouse needs no arrangement, but keys go to the *focused*
+//!   window and a click focuses the frame, so an editor [`claim_keys`]s its
+//!   own window and a host [`hand_keys`] the focus over while it holds it,
+//!   whereupon `WM_KEYDOWN` and `WM_CHAR` arrive at the editor's own window
+//!   procedure — which is where a panel was listening all along.
+//!
+//! Windows keeps these agreements in window properties and thread input
+//! queues; everywhere else every function answers the quiet way, which is
+//! the safe direction for both halves. Both halves of every arrangement
+//! live in this crate because both the host and every plugin already depend
+//! on it — the same reason the undo stack does.
+
+/// The window property an owner sets to say "I drive my own paint". Named
+/// for the project that owns both the claimers (the plugin framework) and
+/// the pumping host (the rack); a third-party window never has it.
+#[cfg(windows)]
+const PACING: windows::core::PCWSTR = windows::core::w!("NiceFramePacing");
+
+/// Mark `window` (an HWND as an integer) as self-pacing, so hosts offering a
+/// forced-paint service should withhold it. Returns whether the mark stuck;
+/// a host that finds no mark pumps anyway, which is the safe direction.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn claim_pacing(window: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the property is a non-null sentinel value on a window this
+    // process owns; property names live in the window's own property list.
+    // The handle is never dereferenced — only its being non-null is read.
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            PACING,
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        )
+    }
+    .is_ok()
+}
+
+/// Whether [`claim_pacing`] marked `window`. Never true on platforms without
+/// the mark, which is exactly what a host there wants: pump nothing, or
+/// pump on its own judgement, as it did before clocks.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn paced_by_owner(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without the mark answers with a null handle.
+    unsafe { !GetPropW(windows::Win32::Foundation::HWND(window as *mut _), PACING).is_invalid() }
+}
+
+#[cfg(not(windows))]
+pub fn claim_pacing(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn paced_by_owner(_window: isize) -> bool {
+    false
+}
+
+/// The window property carrying a wanted caption from an editor to a host of
+/// this family, and the answer back. Two values, because the conversation has
+/// two turns: an editor leaves its window marked [`OFFERED`] with the caption as
+/// the window's own text, and a host that puts those words on the window above
+/// the editor rewrites the mark to [`TAKEN`].
+///
+/// A mark rather than plain window text is the whole point. Plenty of toolkits
+/// name their own windows, and a host reading every child's text would rename a
+/// rack frame after some vendor's internal panel name. Only a window carrying
+/// this property is a Nice editor making an offer, and only the editor that made
+/// the offer reads the answer.
+#[cfg(windows)]
+const TITLE: windows::core::PCWSTR = windows::core::w!("NiceFrameTitle");
+
+/// An editor has put its wanted caption in the window's text, waiting.
+#[cfg(windows)]
+const OFFERED: usize = 1;
+
+/// A host has read those words and shown them; the editor can stop saying them
+/// inside the panel.
+#[cfg(windows)]
+const TAKEN: usize = 2;
+
+/// Read [`TITLE`]'s value, or `None` for a window that carries no offer —
+/// every third-party window, and every Nice window before it has one.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+fn title_mark(window: isize) -> Option<usize> {
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetPropW};
+    // SAFETY: reading a named property cannot fail to be safe; a window without
+    // the mark answers with a null handle, which is not a value this module ever
+    // stores.
+    let handle = unsafe { GetPropW(HWND(window as *mut _), TITLE) };
+    if handle.is_invalid() {
+        None
+    } else {
+        Some(handle.0 as usize)
+    }
+}
+
+/// Offer `caption` to whoever built the window above this one, and report
+/// whether the mark stuck.
+///
+/// The words go in the window's own text, which a child window never draws, so a
+/// host that does not know the arrangement loses nothing: the editor's panel
+/// carries on printing the news itself, as it did before any of this. Call it on
+/// the thread that owns the window — an editor's draw does — since writing
+/// another thread's window text is a message sent rather than a store made.
+///
+/// Re-offer whenever the caption changes; a host polls for a changed offer.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn offer_title(window: isize, caption: &str) -> bool {
+    use windows::Win32::{
+        Foundation::{HANDLE, HWND},
+        UI::WindowsAndMessaging::{SetPropW, SetWindowTextW},
+    };
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = caption.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = HWND(window as *mut _);
+    // SAFETY: `hwnd` names a window this process owns, and `wide` is a
+    // NUL-terminated UTF-16 buffer that outlives the call; SetWindowTextW copies
+    // the string before it answers.
+    if unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) }.is_err() {
+        return false;
+    }
+    // SAFETY: the property holds one of this module's own small sentinels, which
+    // is never dereferenced — only its value is read back.
+    unsafe {
+        SetPropW(
+            hwnd,
+            TITLE,
+            Some(HANDLE(std::ptr::without_provenance_mut(OFFERED))),
+        )
+    }
+    .is_ok()
+}
+
+/// Take the caption this editor offered, if one is waiting: the window's text,
+/// and the mark moved to [`TAKEN`] so the editor stops repeating the words in the
+/// panel. `None` means nothing was offered — leave the window's own name alone.
+///
+/// Reading a window's text sends to the thread that owns it, so a host asks from
+/// its own thread rather than from a helper that could be held up behind the very
+/// paint it is waiting on.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn take_title(window: isize) -> Option<String> {
+    use windows::Win32::{
+        Foundation::{HANDLE, HWND},
+        UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, SetPropW},
+    };
+    if title_mark(window) != Some(OFFERED) {
+        return None;
+    }
+    let hwnd = HWND(window as *mut _);
+    // SAFETY: the handle is this process's window; the length is a plain query,
+    // and the buffer below is sized from it.
+    let length = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut wide = vec![0u16; length + 1];
+    // SAFETY: `wide` is writable for its declared length, which includes the
+    // terminator Win32 writes.
+    let written = unsafe { GetWindowTextW(hwnd, &mut wide) }.clamp(0, length as i32) as usize;
+    let caption = String::from_utf16_lossy(&wide[..written]);
+    if caption.is_empty() {
+        return None;
+    }
+    // SAFETY: as for the offer — a sentinel of this module's own.
+    unsafe {
+        SetPropW(
+            hwnd,
+            TITLE,
+            Some(HANDLE(std::ptr::without_provenance_mut(TAKEN))),
+        )
+    }
+    .is_ok()
+    .then_some(caption)
+}
+
+/// Whether a host has shown the caption this editor last offered. False until it
+/// does, and false forever where no host knows the arrangement — which is the
+/// answer an editor wants: keep saying it inside the panel.
+#[cfg(windows)]
+pub fn title_taken(window: isize) -> bool {
+    title_mark(window) == Some(TAKEN)
+}
+
+/// No such arrangement off Windows, which is the safe direction for both halves:
+/// nothing is offered, so nothing is taken, so every Nice panel keeps its own
+/// line of news.
+#[cfg(not(windows))]
+pub fn offer_title(_window: isize, _caption: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn take_title(_window: isize) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn title_taken(_window: isize) -> bool {
+    false
+}
+
+/// The window property by which an editor's window says it takes the keyboard.
+///
+/// Mouse needs no arrangement — its messages go to the window under the cursor,
+/// and a hosted editor's window is the one the player points at. Keys are not
+/// pointed at but focused, and when the player clicks it is the frame above the
+/// editor that takes the focus, with nothing in CLAP, in baseview, or in either
+/// half of an editor telling the window beneath. So a Nice editor [`claim_keys`]s
+/// its own window, and a host of the family hands that focus over while it holds
+/// it ([`hand_keys`]), whereupon the key messages arrive at the editor's own
+/// window procedure — which is where a panel was listening all along. A window
+/// carrying no mark keeps the host's keyboard exactly as before this arrangement
+/// existed, which is the honest default for third-party hosts.
+#[cfg(windows)]
+const KEYS: windows::core::PCWSTR = windows::core::w!("NiceFrameKeys");
+
+/// Mark `window` (an HWND as an integer) as the window that should hold the
+/// keyboard while the window above it is the foreground. Returns whether the
+/// mark stuck; a host that finds no mark hands nothing over, which is the safe
+/// direction, and an editor whose window does not exist yet — every hosted
+/// window, until its host gives it a parent — claims again later.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn claim_keys(window: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the property is a non-null sentinel on a window this process
+    // owns; the handle is never dereferenced — only its being non-null is read.
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            KEYS,
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        )
+    }
+    .is_ok()
+}
+
+/// Whether [`claim_keys`] marked `window`. A host asks this before ever
+/// reaching for the keyboard, and the answer for a third-party window — and
+/// for an editor of ours in a host that never claims, whose window nothing
+/// marked — is no, which is the old behaviour kept on purpose.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn takes_keys(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without the mark answers with a null handle.
+    unsafe { !GetPropW(windows::Win32::Foundation::HWND(window as *mut _), KEYS).is_invalid() }
+}
+
+/// The thread owning `window`, or 0 for no window at all.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+fn thread_of(window: isize) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut process = 0u32;
+    // SAFETY: the process id is a plain out-parameter this call fills before
+    // answering; a stale or false HWND fills it with nothing and returns 0.
+    unsafe {
+        GetWindowThreadProcessId(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            Some(&mut process),
+        )
+    }
+}
+
+/// Whether `window` is what the thread owning it currently has the keyboard
+/// on, asked without joining any queues.
+///
+/// `GetFocus` cannot answer this: it names the focus of the *calling* thread's
+/// input queue, and an editor's window lives on its owner's queue, not the
+/// host's. `GetGUIThreadInfo` asks the owning thread what it holds instead —
+/// so a host can tell whether a hand is needed without joining the two queues
+/// merely to ask, and can verify a [`hand_keys`] by what the editor's own
+/// thread now says rather than by a return value that cannot distinguish a
+/// failure from "there was no focus before".
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn keys_held(window: isize) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo},
+    };
+    let thread = thread_of(window);
+    if thread == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure is sized to itself before the call, as the API
+    // demands, and the thread id came from a window that exists.
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+        && info.hwndFocus == HWND(window as *mut _)
+}
+
+/// Give the keyboard to `window`, whichever thread owns it.
+///
+/// `SetFocus` reaches only the calling thread's input queue, so the hand is a
+/// join for the moment of the call — the same two-queue trick every dialog
+/// that must focus a foreign control makes — undone at once, and then
+/// verified the only way that means anything across queues: [`keys_held`].
+/// A false answer therefore means the keys demonstrably did not land, which
+/// is what a host wants to know before it tries again next round.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn hand_keys(window: isize) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::Input::KeyboardAndMouse::SetFocus,
+    };
+    let hwnd = HWND(window as *mut _);
+    let theirs = thread_of(window);
+    if theirs == 0 {
+        return false;
+    }
+    let ours = unsafe { GetCurrentThreadId() };
+    if ours == theirs {
+        // The window is on this thread's own queue: no join, just the focus.
+        // SAFETY: a live HWND of this thread; the return value is read by
+        // `keys_held`, which is the only honest witness here.
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+        }
+    } else {
+        // SAFETY: joining and leaving the same pair of threads, with one
+        // `SetFocus` between, is the documented cross-thread focus pattern; a
+        // join that fails answers false and hands nothing, harmlessly.
+        let joined = unsafe { AttachThreadInput(ours, theirs, true) }.as_bool();
+        if joined {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+                let _ = AttachThreadInput(ours, theirs, false);
+            }
+        }
+    }
+    keys_held(window)
+}
+
+/// No such arrangement off Windows, in both safe directions: nothing claims
+/// the keyboard, so nothing is handed it, and every window keeps whatever
+/// focus platform and host make for it anyway.
+#[cfg(not(windows))]
+pub fn claim_keys(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn takes_keys(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn keys_held(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn hand_keys(_window: isize) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_window_this_process_never_made_is_not_claimed() {
+        // HWND 1 is not a window; an unmarked (or absent) one reads unclaimed
+        // rather than crashing or claiming itself.
+        assert!(!paced_by_owner(1));
+    }
+
+    #[test]
+    fn a_window_that_offered_nothing_has_nothing_to_take() {
+        // The caption half, same witness: nothing was offered, so a host takes
+        // nothing, the editor's news reads untaken, and an offer to a window
+        // that does not exist fails instead of sticking a mark somewhere.
+        assert_eq!(title_mark(1), None);
+        assert_eq!(take_title(1), None);
+        assert!(!title_taken(1));
+        assert!(!offer_title(1, "Nice Echo - live"));
+    }
+
+    #[test]
+    fn a_window_this_process_never_made_holds_no_keys() {
+        // The keyboard half, same witness: an absent window is unmarked, holds
+        // no focus anyone could read, cannot be handed one, and takes no claim
+        // — every answer false, none of them a crash.
+        assert!(!takes_keys(1));
+        assert!(!keys_held(1));
+        assert!(!hand_keys(1));
+        assert!(!claim_keys(1));
+    }
+}

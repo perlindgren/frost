@@ -54,7 +54,7 @@ pub trait WindowState: Send + Sync + 'static {
     /// Asked of every window, owned or hosted. A window this process owns is
     /// renamed from it directly; a hosted panel offers the same words to the
     /// host, which is a Nice one or does not know the arrangement (see
-    /// [`WindowState::host_took_title`], and `retrace`).
+    /// [`WindowState::host_took_title`], and `nice_common::frame`).
     fn title_suffix(&self) -> Option<String> {
         None
     }

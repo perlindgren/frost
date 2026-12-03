@@ -656,7 +656,7 @@ impl Drop for EditorFramePump {
 /// fifteen milliseconds after the previous one started, so even the fallback
 /// never adds a frame's overrun to its own wait.
 ///
-/// An editor whose owner claims its own pacing (`retrace::claim_pacing`,
+/// An editor whose owner claims its own pacing (`nice_common::frame::claim_pacing`,
 /// set by a plugin built on `nice-plugin` when it owns the window outright —
 /// never a panel hosted in someone else's window, which leaves the painting to
 /// its host) is left alone entirely: its owner posts a redraw per retrace, and
@@ -730,7 +730,7 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
                             // forced WM_PAINT over that clock would draw
                             // every frame twice. Third-party editors carry
                             // no mark and keep the full pump.
-                            self_paced = retrace::paced_by_owner(child);
+                            self_paced = nice_common::frame::paced_by_owner(child);
                             break;
                         }
                         // SAFETY: as for the first enumeration call above.

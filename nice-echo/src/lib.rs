@@ -173,7 +173,7 @@ pub struct EchoSharedState {
     /// - Saved preset Drum Classic 2`. The view states it whether or not this
     /// process owns a window, because both arrangements have a way to show it:
     /// the standalone's own title bar, and a Nice host's frame title, which the
-    /// host reads off the editor's window (see `retrace::offer_title`).
+    /// host reads off the editor's window (see `nice_common::frame::offer_title`).
     window_title: Mutex<Option<String>>,
     /// Whether the host has taken that caption and put it on the window above
     /// the editor. False until one does, so a panel hosted by somebody who does

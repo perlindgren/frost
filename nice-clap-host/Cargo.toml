@@ -14,6 +14,10 @@ harness = false
 raw-window-handle = "0.6"
 rtrb = "0.4"
 nice-rack-engine = { path = "../nice-rack-engine" }
+# The pacing claim this adapter reads before forcing a paint, and the retrace
+# clock it paces those paints by: the mark speaks through `nice_common::frame`
+# now, the wait still through `retrace`.
+nice-common = { path = "../nice-common" }
 retrace = { path = "../nice-tuner/crates/retrace" }
 clack-host = "=0.2.0"
 clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "state", "latency", "gui", "params", "raw-window-handle_06"] }

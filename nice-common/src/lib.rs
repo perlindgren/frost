@@ -16,6 +16,11 @@ pub mod chord;
 #[cfg(feature = "standalone")]
 pub mod control;
 pub mod dropdown;
+/// The arrangements between a hosted editor and the frame its host built —
+/// pacing claim, caption offer, keyboard hand. Ungated like [`history`],
+/// because the host wants them and every plugin wants them, and they need
+/// nothing but a window handle.
+pub mod frame;
 /// What a panel or a rack remembers, and how a step is folded, taken back and
 /// put back again. Ungated like `meter`: the host wants it and so does every
 /// plugin, and it needs nothing but a `Vec`.

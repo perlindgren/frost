@@ -354,7 +354,8 @@ pub fn window_hwnd(window: &impl HasWindowHandle) -> Option<isize> {
 /// The same test [`fill_plugin_child_at`] uses to decide what it may stretch,
 /// and the same one the host's paint helper uses to decide what to poke — here
 /// it answers "whose window is this?", which is what a host asks before
-/// accepting anything from it, such as a caption (see `retrace::take_title`).
+/// accepting anything from it, such as a caption (see
+/// `nice_common::frame::take_title`).
 #[cfg(windows)]
 pub fn plugin_child(frame: &impl HasWindowHandle) -> Option<isize> {
     use std::ptr::null;
