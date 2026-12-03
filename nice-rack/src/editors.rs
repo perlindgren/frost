@@ -339,6 +339,45 @@ impl Windows {
             }
         }
     }
+    /// Give the keyboard to the editor that asked for it, while its frame is
+    /// the focused window and the child does not already hold the keys.
+    ///
+    /// A frame's keys belong to nobody in the frame: the frame has no content,
+    /// the plugin's child window *is* the content, and Windows sends keys to
+    /// the focused window — which a click leaves here, a window with nothing
+    /// to type into. So where the child carries the [`retrace::takes_keys`]
+    /// mark, the focus goes to the child (`hand_keys` is the two-queue hand
+    /// retrace knows), and every later press arrives at the plugin's own
+    /// window procedure without this loop ever touching a key event. A
+    /// third-party child carries no mark and nothing is taken from the frame
+    /// for it — the old silence, kept on purpose for windows whose hosts
+    /// make their own arrangements.
+    #[cfg(windows)]
+    fn sync_keys(&mut self) {
+        for frame in self.windows.values() {
+            match frame {
+                Frame::Winit(window) => {
+                    if !window.has_focus() {
+                        continue;
+                    }
+                    let Some(child) = rack_window_input::plugin_child(window.as_ref()) else {
+                        continue;
+                    };
+                    if retrace::takes_keys(child) && !retrace::keys_held(child) {
+                        // Nothing to do with the answer: a hand that failed is
+                        // tried again next round by this same glance, which is
+                        // also how a child that is not focusable yet (a hidden
+                        // editor, say) is caught the moment it is.
+                        retrace::hand_keys(child);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                // The X11 shim's frames have no Win32 child to hand anything
+                // to; that platform's keys go wherever its own loop sends them.
+                Frame::X11(_) => {}
+            }
+        }
+    }
     pub fn close(&mut self, runtime: &mut Runtime) {
         #[cfg(target_os = "linux")]
         {
@@ -404,6 +443,10 @@ impl Windows {
         // What each panel has to say about itself, worn by the frame we built
         // for it where the panel offers it.
         self.sync_titles();
+        // And the keyboard, handed to the editor that asked for it while its
+        // frame holds the focus the click gave it.
+        #[cfg(windows)]
+        self.sync_keys();
         if let Some(session) = &mut runtime.session {
             for id in std::mem::take(&mut self.dismissed) {
                 session.close_editor(id);

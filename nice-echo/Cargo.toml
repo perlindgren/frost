@@ -36,6 +36,10 @@ standalone = ["nice-plugin/standalone",
 # inside the wrapper crate; nice-echo keeps denying it, and a window inside a
 # host is never touched — the host owns its children.
 unsafe = ["nice-plugin/unsafe"]
+# Compile the shared window layer's `NICE_TRACE` diagnostics into this plugin
+# (see `nice-plugin`'s `trace`): the size pump's steps, named once per cold
+# step rather than per pumped frame.
+trace = ["nice-plugin/trace"]
 
 [dependencies]
 nice-plugin = { path = "../nice-plugin" }

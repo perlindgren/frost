@@ -58,6 +58,13 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// when the words change.
     #[cfg(windows)]
     title_offered: std::cell::RefCell<Option<String>>,
+    /// Hosted Windows only: whether this window has been marked
+    /// [`retrace::claim_keys`] as the keyboard's home (see
+    /// [`PluginWindow::sync_keys`]). A claim is a window write like an offer
+    /// is, but needs no restating: it lands once, or it failed for the plain
+    /// reason that there was no window yet, and `draw` tries again.
+    #[cfg(windows)]
+    keys_claimed: Cell<bool>,
 }
 
 struct Engine<U: frost::Process + 'static> {
@@ -461,6 +468,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             title_applied: std::cell::RefCell::new(None),
             #[cfg(windows)]
             title_offered: std::cell::RefCell::new(None),
+            #[cfg(windows)]
+            keys_claimed: Cell::new(false),
         };
         this.frame.spawn_engine()?;
         #[cfg(all(windows, feature = "unsafe"))]
@@ -619,6 +628,34 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
                 .host_took_title(want.is_some() && retrace::title_taken(hwnd));
         }
     }
+
+    /// Say, to whoever built the window above this one, that the keyboard
+    /// belongs here: mark this window [`retrace::claim_keys`], once.
+    ///
+    /// The mark is the whole arrangement. A host of the family hands it the
+    /// focus while its own frame holds that focus, Windows then sends
+    /// `WM_KEYDOWN` and `WM_CHAR` to this window's own procedure, and
+    /// [`PluginWindow::on_event`] turns them into panel input the same way it
+    /// has always turned the mouse into panel input. A host that does not know
+    /// the arrangement never reads the mark and the panel's keys stay as mute
+    /// as they have always been in a foreign host — the arrangement needs no
+    /// answer back, so this claims once and asks nothing ever again.
+    ///
+    /// Made from `draw` rather than from `new` because while the host has not
+    /// yet given this window a parent there is no window here at all to mark;
+    /// a failed claim is the window not existing yet, and the next frame asks
+    /// once more until it lands.
+    #[cfg(windows)]
+    fn sync_keys(&self) {
+        if self.standalone || self.keys_claimed.get() {
+            return;
+        }
+        if let Some(hwnd) = pump_target(&self.window)
+            && retrace::claim_keys(hwnd)
+        {
+            self.keys_claimed.set(true);
+        }
+    }
 }
 
 #[cfg(all(windows, feature = "unsafe"))]
@@ -638,6 +675,8 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         #[cfg(all(windows, feature = "unsafe"))]
         self.track_geometry();
         self.sync_title();
+        #[cfg(windows)]
+        self.sync_keys();
         self.frame.tick()?;
         if let Some(size) = self.state.take_resize_request() {
             #[cfg(target_os = "macos")]
