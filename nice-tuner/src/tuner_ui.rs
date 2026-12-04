@@ -26,8 +26,10 @@ use nice_common::history::{Command, Direction, History};
 use pitch::freq_to_note;
 use std::sync::{Arc, atomic::Ordering};
 
-// Clarity gating lives in the detector (Config::min_clarity, audio thread);
-// the UI only freshness-gates + level-gates (see process()).
+// The only threshold in the whole tuner is the detector's own clarity check
+// (Config::min_clarity, audio thread): the panel adds no level limit of its
+// own, so a window the detector is confident about is a verdict whatever its
+// dB level (see process()).
 /// Edge scale factor: ±50 ¢ spans ±240 fit units (the ±320 half-width
 /// keeps margins). NOTE: cents→position is NOT linear — see
 /// [`cents_to_units`]; CENTS_PX only fixes the outer scale.
@@ -37,9 +39,6 @@ const GAUGE_HALF: f32 = 50.0 * CENTS_PX;
 /// Default A4 reference, in hertz (the panel can change it live:
 /// `Settings::a4_ref`).
 const A4_REF_HZ: f32 = 440.0;
-/// Default input gate, in dBFS (the panel can change it live:
-/// `Settings::gate_db`).
-const GATE_DB: f32 = -60.0;
 /// Default curvature knee of the gauge scale, in cents (the panel can
 /// change it live: `Settings::gauge_knee_cents`).
 const GAUGE_KNEE_CENTS: f32 = 5.0;
@@ -438,15 +437,12 @@ impl TunerUi {
         self.settings.muted = Some(muted);
         self.shared.muted.store(muted, Ordering::Relaxed);
         let a4 = host.params.a4_ref.value();
-        let gate = host.params.gate_db.value();
         self.settings.a4_ref = Some(a4);
-        self.settings.gate_db = Some(gate);
         self.settings.in_tune_cents = Some(host.params.in_tune_cents.value());
         self.settings.gauge_knee_cents = Some(host.params.gauge_knee_cents.value());
         self.shared
             .a4_ref_bits
             .store((a4 as f64).to_bits(), Ordering::Relaxed);
-        self.shared.gate_db.store(gate);
     }
 
     fn is_audio_field(dd: Dropdown) -> bool {
@@ -678,23 +674,19 @@ impl Process for TunerUi {
         // ---- read shared state (updated by analyze(), above) --------------
         // The detector already applied its clarity gate
         // (push_samples only yields confident windows), so "signal present"
-        // here = a *fresh* detection + level above the user gate.
+        // here is simply a *fresh* detection: nothing else decides whether
+        // the needle answers. A level threshold used to sit here — the input
+        // gate the panel once offered a choice of — and it did nothing the
+        // detector's own confidence check had not already done. So the test
+        // fits in one line: a detection under 500 ms old, and nothing else.
         let freq = self.shared.freq_hz.load();
-        let rms = self.shared.rms.load() as f64;
         let a4 = self.shared.a4_ref();
-        let gate_db = self.shared.gate_db.load() as f64;
-        let rms_db = if rms > 1e-7 {
-            20.0 * rms.log10()
-        } else {
-            -120.0
-        };
         let last_ms = self.shared.last_detection_ms.load(Ordering::Relaxed);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let fresh = last_ms != 0 && now_ms.saturating_sub(last_ms) < 500;
-        let signal = fresh && rms_db >= gate_db;
+        let signal = last_ms != 0 && now_ms.saturating_sub(last_ms) < 500;
 
         // ---- note latch / stability ---------------------------------------
         if let Some(note) = signal.then(|| freq_to_note(freq, a4)) {
@@ -1099,9 +1091,8 @@ impl Process for TunerUi {
         // only ever echoed the first. One green rail owns the row, the
         // listening signal's level and held peak, filling the row
         // border-inward as the drum's does with the knob's room taken out.
-        let meter_hovered =
-            self.meter
-                .draw(ctx, font, [0.0, meter_y], METER_HALF * fit, fit, GREEN);
+        self.meter
+            .draw(ctx, font, [0.0, meter_y], METER_HALF * fit, fit, GREEN);
         // The mute truth lives in one quiet word outboard of the rail's
         // right end: `out` in the caption's ink while the output answers,
         // `muted` in the amber of the silence it makes. The word is the
@@ -1156,22 +1147,21 @@ impl Process for TunerUi {
         }
         self.esc_held = esc;
         // Clicking a control where it is shown opens the setting it displays: the
-        // green band is the in-tune window, the gauge behind it its curve, the dB
-        // scale the gate, and the frequency column the A4 reference it is computed
-        // from. The inner region is tested first on purpose — the band sits inside
-        // the gauge, and the one you aimed at must be the one that answers.
+        // green band is the in-tune window, the gauge behind it its curve, and
+        // the frequency column the A4 reference it is computed from. The inner
+        // region is tested first on purpose — the band sits inside the gauge, and
+        // the one you aimed at must be the one that answers. (The meter opens
+        // nothing now — its gate stopped being a choice — it only reports.)
         // Selection goes through the same `pick` the settings page uses, so dirty
         // state, Apply and persistence cannot diverge between the two.
         let mouse = ctx.mouse_position();
-        // The band is the drawn band, the gauge reaches its outermost tick, the meter
-        // covers the bar and the numerals hung below it, and the frequency column
-        // takes the reference — all of it scaled by the same it the drawing uses.
+        // The band is the drawn band, the gauge reaches its outermost tick and
+        // the frequency column takes the reference — all of it scaled by the
+        // same fit the drawing uses.
         let wanted = if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
             Some(Dropdown::InTune)
         } else if point_in(mouse, 0.0, gauge_y, gauge_half, gauge_hh) {
             Some(Dropdown::GaugeCurve)
-        } else if meter_hovered {
-            Some(Dropdown::Gate)
         } else if point_in(mouse, column_x, column_bottom, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::A4)
         } else {
@@ -1253,12 +1243,11 @@ enum Dropdown {
     /// `process()` mirror feeds in host mode (see lib.rs).
     InputCh,
     A4,
-    Gate,
     /// Editor look/judgement params (verdict window, gauge steepness).
     InTune,
     GaugeCurve,
-    /// The output mute, as a row beside its four siblings — the same
-    /// BoolParam the OUT caption answers to.
+    /// The output mute, as a row beside its three siblings — the same
+    /// BoolParam the word at the meter's end answers to.
     Mute,
 }
 
@@ -1276,7 +1265,6 @@ fn setting_name(dd: Dropdown) -> &'static str {
         Dropdown::OutputRate => "OUTPUT SAMPLE RATE",
         Dropdown::InputCh => "INPUT CHANNEL",
         Dropdown::A4 => "A4 REFERENCE",
-        Dropdown::Gate => "INPUT GATE",
         Dropdown::InTune => "IN-TUNE WINDOW",
         Dropdown::GaugeCurve => "GAUGE CURVE",
         Dropdown::Mute => "OUTPUT MUTE",
@@ -1287,13 +1275,12 @@ fn setting_name(dd: Dropdown) -> &'static str {
 const A4_OPTIONS: [f32; 9] = [
     432.0, 438.0, 439.0, 440.0, 441.0, 442.0, 443.0, 444.0, 446.0,
 ];
-const GATE_OPTIONS: [f32; 7] = [-80.0, -70.0, -60.0, -50.0, -40.0, -30.0, -20.0];
 /// Verdict / green-band half-width choices, cents (3.0 = the original).
 const IN_TUNE_OPTIONS: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0];
 /// Gauge curvature knee choices, cents (5.0 = the original steep middle).
 const GAUGE_KNEE_OPTIONS: [f32; 6] = [3.0, 4.0, 5.0, 7.0, 10.0, 20.0];
 
-/// One act on one of the panel's five live controls, carrying both of its
+/// One act on one of the panel's four live controls, carrying both of its
 /// values.
 ///
 /// Both are carried because the state a step walks back to may have moved on:
@@ -1303,18 +1290,16 @@ const GAUGE_KNEE_OPTIONS: [f32; 6] = [3.0, 4.0, 5.0, 7.0, 10.0, 20.0];
 /// remembers. That is the rule [`nice_common::history`] is built on; what lives
 /// here is only this panel's vocabulary.
 ///
-/// The five are everything this panel lets a pointer change by itself: the A4
-/// reference on the frequency column, the input gate on the input meter, the
-/// in-tune window on the green band, the gauge curve on the gauge, and the
-/// output mute on that meter's caption. Each is chosen from a list of rows, or
-/// toggled — nothing on this panel travels under the pointer, and the wheel is
-/// read nowhere — so every step is an act already whole, and nothing folds.
+/// The four are everything this panel lets a pointer change by itself: the A4
+/// reference on the frequency column, the in-tune window on the green band, the
+/// gauge curve on the gauge, and the output mute on the word at the meter's
+/// end. Each is chosen from a list of rows, or toggled — nothing on this panel
+/// travels under the pointer, and the wheel is read nowhere — so every step is
+/// an act already whole, and nothing folds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     /// A4 reference, hertz.
     A4 { from: f32, to: f32 },
-    /// Input gate, dBFS.
-    Gate { from: f32, to: f32 },
     /// In-tune window, cents.
     InTune { from: f32, to: f32 },
     /// Gauge curve knee, cents.
@@ -1329,7 +1314,6 @@ impl Step {
     fn of(parameter: HostParameter, from: f32, to: f32) -> Self {
         match parameter {
             HostParameter::A4 => Step::A4 { from, to },
-            HostParameter::Gate => Step::Gate { from, to },
             HostParameter::InTune => Step::InTune { from, to },
             HostParameter::GaugeCurve => Step::GaugeCurve { from, to },
             HostParameter::Mute => Step::Mute { from, to },
@@ -1345,7 +1329,6 @@ impl Step {
         };
         match self {
             Step::A4 { from, to } => (HostParameter::A4, end(*from, *to)),
-            Step::Gate { from, to } => (HostParameter::Gate, end(*from, *to)),
             Step::InTune { from, to } => (HostParameter::InTune, end(*from, *to)),
             Step::GaugeCurve { from, to } => (HostParameter::GaugeCurve, end(*from, *to)),
             Step::Mute { from, to } => (HostParameter::Mute, end(*from, *to)),
@@ -1360,7 +1343,6 @@ impl Command for Step {
         // Mute has no dropdown — it is the caption, so it says the caption.
         match self {
             Step::A4 { to, .. } => format!("A4 REFERENCE {to:.0} Hz"),
-            Step::Gate { to, .. } => format!("INPUT GATE {to:.0} dB"),
             Step::InTune { to, .. } => format!("IN-TUNE WINDOW {to:.0} \u{a2}"),
             Step::GaugeCurve { to, .. } => format!("GAUGE CURVE {to:.0} \u{a2} knee"),
             Step::Mute { to, .. } => {
@@ -1390,7 +1372,6 @@ impl Command for Step {
     fn is_void(&self) -> bool {
         match self {
             Step::A4 { from, to }
-            | Step::Gate { from, to }
             | Step::InTune { from, to }
             | Step::GaugeCurve { from, to }
             | Step::Mute { from, to } => from == to,
@@ -2086,7 +2067,6 @@ impl TunerUi {
         if let Some(host) = &self.host_controls {
             for (parameter, value) in [
                 (HostParameter::A4, 440.0),
-                (HostParameter::Gate, -60.0),
                 (HostParameter::InTune, 3.0),
                 (HostParameter::GaugeCurve, 5.0),
             ] {
@@ -2106,7 +2086,6 @@ impl TunerUi {
         self.shared
             .a4_ref_bits
             .store(440f64.to_bits(), Ordering::Relaxed);
-        self.shared.gate_db.store(-60.0);
         self.refresh_devices();
         self.save_note = Some("Defaults selected — Apply to save".into());
     }
@@ -2129,9 +2108,6 @@ impl TunerUi {
             (self.settings.a4_ref.unwrap_or(440.0) as f64).to_bits(),
             Ordering::Relaxed,
         );
-        self.shared
-            .gate_db
-            .store(self.settings.gate_db.unwrap_or(-60.0));
         self.shared
             .input_channel
             .store(self.settings.input_channel.unwrap_or(1));
@@ -2240,7 +2216,6 @@ impl TunerUi {
             Dropdown::InputBuffer | Dropdown::OutputBuffer => self.buffer_default(dd)?.to_string(),
             Dropdown::InputCh => self.default_input_channel?.to_string(),
             Dropdown::A4 => "440".to_owned(),
-            Dropdown::Gate => "-60".to_owned(),
             Dropdown::InTune => format!("{IN_TUNE_CENTS:.0}"),
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
             Dropdown::Mute => "Off".to_owned(),
@@ -2315,10 +2290,6 @@ impl TunerUi {
                 .iter()
                 .map(|v| (format!("{v:.0} Hz"), format!("{v:.0}")))
                 .collect(),
-            Dropdown::Gate => GATE_OPTIONS
-                .iter()
-                .map(|v| (format!("{v:.0} dB"), format!("{v:.0}")))
-                .collect(),
             Dropdown::InTune => IN_TUNE_OPTIONS
                 .iter()
                 .map(|v| (format!("{v:.0} \u{a2}"), format!("{v:.0}")))
@@ -2342,11 +2313,7 @@ impl TunerUi {
         // its own row.
         if matches!(
             dd,
-            Dropdown::A4
-                | Dropdown::Gate
-                | Dropdown::InTune
-                | Dropdown::GaugeCurve
-                | Dropdown::Mute
+            Dropdown::A4 | Dropdown::InTune | Dropdown::GaugeCurve | Dropdown::Mute
         ) {
             return (opts, def_raw);
         }
@@ -2390,7 +2357,6 @@ impl TunerUi {
                 .map(|ch| ch.to_string())
                 .unwrap_or_default(),
             Dropdown::A4 => "440".to_owned(),
-            Dropdown::Gate => "-60".to_owned(),
             Dropdown::InTune => format!("{IN_TUNE_CENTS:.0}"),
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
             Dropdown::Mute => "0".to_owned(),
@@ -2457,7 +2423,6 @@ impl TunerUi {
                 .map(|ch| ch.to_string())
                 .unwrap_or_default(),
             Dropdown::A4 => (self.shared.a4_ref() as f32).to_string(),
-            Dropdown::Gate => format!("{:.0}", self.shared.gate_db.load()),
             Dropdown::InTune => format!(
                 "{:.0}",
                 self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32)
@@ -2635,9 +2600,6 @@ impl TunerUi {
             // through, and it records the step and persists it there.
             Dropdown::A4 => {
                 self.write_parameter(HostParameter::A4, raw.parse().unwrap_or(A4_REF_HZ))
-            }
-            Dropdown::Gate => {
-                self.write_parameter(HostParameter::Gate, raw.parse().unwrap_or(GATE_DB))
             }
             // Editor look/judgement: applied the instant they are picked
             // (draw + verdict re-read settings every frame).
@@ -2840,7 +2802,6 @@ impl TunerUi {
                 .map(|ch| format!("channel {ch}"))
                 .unwrap_or_else(|| "\u{2014}".into()),
             Dropdown::A4 => format!("{:.1} Hz", self.shared.a4_ref()),
-            Dropdown::Gate => format!("{:.0} dB", self.shared.gate_db.load()),
             Dropdown::InTune => format!(
                 "{:.0} \u{a2} window",
                 self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32)
@@ -2895,7 +2856,6 @@ impl TunerUi {
             || a.output_period_size != s.output_period_size
             || a.input_latency != s.input_latency
             || a.a4_ref != s.a4_ref
-            || a.gate_db != s.gate_db
             || a.input_channel != s.input_channel
             || a.in_tune_cents != s.in_tune_cents
             || a.gauge_knee_cents != s.gauge_knee_cents
@@ -2965,9 +2925,6 @@ impl TunerUi {
             (self.settings.a4_ref.unwrap_or(440.0) as f64).to_bits(),
             Ordering::Relaxed,
         );
-        self.shared
-            .gate_db
-            .store(self.settings.gate_db.unwrap_or(-60.0));
         self.audio_panel = Some(panel);
     }
 
@@ -3003,8 +2960,8 @@ impl TunerUi {
         // what I answer through, then the stream's shape. Then the panel's
         // own four settings — the ones a pointer on the face also reaches —
         // collected here because a page is where one goes to take stock of
-        // them together. The gate stays on the input meter alone: it is a
-        // property of listening, and it belongs to the rail that hears.
+        // them together. Nothing about listening is a row here: the meter
+        // reports the level and no longer asks what to ignore.
         const ROWS: [(&str, Dropdown); 13] = [
             ("Backend", Dropdown::Backend),
             ("Input device", Dropdown::Input),
@@ -3267,13 +3224,12 @@ impl TunerUi {
 }
 
 impl TunerUi {
-    /// Where one of the five stands right now, in the units its step carries.
+    /// Where one of the four stands right now, in the units its step carries.
     /// A setting the panel never decided resolves to the default its row shows,
     /// which is the same truth the drawing reads.
     fn parameter_value(&self, parameter: HostParameter) -> f32 {
         match parameter {
             HostParameter::A4 => self.shared.a4_ref() as f32,
-            HostParameter::Gate => self.shared.gate_db.load(),
             HostParameter::InTune => self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32),
             HostParameter::GaugeCurve => self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS),
             HostParameter::Mute => {
@@ -3286,7 +3242,7 @@ impl TunerUi {
         }
     }
 
-    /// The one door of the five live controls, which the pointer's acts and a
+    /// The one door of the four live controls, which the pointer's acts and a
     /// history walk both go through: the cell the audio thread and the drawing
     /// read, the setting they resolve from, the host parameter when this editor
     /// is embedded, and — from the main view of the standalone app — the
@@ -3306,10 +3262,6 @@ impl TunerUi {
                     .a4_ref_bits
                     .store((value as f64).to_bits(), Ordering::Relaxed);
                 self.settings.a4_ref = (value != A4_REF_HZ).then_some(value);
-            }
-            HostParameter::Gate => {
-                self.shared.gate_db.store(value);
-                self.settings.gate_db = (value != GATE_DB).then_some(value);
             }
             HostParameter::InTune => {
                 self.settings.in_tune_cents = (value != IN_TUNE_CENTS as f32).then_some(value);
@@ -3417,15 +3369,14 @@ impl TunerUi {
     }
 
     /// The panel's whole picture, in the vocabulary a preset is written in:
-    /// the five settings the face owns, each at the value the face itself
+    /// the four settings the face owns, each at the value the face itself
     /// shows, under the id the host sees — and [`Self::apply_picture`] is the
-    /// same vocabulary read back. The values are the plain numbers (Hz, dB,
+    /// same vocabulary read back. The values are the plain numbers (Hz and
     /// cents), the mute at 1 or 0, so a preset stays honest across a rebuild
     /// that reorders nothing but certainly renames no ids.
     fn capture_picture(&self) -> nice_common::presets::Values {
         vec![
             ("a4_ref".to_owned(), self.shared.a4_ref()),
-            ("gate".to_owned(), self.shared.gate_db.load() as f64),
             (
                 "in_tune_cents".to_owned(),
                 self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32) as f64,
@@ -3452,7 +3403,6 @@ impl TunerUi {
         for (id, value) in values {
             let parameter = match id.as_str() {
                 "a4_ref" => HostParameter::A4,
-                "gate" => HostParameter::Gate,
                 "in_tune_cents" => HostParameter::InTune,
                 "gauge_knee_cents" => HostParameter::GaugeCurve,
                 "mute" => HostParameter::Mute,
@@ -3471,7 +3421,6 @@ impl TunerUi {
         let born = crate::TunerParams::default();
         self.apply_picture(&nice_common::presets::Values::from([
             ("a4_ref".to_owned(), born.a4_ref.value() as f64),
-            ("gate".to_owned(), born.gate_db.value() as f64),
             (
                 "in_tune_cents".to_owned(),
                 born.in_tune_cents.value() as f64,
@@ -3593,7 +3542,6 @@ mod tests {
         let saved = crate::settings::Settings {
             preferences: crate::settings::TunerPreferences {
                 a4_ref: Some(432.0),
-                gate_db: Some(-48.0),
                 ..Default::default()
             },
             backend: Some("dummy".into()),
@@ -3609,7 +3557,6 @@ mod tests {
         assert_eq!(ui.settings, saved);
         assert_eq!(ui.saved, saved);
         assert_eq!(ui.shared.a4_ref(), 432.0);
-        assert_eq!(ui.shared.gate_db.load(), -48.0);
     }
 
     #[test]
@@ -3743,7 +3690,6 @@ mod tests {
         // values, not table positions — a preset written by this build stays
         // honest across a future rebuild that reorders a list.
         ui.write_parameter(HostParameter::A4, 442.0);
-        ui.write_parameter(HostParameter::Gate, -45.0);
         ui.write_parameter(HostParameter::InTune, 4.0);
         ui.write_parameter(HostParameter::Mute, 1.0);
         let picture = ui.capture_picture();
@@ -3754,7 +3700,6 @@ mod tests {
                 .map(|(_, value)| *value)
         };
         assert_eq!(value_of("a4_ref"), Some(442.0));
-        assert_eq!(value_of("gate"), Some(-45.0));
         assert_eq!(value_of("in_tune_cents"), Some(4.0));
         assert_eq!(value_of("gauge_knee_cents"), Some(5.0));
         assert_eq!(value_of("mute"), Some(1.0));
@@ -3831,7 +3776,6 @@ mod tests {
         assert!(ui.page == super::Page::Settings);
         for (dd, raw) in [
             (Dropdown::A4, "442"),
-            (Dropdown::Gate, "-40"),
             (Dropdown::InTune, "7"),
             (Dropdown::GaugeCurve, "10"),
         ] {
@@ -3848,7 +3792,6 @@ mod tests {
             *events.borrow(),
             vec![
                 (HostParameter::A4, 442.0),
-                (HostParameter::Gate, -40.0),
                 (HostParameter::InTune, 7.0),
                 (HostParameter::GaugeCurve, 10.0)
             ]
@@ -3857,14 +3800,13 @@ mod tests {
         ui.leave_settings();
         assert!(ui.page == super::Page::Main);
         assert_eq!(ui.saved, saved); // Host mode has no JSON save/commit operation.
-        assert_eq!(events.borrow().len(), 4); // Closing must not undo live host edits.
+        assert_eq!(events.borrow().len(), 3); // Closing must not undo live host edits.
         events.borrow_mut().clear();
         ui.reset_settings_draft();
         assert_eq!(
             *events.borrow(),
             vec![
                 (HostParameter::A4, 440.0),
-                (HostParameter::Gate, -60.0),
                 (HostParameter::InTune, 3.0),
                 (HostParameter::GaugeCurve, 5.0)
             ]
@@ -4451,25 +4393,20 @@ mod tests {
             from: 440.0,
             to: 432.0,
         };
-        let gate = Step::Gate {
-            from: -60.0,
-            to: -50.0,
-        };
         let window = Step::InTune { from: 3.0, to: 5.0 };
         let knee = Step::GaugeCurve { from: 5.0, to: 7.0 };
         let mute_on = Step::Mute { from: 0.0, to: 1.0 };
         let mute_off = Step::Mute { from: 1.0, to: 0.0 };
         assert_eq!(a4.label(), "A4 REFERENCE 432 Hz");
-        assert_eq!(gate.label(), "INPUT GATE -50 dB");
         assert_eq!(window.label(), format!("IN-TUNE WINDOW 5 {cents}"));
         assert_eq!(knee.label(), format!("GAUGE CURVE 7 {cents} knee"));
         assert_eq!(mute_on.label(), "OUTPUT — MUTED");
         assert_eq!(mute_off.label(), "OUTPUT — MUTE OFF");
 
-        // Nothing folds, because nothing travels: every one of the five is a row
+        // Nothing folds, because nothing travels: every one of the four is a row
         // the pointer chose, so a step belongs to no longer act and two choices
         // on one control stay two separate things to take back.
-        for step in [a4, gate, window, knee, mute_on] {
+        for step in [a4, window, knee, mute_on] {
             assert_eq!(step.gesture(), None, "{} claims an act", step.label());
         }
         // And a write that left the control where it stood is no step at all.
@@ -4509,31 +4446,32 @@ mod tests {
         use crate::host_controls::HostParameter;
         let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut ui = hosted_ui(events.clone());
-        let (a4, gate) = (
+        let (a4, window) = (
             row(&ui, Dropdown::A4, "442"),
-            row(&ui, Dropdown::Gate, "-40"),
+            row(&ui, Dropdown::InTune, "7"),
         );
         ui.pick(Dropdown::A4, a4);
-        ui.pick(Dropdown::Gate, gate);
+        ui.pick(Dropdown::InTune, window);
         events.borrow_mut().clear();
         ui.apply_history(Direction::Undo);
-        assert_eq!(*events.borrow(), vec![(HostParameter::Gate, -60.0)]);
-        assert_eq!(ui.settings.gate_db, None, "back to following the default");
-        assert_eq!(ui.shared.gate_db.load(), -60.0);
+        assert_eq!(*events.borrow(), vec![(HostParameter::InTune, 3.0)]);
+        assert_eq!(
+            ui.settings.in_tune_cents, None,
+            "back to following the default"
+        );
         // A walk is not an act: the record still holds the two picks and nothing
         // the walk itself wrote, so the next step back is the other click.
         ui.apply_history(Direction::Undo);
         assert_eq!(
             *events.borrow(),
-            vec![(HostParameter::Gate, -60.0), (HostParameter::A4, 440.0)]
+            vec![(HostParameter::InTune, 3.0), (HostParameter::A4, 440.0)]
         );
         assert_eq!(ui.settings.a4_ref, None);
         assert!(!ui.history.can_undo());
         ui.apply_history(Direction::Redo);
         ui.apply_history(Direction::Redo);
         assert_eq!(ui.shared.a4_ref(), 442.0);
-        assert_eq!(ui.shared.gate_db.load(), -40.0);
-        assert_eq!(ui.settings.gate_db, Some(-40.0));
+        assert_eq!(ui.settings.in_tune_cents, Some(7.0));
     }
 
     #[test]

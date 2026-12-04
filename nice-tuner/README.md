@@ -423,13 +423,13 @@ cog do the same two things for a pointer, and an arrow is dim when there is
 nothing that way to take.
 
 Every step here is one act already whole — one row of the A4 reference, the
-input gate, the in-tune window or the gauge curve, or one press of the output
-caption — so nothing folds: undoing twice takes back the last two choices, not
+in-tune window or the gauge curve, or one press of the word at the meter's end —
+so nothing folds: undoing twice takes back the last two choices, not
 the whole run of them. A walk writes the older value through the same door a
 click used, so it reaches the meter, the settings file and the host exactly as
 a click would.
 
-What the record holds is those five controls and nothing else: not which device
+What the record holds is those four controls and nothing else: not which device
 the app is listening to, not the window's size, not what the settings page holds
 in draft. It lives in this window's memory only, so a new window starts with
 nothing to undo.
@@ -438,7 +438,7 @@ nothing to undo.
 
 The standalone app's tuner screen has a settings cogwheel (top-right) opening a
 panel for **backend, sample rate, buffer size, input/output devices and
-channel — and the A4/gate params** — device dropdowns are enumerated live (ASIO
+channel — and the A4 reference** — device dropdowns are enumerated live (ASIO
 appears in Windows builds made with `--features standalone`, which brings ASIO
 with it). The ASIO rows are the
 registry's driver names, which loads nothing at all; channels, sample rate and
@@ -492,9 +492,10 @@ rather than once per row. Opening the stream asks that one driver again, through
   application ignores audio flags on its command line. Monitoring adds 5 ms of
   buffering unless the settings file specifies otherwise.
 - **Inside a DAW**, the cogwheel opens settings with editable A4 reference,
-  input gate, in-tune window, and gauge curve. Changes take effect immediately
+  in-tune window, gauge curve and output mute. Changes take effect immediately
   through host parameters, support automation, and are saved with the DAW project.
-  `DONE` or `BACK` closes the panel; `RESET` restores these four host parameters.
+  `DONE` or `BACK` closes the panel; `RESET` writes the built-in value of the
+  first three back through the host and leaves the mute where you left it.
   No standalone settings file is read or written. Host-controlled audio fields
   show the active input/output bus counts, sample rate, and block size, and are
   disabled. Before the first audio callback, the block field shows the host's
@@ -507,7 +508,7 @@ The standalone binary links the *same* lib as the CLAP/VST3 artifacts — same
 `TunerPlugin`, same editor/window code, same param objects, same RT
 discipline. What differs is the environment around it. In a plugin, the settings
 page changes parameters through nice-plug's host parameter API. In standalone,
-the A4/gate pickers write the very same shared atomics
+the A4 picker writes the very same shared atomic
 that `process()` mirrors from params in host mode (`process()` skips the
 mirror in standalone so your picks survive). Main-view picks take effect and save immediately in standalone mode.
 The audio panel’s `APPLY` tracks only audio changes.
@@ -523,7 +524,8 @@ The audio panel’s `APPLY` tracks only audio changes.
 The last two rows are environment properties only a real host can prove.
 One-time verification checklist in Reaper (load the CLAP from `target/bundled`):
 
-- [ ] A4 Reference + Gate appear in the host's param list; automation works.
+- [ ] A4 reference, in-tune window, gauge curve and mute appear in the host's
+      param list; automation works.
 - [ ] Close the plugin window while audio runs: no glitch; reopen: meter and
       needle resume (ring park/restore works).
 - [ ] Change the project sample rate (44.1 ↔ 96k): the detector rebuilds and
@@ -602,12 +604,16 @@ The repository's own hooks run on every push and cover the plugin too:
 bare `cargo test` in this workspace means the engine and its games and would
 pass without ever compiling this crate.
 
-### Output meter and mute
+### The meter and the mute
 
-The main view shows input and output meters side by side. Click the output meter
-or its label to switch Mute on/off. Input analysis continues while muted. The
-output meter measures the signal after muting; its peak hold decays normally.
-Mute defaults off and takes effect immediately. Standalone stores `muted` in
+The main view shows one meter: the signal the box listens to. A tuner passes its
+input through untouched, so a second bar could only ever have echoed the first,
+and the row the pair used to share now belongs to the one rail. The word at that
+rail's right end is the mute switch — `out` while the output answers, `muted` in
+the amber of the silence it makes — and clicking it switches Mute on and off.
+Input analysis continues while muted; the engine still measures the output, for
+whoever chases the numbers in a log, the face just paints no second bar. Mute
+defaults off and takes effect immediately. Standalone stores `muted` in
 its RON preferences; CLAP/VST3 expose the automatable boolean parameter `mute`,
 saved through the host's plugin state. Mute is separate from host bypass: bypass
 normally passes the input through, while mute writes silence to every output.

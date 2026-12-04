@@ -12,7 +12,6 @@ pub type Settings = nice_common::Settings<TunerPreferences>;
 pub struct TunerPreferences {
     pub muted: Option<bool>,
     pub a4_ref: Option<f32>,
-    pub gate_db: Option<f32>,
     pub in_tune_cents: Option<f32>,
     pub gauge_knee_cents: Option<f32>,
     /// The slot this panel last saved into or loaded from. The name lives
@@ -28,7 +27,6 @@ impl nice_common::Preferences for TunerPreferences {
     fn is_blank(&self) -> bool {
         self.muted.is_none()
             && self.a4_ref.is_none()
-            && self.gate_db.is_none()
             && self.in_tune_cents.is_none()
             && self.gauge_knee_cents.is_none()
             // A remembered slot alone is still a decision the player made.
@@ -52,6 +50,25 @@ mod tests {
         decode_ron_result(text).unwrap()
     }
 
+    /// A file written before the input gate retired must still open. The
+    /// preferences ride flattened into the settings map, so a key this build
+    /// no longer has a field for arrives as an unknown name and is dropped —
+    /// the honest outcome being that the player's A4, window and mute come
+    /// back whole and the threshold they once set simply stops being read.
+    #[test]
+    fn a_settings_file_naming_the_retired_gate_still_opens() {
+        let text = r#"(
+            muted: Some(true),
+            a4_ref: Some(432.0),
+            gate_db: Some(-40.0),
+            backend: Some("core-audio"),
+        )"#;
+        let restored = decode_ron(text);
+        assert_eq!(restored.backend.as_deref(), Some("core-audio"));
+        assert_eq!(restored.preferences.a4_ref, Some(432.0));
+        assert_eq!(restored.preferences.muted, Some(true));
+    }
+
     #[test]
     fn application_preferences_round_trip_through_ron() {
         let path = frost::scratch::claim("nice-tuner-ron").join("settings.ron");
@@ -60,7 +77,6 @@ mod tests {
             preferences: TunerPreferences {
                 muted: Some(true),
                 a4_ref: Some(432.0),
-                gate_db: Some(-40.0),
                 ..Default::default()
             },
             ..Default::default()

@@ -105,9 +105,6 @@ pub struct TunerSharedState {
     /// A4 reference frequency in Hz, mirrored from the param so the GUI can
     /// label notes with the user's tuning standard. Stored as bits of f64.
     pub a4_ref_bits: AtomicU64,
-    /// Gate threshold in dB, mirrored from the param for the GUI's
-    /// signal-present decision.
-    pub gate_db: AtomicCell<f32>,
     /// Sample rate reported by `activate()`; the UI-thread detector is
     /// (re)built against this value whenever it changes.
     pub sample_rate_hz: AtomicCell<f64>,
@@ -152,7 +149,6 @@ impl TunerSharedState {
             last_detection_ms: AtomicU64::new(0),
             window_title: std::sync::Mutex::new(None),
             a4_ref_bits: AtomicU64::new(440.0f64.to_bits()),
-            gate_db: AtomicCell::new(-60.0),
             sample_rate_hz: AtomicCell::new(0.0),
             input_channels: AtomicCell::new(0),
             output_channels: AtomicCell::new(0),
@@ -219,7 +215,7 @@ pub static STANDALONE_BOOT: std::sync::OnceLock<(settings::Settings, Option<Stri
     std::sync::OnceLock::new();
 
 /// Standalone param ownership: with no host to drive `FloatParam`s, the
-/// saved file (and later the settings page) owns A4/gate. Pure function of
+/// saved file (and later the settings page) owns A4. Pure function of
 /// (state, settings) so it is unit-testable without process-global mode.
 pub fn seed_standalone_params(shared: &TunerSharedState, s: &settings::Settings) {
     shared
@@ -229,9 +225,6 @@ pub fn seed_standalone_params(shared: &TunerSharedState, s: &settings::Settings)
         shared
             .a4_ref_bits
             .store((a4 as f64).to_bits(), Ordering::Relaxed);
-    }
-    if let Some(gate) = s.gate_db {
-        shared.gate_db.store(gate);
     }
     if let Some(ch) = s.input_channel {
         shared.input_channel.store(ch);
@@ -337,16 +330,7 @@ mod tests {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        assert_eq!(
-            ids,
-            [
-                "a4_ref",
-                "gate",
-                "in_tune_cents",
-                "gauge_knee_cents",
-                "mute"
-            ]
-        );
+        assert_eq!(ids, ["a4_ref", "in_tune_cents", "gauge_knee_cents", "mute"]);
         assert_eq!(params.in_tune_cents.value(), 3.0);
         assert_eq!(params.gauge_knee_cents.value(), 5.0);
     }
@@ -361,7 +345,6 @@ mod tests {
             &settings::Settings {
                 preferences: crate::settings::TunerPreferences {
                     a4_ref: Some(432.0),
-                    gate_db: Some(-45.0),
                     ..Default::default()
                 },
                 input_channel: Some(1),
@@ -369,13 +352,11 @@ mod tests {
             },
         );
         assert_eq!(shared.a4_ref(), 432.0);
-        assert_eq!(shared.gate_db.load(), -45.0);
         assert_eq!(shared.input_channel.load(), 1);
 
         // Absent fields must not clobber: values survive a seed pass.
         seed_standalone_params(&shared, &settings::Settings::default());
         assert_eq!(shared.a4_ref(), 432.0);
-        assert_eq!(shared.gate_db.load(), -45.0);
         assert_eq!(shared.input_channel.load(), 1);
     }
 }
@@ -420,9 +401,6 @@ pub struct TunerParams {
     /// A4 concert pitch reference, in Hz.
     #[id = "a4_ref"]
     pub a4_ref: FloatParam,
-    /// Detection gate in dBFS (audio passthrough is unaffected).
-    #[id = "gate"]
-    pub gate_db: FloatParam,
     #[id = "in_tune_cents"]
     pub in_tune_cents: FloatParam,
     #[id = "gauge_knee_cents"]
@@ -451,7 +429,7 @@ impl Default for TunerPlugin {
         let params = Arc::new(TunerParams::default());
         if STANDALONE_MODE.load(Ordering::Relaxed) {
             // Standalone: no host exists to move params, so the settings
-            // page owns A4/gate. Seed from the saved file; `process()`
+            // page owns A4. Seed from the saved file; `process()`
             // leaves the mirrors alone in this mode (see below).
             let (s, _warning) = settings::Settings::load();
             seed_standalone_params(&shared, &s);
@@ -496,16 +474,6 @@ impl Default for TunerParams {
             )
             .with_unit(" Hz")
             .with_step_size(0.1),
-            gate_db: FloatParam::new(
-                "Gate",
-                -60.0,
-                FloatRange::Linear {
-                    min: -80.0,
-                    max: -20.0,
-                },
-            )
-            .with_unit(" dB")
-            .with_step_size(1.0),
             in_tune_cents: FloatParam::new(
                 "In-tune Window",
                 3.0,
@@ -614,7 +582,6 @@ impl Plugin for TunerPlugin {
                 (self.params.a4_ref.value() as f64).to_bits(),
                 Ordering::Relaxed,
             );
-            self.shared.gate_db.store(self.params.gate_db.value());
             self.shared
                 .muted
                 .store(self.params.mute.value(), Ordering::Relaxed);
