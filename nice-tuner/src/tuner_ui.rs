@@ -1131,6 +1131,9 @@ enum Dropdown {
     /// Editor look/judgement params (verdict window, gauge steepness).
     InTune,
     GaugeCurve,
+    /// The output mute, as a row beside its four siblings — the same
+    /// BoolParam the OUT caption answers to.
+    Mute,
 }
 
 /// What a centred popup calls the setting it is offering: it floats in the middle
@@ -1150,6 +1153,7 @@ fn setting_name(dd: Dropdown) -> &'static str {
         Dropdown::Gate => "INPUT GATE",
         Dropdown::InTune => "IN-TUNE WINDOW",
         Dropdown::GaugeCurve => "GAUGE CURVE",
+        Dropdown::Mute => "OUTPUT MUTE",
     }
 }
 
@@ -2110,6 +2114,7 @@ impl TunerUi {
             Dropdown::Gate => "-60".to_owned(),
             Dropdown::InTune => format!("{IN_TUNE_CENTS:.0}"),
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
+            Dropdown::Mute => "Off".to_owned(),
         })
     }
 
@@ -2193,19 +2198,26 @@ impl TunerUi {
                 .iter()
                 .map(|v| (format!("{v:.0} \u{a2} knee"), format!("{v:.0}")))
                 .collect(),
+            Dropdown::Mute => vec![("Off".into(), "0".into()), ("Muted".into(), "1".into())],
         };
         // Raw value of the default row ("" when unknowable: the row
         // still exists — "\u{2014}" — and still means follow).
         let def_raw = self.default_raw(dd);
-        // The four tuner params are tables whose entries are the values themselves,
-        // the default included. A default row would lift `5` out of its place between
-        // 4 and 7 and put it on top, where it reads as a value the list was arranged
-        // around; they keep the table's own order, and the default is marked in place.
-        // Everything else — devices, rates, channels — has a default that is not one
-        // of its own options ("Default", "System default") and needs its own row.
+        // The tuner's live params are tables whose entries are the values
+        // themselves, the default included. A default row would lift `5` out
+        // of its place between 4 and 7 and put it on top, where it reads as
+        // a value the list was arranged around; they keep the table's own
+        // order, and the default is marked in place.
+        // Everything else — devices, rates, channels — has a default that is
+        // not one of its own options ("Default", "System default") and needs
+        // its own row.
         if matches!(
             dd,
-            Dropdown::A4 | Dropdown::Gate | Dropdown::InTune | Dropdown::GaugeCurve
+            Dropdown::A4
+                | Dropdown::Gate
+                | Dropdown::InTune
+                | Dropdown::GaugeCurve
+                | Dropdown::Mute
         ) {
             return (opts, def_raw);
         }
@@ -2252,6 +2264,7 @@ impl TunerUi {
             Dropdown::Gate => "-60".to_owned(),
             Dropdown::InTune => format!("{IN_TUNE_CENTS:.0}"),
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
+            Dropdown::Mute => "0".to_owned(),
         }
     }
 
@@ -2324,6 +2337,12 @@ impl TunerUi {
                 "{:.0}",
                 self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS)
             ),
+            Dropdown::Mute => (if self.shared.muted.load(Ordering::Relaxed) {
+                "1"
+            } else {
+                "0"
+            })
+            .to_owned(),
         }
     }
 
@@ -2501,6 +2520,9 @@ impl TunerUi {
                 HostParameter::GaugeCurve,
                 raw.parse().unwrap_or(GAUGE_KNEE_CENTS),
             ),
+            Dropdown::Mute => {
+                self.write_parameter(HostParameter::Mute, if raw == "1" { 1.0 } else { 0.0 })
+            }
         }
         self.open_dropdown = None;
         self.list_scroll = 0.0;
@@ -2698,6 +2720,13 @@ impl TunerUi {
                 "{:.0} \u{a2} knee",
                 self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS)
             ),
+            Dropdown::Mute => {
+                if self.shared.muted.load(Ordering::Relaxed) {
+                    "Muted".into()
+                } else {
+                    "Off".into()
+                }
+            }
         }
     }
 
@@ -2841,10 +2870,13 @@ impl TunerUi {
         }
         self.esc_held = esc;
 
-        // Audio only, in signal order: what feeds me, which channel of it, what I
-        // answer through, then the stream's shape. The four live params are not here
-        // any more - they are chosen on the main view, where their effect is shown.
-        const ROWS: [(&str, Dropdown); 9] = [
+        // Audio first, in signal order: what feeds me, which channel of it,
+        // what I answer through, then the stream's shape. Then the panel's
+        // own four settings — the ones a pointer on the face also reaches —
+        // collected here because a page is where one goes to take stock of
+        // them together. The gate stays on the input meter alone: it is a
+        // property of listening, and it belongs to the rail that hears.
+        const ROWS: [(&str, Dropdown); 13] = [
             ("Backend", Dropdown::Backend),
             ("Input device", Dropdown::Input),
             ("Input channel", Dropdown::InputCh),
@@ -2854,12 +2886,17 @@ impl TunerUi {
             ("Output buffer size", Dropdown::OutputBuffer),
             ("Input sample rate", Dropdown::Rate),
             ("Output sample rate", Dropdown::OutputRate),
+            ("In-tune window", Dropdown::InTune),
+            ("Gauge curve", Dropdown::GaugeCurve),
+            ("A4 frequency", Dropdown::A4),
+            ("Output mute", Dropdown::Mute),
         ];
-        // Standalone, nine rows fit above the bottom action buttons at the
-        // original window size, with no second block to separate from;
-        // hosted, the two block-size rows are absent (see `row_visible`) and
-        // the seven that remain are either the host's wiring or the
-        // operator's own choice — one honest kind or the other.
+        // Standalone, thirteen rows fit above the bottom action buttons at
+        // the design size, with room still over; hosted, the two block-size
+        // rows are absent (see `row_visible`), and what remains is the
+        // host's wiring above and the panel's own voice below — the four
+        // plugin settings answer to the operator in every mode, not to
+        // whoever owns the audio system.
         let rows = ROWS
             .into_iter()
             .filter(|(_, dd)| self.row_visible(*dd))
@@ -3408,6 +3445,41 @@ mod tests {
             assert_eq!(ui.settings, before);
         }
         assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_page_collects_the_settings_the_panel_owns_in_every_mode() {
+        // The four settings the face reaches by pointer are rows here too —
+        // and they keep answering to the operator hosted, because they are
+        // the plugin's voice, not the host's wiring.
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        for dd in [
+            Dropdown::InTune,
+            Dropdown::GaugeCurve,
+            Dropdown::A4,
+            Dropdown::Mute,
+        ] {
+            assert!(ui.row_visible(dd), "{dd:?} is absent from the page");
+            assert!(!ui.dropdown_disabled(dd), "{dd:?} is greyed hosted");
+        }
+        // The mute row carries the truth, its default is Off, and its pick
+        // walks the same parameter door every other live control uses —
+        // atom, draft and host all told, in one act.
+        assert_eq!(ui.current_raw(Dropdown::Mute), "0");
+        assert_eq!(ui.selected_index(Dropdown::Mute), 0);
+        assert_eq!(ui.value_text(Dropdown::Mute), "Off");
+        ui.pick(Dropdown::Mute, 1);
+        assert_eq!(ui.current_raw(Dropdown::Mute), "1");
+        assert_eq!(ui.value_text(Dropdown::Mute), "Muted");
+        assert!(
+            events
+                .borrow()
+                .contains(&(crate::host_controls::HostParameter::Mute, 1.0))
+        );
+        // And the walk back answers too — undo silences the claim again.
+        ui.apply_history(nice_common::history::Direction::Undo);
+        assert_eq!(ui.current_raw(Dropdown::Mute), "0");
     }
 
     #[test]
