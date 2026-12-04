@@ -8,7 +8,7 @@
 //!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   toolbar right, preset name left
 //!        ╭─────────╮
 //!   E2   │  ~wave~ │  +17.0¢    note · freq column left of the ring,
-//!  83.2 Hz ╲(ring)╱ A4=440      cents · A4 column right, on its centre line
+//!  83.2 Hz ╲(ring)╱ A4 440 Hz   cents · A4 column right, on its centre line
 //!        ╰─────────╯
 //!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −125.5
 //!     ▂▃▅─────────────────  out  one rail — the listening one, y −178; the
@@ -138,7 +138,9 @@ const RING_R: f32 = 142.5;
 /// The columns flanking the ring: their centre line and the two row heights
 /// on either side of the ring's centre (+69.5), and the largest tabular
 /// pitch a column can print and still stop short of ring ink on one side and
-/// the window margin on the other. `METER_HALF` is the same maths at the
+/// the window margin on the other — a pair of nine-slot rows (`832.1 Hz` and
+/// `A4 440 Hz`) reaching ±294 with seventeen units of margin left, twenty-two
+/// clear of the ring. `METER_HALF` is the same maths at the
 /// bottom of the canvas: with the pair down to one rail — a tuner passes its
 /// signal through, so the second bar only ever echoed the first — the rail
 /// keeps the row the two bars and their gap used to span, and the mute word
@@ -1053,7 +1055,7 @@ impl Process for TunerUi {
             column_x,
             column_top,
             &cents_s,
-            '.',
+            Some('.'),
             30.0 * fit,
             600.0,
             main,
@@ -1061,14 +1063,14 @@ impl Process for TunerUi {
         );
         // Frequency and reference, the pair the old centred line carried
         // through one midpoint dot: now each owns its column, the decimal
-        // pinned on the dot and the reference's digits on the '='.
+        // pinned on the dot and the reference centred on the column it fills.
         let freq_s = frequency_readout(signal.then_some(self.freq_shown));
         self.draw_tabular(
             ctx,
             -column_x,
             column_bottom,
             &freq_s,
-            '.',
+            Some('.'),
             26.0 * fit,
             550.0,
             DIM,
@@ -1080,7 +1082,7 @@ impl Process for TunerUi {
             column_x,
             column_bottom,
             &a4_s,
-            '=',
+            None,
             26.0 * fit,
             550.0,
             DIM,
@@ -1517,11 +1519,15 @@ fn trim_zeros(s: &str) -> String {
 }
 
 /// Place the requested anchor glyph at the origin, or center the slots if it
-/// is absent (the idle cents dash). Blanks occupy slots without being drawn.
-fn tabular_glyphs(text: &str, pitch: f32, anchor: char) -> impl Iterator<Item = (char, f32)> + '_ {
-    let anchor = text
-        .chars()
-        .position(|ch| ch == anchor)
+/// is absent (the idle cents dash, and any cell whose slot count never
+/// changes). Blanks occupy slots without being drawn.
+fn tabular_glyphs(
+    text: &str,
+    pitch: f32,
+    anchor: Option<char>,
+) -> impl Iterator<Item = (char, f32)> + '_ {
+    let anchor = anchor
+        .and_then(|want| text.chars().position(|ch| ch == want))
         .map_or_else(|| (text.chars().count() as f32 - 1.0) / 2.0, |i| i as f32);
     text.chars()
         .enumerate()
@@ -1536,10 +1542,14 @@ fn frequency_readout(frequency: Option<f64>) -> String {
     format!("{frequency} Hz")
 }
 
-/// The reference column: the digits pivot on the `=`, so raising the pitch
-/// to 442 swaps glyphs right of it and the cell never stirs.
+/// The reference column: `A4 440 Hz`. The reference is always three digits —
+/// the parameter runs 415 to 466 Hz — so this cell is nine slots wide at
+/// every setting and nothing inside it ever changes length. It is drawn on
+/// its own centre rather than pivoted on a glyph: raising the pitch to 442
+/// swaps one digit in its own slot, the label and the unit hold theirs, and
+/// the cell's outer edges land where the frequency column's already land.
 fn a4_readout(a4: f64) -> String {
-    format!("A4={a4:.0}")
+    format!("A4 {a4:.0} Hz")
 }
 
 fn fmt_rate(r: f32) -> String {
@@ -2622,7 +2632,9 @@ impl TunerUi {
     /// Draw `text` glyph-by-glyph on a fixed advance pitch (FiraCode is
     /// monospaced, so one digit's width is THE pitch). Each glyph is
     /// ink-centered inside its own slot. The selected anchor stays fixed when
-    /// signs, hidden zeros or the number of digits change. Whole-string `ctx.text`
+    /// signs, hidden zeros or the number of digits change; `None` centres the
+    /// whole run of slots, which is the right pivot for a cell that never
+    /// changes length. Whole-string `ctx.text`
     /// cannot promise that: its centering follows the ink box, and glyph ink
     /// varies (+ vs −, and future fonts).
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
@@ -2632,7 +2644,7 @@ impl TunerUi {
         cx: f32,
         cy: f32,
         text: &str,
-        anchor: char,
+        anchor: Option<char>,
         size: f32,
         weight: f32,
         color: Color,
@@ -4260,7 +4272,7 @@ mod tests {
 
     #[test]
     fn cents_decimal_replaces_idle_dash_at_the_same_position() {
-        let idle: Vec<_> = tabular_glyphs("—", 12.0, '.').collect();
+        let idle: Vec<_> = tabular_glyphs("—", 12.0, Some('.')).collect();
         assert_eq!(idle, [('—', 0.0)]);
         for (reading, visible) in [
             ("+00.0¢", "+0.0¢"),
@@ -4270,7 +4282,7 @@ mod tests {
             ("+100.0¢", "+100.0¢"),
         ] {
             let text = trim_zeros(reading);
-            let glyphs: Vec<_> = tabular_glyphs(&text, 12.0, '.').collect();
+            let glyphs: Vec<_> = tabular_glyphs(&text, 12.0, Some('.')).collect();
             assert_eq!(
                 glyphs.iter().find(|(ch, _)| *ch == '.').unwrap().1,
                 idle[0].1
@@ -4289,7 +4301,7 @@ mod tests {
         // slot. Past 10 000 Hz the digits would grow a slot; the tuner's
         // 30–2100 Hz range never gets there.
         let position = |text: &str, ch| {
-            tabular_glyphs(text, 12.0, '.')
+            tabular_glyphs(text, 12.0, Some('.'))
                 .find(|(glyph, _)| *glyph == ch)
                 .map(|(_, x)| x)
         };
@@ -4315,22 +4327,28 @@ mod tests {
     }
 
     #[test]
-    fn the_reference_column_pivots_on_the_equals() {
-        // Raising the pitch changes one digit and nothing else: the '='
-        // holds the cell, and every other glyph keeps its slot.
-        let base: Vec<_> = tabular_glyphs(&a4_readout(440.0), 12.0, '=').collect();
-        let raised: Vec<_> = tabular_glyphs(&a4_readout(442.0), 12.0, '=').collect();
+    fn the_reference_column_never_stirs_whatever_the_pitch_is_set_to() {
+        // `A4`, three digits, `Hz`: nine slots at every setting the parameter
+        // allows (it runs 415 to 466), so centring the run of slots holds the
+        // label and the unit still while the digits swap in place.
+        for a4 in [415.0, 440.0, 440.5, 442.0, 466.0] {
+            assert_eq!(a4_readout(a4).chars().count(), 9, "{a4}");
+        }
+        assert_eq!(a4_readout(440.0), "A4 440 Hz");
+        let offsets = |glyphs: &[(char, f32)]| glyphs.iter().map(|(_, x)| *x).collect::<Vec<_>>();
+        let base: Vec<_> = tabular_glyphs(&a4_readout(440.0), 12.0, None).collect();
+        let raised: Vec<_> = tabular_glyphs(&a4_readout(432.0), 12.0, None).collect();
+        assert_eq!(offsets(&base), offsets(&raised));
+        // Nine slots at pitch 12 reach ±48 either way of the column's centre.
         assert_eq!(
-            base.iter().map(|(_, x)| *x).collect::<Vec<_>>(),
-            raised.iter().map(|(_, x)| *x).collect::<Vec<_>>(),
+            (base.first().unwrap().1, base.last().unwrap().1),
+            (-48.0, 48.0),
+            "centred, and no wider than the frequency column beside it"
         );
+        // Spaces hold a slot without being drawn.
         assert_eq!(
             base.into_iter().map(|(ch, _)| ch).collect::<String>(),
-            "A4=440"
-        );
-        assert_eq!(
-            raised.into_iter().map(|(ch, _)| ch).collect::<String>(),
-            "A4=442"
+            "A4440Hz"
         );
     }
 
