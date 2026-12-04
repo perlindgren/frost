@@ -17,6 +17,7 @@ pub(crate) fn create(params: Arc<TunerParams>, shared: Arc<TunerSharedState>) ->
         move |context, chords| {
             let mut ui = crate::tuner_ui::TunerUi::new(Arc::clone(&shared), nice_plugin::font());
             ui.set_chords(chords);
+            ui.set_params(Arc::clone(&params));
             if let Some(context) = context {
                 ui.set_host_controls(crate::host_controls::HostControls::new(
                     Arc::clone(&params),
@@ -53,6 +54,13 @@ impl nice_plugin::WindowState for TunerSharedState {
     fn set_open(&self, value: bool) {
         self.open.store(value, Ordering::Release);
     }
+    /// The caption's tail the view stated last — the preset slot this panel
+    /// stands under. Asked by `nice-plugin` of this window, owned or hosted:
+    /// the standalone renames its own title bar from it, and a rack of this
+    /// family puts the same words on the module's tab.
+    fn title_suffix(&self) -> Option<String> {
+        self.window_title.lock().unwrap().clone()
+    }
     fn standalone(&self) -> bool {
         cfg!(feature = "standalone") && crate::STANDALONE_MODE.load(Ordering::Relaxed)
     }
@@ -88,5 +96,22 @@ impl nice_plugin::WindowState for TunerSharedState {
                 ));
             *self.pending_geom.lock().unwrap() = g.x.zip(g.y);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TunerSharedState;
+    use nice_plugin::WindowState;
+
+    #[test]
+    fn the_window_title_carries_the_caption_the_view_stated() {
+        // The window layer renames from what the panel leaves in
+        // `window_title`: bare until a slot is first claimed, the slot's
+        // name after — the same words standalone and rack read side by side.
+        let shared = TunerSharedState::new();
+        assert_eq!(shared.title_suffix(), None);
+        *shared.window_title.lock().unwrap() = Some("Open A".into());
+        assert_eq!(shared.title_suffix().as_deref(), Some("Open A"));
     }
 }

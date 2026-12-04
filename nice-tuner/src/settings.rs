@@ -15,6 +15,12 @@ pub struct TunerPreferences {
     pub gate_db: Option<f32>,
     pub in_tune_cents: Option<f32>,
     pub gauge_knee_cents: Option<f32>,
+    /// The slot this panel last saved into or loaded from. The name lives
+    /// with the plugin state (the `#[persist]` field on `TunerParams`), and
+    /// the standalone mirrors it here because the settings file is the
+    /// standalone's session — so a reopened window opens knowing its own
+    /// name, as it does under a host.
+    pub current_preset: Option<String>,
 }
 impl nice_common::Preferences for TunerPreferences {
     const FILE_NAME: &'static str = FILE_NAME;
@@ -25,6 +31,8 @@ impl nice_common::Preferences for TunerPreferences {
             && self.gate_db.is_none()
             && self.in_tune_cents.is_none()
             && self.gauge_knee_cents.is_none()
+            // A remembered slot alone is still a decision the player made.
+            && self.current_preset.is_none()
     }
 }
 

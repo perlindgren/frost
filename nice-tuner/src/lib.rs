@@ -97,6 +97,11 @@ pub struct TunerSharedState {
     /// treats the signal as absent when this goes stale (the detector only
     /// reports confident windows).
     pub last_detection_ms: AtomicU64,
+    /// The caption the view stated last — the preset slot it stands under.
+    /// `nice-plugin` reads it back through `WindowState::title_suffix` every
+    /// frame: the standalone renames its window from it, and a host of this
+    /// family is offered the same words (see the echo's same arrangement).
+    pub window_title: std::sync::Mutex<Option<String>>,
     /// A4 reference frequency in Hz, mirrored from the param so the GUI can
     /// label notes with the user's tuning standard. Stored as bits of f64.
     pub a4_ref_bits: AtomicU64,
@@ -145,6 +150,7 @@ impl TunerSharedState {
             window_pos: std::sync::Mutex::new(None),
             pending_geom: std::sync::Mutex::new(None),
             last_detection_ms: AtomicU64::new(0),
+            window_title: std::sync::Mutex::new(None),
             a4_ref_bits: AtomicU64::new(440.0f64.to_bits()),
             gate_db: AtomicCell::new(-60.0),
             sample_rate_hz: AtomicCell::new(0.0),
@@ -424,6 +430,14 @@ pub struct TunerParams {
     /// Output silence, independently of analysis and host bypass.
     #[id = "mute"]
     pub mute: BoolParam,
+
+    /// The slot this panel last saved into or loaded from — the name the
+    /// corner shows. Not a parameter no host turns: it is the plugin's own
+    /// state, written down beside the parameters by every DAW and the rack
+    /// and brought back with the session, so a reopened panel opens knowing
+    /// its own name. The standalone keeps the same name in its settings file.
+    #[persist = "current_preset"]
+    pub current_preset: std::sync::RwLock<Option<String>>,
 }
 
 impl Default for TunerPlugin {
@@ -434,12 +448,22 @@ impl Default for TunerPlugin {
         let (producer, consumer) = rtrb::RingBuffer::new(1 << 15);
         let shared = Arc::new(TunerSharedState::new());
         shared.put_consumer(consumer);
+        let params = Arc::new(TunerParams::default());
         if STANDALONE_MODE.load(Ordering::Relaxed) {
             // Standalone: no host exists to move params, so the settings
             // page owns A4/gate. Seed from the saved file; `process()`
             // leaves the mirrors alone in this mode (see below).
             let (s, _warning) = settings::Settings::load();
             seed_standalone_params(&shared, &s);
+            // The remembered slot comes back the same way: the settings file
+            // is this mode's session, and the name row reads the same field
+            // a host's state blob restores.
+            if let Some(name) = s.preferences.current_preset.clone() {
+                *params
+                    .current_preset
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(name);
+            }
             #[cfg(feature = "standalone")]
             if let Some((applied, _)) = STANDALONE_BOOT.get() {
                 shared
@@ -448,7 +472,7 @@ impl Default for TunerPlugin {
             }
         }
         Self {
-            params: Arc::new(TunerParams::default()),
+            params,
             shared,
             audio_ring: producer,
             tp_in: TruePeak::new(),
@@ -502,6 +526,7 @@ impl Default for TunerParams {
             )
             .with_unit(" cents")
             .with_step_size(1.0),
+            current_preset: std::sync::RwLock::new(None),
         }
     }
 }

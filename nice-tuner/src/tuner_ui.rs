@@ -212,6 +212,19 @@ pub struct TunerUi {
     /// out of the operator's hand. Recording is off while it is set, which is
     /// what keeps an undo from writing itself down as a step.
     replaying: bool,
+    // ---- presets: the pictures this panel keeps, and the slot it stands under ----
+    /// The plugin's own parameters, held for one piece of state they carry:
+    /// the name of the slot this panel last saved into or loaded from. A
+    /// host's blob restores it hosted, the settings file standalone, and
+    /// `stored_preset` reads whichever road brought it back.
+    params: Option<Arc<crate::TunerParams>>,
+    /// The module that runs the save and load flows — the lists, the naming,
+    /// the file. This panel owns the two icons at the corner and the
+    /// contract behind them: the picture kept, the road to it behind the
+    /// player, and the new name carried wherever the plugin's state goes.
+    saver: nice_common::presets::Saver,
+    save_hot: bool,
+    load_hot: bool,
     // ---- settings page (host audio fields are read-only) ----
     page: Page,
     prev_mouse_down: bool,
@@ -331,6 +344,10 @@ impl TunerUi {
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
+            params: None,
+            saver: nice_common::presets::Saver::new("nice-tuner-presets.ron"),
+            save_hot: false,
+            load_hot: false,
             page: Page::Main,
             prev_mouse_down: false,
             settings: Settings::default(),
@@ -393,6 +410,14 @@ impl TunerUi {
         self.sync_host_settings();
         self.applied = self.settings.clone();
         self.saved = self.settings.clone();
+    }
+
+    /// The parameters whose state names the slot this panel stands under.
+    /// Standalone they ride in from the plugin's boot; hosted, from the
+    /// same Arc the host turns — the name row and the window caption ask
+    /// them where a reopened panel would otherwise open nameless.
+    pub fn set_params(&mut self, params: Arc<crate::TunerParams>) {
+        self.params = Some(params);
     }
 
     fn is_hosted(&self) -> bool {
@@ -637,6 +662,11 @@ impl Process for TunerUi {
         // its rows are a draft of the audio setup, not the live controls, so an
         // ask that arrived while it was up is drained and dropped, not deferred.
         let ask = self.chords.take();
+        // A name field that is open owns every key: a Ctrl-Z typed toward
+        // half a preset name belongs to the naming, not to the stack — so
+        // the chord is drained and dropped, not deferred. (The same law the
+        // settings page states for its own rows, one layer further up.)
+        let ask = if self.saver.naming() { None } else { ask };
         if self.page == Page::Main
             && let Some(direction) = ask
         {
@@ -742,6 +772,30 @@ impl Process for TunerUi {
                 // pointer while it is open, so the pair waits for it to close.
                 self.chords.note(direction);
             }
+            let mouse = ctx.mouse_position();
+            // The preset icons answer next to the arrows: the disk only while
+            // there is work to keep, the folder always — there is always a
+            // picture to come back to. Both open the module's list, and the
+            // module runs everything after that — the naming, the file, the
+            // contract. While a list is up it owns the pointer, and while a
+            // dropdown is up the corner waits with the arrows: no double-ask.
+            let list_up = self.saver.active();
+            if clicked
+                && self.open_dropdown.is_none()
+                && !list_up
+                && let Some(at) = mouse
+            {
+                if self.history.can_undo() && nice_common::presets::Saver::save_hit(&arrows, at) {
+                    self.saver.open();
+                } else if nice_common::presets::Saver::load_hit(&arrows, at) {
+                    self.saver.open_load();
+                }
+            }
+            self.save_hot = self.history.can_undo()
+                && !list_up
+                && mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
+            self.load_hot = !list_up
+                && mouse.is_some_and(|at| nice_common::presets::Saver::load_hit(&arrows, at));
             let hov = point_in(ctx.mouse_position(), cog[0], cog[1], cog_grab, cog_grab);
             ctx.text(
                 cog[0],
@@ -755,11 +809,89 @@ impl Process for TunerUi {
                 if hov { AMBER } else { nice_common::style::LIVE },
                 0.41,
             );
-            // Drawn here rather than at the end of the frame because this
-            // frame returns early in more than one place below — a click on
-            // the mute caption must not blank the corner for a frame.
-            nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
-            arrows.draw(ctx, &self.icon_font, &self.history, ctx.mouse_position());
+            // The name this panel stands under, printed in the corner's top
+            // left — where the hosted audio summary used to stand, whose rows
+            // are read on the settings page now. A name is identity, so it
+            // wears the name row's weight and ink; a too-long slot ends in
+            // dots before the load icon's margin, the same boundary the
+            // summary measured itself against. The caption rides with it:
+            // the window layer (or a rack that asks) says the same words.
+            self.state_caption();
+            let corner = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
+            let room = (corner - 8.0 - (-w / 2.0 + 16.0 * fit)).max(1.0);
+            let name_size = 16.2 * fit;
+            let name = nice_common::presets::ellipsize(
+                &mut |text: &str, size| ctx.text_width(&self.font, text, size, 700.0),
+                &self.caption(),
+                name_size,
+                room,
+            );
+            let half = ctx.text_width(&self.font, &name, name_size, 700.0) / 2.0;
+            ctx.text(
+                -w / 2.0 + 16.0 * fit + half,
+                h / 2.0 - 18.0 * fit,
+                &self.font,
+                name,
+                name_size,
+                700.0,
+                FG,
+                0.4,
+            );
+            arrows.draw(ctx, &self.icon_font, &self.history, mouse);
+            // The two icons and, while either list is open, the list itself:
+            // the module owns the drawing and the flows, and this panel hands
+            // it the picture and the frame's click and receives the outcome.
+            // The popup rides at the popups' depth, so frost's sort puts it
+            // over the face wherever this runs — the place here is chosen
+            // only so it runs before every early return below, and a list
+            // never blanks for a frame.
+            self.saver.remember(self.stored_preset());
+            let picture = if self.saver.active() {
+                self.capture_picture()
+            } else {
+                Vec::new()
+            };
+            let outcome = self.saver.chrome(
+                ctx,
+                &self.font,
+                &self.icon_font,
+                [w, h],
+                fit,
+                &arrows,
+                self.history.can_undo(),
+                self.save_hot,
+                self.load_hot,
+                clicked,
+                dt,
+                move || picture,
+            );
+            match outcome {
+                Some(nice_common::presets::Outcome::Saved { name }) => {
+                    // The contract, discharged by the panel: the picture is
+                    // kept, the road to it is behind the player, and the
+                    // name goes wherever this plugin's state goes — the
+                    // host's blob hosted, the settings file standalone.
+                    self.history = History::default();
+                    self.store_preset(Some(name));
+                    self.commit_live_preferences();
+                }
+                Some(nice_common::presets::Outcome::Loaded { name, values }) => {
+                    // A load is a save read backwards — and the `Default` row
+                    // carries neither name nor numbers: the panel's own
+                    // factory picture answers, under the module's word, so
+                    // the offer and the answer read alike.
+                    if values.is_empty() {
+                        self.load_default();
+                    } else {
+                        self.apply_picture(&values);
+                    }
+                    self.history = History::default();
+                    let stored = name.unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
+                    self.store_preset(Some(stored));
+                    self.commit_live_preferences();
+                }
+                None => {}
+            }
             if hov && clicked {
                 self.open_settings_page();
                 return;
@@ -1015,11 +1147,15 @@ impl Process for TunerUi {
             24.0 * fit,
             10.0 * fit,
         );
-        if clicked && self.open_dropdown.is_none() && (output_hovered || out_caption_hovered) {
-            self.set_muted(!muted);
-            return;
-        }
-        if (output_hovered || out_caption_hovered) && self.open_dropdown.is_none() {
+        // Asked, not yet answered: the toggle runs at the frame's click
+        // routing below, where the preset list — if one is up — outranks it
+        // for the pointer, as it outranks everything drawn under its popup.
+        let mute_asked =
+            clicked && self.open_dropdown.is_none() && (output_hovered || out_caption_hovered);
+        if (output_hovered || out_caption_hovered)
+            && self.open_dropdown.is_none()
+            && !self.saver.active()
+        {
             nice_common::tooltip::draw(
                 ctx,
                 font,
@@ -1074,22 +1210,32 @@ impl Process for TunerUi {
                 clicked,
             );
         }
-        if clicked && !consumed {
-            match wanted {
-                Some(dd) if self.open_dropdown == Some(dd) => self.open_dropdown = None,
-                Some(dd) => {
-                    self.open_dropdown = Some(dd);
-                    self.list_scroll = 0.0;
-                    self.dropdown_scroll_drag = false;
+        // One owner per click: a preset list that is up has the pointer (the
+        // module read this same press at the corner), and its popup outranks
+        // every region under it. Otherwise the mute asked first — and the
+        // regions answer only what the mute and the dropdown both refused.
+        if clicked && !consumed && !self.saver.active() {
+            if mute_asked {
+                self.set_muted(!muted);
+            } else {
+                match wanted {
+                    Some(dd) if self.open_dropdown == Some(dd) => self.open_dropdown = None,
+                    Some(dd) => {
+                        self.open_dropdown = Some(dd);
+                        self.list_scroll = 0.0;
+                        self.dropdown_scroll_drag = false;
+                    }
+                    None => self.open_dropdown = None,
                 }
-                None => self.open_dropdown = None,
             }
         }
         // Hovering one of those regions says what it is and what it currently holds,
         // in the same words the dropdown will use, so the click is not a guess about
-        // an unlabelled strip of pixels. Suppressed while a dropdown is open: the
-        // popup covers this part of the view and a tooltip under it would be noise.
+        // an unlabelled strip of pixels. Suppressed while a dropdown is open — the
+        // popup covers this part of the view and a tooltip under it would be noise —
+        // and while a preset list is open, whose words are already on the screen.
         if self.open_dropdown.is_none()
+            && !self.saver.active()
             && let (Some(dd), Some(_)) = (wanted, mouse)
         {
             let mut rows = self.dropdown_rows(dd).0;
@@ -1974,6 +2120,9 @@ impl TunerUi {
             window,
             ..Default::default()
         };
+        // The remembered slot is not a default to restore — it is the name
+        // of the picture last kept, and RESET has not made one disappear.
+        self.settings.preferences.current_preset = self.stored_preset();
         self.shared
             .a4_ref_bits
             .store(440f64.to_bits(), Ordering::Relaxed);
@@ -3260,6 +3409,126 @@ impl TunerUi {
         self.write_parameter(HostParameter::Mute, if muted { 1.0 } else { 0.0 });
     }
 
+    // ---- presets: the picture, the slot, the caption ----------------------
+
+    /// The slot name the plugin's state carries: a DAW or the rack restored
+    /// it with the session, the standalone seeded it from the settings file.
+    /// `None` until the first save or load — the panel belongs to no slot.
+    fn stored_preset(&self) -> Option<String> {
+        let params = self.params.as_ref()?;
+        match params.current_preset.read() {
+            Ok(name) => name.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Say which slot this picture is kept under: in the plugin's state,
+    /// where the host's blob will carry it, and in the draft, whose next
+    /// commit mirrors it into the settings file — the standalone's own
+    /// session. One statement, both roads.
+    fn store_preset(&mut self, name: Option<String>) {
+        if let Some(params) = &self.params {
+            match params.current_preset.write() {
+                Ok(mut slot) => *slot = name.clone(),
+                Err(poisoned) => *poisoned.into_inner() = name.clone(),
+            }
+        }
+        self.settings.preferences.current_preset = name;
+    }
+
+    /// The panel's whole picture, in the vocabulary a preset is written in:
+    /// the five settings the face owns, each at the value the face itself
+    /// shows, under the id the host sees — and [`Self::apply_picture`] is the
+    /// same vocabulary read back. The values are the plain numbers (Hz, dB,
+    /// cents), the mute at 1 or 0, so a preset stays honest across a rebuild
+    /// that reorders nothing but certainly renames no ids.
+    fn capture_picture(&self) -> nice_common::presets::Values {
+        vec![
+            ("a4_ref".to_owned(), self.shared.a4_ref()),
+            ("gate".to_owned(), self.shared.gate_db.load() as f64),
+            (
+                "in_tune_cents".to_owned(),
+                self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32) as f64,
+            ),
+            (
+                "gauge_knee_cents".to_owned(),
+                self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS) as f64,
+            ),
+            (
+                "mute".to_owned(),
+                self.shared.muted.load(Ordering::Relaxed) as u8 as f64,
+            ),
+        ]
+    }
+
+    /// Write a whole picture in one go — a load, or a preset recalled after
+    /// an edit. Every setting travels the one door an operator edit uses, so
+    /// the atom, the draft, the file and the host all hear it in the same
+    /// act; a jump across the whole board records no undo steps, and the
+    /// preferences commit once, like any other act. Ids this panel does not
+    /// own it leaves alone.
+    fn apply_picture(&mut self, values: &nice_common::presets::Values) {
+        self.replaying = true;
+        for (id, value) in values {
+            let parameter = match id.as_str() {
+                "a4_ref" => HostParameter::A4,
+                "gate" => HostParameter::Gate,
+                "in_tune_cents" => HostParameter::InTune,
+                "gauge_knee_cents" => HostParameter::GaugeCurve,
+                "mute" => HostParameter::Mute,
+                _ => continue,
+            };
+            self.write_parameter(parameter, *value as f32);
+        }
+        self.replaying = false;
+    }
+
+    /// What the load list's `Default` row turns out to mean here: every
+    /// setting at the place this plugin was built — read off a fresh
+    /// `TunerParams` rather than typed in, so the answer tracks the factory
+    /// and cannot drift from it.
+    fn load_default(&mut self) {
+        let born = crate::TunerParams::default();
+        self.apply_picture(&nice_common::presets::Values::from([
+            ("a4_ref".to_owned(), born.a4_ref.value() as f64),
+            ("gate".to_owned(), born.gate_db.value() as f64),
+            (
+                "in_tune_cents".to_owned(),
+                born.in_tune_cents.value() as f64,
+            ),
+            (
+                "gauge_knee_cents".to_owned(),
+                born.gauge_knee_cents.value() as f64,
+            ),
+            ("mute".to_owned(), born.mute.value() as u8 as f64),
+        ]));
+    }
+
+    /// The caption this panel would like: the slot it stands under, or the
+    /// module's word for a picture that belongs to no slot. `nice-plugin`
+    /// reads it back through the window state's `title_suffix` and prefixes
+    /// the plugin's name — the family's rule for a caption, standalone and
+    /// under a rack that knows the arrangement.
+    fn caption(&self) -> String {
+        self.stored_preset()
+            .unwrap_or_else(|| nice_common::presets::LIVE.to_owned())
+    }
+
+    /// Say this panel's caption out loud, by leaving it where the window
+    /// layer reads it: `nice-plugin` asks the window state for
+    /// `title_suffix` every frame — renaming its own window in the
+    /// standalone, offering the same words to a host of this family.
+    fn state_caption(&self) {
+        let suffix = self.caption();
+        let mut title = match self.shared.window_title.lock() {
+            Ok(title) => title,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if title.as_deref() != Some(suffix.as_str()) {
+            *title = Some(suffix);
+        }
+    }
+
     /// Rack-sized toolbar placed before the cog, with eight pixels of clearance.
     fn arrows(cog: [f32; 2], cog_grab: f32) -> Pair {
         Pair::toolbar(
@@ -3402,8 +3671,10 @@ mod tests {
         events: std::rc::Rc<std::cell::RefCell<Vec<(crate::host_controls::HostParameter, f32)>>>,
     ) -> TunerUi {
         let mut ui = channel_ui();
+        let params = Arc::new(crate::TunerParams::default());
+        ui.set_params(Arc::clone(&params));
         ui.set_host_controls(crate::host_controls::HostControls::for_test(
-            Arc::new(crate::TunerParams::default()),
+            params,
             move |parameter, value| events.borrow_mut().push((parameter, value)),
         ));
         ui
@@ -3480,6 +3751,95 @@ mod tests {
         // And the walk back answers too — undo silences the claim again.
         ui.apply_history(nice_common::history::Direction::Undo);
         assert_eq!(ui.current_raw(Dropdown::Mute), "0");
+    }
+
+    #[test]
+    fn a_preset_picture_walks_in_and_out_through_the_operators_door() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        use crate::host_controls::HostParameter;
+        use std::sync::atomic::Ordering;
+        // A picture is the face's own truth in the ids the host sees: plain
+        // values, not table positions — a preset written by this build stays
+        // honest across a future rebuild that reorders a list.
+        ui.write_parameter(HostParameter::A4, 442.0);
+        ui.write_parameter(HostParameter::Gate, -45.0);
+        ui.write_parameter(HostParameter::InTune, 4.0);
+        ui.write_parameter(HostParameter::Mute, 1.0);
+        let picture = ui.capture_picture();
+        let value_of = |id: &str| {
+            picture
+                .iter()
+                .find(|(key, _)| key == id)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(value_of("a4_ref"), Some(442.0));
+        assert_eq!(value_of("gate"), Some(-45.0));
+        assert_eq!(value_of("in_tune_cents"), Some(4.0));
+        assert_eq!(value_of("gauge_knee_cents"), Some(5.0));
+        assert_eq!(value_of("mute"), Some(1.0));
+        // And back: a load writes through the one door an operator edit
+        // uses — the host hears every id it owns, the atoms follow, an id
+        // this panel does not own stays where it is, and the whole-board
+        // jump records no undo steps to walk back one setting at a time.
+        events.borrow_mut().clear();
+        ui.history = Default::default();
+        ui.apply_picture(&vec![
+            ("a4_ref".to_owned(), 432.0),
+            ("mute".to_owned(), 0.0),
+            ("someone_elses_param".to_owned(), 7.0),
+        ]);
+        assert!(events.borrow().contains(&(HostParameter::A4, 432.0)));
+        assert!(events.borrow().contains(&(HostParameter::Mute, 0.0)));
+        assert_eq!(
+            events.borrow().len(),
+            2,
+            "an id this panel does not own writes nothing"
+        );
+        assert_eq!(ui.shared.a4_ref(), 432.0);
+        assert!(!ui.shared.muted.load(Ordering::Relaxed));
+        assert!(!ui.history.can_undo());
+    }
+
+    #[test]
+    fn the_panel_wears_the_slot_it_stands_under() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events);
+        // Before the first save or load the picture belongs to no slot, and
+        // the name row and the caption say the module's word for that.
+        assert_eq!(ui.caption(), nice_common::presets::LIVE);
+        ui.store_preset(Some("Open A".to_owned()));
+        assert_eq!(ui.caption(), "Open A");
+        assert_eq!(ui.stored_preset().as_deref(), Some("Open A"));
+        // The name now stands where a reopened panel can read it back: the
+        // plugin state, whose reader the host's state blob carries, and the
+        // draft, whose next commit is the standalone's settings file.
+        assert_eq!(
+            ui.settings.preferences.current_preset.as_deref(),
+            Some("Open A")
+        );
+        // And where the window layer reads it: `title_suffix` is the stated
+        // caption, shown on the standalone's title bar and put on the
+        // module's tab by a rack that knows the arrangement.
+        ui.state_caption();
+        assert_eq!(
+            ui.shared.window_title.lock().unwrap().as_deref(),
+            Some("Open A")
+        );
+        // The `Default` row's answer is the plugin's own factory picture —
+        // read off a fresh `TunerParams`, not typed into this file, and
+        // written through the same door as any other picture.
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        ui.write_parameter(crate::host_controls::HostParameter::A4, 442.0);
+        events.borrow_mut().clear();
+        ui.load_default();
+        assert_eq!(ui.shared.a4_ref(), 440.0);
+        assert!(
+            events
+                .borrow()
+                .contains(&(crate::host_controls::HostParameter::A4, 440.0))
+        );
     }
 
     #[test]
