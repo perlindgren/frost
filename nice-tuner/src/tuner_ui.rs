@@ -1,17 +1,17 @@
 //! STAGING (M4/M5): the tuner UI as a frost `Process`.
 //! Becomes `src/tuner_ui.rs` at integration. Design: docs/SCENE.md.
 //!
-//! Layout (logical px, origin center, y up), designed for 640×554 and scaled
-//! by `fit = min(w/640, h/554)`:
+//! Layout (logical px, origin center, y up), designed for 640×540 and scaled
+//! by `fit = min(w/640, h/540)`:
 //!
 //! ```text
-//!   ▂▃▅ scope ▅▃▂        A-tuned waveform, box centred y +95, ±240 × ±38
-//!     ◯                  collar ring around the scope, r 142.5 (RING_R)
-//!   ├───────┼────┤        gauge ticks on the needle band, asinh scale, y −78
-//!        ▲              needle at x = cents_to_units(smoothed cents)
-//!   A2  ·  +4.1¢         note · cents row, size 39.6, y −128
-//!   440.0 Hz · A4=440    freq + ref, size 39.6 dim, y −180
-//!   ▂▃▅ level ▅▃▂        dBFS meters, y −226, halfwidth 112 (0 to −48 dB)
+//!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   toolbar right, preset name left
+//!        ╭─────────╮
+//!   E2   │  ~wave~ │  +17.0¢    note · freq column left of the ring,
+//!  83.2 Hz ╲(ring)╱ A4=440      cents · A4 column right, on its centre line
+//!        ╰─────────╯
+//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −100
+//!   IN ▂▃▅───────   OUT ▂▃▅───── drum-style in/out meters (green/amber), y −208
 //! ```
 
 use crate::TunerSharedState;
@@ -98,11 +98,15 @@ const LATCH_MS: f32 = 400.0;
 /// The design canvas behind the main view: `process` scales everything by
 /// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the default window opens at
 /// this size. The height grew from 400 to 554 as the collar ring grew and the
-/// panel below it was lowered — see [`RING_R`]. The editor locks its window
-/// to this ratio (`RESIZE_HINT` in lib.rs), so these two numbers are the one
-/// source for the window's proportions too.
+/// panel below it was lowered — see [`RING_R`] — and shrank to 540 when the
+/// note and frequency rows left the stack for the ring's shoulders (see the
+/// layout diagram above): nothing below the gauge any wider than one meter
+/// pair, the window no taller than the ring plus one gauge-and-meter
+/// understorey. The editor locks its window to this ratio (`RESIZE_HINT` in
+/// lib.rs), so these two numbers are the one source for the window's
+/// proportions too.
 pub(crate) const DESIGN_W: f32 = 640.0;
-pub(crate) const DESIGN_H: f32 = 554.0;
+pub(crate) const DESIGN_H: f32 = 540.0;
 
 /// The waveform view's box in fit units: centred on x, `WAVE_CY` up, spanning
 /// ±`WAVE_HW` and ±`WAVE_HH` around that centre. The A-tuned trace maps its
@@ -113,17 +117,31 @@ const WAVE_HH: f32 = 38.0;
 /// Collar ring around the waveform view, radius in fit units, concentric with
 /// the trace box. Sized by the tightest clearances, both directly above and
 /// below the ring's vertical extremes: its lowest point rests in the free band
-/// over the needle's resting place (the needle's stroke tops out at y ≈ −61.2,
-/// the tick and band plates at y = −69.5 — the ring's outer stroke edge stops
-/// at y ≈ −48.3, thirteen units of air), and its top edge (y ≈ +238.3) stays
-/// well under the hosted summary line's ink (y ≥ +259) and 38 units clear of
-/// the top border at any window aspect. Everything else sits entirely below
-/// the ring (meter tops at y = −222) or past |x| ≈ 190, outside its ±143.25.
-/// The ring is also the trace's window — the wave is clipped to this circle —
-/// so the parts of the ±`WAVE_HW` box past the ring hold no ink. Grown twice
-/// from the original 76-unit collar; each growth moved the lower panel down
-/// and let the canvas grow on both sides so the margins held.
+/// over the needle's stroke (which tops out at y ≈ −84 under the gauge at
+/// −100, over thirty-five units of air), and its top edge (y ≈ +238.3) stays
+/// well under the toolbar and preset-name line (y ≥ +250) and 38 units clear
+/// of the top border at any window aspect. The columns beside it — note over
+/// frequency, cents over A4 — are laid out from the ring's widest point
+/// outward, so the widest tabular row any of them can print still stops
+/// short of the ring's ink. The ring is also the trace's window — the wave is
+/// clipped to this circle — so the parts of the ±`WAVE_HW` box past the ring
+/// hold no ink. Grown twice from the original 76-unit collar; each growth
+/// moved the lower panel down and let the canvas grow on both sides so the
+/// margins held.
 const RING_R: f32 = 142.5;
+
+/// The columns flanking the ring: their centre line, the two row heights on
+/// either side of the ring's centre (+95), and the largest tabular pitch a
+/// column can print and still stop short of ring ink on one side and the
+/// window margin on the other. `METER_HALF`/`METER_X` are the same maths at
+/// the bottom of the canvas: two bars of this half-width, captions outboard,
+/// fill the row edge to edge the echo's drum row does with its knob's room
+/// taken out.
+const COLUMN_X: f32 = 232.0;
+const COLUMN_TOP: f32 = 128.0;
+const COLUMN_BOTTOM: f32 = 58.0;
+const METER_X: f32 = 149.0;
+const METER_HALF: f32 = 125.0;
 
 // The tuner grew its own palette the year it learned to paint, in hex and
 // beside the house one — "deep indigo, frost-style" is what its ground
@@ -135,6 +153,9 @@ const BG: Color = nice_common::style::BACKDROP; // deep indigo, frost-style
 const AMBER: Color = nice_common::style::AMBER;
 const GREEN: Color = nice_common::style::GREEN;
 const DIM: Color = nice_common::style::WIRE;
+/// The ink of the meters' captions — the same quiet weight the echo's drum
+/// row wears beside its bars.
+const CAPTION: Color = nice_common::style::MUTED;
 const TRACK: Color = nice_common::style::BORE;
 const HOVER: Color = nice_common::style::CARD_HOVER;
 const FG: Color = nice_common::style::TEXT;
@@ -455,27 +476,6 @@ impl TunerUi {
         })
     }
 
-    fn host_audio_summary(&self) -> String {
-        let count = |value: u32| {
-            if value > 0 {
-                value.to_string()
-            } else {
-                "?".into()
-            }
-        };
-        let rate = self.shared.sample_rate_hz.load();
-        let rate = if rate.is_finite() && rate > 0.0 {
-            fmt_rate(rate as f32)
-        } else {
-            "rate unavailable".into()
-        };
-        format!(
-            "{} in · {} out · {rate}",
-            count(self.shared.input_channels.load()),
-            count(self.shared.output_channels.load())
-        )
-    }
-
     /// Drain the RT feed and run pitch detection — on this (UI) thread, so
     /// the bursty window search can at worst delay the needle, never glitch
     /// audio. Called once per frost frame, including while the settings page
@@ -765,23 +765,6 @@ impl Process for TunerUi {
                 return;
             }
         }
-        if self.is_hosted() {
-            let summary = self.host_audio_summary();
-            let base_size = 16.2 * fit;
-            let width = ctx.text_width(&self.font, &summary, base_size, 550.0);
-            let size = base_size * (Self::summary_room(w, fit) / width.max(1.0)).min(1.0);
-            let half_width = ctx.text_width(&self.font, &summary, size, 550.0) / 2.0;
-            ctx.text(
-                -w / 2.0 + 16.0 * fit + half_width,
-                h / 2.0 - 18.0 * fit,
-                &self.font,
-                summary,
-                size,
-                550.0,
-                DIM,
-                0.4,
-            );
-        }
         let font = &self.font;
         let knee = self.settings.gauge_knee_cents.unwrap_or(GAUGE_KNEE_CENTS);
         let in_tune_cents = self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32);
@@ -789,14 +772,17 @@ impl Process for TunerUi {
         // The drawn extents, named once. The click regions at the end of this
         // function use these same values, so a resized window or a steeper curve
         // moves what answers to a click along with what is on screen.
-        let gauge_y = -78.5 * fit;
+        let gauge_y = -100.0 * fit;
         let band_hh = 9.0 * fit;
         let gauge_hh = 16.0 * fit;
         let band_half = cents_to_units(in_tune_cents, knee) * fit;
         let gauge_half = cents_to_units(50.0, knee) * fit;
-        let meter_half = 240.0 * fit;
-        let meter_y = -226.5 * fit;
-        let freq_y = -180.5 * fit;
+        let meter_y = -208.0 * fit;
+        let column_x = COLUMN_X * fit;
+        let column_top = COLUMN_TOP * fit;
+        let column_bottom = COLUMN_BOTTOM * fit;
+        let in_x = -METER_X * fit;
+        let out_x = METER_X * fit;
 
         // Collar ring around the waveform view, concentric with the trace
         // box and sized by RING_R (see the constant for every clearance it
@@ -899,7 +885,9 @@ impl Process for TunerUi {
             2.5 * fit,
             0.2,
         );
-        // note label
+        // The ring's shoulders: note over frequency on the left, cents over
+        // the reference on the right — the same facts the stacked rows used
+        // to print, printed beside the wave they describe.
         // Nothing latched yet: a plain dash — not the octave-0 placeholder
         // that used to leak out as "–0".
         let label = if self.latch_midi < 0 {
@@ -907,26 +895,22 @@ impl Process for TunerUi {
         } else {
             format!("{}{}", self.latch_name, self.latch_oct)
         };
-        // Fixed columns on the original cents row; neither depends on the
-        // current note width, cents sign or number of visible digits.
         ctx.text(
-            -140.0 * fit,
-            -128.5 * fit,
+            -column_x,
+            column_top,
             font,
             label,
-            39.6 * fit,
+            44.0 * fit,
             700.0,
             main,
             0.2,
         );
-        ctx.text(0.0, -128.5 * fit, font, "·", 39.6 * fit, 600.0, main, 0.2);
         // cents readout: TABULAR on a fixed pitch — every glyph lands in
         // its own digit-width slot (see draw_tabular). Constant glyph
         // count alone was not enough: `ctx.text` centers the INK box,
         // and `+` versus `−` carry visibly different ink widths, so the
         // whole line shifted a hair whenever the sign flipped. Slotted
         // layout cannot: nothing depends on what the glyphs look like.
-        // Anchor the decimal to the right column, where its idle dash sits.
         // No signal, no reading: a bare dash, not a confident "+00.0¢".
         let cents_s = if signal {
             let cents = self.cents_shown;
@@ -940,66 +924,102 @@ impl Process for TunerUi {
         };
         self.draw_tabular(
             ctx,
-            140.0 * fit,
-            -128.5 * fit,
+            column_x,
+            column_top,
             &cents_s,
             '.',
-            39.6 * fit,
+            30.0 * fit,
             600.0,
             main,
             0.2,
         );
-        // Right-align the frequency before fixed Hz and reference columns.
-        // The midpoint marker keeps both columns fixed; the decimal
-        // replaces the idle frequency dash.
-        let freq_s = frequency_readout(signal.then_some(self.freq_shown), a4);
-        self.draw_tabular(ctx, 0.0, freq_y, &freq_s, '·', 39.6 * fit, 550.0, DIM, 0.2);
-        let meter_hovered =
-            self.meter
-                .draw(ctx, font, [-126.0 * fit, meter_y], 112.0 * fit, fit, main);
-        let output_hovered =
-            self.output_meter
-                .draw(ctx, font, [126.0 * fit, meter_y], 112.0 * fit, fit, main);
-        let muted = self.shared.muted.load(Ordering::Relaxed);
-        ctx.text(
-            -126.0 * fit,
-            meter_y + 17.0 * fit,
-            font,
-            "INPUT",
-            12.0 * fit,
+        // Frequency and reference, the pair the old centred line carried
+        // through one midpoint dot: now each owns its column, the decimal
+        // pinned on the dot and the reference's digits on the '='.
+        let freq_s = frequency_readout(signal.then_some(self.freq_shown));
+        self.draw_tabular(
+            ctx,
+            -column_x,
+            column_bottom,
+            &freq_s,
+            '.',
+            26.0 * fit,
             550.0,
             DIM,
             0.2,
         );
-        ctx.text(
-            126.0 * fit,
-            meter_y + 17.0 * fit,
-            font,
-            if muted {
-                "OUTPUT — MUTED"
-            } else {
-                "OUTPUT — MUTE OFF"
-            },
-            12.0 * fit,
+        let a4_s = a4_readout(a4);
+        self.draw_tabular(
+            ctx,
+            column_x,
+            column_bottom,
+            &a4_s,
+            '=',
+            26.0 * fit,
             550.0,
-            if muted { main } else { DIM },
+            DIM,
             0.2,
         );
-        if clicked
-            && self.open_dropdown.is_none()
-            && (output_hovered
-                || point_in(
-                    ctx.mouse_position(),
-                    126.0 * fit,
-                    meter_y + 17.0 * fit,
-                    112.0 * fit,
-                    10.0 * fit,
-                ))
-        {
+        // The drum's two rails, minus the drum's knob: green in, amber out,
+        // the bars filling the row border-inward (the width the trim knob
+        // reserved in echo goes to the bars here), captions beside the rails
+        // rather than under them.
+        let meter_hovered =
+            self.meter
+                .draw(ctx, font, [in_x, meter_y], METER_HALF * fit, fit, GREEN);
+        let output_hovered =
+            self.output_meter
+                .draw(ctx, font, [out_x, meter_y], METER_HALF * fit, fit, AMBER);
+        let caption_in_x = -(METER_X + METER_HALF + 24.0) * fit;
+        let caption_out_x = (METER_X + METER_HALF + 24.0) * fit;
+        ctx.text(
+            caption_in_x,
+            meter_y,
+            font,
+            "IN",
+            12.0 * fit,
+            700.0,
+            CAPTION,
+            0.2,
+        );
+        ctx.text(
+            caption_out_x,
+            meter_y,
+            font,
+            "OUT",
+            12.0 * fit,
+            700.0,
+            CAPTION,
+            0.2,
+        );
+        let muted = self.shared.muted.load(Ordering::Relaxed);
+        // The rail itself tells the mute truth now — it sits silent — so one
+        // quiet word under the caption owns the state, in the amber of the
+        // rail it dims. Clicking either the rail or the caption answers.
+        if muted {
+            ctx.text(
+                caption_out_x,
+                meter_y - 14.0 * fit,
+                font,
+                "muted",
+                11.0 * fit,
+                550.0,
+                AMBER,
+                0.2,
+            );
+        }
+        let out_caption_hovered = point_in(
+            ctx.mouse_position(),
+            caption_out_x,
+            meter_y,
+            24.0 * fit,
+            10.0 * fit,
+        );
+        if clicked && self.open_dropdown.is_none() && (output_hovered || out_caption_hovered) {
             self.set_muted(!muted);
             return;
         }
-        if output_hovered && self.open_dropdown.is_none() {
+        if (output_hovered || out_caption_hovered) && self.open_dropdown.is_none() {
             nice_common::tooltip::draw(
                 ctx,
                 font,
@@ -1036,7 +1056,7 @@ impl Process for TunerUi {
             Some(Dropdown::GaugeCurve)
         } else if meter_hovered {
             Some(Dropdown::Gate)
-        } else if point_in(mouse, 0.0, freq_y, meter_half, 20.0 * fit) {
+        } else if point_in(mouse, column_x, column_bottom, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::A4)
         } else {
             None
@@ -1397,12 +1417,18 @@ fn tabular_glyphs(text: &str, pitch: f32, anchor: char) -> impl Iterator<Item = 
         .filter_map(move |(i, ch)| (ch != ' ').then_some((ch, (i as f32 - anchor) * pitch)))
 }
 
-fn frequency_readout(frequency: Option<f64>, a4: f64) -> String {
+fn frequency_readout(frequency: Option<f64>) -> String {
     let frequency = frequency.map_or_else(
-        || "    — ".to_owned(),
+        || "     —".to_owned(),
         |hz| trim_zeros(&format!("{hz:06.1}")),
     );
-    format!("{frequency} Hz  ·  A4={a4:.0}")
+    format!("{frequency} Hz")
+}
+
+/// The reference column: the digits pivot on the `=`, so raising the pitch
+/// to 442 swaps glyphs right of it and the cell never stirs.
+fn a4_readout(a4: f64) -> String {
+    format!("A4={a4:.0}")
 }
 
 fn fmt_rate(r: f32) -> String {
@@ -3197,17 +3223,6 @@ impl TunerUi {
         self.write_parameter(HostParameter::Mute, if muted { 1.0 } else { 0.0 });
     }
 
-    /// Space before Load, including clearance for all four toolbar buttons.
-    fn summary_room(width: f32, fit: f32) -> f32 {
-        let cog = [width / 2.0 - 26.0 * fit, 0.0];
-        let pair = Self::arrows(
-            cog,
-            (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH),
-        );
-        let left = nice_common::presets::positions(&pair)[0][0] - pair.touch;
-        (left - 8.0 - (-width / 2.0 + 16.0 * fit)).max(1.0)
-    }
-
     /// Rack-sized toolbar placed before the cog, with eight pixels of clearance.
     fn arrows(cog: [f32; 2], cog_grab: f32) -> Pair {
         Pair::toolbar(
@@ -3226,8 +3241,8 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout,
-        tabular_glyphs, trim_zeros,
+        GAUGE_KNEE_OPTIONS, a4_readout, cents_to_units, clip_segment_to_disc, fmt_rate,
+        frequency_readout, tabular_glyphs, trim_zeros,
     };
     use crate::TunerSharedState;
     use nice_common::history::{Command, Direction};
@@ -3372,7 +3387,6 @@ mod tests {
         ui.shared.input_channels.store(2);
         ui.shared.output_channels.store(1);
         ui.shared.sample_rate_hz.store(44100.0);
-        assert_eq!(ui.host_audio_summary(), "2 in · 1 out · 44100 Hz");
         assert_eq!(ui.value_text(Dropdown::Input), "2 channels");
         assert_eq!(ui.value_text(Dropdown::Output), "1 channel");
         assert_eq!(ui.value_text(Dropdown::OutputCh), "Mono");
@@ -3913,29 +3927,57 @@ mod tests {
     }
 
     #[test]
-    fn frequency_is_right_aligned_with_fixed_units_and_reference() {
-        let idle = frequency_readout(None, 440.0);
-        let idle_glyphs: Vec<_> = tabular_glyphs(&idle, 12.0, '·').collect();
-        let position =
-            |glyphs: &[(char, f32)], ch| glyphs.iter().find(|(glyph, _)| *glyph == ch).unwrap().1;
+    fn the_frequency_column_holds_every_reading_in_the_same_slots() {
+        // Padded to six slots and anchored on the decimal: every reading in
+        // the tuner's range lands its digits, dot and unit in the same
+        // positions, and the idle cell — same length, its dash in the units
+        // column's neighbour — keeps the unit itself nailed to the same
+        // slot. Past 10 000 Hz the digits would grow a slot; the tuner's
+        // 30–2100 Hz range never gets there.
+        let position = |text: &str, ch| {
+            tabular_glyphs(text, 12.0, '.')
+                .find(|(glyph, _)| *glyph == ch)
+                .map(|(_, x)| x)
+        };
         for (hz, visible) in [
             (0.7, "0.7"),
             (5.2, "5.2"),
             (55.0, "55.0"),
             (440.0, "440.0"),
             (1000.0, "1000.0"),
-            (9999.96, "10000.0"),
         ] {
-            let text = frequency_readout(Some(hz), 442.0);
+            let text = frequency_readout(Some(hz));
             assert_eq!(text.split(" Hz").next().unwrap().trim(), visible);
-            assert!(text.ends_with("A4=442"));
-            let glyphs: Vec<_> = tabular_glyphs(&text, 12.0, '·').collect();
-            assert_eq!(position(&glyphs, '·'), 0.0);
-            assert_eq!(position(&glyphs, '.'), position(&idle_glyphs, '—'));
-            for ch in ['H', 'z', 'A', '='] {
-                assert_eq!(position(&glyphs, ch), position(&idle_glyphs, ch));
-            }
+            assert_eq!(position(&text, '.'), Some(0.0));
+            assert_eq!(
+                position(&text, 'H'),
+                position(&frequency_readout(None), 'H')
+            );
+            assert_eq!(
+                position(&text, 'z'),
+                position(&frequency_readout(None), 'z')
+            );
         }
+    }
+
+    #[test]
+    fn the_reference_column_pivots_on_the_equals() {
+        // Raising the pitch changes one digit and nothing else: the '='
+        // holds the cell, and every other glyph keeps its slot.
+        let base: Vec<_> = tabular_glyphs(&a4_readout(440.0), 12.0, '=').collect();
+        let raised: Vec<_> = tabular_glyphs(&a4_readout(442.0), 12.0, '=').collect();
+        assert_eq!(
+            base.iter().map(|(_, x)| *x).collect::<Vec<_>>(),
+            raised.iter().map(|(_, x)| *x).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            base.into_iter().map(|(ch, _)| ch).collect::<String>(),
+            "A4=440"
+        );
+        assert_eq!(
+            raised.into_iter().map(|(ch, _)| ch).collect::<String>(),
+            "A4=442"
+        );
     }
 
     #[test]
@@ -4158,22 +4200,6 @@ mod tests {
                  the edge is at {}",
                 arrows.at[1] + arrows.touch,
                 h / 2.0
-            );
-            // And clear of the one other thing on this line: a hosted panel
-            // prints its audio summary from the left margin at 16.2 × fit.
-            // Measured with the metric the axis tests state — seven pixels to a
-            // glyph of twelve — at the longest line the panel can print, so the
-            // corner stays the arrows' in a host build too.
-            let summary = "4294967295 in · 4294967295 out · rate unavailable";
-            let glyph = 7.0 * (16.2 * fit / 12.0);
-            let nominal = summary.chars().count() as f32 * glyph;
-            let room = TunerUi::summary_room(w, fit);
-            let end = -w / 2.0 + 16.0 * fit + nominal * (room / nominal).min(1.0);
-            assert!(
-                nice_common::presets::positions(&arrows)[0][0] - arrows.touch > end,
-                "the pair stands on the hosted summary at {w} x {h}: it ends at \
-                 {end}, the undo's box begins at {}",
-                arrows.at[0] - arrows.touch
             );
         }
     }
