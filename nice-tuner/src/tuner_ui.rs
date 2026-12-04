@@ -5,7 +5,7 @@
 //! by `fit = min(w/640, h/484)`:
 //!
 //! ```text
-//!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   toolbar right, preset name left
+//!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   icons right, name on the left spine
 //!        ╭─────────╮
 //!   E2   │  ~wave~ │  +17.0¢    note · freq column left of the ring,
 //!  83.2 Hz ╲(ring)╱ A4 440 Hz   cents · A4 column right, on its centre line
@@ -124,10 +124,11 @@ const WAVE_HH: f32 = 38.0;
 /// below the ring's vertical extremes: its lowest point (y = −73) rests in
 /// the free band over the needle's stroke (which tops out at y ≈ −109.5
 /// under the gauge at −125.5, over thirty-five units of air), and its crest
-/// (y = +212) sits below the toolbar and preset-name line (y ≈ +224 at the
-/// design aspect, and far outboard on x besides) with 30 units of margin to
-/// the top border. The columns beside it — note over frequency, cents over
-/// A4 — are laid out from the ring's widest point outward, so the widest
+/// (y = +212, thirty units under the top border) sits below the toolbar line
+/// the icons and the preset name share (y ≈ +220 at the design aspect) — clear
+/// of the name on x as well, since the name's box ends at x = −160 however
+/// long the slot is named. The columns beside it — note over frequency, cents
+/// over A4 — are laid out from the ring's widest point outward, so the widest
 /// tabular row any of them can print still stops short of the ring's ink.
 /// The ring is also the trace's window — the wave is clipped to this circle —
 /// so the parts of the ±`WAVE_HW` box past the ring hold no ink. Grown twice
@@ -803,34 +804,24 @@ impl Process for TunerUi {
                 if hov { AMBER } else { nice_common::style::LIVE },
                 0.41,
             );
-            // The name this panel stands under, printed in the corner's top
-            // left — where the hosted audio summary used to stand, whose rows
-            // are read on the settings page now. A name is identity, so it
-            // wears the name row's weight and ink; a too-long slot ends in
-            // dots before the load icon's margin, the same boundary the
-            // summary measured itself against. The caption rides with it:
-            // the window layer (or a rack that asks) says the same words.
+            // The name this panel stands under, printed on the left column's
+            // spine at the height the icons sit at: one corner, one row of
+            // type and one row of icons, with the note and the frequency
+            // falling down the same spine under it. Its box is as wide to the
+            // right as it is to the left border — and never wider than the
+            // ring's reach allows, so however the slot is named, no name
+            // leans on the ring's crest or into the icons' margin. Where the
+            // caption's ink stops, the dots start.
             self.state_caption();
-            let corner = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
-            let room = (corner - 8.0 - (-w / 2.0 + 16.0 * fit)).max(1.0);
-            let name_size = 16.2 * fit;
+            let (name_x, room) = name_room(w, fit);
+            let name_size = 19.0 * fit;
             let name = nice_common::presets::ellipsize(
                 &mut |text: &str, size| ctx.text_width(&self.font, text, size, 700.0),
                 &self.caption(),
                 name_size,
                 room,
             );
-            let half = ctx.text_width(&self.font, &name, name_size, 700.0) / 2.0;
-            ctx.text(
-                -w / 2.0 + 16.0 * fit + half,
-                h / 2.0 - 18.0 * fit,
-                &self.font,
-                name,
-                name_size,
-                700.0,
-                FG,
-                0.4,
-            );
+            ctx.text(name_x, cog[1], &self.font, name, name_size, 700.0, FG, 0.4);
             arrows.draw(ctx, &self.icon_font, &self.history, mouse);
             // The two icons and, while either list is open, the list itself:
             // the module owns the drawing and the flows, and this panel hands
@@ -1550,6 +1541,19 @@ fn frequency_readout(frequency: Option<f64>) -> String {
 /// the cell's outer edges land where the frequency column's already land.
 fn a4_readout(a4: f64) -> String {
     format!("A4 {a4:.0} Hz")
+}
+
+/// Where the preset name is printed and how wide it may run: centred on the
+/// left column's spine, as far to the right as it is to the window's left
+/// border, and never so wide that its right edge reaches the ring's reach
+/// (`RING_R` and a twelve-unit gap) — on a panel wider than the design aspect
+/// that is the bound that bites, since the name's own centre stays left of it.
+/// Returns `(x, room)`, `room` being the width `ellipsize` measures against.
+fn name_room(width: f32, fit: f32) -> (f32, f32) {
+    let x = -COLUMN_X * fit;
+    let border = -width / 2.0 + 16.0 * fit;
+    let ring_reach = -(RING_R + 12.0) * fit;
+    (x, (2.0 * (x - border).min(ring_reach - x)).max(1.0))
 }
 
 fn fmt_rate(r: f32) -> String {
@@ -3488,8 +3492,8 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, a4_readout, cents_to_units, clip_segment_to_disc, fmt_rate,
-        frequency_readout, tabular_glyphs, trim_zeros,
+        GAUGE_KNEE_OPTIONS, RING_R, a4_readout, cents_to_units, clip_segment_to_disc, fmt_rate,
+        frequency_readout, name_room, tabular_glyphs, trim_zeros,
     };
     use crate::TunerSharedState;
     use nice_common::history::{Command, Direction};
@@ -4350,6 +4354,29 @@ mod tests {
             base.into_iter().map(|(ch, _)| ch).collect::<String>(),
             "A4440Hz"
         );
+    }
+
+    /// The room is the whole promise the name lives in: centred on the spine,
+    /// inside the border, short of the ring — and never zero, which is what a
+    /// bound measured the wrong way round would have said (the ring lies to the
+    /// RIGHT of the name's centre, so the distance runs `reach - x`).
+    #[test]
+    fn the_names_box_is_centred_on_the_left_column_and_stops_short_of_the_ring() {
+        // Design size: 72 units from the spine to the left border, so the box
+        // spans -304..-160 — the border binds, the ring's reach at -154.5 does not.
+        let (x, room) = name_room(640.0, 1.0);
+        assert_eq!((x, room), (-232.0, 144.0));
+        assert_eq!(x - room / 2.0, -304.0, "flush with the ink border");
+        assert_eq!(x + room / 2.0, -160.0);
+        assert!(x + room / 2.0 < -(RING_R + 12.0));
+        // A panel wider than the design aspect: the ring's reach binds instead,
+        // so the name never grows toward the crest.
+        let (x, room) = name_room(1600.0, 1.0);
+        assert_eq!((x, room), (-232.0, 155.0));
+        // And the smallest window still leaves a name something to sit in.
+        let (x, room) = name_room(224.0, 0.35);
+        assert!(x < 0.0);
+        assert!((room - 50.4).abs() < 1e-3, "{room}");
     }
 
     #[test]
