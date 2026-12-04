@@ -19,7 +19,7 @@
 use crate::TunerSharedState;
 use crate::host_controls::{HostControls, HostParameter};
 use crate::settings::Settings;
-use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use frost::{Color, Context, Process, Scene, SceneNode, Shape, Transform};
 use nice_common::chord::Chords;
 use nice_common::dropdown::Placement;
 use nice_common::history::buttons::{Ink, Pair};
@@ -89,6 +89,131 @@ fn clip_segment_to_disc(a: [f32; 2], b: [f32; 2], r: f32) -> Option<([f32; 2], [
     }
     let at = |t: f32| [a[0] + t * d[0], a[1] + t * d[1]];
     Some((at(lo), at(hi)))
+}
+
+/// The trace's phosphor, outermost pass first.
+///
+/// A CRT's spot is bright at the beam and bleeds outward, and every shape this
+/// engine draws is hard-edged: a stroke cannot fade, so the falloff is
+/// *stepped* — four strokes of the same chain, each wider and dimmer than the
+/// one after it, the narrowest being the 1.5-unit line this face drew before
+/// there was any glow at all. So the trace itself is unchanged and only the air
+/// around it is new. Wide and dim first, hot core last, because draws sharing
+/// an `order` keep their call order and the core has to land on top; and
+/// alpha-blended throughout, because a shape cannot ask for the additive draw a
+/// real accumulation would want — only a sprite can.
+const PHOSPHOR: [(f32, f32); 4] = [(9.0, 0.05), (5.5, 0.10), (3.0, 0.18), (1.5, 1.0)];
+
+/// The trace's z. The ring's ink is just under it, which is deliberate: a
+/// stroke clipped at the aperture ends with its cap riding on the ring's line
+/// rather than stopping short of it.
+const TRACE_Z: f32 = 0.2;
+
+/// The engine's polyline shader packs a fixed 128-point array, so a longer
+/// chain has to be drawn as several strokes. Each join repeats *two* points
+/// rather than one, which puts the seam vertex inside the next stroke: it is
+/// then drawn with that stroke's join instead of as a butt cap facing a bend.
+const POLYLINE_MAX_POINTS: usize = 128;
+const CHUNK_STRIDE: usize = POLYLINE_MAX_POINTS - 2;
+
+/// The visible part of one trace, as contiguous chains.
+///
+/// `points` are in the aperture's own space — origin at the ring's centre — and
+/// every link is cut to the disc by [`clip_segment_to_disc`], exactly as the
+/// per-link drawing cut them. A link joins the chain it touches and starts a
+/// new one where it touches nothing, so a sweep that leaves the aperture and
+/// comes back becomes two strokes rather than one stroke with a chord drawn
+/// across the gap it left. That is the whole reason this exists: batching a
+/// trace into polylines is only honest if the batch cannot draw ink where the
+/// clip removed it.
+fn visible_chains(points: &[[f32; 2]], r: f32) -> Vec<Vec<[f32; 2]>> {
+    let mut chains: Vec<Vec<[f32; 2]>> = Vec::new();
+    for pair in points.windows(2) {
+        let Some((a, b)) = clip_segment_to_disc(pair[0], pair[1], r) else {
+            continue;
+        };
+        // Touching, with slack: the cut lands both ends on the circle and
+        // floating point is free to differ by an ulp about the same vertex. A
+        // gap the eye could see is many units wide.
+        let touches = chains.last().is_some_and(|chain| {
+            let last = chain[chain.len() - 1];
+            ((a[0] - last[0]).powi(2) + (a[1] - last[1]).powi(2)).sqrt() < 1e-3
+        });
+        if touches {
+            if let Some(chain) = chains.last_mut() {
+                chain.push(b);
+            }
+        } else {
+            chains.push(vec![a, b]);
+        }
+    }
+    chains
+}
+
+/// A chain cut into strokes the shader can hold: at most [`POLYLINE_MAX_POINTS`]
+/// points each, [`CHUNK_STRIDE`] apart so neighbours repeat two points and
+/// every seam is drawn as a join. A chain that already fits comes back whole,
+/// and one too short to stroke comes back as nothing.
+fn polyline_chunks(chain: &[[f32; 2]]) -> Vec<&[[f32; 2]]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start + POLYLINE_MAX_POINTS < chain.len() {
+        chunks.push(&chain[start..start + POLYLINE_MAX_POINTS]);
+        start += CHUNK_STRIDE;
+    }
+    if chain.len() - start >= 2 {
+        chunks.push(&chain[start..]);
+    }
+    chunks
+}
+
+/// The trace as scene nodes: every visible chain of both sweeps, stroked once
+/// per [`PHOSPHOR`] pass, outermost pass first.
+///
+/// This is a [`Scene`] rather than a run of lines for one reason: a polyline is
+/// **one draw call whatever its point count**, while a line is one call per
+/// call. The trace was ~960 line segments a frame, and the engine's own
+/// measurement of what a draw costs at the margin (`docs/benchmarking.md` §6:
+/// 0.31–0.38 µs apiece with the uniform arena) prices that at about a third of
+/// a millisecond a frame — before any glow was even asked for, which would have
+/// meant three thousand draws. As strokes, both sweeps and all four passes are
+/// a couple of dozen.
+///
+/// It is also the only route from this geometry to frost's bloom chain, which
+/// reads the emission channel that canvas lines do not carry. That route is
+/// deliberately not taken: §12 of the same notes measures that a bloom's reach
+/// belongs to *large* sources — the pyramid averages on the way down, so a
+/// 1.5-unit stroke feeds the wide levels almost nothing however high the
+/// strength is set — and the twelve passes plus the one-time chain build are a
+/// price a tuner has no reason to pay for a fringe. The falloff is stepped
+/// here instead, for three extra strokes and no post chain.
+fn trace_scene(chains: &[Vec<Vec<[f32; 2]>>], ink: [Color; 2], fit: f32) -> Scene {
+    let mut root = SceneNode::default();
+    for (width, level) in PHOSPHOR {
+        for (trace, ink) in chains.iter().zip(ink) {
+            for chain in trace {
+                for chunk in polyline_chunks(chain) {
+                    root.children.push(Box::new(SceneNode {
+                        // The chains live in the aperture's space; the aperture
+                        // rides the trace box at (0, WAVE_CY·fit), and one
+                        // translate on the node puts them back on the canvas.
+                        transform: Transform::translate([0.0, WAVE_CY * fit]),
+                        shape: Some(Shape::Polyline {
+                            points: chunk.to_vec(),
+                            width: width * fit,
+                            color: Color {
+                                a: ink.a * level,
+                                ..ink
+                            },
+                        }),
+                        order: TRACE_Z,
+                        ..Default::default()
+                    }));
+                }
+            }
+        }
+    }
+    Scene::new(root)
 }
 /// Default half-width of the in-tune band and verdict, in cents (the
 /// panel can change it live: `Settings::in_tune_cents`). Drives both the
@@ -959,43 +1084,36 @@ impl Process for TunerUi {
         if signal {
             let sweep_hz = freq_to_note(self.freq_shown, a4).nearest_freq;
             let traces = self.waveform.traces(sweep_hz, 481);
-            for (i, points) in traces.iter().enumerate() {
-                let ink = if i == 0 {
-                    Color {
-                        a: main.a * 0.3,
-                        ..main
-                    }
-                } else {
-                    main
-                };
-                for pair in points.windows(2) {
-                    // Ring-relative points — the aperture is centred on the
-                    // ring, which sits at (0, WAVE_CY·fit) — so the clip's
-                    // circle is the origin's; the offset returns on the way
-                    // to the canvas. Clipping keeps the half-stroke inside:
-                    // a link ending at the centre line has its cap riding on
-                    // the ring ink, which draws just beneath at z 0.15.
-                    let a = [pair[0][0] * WAVE_HW * fit, pair[0][1] * WAVE_HH * fit];
-                    let b = [pair[1][0] * WAVE_HW * fit, pair[1][1] * WAVE_HH * fit];
-                    let (a, b) = if ring_visible {
-                        match clip_segment_to_disc(a, b, ring_r) {
-                            Some(kept) => kept,
-                            None => continue,
-                        }
+            // Ring-relative points: the box the trace maps into is ±`WAVE_HW`
+            // by ±`WAVE_HH` about the ring's centre, so the aperture's circle
+            // is the origin's to be cut against, and the centre's height
+            // returns on the scene's own translate. A window squashed enough to
+            // hide the ring has no aperture to respect, so its trace runs
+            // uncut — the same rule the per-link drawing followed.
+            let chains: Vec<Vec<Vec<[f32; 2]>>> = traces
+                .iter()
+                .map(|points| {
+                    let points: Vec<[f32; 2]> = points
+                        .iter()
+                        .map(|[x, y]| [x * WAVE_HW * fit, y * WAVE_HH * fit])
+                        .collect();
+                    if ring_visible {
+                        visible_chains(&points, ring_r)
                     } else {
-                        (a, b)
-                    };
-                    ctx.line(
-                        a[0],
-                        WAVE_CY * fit + a[1],
-                        b[0],
-                        WAVE_CY * fit + b[1],
-                        ink,
-                        1.5 * fit,
-                        0.2,
-                    );
-                }
-            }
+                        vec![points]
+                    }
+                })
+                .collect();
+            // The older sweep at a third of the ink, as the two-sweep view has
+            // always had it; the glow passes ride whatever ink they are given.
+            let ink = [
+                Color {
+                    a: main.a * 0.3,
+                    ..main
+                },
+                main,
+            ];
+            ctx.draw_scene(&trace_scene(&chains, ink, fit));
         }
 
         // Gauge ticks: dynamic (they follow the panel-adjustable curve),
@@ -3538,11 +3656,13 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, GAUGE_Y, METER_HALF, METER_Y, MUTE_ROOM, RING_R, ROW_REACH, WAVE_CY,
-        a4_readout, cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout, mute_word_x,
-        name_room, tabular_glyphs, trim_zeros,
+        GAUGE_KNEE_OPTIONS, GAUGE_Y, METER_HALF, METER_Y, MUTE_ROOM, PHOSPHOR, POLYLINE_MAX_POINTS,
+        RING_R, ROW_REACH, WAVE_CY, WAVE_HH, WAVE_HW, a4_readout, cents_to_units,
+        clip_segment_to_disc, fmt_rate, frequency_readout, mute_word_x, name_room, polyline_chunks,
+        tabular_glyphs, trace_scene, trim_zeros, visible_chains,
     };
     use crate::TunerSharedState;
+    use frost::{Color, Shape};
     use nice_common::history::{Command, Direction};
     use std::sync::Arc;
 
@@ -3573,6 +3693,147 @@ mod tests {
         assert!(clip_segment_to_disc([12.0, 0.0], [20.0, 0.0], 10.0).is_none());
         // A collapsed link draws no ink and is dropped, inside or not.
         assert!(clip_segment_to_disc([1.0, 1.0], [1.0, 1.0], 10.0).is_none());
+    }
+
+    /// The batched trace must draw exactly what the per-link drawing drew and
+    /// no more: chains end where the aperture's circle does, and a sweep that
+    /// leaves it and comes back becomes two strokes rather than one stroke with
+    /// a chord across the gap it left — the difference between a clipped wave
+    /// and a clipped wave with a line drawn through it.
+    #[test]
+    fn the_trace_is_cut_into_chains_that_never_bridge_the_aperture() {
+        let r = 10.0;
+        // Wholly inside: one chain, its points as they came.
+        let inside = [[-5.0, 0.0], [0.0, 1.0], [5.0, 0.0]];
+        assert_eq!(visible_chains(&inside, r), vec![inside.to_vec()]);
+        // Entering on one side and leaving the other: the outer points are
+        // pulled onto the circle, so what is left is the chord the clip keeps.
+        let crossing = [
+            [-20.0, 0.0],
+            [-12.0, 0.0],
+            [0.0, 0.0],
+            [12.0, 0.0],
+            [20.0, 0.0],
+        ];
+        let chains = visible_chains(&crossing, r);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].len(), 3);
+        assert!((chains[0][0][0] + 10.0).abs() < 1e-4);
+        assert!((chains[0][2][0] - 10.0).abs() < 1e-4);
+        // Out at the top-right and back in at the bottom-right: two chains, and
+        // the fourteen units between them are ink the batch must not invent.
+        let around = [
+            [0.0, 0.0],
+            [8.0, 8.0],
+            [12.0, 12.0],
+            [20.0, 0.0],
+            [12.0, -12.0],
+            [8.0, -8.0],
+            [0.0, 0.0],
+        ];
+        let chains = visible_chains(&around, r);
+        assert_eq!(
+            chains.len(),
+            2,
+            "the exit and the re-entry became one chain"
+        );
+        let a = chains[0][chains[0].len() - 1];
+        let b = chains[1][0];
+        let gap = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+        assert!(gap > 1.0, "the chains sit {gap} apart: a bridge would show");
+        for chain in &chains {
+            for p in chain {
+                assert!(
+                    (p[0].powi(2) + p[1].powi(2)).sqrt() <= r + 1e-3,
+                    "a chain point escaped the aperture: {p:?}"
+                );
+            }
+        }
+        // And a trace too short to be a line draws nothing rather than a dot.
+        assert!(visible_chains(&[[0.0, 0.0]], r).is_empty());
+    }
+
+    /// The engine's point array is fixed, so a chain longer than it is drawn as
+    /// several strokes. Two points are repeated at each seam — not one — which
+    /// puts the seam vertex inside the next stroke, so it is drawn with that
+    /// stroke's join instead of as a butt cap facing a bend.
+    #[test]
+    fn a_long_chain_is_cut_into_strokes_that_share_their_seams() {
+        let chain: Vec<[f32; 2]> = (0..481).map(|i| [i as f32, 0.0]).collect();
+        let chunks = polyline_chunks(&chain);
+        assert!(
+            chunks.iter().all(|c| c.len() <= POLYLINE_MAX_POINTS),
+            "a stroke longer than the shader's array draws only its first points"
+        );
+        assert!(
+            chunks.iter().all(|c| c.len() >= 2),
+            "a stroke with one point in it draws nothing"
+        );
+        assert!(chunks.len() > 1, "481 points do not fit in one stroke");
+        // The only repeats are the seams, two points each, and the chain's own
+        // ends survive: the stroke stops where the clip said it stops.
+        let drawn: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(drawn, chain.len() + 2 * (chunks.len() - 1));
+        for pair in chunks.windows(2) {
+            let seam = pair[0].len() - 2;
+            assert_eq!(pair[0][seam], pair[1][0]);
+            assert_eq!(pair[0][seam + 1], pair[1][1]);
+        }
+        assert_eq!(chunks[0][0], chain[0]);
+        let last = chunks[chunks.len() - 1];
+        assert_eq!(last[last.len() - 1], chain[chain.len() - 1]);
+        // A chain that fits comes back whole; one too short to stroke, vanishes.
+        assert_eq!(polyline_chunks(&[[0.0, 0.0], [1.0, 0.0]]).len(), 1);
+        assert!(polyline_chunks(&[[0.0, 0.0]]).is_empty());
+    }
+
+    /// The reason the trace became strokes at all: a whole faceful of it — both
+    /// sweeps, the full aperture, four phosphor passes apiece — is a couple of
+    /// dozen draws. Drawn link by link, the same pixels cost ~960.
+    #[test]
+    fn a_whole_trace_is_a_few_dozen_draws_not_a_thousand() {
+        const WHITE: Color = Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        // One sweep across the box the trace maps into, at the design size.
+        let points: Vec<[f32; 2]> = (0..481)
+            .map(|i| {
+                let x = i as f32 / 480.0 * 2.0 - 1.0;
+                [x * WAVE_HW, (x * 6.0).sin() * WAVE_HH]
+            })
+            .collect();
+        let chains = vec![visible_chains(&points, RING_R); 2];
+        let scene = trace_scene(&chains, [WHITE, WHITE], 1.0);
+        let strokes = scene.root.children.len();
+        assert!(strokes > 0, "the trace became nothing at all");
+        assert!(
+            strokes <= 40,
+            "{strokes} strokes for a whole trace: that is not batching"
+        );
+        for node in &scene.root.children {
+            let Some(Shape::Polyline { points, .. }) = &node.shape else {
+                panic!("every trace node is a polyline");
+            };
+            assert!(points.len() <= POLYLINE_MAX_POINTS);
+        }
+    }
+
+    /// The core pass is the line this face drew before there was any glow, and
+    /// every pass above it only adds air: wider, dimmer, and drawn first, so
+    /// the hot core lands on top of them.
+    #[test]
+    fn the_phosphor_falloff_leaves_the_core_stroke_as_it_was() {
+        let (core, hot) = PHOSPHOR[PHOSPHOR.len() - 1];
+        assert_eq!(core, 1.5);
+        assert_eq!(hot, 1.0);
+        for pair in PHOSPHOR.windows(2) {
+            assert!(pair[0].0 > pair[1].0, "the passes shrink inward");
+            assert!(pair[0].1 < pair[1].1, "and brighten inward");
+        }
+        assert!(PHOSPHOR[0].1 < 0.1, "the outermost pass is air, not a band");
     }
 
     #[test]
