@@ -147,6 +147,23 @@ pub fn map_key(key: &keyboard_types::Key) -> Option<frost::KeyCode> {
             NamedKey::ArrowRight => frost::KeyCode::ArrowRight,
             NamedKey::ArrowUp => frost::KeyCode::ArrowUp,
             NamedKey::ArrowDown => frost::KeyCode::ArrowDown,
+            // The function keys are level state just like Escape — no
+            // character, no chord, just a key that is down or up. A
+            // plugin's own switch rides on one (the tuner's F2), and an
+            // editor must not be limited to the keys this host happened
+            // to need first.
+            NamedKey::F1 => frost::KeyCode::F1,
+            NamedKey::F2 => frost::KeyCode::F2,
+            NamedKey::F3 => frost::KeyCode::F3,
+            NamedKey::F4 => frost::KeyCode::F4,
+            NamedKey::F5 => frost::KeyCode::F5,
+            NamedKey::F6 => frost::KeyCode::F6,
+            NamedKey::F7 => frost::KeyCode::F7,
+            NamedKey::F8 => frost::KeyCode::F8,
+            NamedKey::F9 => frost::KeyCode::F9,
+            NamedKey::F10 => frost::KeyCode::F10,
+            NamedKey::F11 => frost::KeyCode::F11,
+            NamedKey::F12 => frost::KeyCode::F12,
             _ => return None,
         }),
     }
@@ -214,6 +231,34 @@ mod tests {
             (NamedKey::ArrowRight, KeyCode::ArrowRight),
             (NamedKey::ArrowUp, KeyCode::ArrowUp),
             (NamedKey::ArrowDown, KeyCode::ArrowDown),
+        ] {
+            let mut sink = Input::default();
+            for state in [KeyState::Down, KeyState::Up] {
+                dispatch(
+                    &mut sink,
+                    B::Keyboard(KeyboardEvent {
+                        key: Key::Named(named),
+                        state,
+                        ..Default::default()
+                    }),
+                    1.0,
+                );
+            }
+            assert_eq!(sink.keys, vec![(expected, true), (expected, false)]);
+            assert!(sink.text.is_empty());
+        }
+    }
+    #[test]
+    fn the_function_keys_ride_the_named_path_both_edges() {
+        // The tuner's mode switch rides F2; every function key travels the
+        // same level-state road Escape already travelled, and none of them
+        // types a character.
+        for (named, expected) in [
+            (NamedKey::F1, KeyCode::F1),
+            (NamedKey::F2, KeyCode::F2),
+            (NamedKey::F5, KeyCode::F5),
+            (NamedKey::F10, KeyCode::F10),
+            (NamedKey::F12, KeyCode::F12),
         ] {
             let mut sink = Input::default();
             for state in [KeyState::Down, KeyState::Up] {
