@@ -810,11 +810,12 @@ impl Process for TunerUi {
             // falling down the same spine under it. Its box is as wide to the
             // right as it is to the left border — and never wider than the
             // ring's reach allows, so however the slot is named, no name
-            // leans on the ring's crest or into the icons' margin. Where the
-            // caption's ink stops, the dots start.
+            // leans on the ring's crest or into the icons' margin. That box
+            // is 144 design units, which is about eleven glyphs at the size
+            // below: a longer name ends in dots where the column ends.
             self.state_caption();
             let (name_x, room) = name_room(w, fit);
-            let name_size = 19.0 * fit;
+            let name_size = 22.0 * fit;
             let name = nice_common::presets::ellipsize(
                 &mut |text: &str, size| ctx.text_width(&self.font, text, size, 700.0),
                 &self.caption(),
