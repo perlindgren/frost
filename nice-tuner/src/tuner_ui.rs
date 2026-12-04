@@ -1,8 +1,8 @@
 //! STAGING (M4/M5): the tuner UI as a frost `Process`.
 //! Becomes `src/tuner_ui.rs` at integration. Design: docs/SCENE.md.
 //!
-//! Layout (logical px, origin center, y up), designed for 640×540 and scaled
-//! by `fit = min(w/640, h/540)`:
+//! Layout (logical px, origin center, y up), designed for 640×484 and scaled
+//! by `fit = min(w/640, h/484)`:
 //!
 //! ```text
 //!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   toolbar right, preset name left
@@ -10,8 +10,9 @@
 //!   E2   │  ~wave~ │  +17.0¢    note · freq column left of the ring,
 //!  83.2 Hz ╲(ring)╱ A4=440      cents · A4 column right, on its centre line
 //!        ╰─────────╯
-//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −100
-//!   IN ▂▃▅───────   OUT ▂▃▅───── drum-style in/out meters (green/amber), y −208
+//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −125.5
+//!     ▂▃▅─────────────────  out  one rail — the listening one, y −178; the
+//!                               word at its end is the mute switch, click it
 //! ```
 
 use crate::TunerSharedState;
@@ -98,50 +99,55 @@ const LATCH_MS: f32 = 400.0;
 /// The design canvas behind the main view: `process` scales everything by
 /// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the default window opens at
 /// this size. The height grew from 400 to 554 as the collar ring grew and the
-/// panel below it was lowered — see [`RING_R`] — and shrank to 540 when the
-/// note and frequency rows left the stack for the ring's shoulders (see the
-/// layout diagram above): nothing below the gauge any wider than one meter
-/// pair, the window no taller than the ring plus one gauge-and-meter
+/// panel below it was lowered — see [`RING_R`] — shrank to 540 when the note
+/// and frequency rows left the stack for the ring's shoulders, and to 484
+/// when the meter pair became a single rail and rose to sit as far under the
+/// gauge as the gauge sits under the ring (see the layout diagram above). The
+/// content — ring crest to numerals' feet — then measures 424 units, centred
+/// with 30 units of margin on each side: nothing under the gauge wider than
+/// one rail, the window no taller than the ring plus one gauge-and-meter
 /// understorey. The editor locks its window to this ratio (`RESIZE_HINT` in
 /// lib.rs), so these two numbers are the one source for the window's
 /// proportions too.
 pub(crate) const DESIGN_W: f32 = 640.0;
-pub(crate) const DESIGN_H: f32 = 540.0;
+pub(crate) const DESIGN_H: f32 = 484.0;
 
 /// The waveform view's box in fit units: centred on x, `WAVE_CY` up, spanning
 /// ±`WAVE_HW` and ±`WAVE_HH` around that centre. The A-tuned trace maps its
-/// samples into it; the collar ring shares it.
-const WAVE_CY: f32 = 95.0;
+/// samples into it; the collar ring shares it. The whole face sits 25.5 units
+/// lower than the 540-tall canvas left it, so the ring-to-rail stack centres
+/// itself in the shorter window rather than crowding the toolbar line.
+const WAVE_CY: f32 = 69.5;
 const WAVE_HW: f32 = 240.0;
 const WAVE_HH: f32 = 38.0;
 /// Collar ring around the waveform view, radius in fit units, concentric with
 /// the trace box. Sized by the tightest clearances, both directly above and
-/// below the ring's vertical extremes: its lowest point rests in the free band
-/// over the needle's stroke (which tops out at y ≈ −84 under the gauge at
-/// −100, over thirty-five units of air), and its top edge (y ≈ +238.3) stays
-/// well under the toolbar and preset-name line (y ≥ +250) and 38 units clear
-/// of the top border at any window aspect. The columns beside it — note over
-/// frequency, cents over A4 — are laid out from the ring's widest point
-/// outward, so the widest tabular row any of them can print still stops
-/// short of the ring's ink. The ring is also the trace's window — the wave is
-/// clipped to this circle — so the parts of the ±`WAVE_HW` box past the ring
-/// hold no ink. Grown twice from the original 76-unit collar; each growth
-/// moved the lower panel down and let the canvas grow on both sides so the
-/// margins held.
+/// below the ring's vertical extremes: its lowest point (y = −73) rests in
+/// the free band over the needle's stroke (which tops out at y ≈ −109.5
+/// under the gauge at −125.5, over thirty-five units of air), and its crest
+/// (y = +212) sits below the toolbar and preset-name line (y ≈ +224 at the
+/// design aspect, and far outboard on x besides) with 30 units of margin to
+/// the top border. The columns beside it — note over frequency, cents over
+/// A4 — are laid out from the ring's widest point outward, so the widest
+/// tabular row any of them can print still stops short of the ring's ink.
+/// The ring is also the trace's window — the wave is clipped to this circle —
+/// so the parts of the ±`WAVE_HW` box past the ring hold no ink. Grown twice
+/// from the original 76-unit collar; each growth moved the lower panel down
+/// and let the canvas grow on both sides so the margins held.
 const RING_R: f32 = 142.5;
 
-/// The columns flanking the ring: their centre line, the two row heights on
-/// either side of the ring's centre (+95), and the largest tabular pitch a
-/// column can print and still stop short of ring ink on one side and the
-/// window margin on the other. `METER_HALF`/`METER_X` are the same maths at
-/// the bottom of the canvas: two bars of this half-width, captions outboard,
-/// fill the row edge to edge the echo's drum row does with its knob's room
-/// taken out.
+/// The columns flanking the ring: their centre line and the two row heights
+/// on either side of the ring's centre (+69.5), and the largest tabular
+/// pitch a column can print and still stop short of ring ink on one side and
+/// the window margin on the other. `METER_HALF` is the same maths at the
+/// bottom of the canvas: with the pair down to one rail — a tuner passes its
+/// signal through, so the second bar only ever echoed the first — the rail
+/// keeps the row the two bars and their gap used to span, and the mute word
+/// stands outboard at its end.
 const COLUMN_X: f32 = 232.0;
-const COLUMN_TOP: f32 = 128.0;
-const COLUMN_BOTTOM: f32 = 58.0;
-const METER_X: f32 = 149.0;
-const METER_HALF: f32 = 125.0;
+const COLUMN_TOP: f32 = 102.5;
+const COLUMN_BOTTOM: f32 = 32.5;
+const METER_HALF: f32 = 250.0;
 
 // The tuner grew its own palette the year it learned to paint, in hex and
 // beside the house one — "deep indigo, frost-style" is what its ground
@@ -189,9 +195,10 @@ pub struct TunerUi {
     needle_cents: f32, // EMA'd cents shown on the gauge
     latch_midi: i16,   // -1 = nothing latched
     /// Input meter ballistics (bar + sticky peak marker), fully unit-tested
-    /// in [`crate::meter`].
+    /// in [`crate::meter`]. The face's one rail: the tuner's output is its
+    /// input, so the second bar was dropped along with the window's bottom
+    /// row — see the layout diagram above.
     meter: nice_common::meter::PeakMeter,
-    output_meter: nice_common::meter::PeakMeter,
     latch_name: &'static str,
     latch_oct: i8,
     cents_shown: f64,
@@ -334,7 +341,6 @@ impl TunerUi {
             needle_cents: 0.0,
             latch_midi: -1,
             meter: nice_common::meter::PeakMeter::new(crate::now_epoch_ms()),
-            output_meter: nice_common::meter::PeakMeter::new(crate::now_epoch_ms()),
             latch_name: "–",
             latch_oct: 0,
             cents_shown: 0.0,
@@ -611,16 +617,10 @@ impl TunerUi {
         };
         self.meter
             .tick(rms_db, frame_peak_db, crate::now_epoch_ms());
-        let (output_rms, output_peak) = if drained {
-            (
-                db_of(self.shared.output_rms.load() as f64),
-                db_of(self.shared.output_peak.load() as f64),
-            )
-        } else {
-            (-120.0, -120.0)
-        };
-        self.output_meter
-            .tick(output_rms, output_peak, crate::now_epoch_ms());
+        // The engine keeps metering the output (`tp_out` in lib.rs) whether
+        // or not a rail shows it: with a pass-through box the second bar
+        // only echoed this one, so the face dropped it — the numbers still
+        // land in the shared state for whoever logs them.
     }
 }
 
@@ -904,17 +904,19 @@ impl Process for TunerUi {
         // The drawn extents, named once. The click regions at the end of this
         // function use these same values, so a resized window or a steeper curve
         // moves what answers to a click along with what is on screen.
-        let gauge_y = -100.0 * fit;
+        let gauge_y = -125.5 * fit;
         let band_hh = 9.0 * fit;
         let gauge_hh = 16.0 * fit;
         let band_half = cents_to_units(in_tune_cents, knee) * fit;
         let gauge_half = cents_to_units(50.0, knee) * fit;
-        let meter_y = -208.0 * fit;
+        // The rail sits as far under the gauge's centre as the gauge sits
+        // under the ring's foot — 52.5 units each way (ring bottom −73,
+        // gauge −125.5) — so the three read as one ruled column of
+        // evenly-spaced lines.
+        let meter_y = -178.0 * fit;
         let column_x = COLUMN_X * fit;
         let column_top = COLUMN_TOP * fit;
         let column_bottom = COLUMN_BOTTOM * fit;
-        let in_x = -METER_X * fit;
-        let out_x = METER_X * fit;
 
         // Collar ring around the waveform view, concentric with the trace
         // box and sized by RING_R (see the constant for every clearance it
@@ -1092,54 +1094,36 @@ impl Process for TunerUi {
             DIM,
             0.2,
         );
-        // The drum's two rails, minus the drum's knob: green in, amber out,
-        // the bars filling the row border-inward (the width the trim knob
-        // reserved in echo goes to the bars here), captions beside the rails
-        // rather than under them.
+        // The drum's rail, minus the drum's knob — and minus its twin: a
+        // tuner passes its signal through untouched, so the second bar
+        // only ever echoed the first. One green rail owns the row, the
+        // listening signal's level and held peak, filling the row
+        // border-inward as the drum's does with the knob's room taken out.
         let meter_hovered =
             self.meter
-                .draw(ctx, font, [in_x, meter_y], METER_HALF * fit, fit, GREEN);
-        let output_hovered =
-            self.output_meter
-                .draw(ctx, font, [out_x, meter_y], METER_HALF * fit, fit, AMBER);
-        let caption_in_x = -(METER_X + METER_HALF + 24.0) * fit;
-        let caption_out_x = (METER_X + METER_HALF + 24.0) * fit;
-        ctx.text(
-            caption_in_x,
-            meter_y,
-            font,
-            "IN",
-            12.0 * fit,
-            700.0,
-            CAPTION,
-            0.2,
-        );
+                .draw(ctx, font, [0.0, meter_y], METER_HALF * fit, fit, GREEN);
+        // The mute truth lives in one quiet word outboard of the rail's
+        // right end: `out` in the caption's ink while the output answers,
+        // `muted` in the amber of the silence it makes. The word is the
+        // switch — it answers the click the OUT rail and its caption used
+        // to take from two places.
+        let muted = self.shared.muted.load(Ordering::Relaxed);
+        let caption_out_x = (METER_HALF + 24.0) * fit;
+        let (word, size, weight, ink) = if muted {
+            ("muted", 11.0, 550.0, AMBER)
+        } else {
+            ("out", 12.0, 700.0, CAPTION)
+        };
         ctx.text(
             caption_out_x,
             meter_y,
             font,
-            "OUT",
-            12.0 * fit,
-            700.0,
-            CAPTION,
+            word,
+            size * fit,
+            weight,
+            ink,
             0.2,
         );
-        let muted = self.shared.muted.load(Ordering::Relaxed);
-        // The rail itself tells the mute truth now — it sits silent — so one
-        // quiet word under the caption owns the state, in the amber of the
-        // rail it dims. Clicking either the rail or the caption answers.
-        if muted {
-            ctx.text(
-                caption_out_x,
-                meter_y - 14.0 * fit,
-                font,
-                "muted",
-                11.0 * fit,
-                550.0,
-                AMBER,
-                0.2,
-            );
-        }
         let out_caption_hovered = point_in(
             ctx.mouse_position(),
             caption_out_x,
@@ -1150,12 +1134,8 @@ impl Process for TunerUi {
         // Asked, not yet answered: the toggle runs at the frame's click
         // routing below, where the preset list — if one is up — outranks it
         // for the pointer, as it outranks everything drawn under its popup.
-        let mute_asked =
-            clicked && self.open_dropdown.is_none() && (output_hovered || out_caption_hovered);
-        if (output_hovered || out_caption_hovered)
-            && self.open_dropdown.is_none()
-            && !self.saver.active()
-        {
+        let mute_asked = clicked && self.open_dropdown.is_none() && out_caption_hovered;
+        if out_caption_hovered && self.open_dropdown.is_none() && !self.saver.active() {
             nice_common::tooltip::draw(
                 ctx,
                 font,
