@@ -304,10 +304,15 @@ const GRID_STEP: f32 = HALF_WAVE / 2.0;
 /// below the ring's vertical extremes: its lowest point (y = −86) rests in
 /// the free band over the needle's stroke (which tops out at y ≈ −122.5 under
 /// the gauge at −138.5, over thirty-five units of air), and its crest
-/// (y = +199, thirty units under the top border at the design aspect) sits
-/// below the toolbar line the icons and the preset name share (y ≈ +207) —
-/// clear of the name on x as well, since the name's box ends at x = −160
-/// however long the slot is named. The columns beside it — note over
+/// (y = +199, thirty units under the top border at the design aspect) is
+/// clear of the toolbar line the icons and the preset name share. That line
+/// hangs `24·s` — thirty-two face units at any window at or above the
+/// minimum — under the top border, so its centre line (y ≈ +197) grazes two
+/// units under the crest's *point* while nothing is ever inked there: the
+/// name's box ends at x = −160 however long the slot is named, and the row's
+/// outermost icon, the folder, puts its ink no nearer than x = +80 — where
+/// the circle has already fallen to y ≈ +175, ten units under the glyph's
+/// own foot. The columns beside it — note over
 /// frequency, cents over A4 — are laid out from the ring's widest point
 /// outward, so the widest tabular row any of them can print still stops short
 /// of the ring's ink. The ring is also the trace's window — the wave is clipped
@@ -354,6 +359,32 @@ const METER_HALF: f32 = ROW_REACH - MUTE_ROOM;
 /// leaves the drum's four-unit margin to the bottom border (see [`DESIGN_H`]).
 const GAUGE_Y: f32 = -138.5;
 const METER_Y: f32 = -191.0;
+
+/// The window's smallest `fit`. The editor's aspect lock lets it shrink to
+/// `MIN_SIZE`, 480 units of the 640-unit design canvas wide, so `fit` bottoms
+/// at 0.75 and never lower.
+const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
+
+/// How the toolbar's corner is scaled at a given `fit`.
+///
+/// The family's toolbar constants — a 28 px glyph on a 42 px pitch — were
+/// drafted for the rack's chrome, which is one size, and the plugin toolbars
+/// copied them as fixed pixels: the one part of this face that ignored a
+/// resize, and biggest share of its corner at the smallest window. The rule
+/// now is that today's size is the *minimum's* size — at `FIT_MIN` the row is
+/// exactly the family's, glyph, pitch and target together — and upsizing the
+/// window scales the row with it, so the toolbar keeps one proportion of its
+/// corner at every size. Floored at 1.0: a panel that somehow finds itself
+/// under the minimum keeps the family size rather than shrinking below it.
+fn icon_scale(fit: f32) -> f32 {
+    (fit / FIT_MIN).max(1.0)
+}
+
+/// The row's pitch: two touch boxes side by side. A click then belongs to
+/// exactly one icon wherever it lands in the row, and the icons stand as
+/// close as their targets allow — the family's 42 left fourteen units of air
+/// around a 28-unit glyph, which read as spread beside the cog.
+const ICON_PITCH: f32 = 2.0 * nice_common::fonts::TOOLBAR_ICON_TOUCH;
 
 // The tuner grew its own palette the year it learned to paint, in hex and
 // beside the house one — "deep indigo, frost-style" is what its ground
@@ -964,9 +995,16 @@ impl Process for TunerUi {
             // The corner: the settings cog, and the two arrows beside it. No
             // plate behind the icon — as the echo's cog says, the bare icon
             // is the family's way, and the arrows beside it wear none either.
-            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - (22.0 * fit).max(24.0)];
-            let cog_grab = (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH);
-            let arrows = Self::arrows(cog, cog_grab);
+            let s = icon_scale(fit);
+            // The cog hangs `24·s` under the top border: six units of air
+            // above a touch box of `18·s`. At the minimum window that is the
+            // corner's own 24 — the scaled touch box outgrew the old fixed
+            // ceiling first of all, and a target clipped by a border is a
+            // target the pointer leaves.
+            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - 24.0 * s];
+            // The cog's target is the row's target: one touch box, scaled once.
+            let cog_grab = nice_common::fonts::TOOLBAR_ICON_TOUCH * s;
+            let arrows = Self::arrows(cog, s);
             if clicked
                 && self.open_dropdown.is_none()
                 && let Some(point) = ctx.mouse_position()
@@ -1007,7 +1045,7 @@ impl Process for TunerUi {
                 cog[1],
                 &self.icon_font,
                 nice_common::fonts::ICON_SETTINGS, // with the two arrows beside it
-                nice_common::fonts::TOOLBAR_ICON_SIZE,
+                arrows.size, // one row, one size — and that size is `icon_scale`'s
                 400.0,
                 // The ink every bare cog in the family wears: ready and
                 // untouched, amber when the pointer asks.
@@ -3719,17 +3757,30 @@ impl TunerUi {
         }
     }
 
-    /// Rack-sized toolbar placed before the cog, with eight pixels of clearance.
-    fn arrows(cog: [f32; 2], cog_grab: f32) -> Pair {
-        Pair::toolbar(
-            [cog[0] - cog_grab - 42.0 - 18.0 - 8.0, cog[1]],
-            Ink {
+    /// The row the cog anchors: folder, disk, undo and redo stepping left at
+    /// [`ICON_PITCH`], every length — pitch, glyph, touch target and the eight
+    /// units of clearance the redo has always kept from the cog's target —
+    /// scaled together by [`icon_scale`]. The redo stays pinned to the cog by
+    /// touch and clearance, so the cog holds its corner exactly as before and
+    /// the rest of the row closes up behind it.
+    fn arrows(cog: [f32; 2], scale: f32) -> Pair {
+        let (pitch, size, touch) = (
+            ICON_PITCH * scale,
+            nice_common::fonts::TOOLBAR_ICON_SIZE * scale,
+            nice_common::fonts::TOOLBAR_ICON_TOUCH * scale,
+        );
+        Pair {
+            at: [cog[0] - touch - pitch - touch - 8.0 * scale, cog[1]],
+            pitch,
+            size,
+            touch,
+            ink: Ink {
                 // The depth this corner's glyph is drawn at, so the arrows
                 // belong to the chrome they stand in.
                 z: 0.4,
                 ..Default::default()
             },
-        )
+        }
     }
 }
 
@@ -3737,10 +3788,11 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, GAUGE_Y, GRID_STEP, HALF_WAVE, METER_HALF, METER_Y, MUTE_ROOM,
+        FIT_MIN, GAUGE_KNEE_OPTIONS, GAUGE_Y, GRID_STEP, HALF_WAVE, METER_HALF, METER_Y, MUTE_ROOM,
         PHOSPHOR, POLYLINE_MAX_POINTS, RING_R, ROW_REACH, WAVE_CY, WAVE_HH, WAVE_HW, a4_readout,
-        cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout, graticule, mute_word_x,
-        name_room, polyline_chunks, tabular_glyphs, trace_scene, trim_zeros, visible_chains,
+        cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout, graticule, icon_scale,
+        mute_word_x, name_room, polyline_chunks, tabular_glyphs, trace_scene, trim_zeros,
+        visible_chains,
     };
     use crate::TunerSharedState;
     use frost::{Color, Shape};
@@ -4021,6 +4073,96 @@ mod tests {
             }));
         }
         assert!(graticule(0.0).is_empty());
+    }
+
+    /// The toolbar's scale law: the family's fixed pixels — a 28 px glyph
+    /// with an 18 px target — are the size at the *smallest* window, the row
+    /// grows with the window above it, and nothing shrinks below that floor.
+    /// These are the sizes the tuner had as fixed pixels for its whole life.
+    #[test]
+    fn the_toolbar_is_the_family_size_at_the_smallest_window() {
+        use nice_common::fonts::{TOOLBAR_ICON_SIZE, TOOLBAR_ICON_TOUCH};
+        assert_eq!(FIT_MIN, 0.75, "MIN_SIZE is 480 of the 640 design units");
+        assert_eq!(icon_scale(FIT_MIN), 1.0);
+        assert_eq!(icon_scale(0.5), 1.0, "never below the family size");
+        assert!(
+            (icon_scale(1.0) - 4.0 / 3.0).abs() < 1e-6,
+            "the design window grows the row a third"
+        );
+        let at_min = TunerUi::arrows([294.0, 0.0], icon_scale(FIT_MIN));
+        assert_eq!(at_min.size, TOOLBAR_ICON_SIZE, "today's glyph is the floor");
+        assert_eq!(at_min.touch, TOOLBAR_ICON_TOUCH);
+        let at_design = TunerUi::arrows([294.0, 0.0], icon_scale(1.0));
+        for (small, large) in [
+            (at_min.size, at_design.size),
+            (at_min.pitch, at_design.pitch),
+            (at_min.touch, at_design.touch),
+        ] {
+            assert!(
+                (large - small * 4.0 / 3.0).abs() < 1e-4,
+                "every length on the row rides one scale"
+            );
+        }
+    }
+
+    /// The row tiles its touch boxes — pitch is exactly two targets, so a
+    /// click belongs to one icon wherever it lands and the icons stand as
+    /// close as their targets allow, tighter than the rack's 42. And the
+    /// redo keeps the eight units of clearance from the cog's target the row
+    /// has always held, scaled with everything else: the cog keeps its
+    /// corner, the rest of the row closes up behind it.
+    #[test]
+    fn the_row_tiles_its_targets_and_holds_the_cogs_clearance() {
+        use nice_common::fonts::TOOLBAR_ICON_TOUCH;
+        for scale in [1.0, 4.0 / 3.0, 2.0] {
+            let cog = [294.0 * scale, 0.0];
+            let p = TunerUi::arrows(cog, scale);
+            // Adjacent targets share an edge: a click belongs to exactly one
+            // icon wherever it lands in the row.
+            assert!(
+                (p.at[0] + p.touch - (p.redo()[0] - p.touch)).abs() < 1e-4,
+                "the targets tile the row: neither gap nor overlap at scale {scale}"
+            );
+            // And the row is tighter than the rack's, proportionally: the
+            // family set its pitch at a glyph and a half, this one's pitch
+            // is two touch boxes, which measures less than that.
+            assert!(
+                p.pitch < 1.5 * p.size,
+                "the ask was a tighter row than the rack's"
+            );
+            // The redo stands one pitch out from the undo.
+            assert!(
+                (p.redo()[0] - p.at[0] - p.pitch).abs() < 1e-4,
+                "the redo stands one pitch out"
+            );
+            // The cog's target edge, and the eight units between it and the
+            // redo's.
+            let cog_edge = cog[0] - TOOLBAR_ICON_TOUCH * scale;
+            assert!(
+                (cog_edge - (p.redo()[0] + p.touch) - 8.0 * scale).abs() < 1e-4,
+                "the cog's clearance moved with the scale, not against it"
+            );
+        }
+    }
+
+    /// The row scales, but it is anchored to the cog's corner at the same
+    /// proportion, so it can never walk left far enough to reach the name:
+    /// the name lives on the left spine, its box capped at the ring's reach
+    /// — the far side of the face. Both sides of that argument grow with
+    /// `fit`, and the margin stays a constant share at every size.
+    #[test]
+    fn the_row_never_crosses_into_the_names_lane() {
+        for fit in [FIT_MIN, 1.0, 2.0, 4.0, 16.0] {
+            // The corner the face actually places the cog at: the window is
+            // aspect-locked, so half its width is 320·fit.
+            let cog = [320.0 * fit - 26.0 * fit, 0.0];
+            let p = TunerUi::arrows(cog, icon_scale(fit));
+            let folder = p.at[0] - 2.0 * p.pitch; // `presets::positions` steps two pitches
+            assert!(
+                folder > 0.0,
+                "at fit {fit} the folder crossed the centre into the name's lane"
+            );
+        }
     }
 
     #[test]
@@ -5148,13 +5290,14 @@ mod tests {
             (1_600.0f32, 1_000.0),
         ] {
             let fit = (w / super::DESIGN_W).min(h / super::DESIGN_H).max(0.35);
-            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - (22.0 * fit).max(24.0)];
-            let cog_grab = (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH);
-            let arrows = TunerUi::arrows(cog, cog_grab);
-            // Clear of the cog's grab by the eight pixels of air the placement
-            // counts, so no press can ever answer for both controls.
+            let s = super::icon_scale(fit);
+            let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - 24.0 * s];
+            let cog_grab = nice_common::fonts::TOOLBAR_ICON_TOUCH * s;
+            let arrows = TunerUi::arrows(cog, s);
+            // Clear of the cog's grab by the eight scaled units of air the
+            // placement counts, so no press can ever answer for both controls.
             assert!(
-                arrows.redo()[0] + arrows.touch <= cog[0] - cog_grab - 8.0,
+                arrows.redo()[0] + arrows.touch <= cog[0] - cog_grab - 8.0 * s + 1e-3,
                 "the pair crowds the cog at {w} x {h}: the redo's box ends at {}, \
                  the cog's grab begins at {}",
                 arrows.redo()[0] + arrows.touch,
