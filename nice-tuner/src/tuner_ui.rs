@@ -157,6 +157,11 @@ pub struct TunerUi {
     icon_font: Arc<[u8]>,
     host_controls: Option<HostControls>,
     received_samples: u64,
+    /// When the handoff witness may next speak in the log (epoch ms): at
+    /// most one line every two seconds of real drain, for whoever chases a
+    /// silent plugin with `RUST_LOG=debug` instead of reading counters off
+    /// the canvas that no operator could interpret anyway.
+    diag_next_ms: u64,
     #[cfg(feature = "diag")]
     diag: frost::Diagnostics,
     // smoothed display state
@@ -289,6 +294,7 @@ impl TunerUi {
             icon_font: nice_common::fonts::icon_font(),
             host_controls: None,
             received_samples: 0,
+            diag_next_ms: 0,
             #[cfg(feature = "diag")]
             diag,
             needle_cents: 0.0,
@@ -445,17 +451,6 @@ impl TunerUi {
                     "Unavailable".into()
                 }
             }
-            Dropdown::InputBuffer | Dropdown::OutputBuffer => {
-                let frames = self.shared.buffer_frames.load();
-                let maximum = self.shared.max_buffer_frames.load();
-                if frames > 0 {
-                    format!("{frames} frames")
-                } else if maximum > 0 {
-                    format!("Up to {maximum} frames")
-                } else {
-                    "Unavailable".into()
-                }
-            }
             _ => return None,
         })
     }
@@ -550,6 +545,22 @@ impl TunerUi {
                     .last_detection_ms
                     .store(crate::now_epoch_ms(), Ordering::Relaxed);
             }
+        }
+        // The handoff witnesses — the four counters that used to stand in the
+        // settings page's footer for nobody to read — now speak only where an
+        // operator chasing a silent plugin can send them. At most one line
+        // every two seconds of real drain, and compiled out of shipped builds
+        // entirely (frost's `log` carries `release_max_level_off`).
+        let now = crate::now_epoch_ms();
+        if drained && now >= self.diag_next_ms {
+            self.diag_next_ms = now + 2_000;
+            log::debug!(
+                "handoff: {} calls, {} fed to the ring, {} read by the ui, {} lost",
+                self.shared.process_calls.load(Ordering::Relaxed),
+                self.shared.feed_samples.load(Ordering::Relaxed),
+                self.received_samples,
+                self.shared.dropped_samples.load(Ordering::Relaxed),
+            );
         }
         // Two-layer metering, both updated every frame:
         //   bar   — current level (RMS), EMA with fast attack / moderate
@@ -715,7 +726,9 @@ impl Process for TunerUi {
             return;
         }
         {
-            // The corner: the settings cog, and the two arrows beside its plate.
+            // The corner: the settings cog, and the two arrows beside it. No
+            // plate behind the icon — as the echo's cog says, the bare icon
+            // is the family's way, and the arrows beside it wear none either.
             let cog = [w / 2.0 - 26.0 * fit, h / 2.0 - (22.0 * fit).max(24.0)];
             let cog_grab = (16.0 * fit).max(nice_common::fonts::TOOLBAR_ICON_TOUCH);
             let arrows = Self::arrows(cog, cog_grab);
@@ -730,14 +743,6 @@ impl Process for TunerUi {
                 self.chords.note(direction);
             }
             let hov = point_in(ctx.mouse_position(), cog[0], cog[1], cog_grab, cog_grab);
-            ctx.rectangle(
-                cog[0],
-                cog[1],
-                cog_grab,
-                cog_grab,
-                if hov { HOVER } else { TRACK },
-                0.4,
-            );
             ctx.text(
                 cog[0],
                 cog[1],
@@ -745,13 +750,14 @@ impl Process for TunerUi {
                 nice_common::fonts::ICON_SETTINGS, // with the two arrows beside it
                 nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
-                if hov { AMBER } else { DIM },
+                // The ink every bare cog in the family wears: ready and
+                // untouched, amber when the pointer asks.
+                if hov { AMBER } else { nice_common::style::LIVE },
                 0.41,
             );
-            // Inked with the plate they stand beside, and drawn here rather than
-            // at the end of the frame because this frame returns early in more
-            // than one place below — a click on the mute caption must not blank
-            // the corner for a frame.
+            // Drawn here rather than at the end of the frame because this
+            // frame returns early in more than one place below — a click on
+            // the mute caption must not blank the corner for a frame.
             nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
             arrows.draw(ctx, &self.icon_font, &self.history, ctx.mouse_position());
             if hov && clicked {
@@ -1740,6 +1746,18 @@ impl TunerUi {
         if self.rates_linked {
             self.settings.output_sample_rate = self.settings.sample_rate;
         }
+    }
+
+    /// Whether a row exists in this mode — not merely greyed, absent.
+    /// Hosted, the two block-size rows are cut: the host owns the block
+    /// size, and the only number the plugin could echo is the last block it
+    /// was handed, which grows whenever the host's pump wakes a beat late
+    /// (CLAP declares the whole range as legal, `min_frames_count: 1`
+    /// upward). A row that can only flicker answers no question anyone
+    /// could act on. Standalone keeps them: there, 64 frames is a choice
+    /// the operator made, and confirming it is the row's whole job.
+    fn row_visible(&self, dd: Dropdown) -> bool {
+        !(self.is_hosted() && matches!(dd, Dropdown::InputBuffer | Dropdown::OutputBuffer))
     }
 
     fn dropdown_disabled(&self, dd: Dropdown) -> bool {
@@ -2811,8 +2829,15 @@ impl TunerUi {
             ("Input sample rate", Dropdown::Rate),
             ("Output sample rate", Dropdown::OutputRate),
         ];
-        // Nine rows fit above the bottom action buttons at the original window size,
-        // with no second block to separate from.
+        // Standalone, nine rows fit above the bottom action buttons at the
+        // original window size, with no second block to separate from;
+        // hosted, the two block-size rows are absent (see `row_visible`) and
+        // the seven that remain are either the host's wiring or the
+        // operator's own choice — one honest kind or the other.
+        let rows = ROWS
+            .into_iter()
+            .filter(|(_, dd)| self.row_visible(*dd))
+            .collect::<Vec<_>>();
         let row_y = |i: usize| h / 2.0 - 32.0 * fit - i as f32 * 24.0 * fit;
         // Left column: genuinely LEFT-aligned. ctx.text centers INK, so
         // each label is centered at margin + half its measured width —
@@ -2828,7 +2853,7 @@ impl TunerUi {
         let bx = w / 2.0 - 18.0 * fit - bhw;
         let bhh = 11.0 * fit;
 
-        for (i, (label, dd)) in ROWS.iter().enumerate() {
+        for (i, (label, dd)) in rows.iter().enumerate() {
             let label = if self.is_hosted() {
                 match dd {
                     Dropdown::Input => "Host inputs",
@@ -2956,48 +2981,11 @@ impl TunerUi {
             z + 0.01,
         );
 
-        if self.is_hosted() {
-            let shared = &self.shared;
-            let level = |peak: f32| {
-                if peak > 0.0 {
-                    format!("{:.0} dB", 20.0 * peak.log10())
-                } else {
-                    "silent".into()
-                }
-            };
-            for (offset, text) in [
-                (
-                    57.0,
-                    format!(
-                        "Calls {} · Feed {} · Read {} · Lost {}",
-                        shared.process_calls.load(Ordering::Relaxed),
-                        shared.feed_samples.load(Ordering::Relaxed),
-                        self.received_samples,
-                        shared.dropped_samples.load(Ordering::Relaxed)
-                    ),
-                ),
-                (
-                    39.0,
-                    format!(
-                        "in {} · out {} · editor {}",
-                        level(shared.input_peak.load()),
-                        level(shared.output_peak.load()),
-                        if shared.is_open() { "on" } else { "off" }
-                    ),
-                ),
-            ] {
-                ctx.text(
-                    0.0,
-                    by + offset * fit,
-                    &font,
-                    text,
-                    15.0 * fit,
-                    550.0,
-                    DIM,
-                    z,
-                );
-            }
-        }
+        // The diagnostics that used to print here — Calls, Feed, Read, Lost,
+        // the in/out levels, the editor flag — moved to the log (see
+        // `analyze`): a user can attach a log file, they cannot attach an
+        // interpretation of four counters, and the levels have proper meters
+        // on the face already.
 
         // Transient status only, on demand — no standing banner text.
         if let Some(note) = self.save_note.as_ref().or(blocker.as_ref()) {
@@ -3014,7 +3002,7 @@ impl TunerUi {
         }
 
         // Open dropdown: drawn last (on top), items hit first.
-        let row = ROWS
+        let row = rows
             .iter()
             .position(|(_, d)| Some(*d) == self.open_dropdown)
             .unwrap_or(0);
@@ -3034,7 +3022,7 @@ impl TunerUi {
                 self.open_dropdown = None;
                 self.list_scroll = 0.0;
             } else {
-                for (i, (_, dd)) in ROWS.iter().enumerate() {
+                for (i, (_, dd)) in rows.iter().enumerate() {
                     if !self.dropdown_disabled(*dd) && point_in(mouse, bx, row_y(i), bhw, bhh) {
                         if self.settings.backend.as_deref() == Some("jack")
                             && matches!(dd, Dropdown::Input | Dropdown::Output | Dropdown::OutputCh)
@@ -3225,8 +3213,8 @@ impl TunerUi {
         Pair::toolbar(
             [cog[0] - cog_grab - 42.0 - 18.0 - 8.0, cog[1]],
             Ink {
-                // The depth this corner's plate and glyph are drawn at, so the
-                // arrows belong to the chrome they stand in.
+                // The depth this corner's glyph is drawn at, so the arrows
+                // belong to the chrome they stand in.
                 z: 0.4,
                 ..Default::default()
             },
@@ -3376,18 +3364,18 @@ mod tests {
         assert!(ui.settings_loaded);
         assert!(ui.settings.backend.is_none());
         assert_eq!(ui.value_text(Dropdown::Rate), "Unavailable");
-        assert_eq!(ui.value_text(Dropdown::InputBuffer), "Unavailable");
+        // The block-size rows are not greyed hosted — they are absent. The
+        // host owns the block size, and the last block handed over is not a
+        // setting anyone chose or can act on.
+        assert!(!ui.row_visible(Dropdown::InputBuffer));
+        assert!(!ui.row_visible(Dropdown::OutputBuffer));
         ui.shared.input_channels.store(2);
         ui.shared.output_channels.store(1);
         ui.shared.sample_rate_hz.store(44100.0);
-        ui.shared.max_buffer_frames.store(512);
-        assert_eq!(ui.value_text(Dropdown::InputBuffer), "Up to 512 frames");
-        ui.shared.buffer_frames.store(128);
         assert_eq!(ui.host_audio_summary(), "2 in · 1 out · 44100 Hz");
         assert_eq!(ui.value_text(Dropdown::Input), "2 channels");
         assert_eq!(ui.value_text(Dropdown::Output), "1 channel");
         assert_eq!(ui.value_text(Dropdown::OutputCh), "Mono");
-        assert_eq!(ui.value_text(Dropdown::InputBuffer), "128 frames");
         assert_eq!(ui.value_text(Dropdown::OutputRate), "44100 Hz");
         for dd in [
             Dropdown::Backend,

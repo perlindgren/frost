@@ -620,6 +620,19 @@ placement differs by design and the widget beneath it (`history::buttons::Pair`)
 already shared. And nice-echo's picture-preset stack (`capture_picture`/`apply_picture`)
 has exactly one copy: define the trait when the second plugin asks for it, not now.
 
+**The pumps hand out whatever block landed, and that stays.** Both drains —
+the rack's DSP owner (`runtime.rs`, `io.input.slots().min(BLOCK)`) and
+nice-plugin's standalone `pump_once` (`slots().min(max_frames)`) — call the
+graph once per wake with everything that accumulated, so a late wake arrives
+as one 128-frame call instead of two of 64. It is legal (CLAP declares
+1..=max and this family's plugins were taught by a panic to size from
+`frames_count`), it never drops, and the *average* call stays exactly the
+configured period. Chunking the drain to a fixed beat was considered when
+the tuner's page printed the variance, and declined: nothing in the house
+needs a steady block today. If an oversampler or a latency promise ever
+does, chunk both pumps in the same pass that unites them — they are two
+copies of one loop.
+
 ## A switch for the card, beside the switch for the cable
 
 **The possibility.** Give every card the control its cable just got: one click

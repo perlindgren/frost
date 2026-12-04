@@ -1490,10 +1490,10 @@ impl Process for PhaseUi {
             MUTED,
         );
 
-        // The cog, last of the chrome: a plate, an icon, and — the one
-        // door the plugin build does not have — the app's own audio.
+        // The cog, last of the chrome: the icon on its own, as the two
+        // arrows beside it are, with no plate — and the one door the plugin
+        // build does not have: the app's own audio.
         if cog {
-            ctx.rectangle(cog_x, cog_y, 16.0, 16.0, PANEL, 0.5);
             ctx.text(
                 cog_x,
                 cog_y,

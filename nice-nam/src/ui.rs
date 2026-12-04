@@ -747,7 +747,6 @@ impl Process for NamUi {
                 .mouse_position()
                 .is_some_and(|[x, y]| (x - gx).abs() <= 16.0 && (y - gy).abs() <= 16.0);
         if cog {
-            ctx.rectangle(gx, gy, 16.0, 16.0, PANEL, 0.5);
             ctx.text(
                 gx,
                 gy,
@@ -763,8 +762,9 @@ impl Process for NamUi {
         let arrows = Pair::toolbar(
             [gx - 16.0 - 42.0 - 18.0 - 8.0, gy],
             Ink {
-                // Where the chrome of this panel is drawn, so the arrows sit
-                // with the title and not under the plates behind it.
+                // Where the chrome of this panel is drawn, so the arrows
+                // sit on the title's plane and not under the chrome behind
+                // it.
                 z: 1.0,
                 ..Default::default()
             },

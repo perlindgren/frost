@@ -61,6 +61,10 @@ unsafe = ["nice-plugin/unsafe"]
 asio-host = ["nice-common/asio-host"]
 
 [dependencies]
+# The handoff witness (see `TunerUi::analyze`) speaks through this facade;
+# frost's own build already carries `release_max_level_off`, so shipped
+# builds compile the line out entirely.
+log = "0.4.34"
 nice-plugin = { path = "../nice-plugin" }
 nice-common = { path = "../nice-common", features = ["widgets"] }
 tracing = { version = "0.1", optional = true }
