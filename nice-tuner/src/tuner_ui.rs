@@ -1,8 +1,8 @@
 //! STAGING (M4/M5): the tuner UI as a frost `Process`.
 //! Becomes `src/tuner_ui.rs` at integration. Design: docs/SCENE.md.
 //!
-//! Layout (logical px, origin center, y up), designed for 640×484 and scaled
-//! by `fit = min(w/640, h/484)`:
+//! Layout (logical px, origin center, y up), designed for 640×458 and scaled
+//! by `fit = min(w/640, h/458)`:
 //!
 //! ```text
 //!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   icons right, name on the left spine
@@ -10,9 +10,10 @@
 //!   E2   │  ~wave~ │  +17.0¢    note · freq column left of the ring,
 //!  83.2 Hz ╲(ring)╱ A4 440 Hz   cents · A4 column right, on its centre line
 //!        ╰─────────╯
-//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −125.5
-//!     ▂▃▅─────────────────  out  one rail — the listening one, y −178; the
-//!                               word at its end is the mute switch, click it
+//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −138.5
+//!     ▂▃▅─────────────────── out  one rail — the listening one, y −191, ruler
+//!                               ending where the `Hz` above ends; the word at
+//!                               its end is the mute switch, click it
 //! ```
 
 use crate::TunerSharedState;
@@ -99,57 +100,83 @@ const LATCH_MS: f32 = 400.0;
 /// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the default window opens at
 /// this size. The height grew from 400 to 554 as the collar ring grew and the
 /// panel below it was lowered — see [`RING_R`] — shrank to 540 when the note
-/// and frequency rows left the stack for the ring's shoulders, and to 484
-/// when the meter pair became a single rail and rose to sit as far under the
-/// gauge as the gauge sits under the ring (see the layout diagram above). The
-/// content — ring crest to numerals' feet — then measures 424 units, centred
-/// with 30 units of margin on each side: nothing under the gauge wider than
-/// one rail, the window no taller than the ring plus one gauge-and-meter
-/// understorey. The editor locks its window to this ratio (`RESIZE_HINT` in
-/// lib.rs), so these two numbers are the one source for the window's
-/// proportions too.
+/// and frequency rows left the stack for the ring's shoulders, to 484 when the
+/// meter pair became a single rail, and to 458 when the rail's row took the
+/// drum echo's own bottom margin: four fit units between the deepest ink the
+/// canvas prints (the scale's numerals) and the window's bottom edge, which is
+/// the margin `nice-echo` pins for its drum row in
+/// `drum_meter_clears_the_taps_and_keeps_a_scaled_bottom_margin`. Getting it
+/// cost the apron and nothing else — the ring-to-rail stack came down thirteen
+/// units with the height's twenty-six, so the ring's crest still stands thirty
+/// units under the top border and every one of the ruled line's spacings holds.
+/// The editor locks its window to this ratio (`RESIZE_HINT` in lib.rs), so
+/// these two numbers are the one source for the window's proportions too.
 pub(crate) const DESIGN_W: f32 = 640.0;
-pub(crate) const DESIGN_H: f32 = 484.0;
+pub(crate) const DESIGN_H: f32 = 458.0;
 
 /// The waveform view's box in fit units: centred on x, `WAVE_CY` up, spanning
 /// ±`WAVE_HW` and ±`WAVE_HH` around that centre. The A-tuned trace maps its
-/// samples into it; the collar ring shares it. The whole face sits 25.5 units
-/// lower than the 540-tall canvas left it, so the ring-to-rail stack centres
-/// itself in the shorter window rather than crowding the toolbar line.
-const WAVE_CY: f32 = 69.5;
+/// samples into it; the collar ring shares it. Lowered thirteen units when the
+/// canvas took its 458-unit height, so the row under the numerals could sit on
+/// the drum's margin while the crest kept the air above it (see [`DESIGN_H`]).
+const WAVE_CY: f32 = 56.5;
 const WAVE_HW: f32 = 240.0;
 const WAVE_HH: f32 = 38.0;
 /// Collar ring around the waveform view, radius in fit units, concentric with
 /// the trace box. Sized by the tightest clearances, both directly above and
-/// below the ring's vertical extremes: its lowest point (y = −73) rests in
-/// the free band over the needle's stroke (which tops out at y ≈ −109.5
-/// under the gauge at −125.5, over thirty-five units of air), and its crest
-/// (y = +212, thirty units under the top border) sits below the toolbar line
-/// the icons and the preset name share (y ≈ +220 at the design aspect) — clear
-/// of the name on x as well, since the name's box ends at x = −160 however
-/// long the slot is named. The columns beside it — note over frequency, cents
-/// over A4 — are laid out from the ring's widest point outward, so the widest
-/// tabular row any of them can print still stops short of the ring's ink.
-/// The ring is also the trace's window — the wave is clipped to this circle —
-/// so the parts of the ±`WAVE_HW` box past the ring hold no ink. Grown twice
-/// from the original 76-unit collar; each growth moved the lower panel down
-/// and let the canvas grow on both sides so the margins held.
+/// below the ring's vertical extremes: its lowest point (y = −86) rests in
+/// the free band over the needle's stroke (which tops out at y ≈ −122.5 under
+/// the gauge at −138.5, over thirty-five units of air), and its crest
+/// (y = +199, thirty units under the top border at the design aspect) sits
+/// below the toolbar line the icons and the preset name share (y ≈ +207) —
+/// clear of the name on x as well, since the name's box ends at x = −160
+/// however long the slot is named. The columns beside it — note over
+/// frequency, cents over A4 — are laid out from the ring's widest point
+/// outward, so the widest tabular row any of them can print still stops short
+/// of the ring's ink. The ring is also the trace's window — the wave is clipped
+/// to this circle — so the parts of the ±`WAVE_HW` box past the ring hold no
+/// ink. Grown twice from the original 76-unit collar; each growth moved the
+/// lower panel down and let the canvas grow on both sides so the margins held.
 const RING_R: f32 = 142.5;
 
 /// The columns flanking the ring: their centre line and the two row heights
-/// on either side of the ring's centre (+69.5), and the largest tabular
+/// on either side of the ring's centre (+56.5), and the largest tabular
 /// pitch a column can print and still stop short of ring ink on one side and
 /// the window margin on the other — a pair of nine-slot rows (`832.1 Hz` and
 /// `A4 440 Hz`) reaching ±294 with seventeen units of margin left, twenty-two
-/// clear of the ring. `METER_HALF` is the same maths at the
-/// bottom of the canvas: with the pair down to one rail — a tuner passes its
-/// signal through, so the second bar only ever echoed the first — the rail
-/// keeps the row the two bars and their gap used to span, and the mute word
-/// stands outboard at its end.
+/// clear of the ring. [`ROW_REACH`] is that same line at the bottom of the
+/// canvas: with the pair down to one rail — a tuner passes its signal through,
+/// so the second bar only ever echoed the first — the row measures itself
+/// against the reach above it, and the mute word's box is what the rail gives
+/// back of it.
 const COLUMN_X: f32 = 232.0;
-const COLUMN_TOP: f32 = 102.5;
-const COLUMN_BOTTOM: f32 = 32.5;
-const METER_HALF: f32 = 250.0;
+const COLUMN_TOP: f32 = 89.5;
+const COLUMN_BOTTOM: f32 = 19.5;
+/// The bottom row's reach: the same line the widest tabular row above ends on,
+/// so the row is measured ink-to-ink the way the drum's is and the mute word's
+/// ink ends flush with the `Hz` over it.
+const ROW_REACH: f32 = 294.0;
+/// What the mute word's box costs that reach: `muted` at eleven units is the
+/// longer of the two spellings the row prints and measures about thirty of
+/// them, and the last five are the ink it leaves between its own end and the
+/// rail's. The shorter `out` keeps thirteen, which is why the row is measured
+/// against the longer one: the rail is the instrument, and it does not change
+/// length when the word changes spelling.
+const MUTE_ROOM: f32 = 35.0;
+/// The rail's half-width, and so the ruler's spread: `ROW_REACH` less the
+/// word's box. Half of `-48..0` is `-24`, and the widget draws the bar and its
+/// ruler symmetrically about the point it is given, so this row's `-24` stands
+/// on the face's centre line whatever the rail measures.
+const METER_HALF: f32 = ROW_REACH - MUTE_ROOM;
+/// The two ruled lines under the ring, in fit units. Each sits as far under the
+/// last of the ink above it as that sits under the ring's foot — 52.5 units
+/// each way, the ring's foot being `WAVE_CY − RING_R` at −86 — so the foot, the
+/// gauge and the rail read as one ruled column of evenly-spaced lines. The rail
+/// is the canvas's lowest ink: `METER_Y` less the scale numerals the meter
+/// widget hangs 26 units under its bar, and those digits' own eight units,
+/// leaves the drum's four-unit margin to the bottom border (see [`DESIGN_H`]).
+const GAUGE_Y: f32 = -138.5;
+const METER_Y: f32 = -191.0;
 
 // The tuner grew its own palette the year it learned to paint, in hex and
 // beside the house one — "deep indigo, frost-style" is what its ground
@@ -890,16 +917,15 @@ impl Process for TunerUi {
         // The drawn extents, named once. The click regions at the end of this
         // function use these same values, so a resized window or a steeper curve
         // moves what answers to a click along with what is on screen.
-        let gauge_y = -125.5 * fit;
+        let gauge_y = GAUGE_Y * fit;
         let band_hh = 9.0 * fit;
         let gauge_hh = 16.0 * fit;
         let band_half = cents_to_units(in_tune_cents, knee) * fit;
         let gauge_half = cents_to_units(50.0, knee) * fit;
-        // The rail sits as far under the gauge's centre as the gauge sits
-        // under the ring's foot — 52.5 units each way (ring bottom −73,
-        // gauge −125.5) — so the three read as one ruled column of
-        // evenly-spaced lines.
-        let meter_y = -178.0 * fit;
+        // The three ruled lines, from the constants that own them: the ring's
+        // foot, the gauge and the rail, 52.5 units apart each way, the rail's
+        // row ending the canvas on the drum's bottom margin.
+        let meter_y = METER_Y * fit;
         let column_x = COLUMN_X * fit;
         let column_top = COLUMN_TOP * fit;
         let column_bottom = COLUMN_BOTTOM * fit;
@@ -1083,22 +1109,29 @@ impl Process for TunerUi {
         // The drum's rail, minus the drum's knob — and minus its twin: a
         // tuner passes its signal through untouched, so the second bar
         // only ever echoed the first. One green rail owns the row, the
-        // listening signal's level and held peak, filling the row
-        // border-inward as the drum's does with the knob's room taken out.
+        // listening signal's level and held peak, and the row measures itself
+        // ink-to-ink as the drum's does: the word's ink ends on the columns'
+        // reach, the rail takes the rest of it, and the ruler's own middle —
+        // −24 dB — stands on the face's centre line, because the widget draws
+        // the bar and its ruler symmetrically about the rail's centre.
         self.meter
             .draw(ctx, font, [0.0, meter_y], METER_HALF * fit, fit, GREEN);
         // The mute truth lives in one quiet word outboard of the rail's
         // right end: `out` in the caption's ink while the output answers,
         // `muted` in the amber of the silence it makes. The word is the
         // switch — it answers the click the OUT rail and its caption used
-        // to take from two places.
+        // to take from two places. It is right-aligned rather than centred on
+        // a point of its own, because the promise this row makes is about its
+        // edge: the longer spelling grows inboard, toward the rail, and never
+        // out through the border.
         let muted = self.shared.muted.load(Ordering::Relaxed);
-        let caption_out_x = (METER_HALF + 24.0) * fit;
         let (word, size, weight, ink) = if muted {
             ("muted", 11.0, 550.0, AMBER)
         } else {
             ("out", 12.0, 700.0, CAPTION)
         };
+        let word_w = ctx.text_width(font, word, size * fit, weight);
+        let caption_out_x = mute_word_x(word_w, fit);
         ctx.text(
             caption_out_x,
             meter_y,
@@ -1113,7 +1146,7 @@ impl Process for TunerUi {
             ctx.mouse_position(),
             caption_out_x,
             meter_y,
-            24.0 * fit,
+            (word_w / 2.0 + 10.0 * fit).max(24.0 * fit),
             10.0 * fit,
         );
         // Asked, not yet answered: the toggle runs at the frame's click
@@ -1555,6 +1588,15 @@ fn name_room(width: f32, fit: f32) -> (f32, f32) {
     let border = -width / 2.0 + 16.0 * fit;
     let ring_reach = -(RING_R + 12.0) * fit;
     (x, (2.0 * (x - border).min(ring_reach - x)).max(1.0))
+}
+
+/// Where to centre the mute word so its ink ends on the row's reach:
+/// right-aligned, given the width the word measures at this size. Centring it
+/// on a point of its own would put the flushness of its right edge at the
+/// font's mercy, and the edge is the whole promise — that the row ends where
+/// the `Hz` above it ends, whether the output answers or sits muted.
+fn mute_word_x(word: f32, fit: f32) -> f32 {
+    ROW_REACH * fit - word / 2.0
 }
 
 fn fmt_rate(r: f32) -> String {
@@ -3493,8 +3535,9 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, RING_R, a4_readout, cents_to_units, clip_segment_to_disc, fmt_rate,
-        frequency_readout, name_room, tabular_glyphs, trim_zeros,
+        GAUGE_KNEE_OPTIONS, GAUGE_Y, METER_HALF, METER_Y, MUTE_ROOM, RING_R, ROW_REACH, WAVE_CY,
+        a4_readout, cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout, mute_word_x,
+        name_room, tabular_glyphs, trim_zeros,
     };
     use crate::TunerSharedState;
     use nice_common::history::{Command, Direction};
@@ -4378,6 +4421,86 @@ mod tests {
         let (x, room) = name_room(224.0, 0.35);
         assert!(x < 0.0);
         assert!((room - 50.4).abs() < 1e-3, "{room}");
+    }
+
+    /// The meter row's promise, read the way it is drawn: the mute word's ink
+    /// ENDS on the columns' reach, so the longer spelling grows inboard, toward
+    /// the rail, and never out through the border. The rail's own length is a
+    /// constant measured against that longer spelling, which is what keeps the
+    /// instrument the same length in both states — the row's `−24`, being half
+    /// of the widget's `−48..0` ruler drawn symmetrically about the centre it is
+    /// handed, stays on the face's centre line at any width.
+    #[test]
+    fn the_meter_row_ends_flush_with_the_column_above_it() {
+        // Word widths are what the font reports at the moment of drawing, so
+        // the test brings its own: `out` at twelve units, `muted` at eleven,
+        // and the scaled ends of the range the window can be resized to.
+        for (word, fit) in [(22.0, 1.0), (31.0, 1.0), (8.0, 0.35), (62.0, 2.5)] {
+            let x = mute_word_x(word, fit);
+            assert!(
+                (x + word / 2.0 - ROW_REACH * fit).abs() < 1e-3,
+                "{word} at {fit}: the word's edge is not the reach"
+            );
+            // The reach is inside the window's ink border — sixteen units in
+            // from a 640-unit canvas — at every scale the row is drawn at.
+            let border = 304.0 * fit;
+            assert!(
+                ROW_REACH * fit < border,
+                "{word} at {fit}: the reach itself left the ink border"
+            );
+            assert!(
+                x - word / 2.0 > METER_HALF * fit,
+                "{word} at {fit}: the word leans on the rail"
+            );
+        }
+        // The reserve is the row's whole arithmetic, and it holds exactly:
+        // reach = rail + word's box.
+        let (rail, reserve) = (METER_HALF, MUTE_ROOM);
+        assert_eq!(rail + reserve, ROW_REACH);
+    }
+
+    /// The drum's bottom margin, in this face: four fit units between the
+    /// window's lower edge and the deepest ink the canvas prints. That ink is
+    /// the meter's numerals — `nice_common::meter` hangs their row 26 units
+    /// under its bar at every size, and a numeral sixteen units tall reaches
+    /// eight more under the row it is centred on, the same 68-unit drop the
+    /// drum's own margin test measures. Pinned across window sizes, as
+    /// `nice-echo` pins its own — along with the two clearances the height cut
+    /// could have spent instead: the air over the ring's crest, and the even
+    /// spacing of the three ruled lines.
+    #[test]
+    fn the_canvas_ends_a_drums_margin_under_its_lowest_ink() {
+        const NUMERALS_BELOW: f32 = 26.0;
+        const NUMERAL_HALF_HEIGHT: f32 = 8.0;
+        const CREST_MARGIN: f32 = 30.0;
+        const RULE_GAP: f32 = 52.5;
+        let aspect = super::DESIGN_W / super::DESIGN_H;
+        for w in [super::DESIGN_W, 480.0, 1_600.0] {
+            let h = w / aspect;
+            let fit = (w / super::DESIGN_W).min(h / super::DESIGN_H).max(0.35);
+            let feet = (METER_Y - NUMERALS_BELOW - NUMERAL_HALF_HEIGHT) * fit;
+            assert!(
+                (feet + h / 2.0 - 4.0 * fit).abs() < 1e-3,
+                "{w} wide: {} of air under the numerals, the drum leaves {}",
+                feet + h / 2.0,
+                4.0 * fit
+            );
+            let crest = (WAVE_CY + RING_R) * fit;
+            assert!(
+                (h / 2.0 - crest - CREST_MARGIN * fit).abs() < 1e-3,
+                "{w} wide: {} of air over the crest",
+                h / 2.0 - crest
+            );
+            let foot = (WAVE_CY - RING_R) * fit;
+            assert!(
+                ((foot - GAUGE_Y * fit) - RULE_GAP * fit).abs() < 1e-3,
+                "{w} wide: the ring's foot and the gauge drifted apart"
+            );
+            assert!(
+                ((GAUGE_Y * fit - METER_Y * fit) - RULE_GAP * fit).abs() < 1e-3,
+                "{w} wide: the gauge and the rail drifted apart"
+            );
+        }
     }
 
     #[test]
