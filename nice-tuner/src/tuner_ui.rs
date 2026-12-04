@@ -167,6 +167,46 @@ fn polyline_chunks(chain: &[[f32; 2]]) -> Vec<&[[f32; 2]]> {
     chunks
 }
 
+/// One ruled line of the tube: its chord's endpoints and whether it is a
+/// pronounced stroke — the half-wave rule, not the minor step.
+type Rule = (([f32; 2], [f32; 2]), bool);
+
+/// The graticule inside the tube: chords of the circle of radius `r`, in the
+/// trace's own units, [`GRID_STEP`] apart from the centre outward along both
+/// axes, every other one pronounced. The pronounced strokes therefore stand
+/// [`HALF_WAVE`] apart — one half of the wave the trace can show — so the
+/// bright columns fall exactly where the sine crosses its own middle, at every
+/// note and every window size. Y takes the same fixed step: the net is square,
+/// it never moves with the signal, and the loudest trace the box can print
+/// (±`WAVE_HH`) stops two units shy of the first ruled horizontal. Both axes
+/// count out from the centre, so the middle cross is always drawn and the mesh
+/// is mid-centred by construction.
+///
+/// Each line comes back as the circle's *chord*, endpoints on the glass —
+/// which is why nothing here or at the draw needs clipping: a chord cannot
+/// leave the circle, so the mesh ends exactly where the aperture's ink does at
+/// every radius the squash clamps to. A tube narrower than one step holds only
+/// the cross; a radiusless one holds nothing.
+fn graticule(r: f32) -> Vec<Rule> {
+    let mut lines = Vec::new();
+    let mut k = 0usize;
+    loop {
+        let d = k as f32 * GRID_STEP;
+        if d >= r {
+            break;
+        }
+        let half = (r * r - d * d).sqrt();
+        let major = k.is_multiple_of(2);
+        let signs: &[f32] = if d == 0.0 { &[1.0] } else { &[1.0, -1.0] };
+        for s in signs {
+            lines.push((([*s * d, -half], [*s * d, half]), major));
+            lines.push((([-half, *s * d], [half, *s * d]), major));
+        }
+        k += 1;
+    }
+    lines
+}
+
 /// The trace as scene nodes: every visible chain of both sweeps, stroked once
 /// per [`PHOSPHOR`] pass, outermost pass first.
 ///
@@ -250,6 +290,15 @@ pub(crate) const DESIGN_H: f32 = 458.0;
 const WAVE_CY: f32 = 56.5;
 const WAVE_HW: f32 = 240.0;
 const WAVE_HH: f32 = 38.0;
+/// Half a wavelength of the sweep the trace shows, in trace units, and the
+/// graticule's minor step at half that. `Waveform::traces` maps a span of
+/// exactly three periods (`span = 3 · rate / freq`) onto x from −1 to 1, i.e.
+/// onto ±`WAVE_HW`, so six half-waves always fill the box and one is always
+/// `WAVE_HW / 3`. The sweep is normalised to the nearest note's frequency, so
+/// the number does not move with the note: the ruler is fixed furniture of the
+/// tube, and as the note changes the wave slides across it in phase.
+const HALF_WAVE: f32 = WAVE_HW / 3.0;
+const GRID_STEP: f32 = HALF_WAVE / 2.0;
 /// Collar ring around the waveform view, radius in fit units, concentric with
 /// the trace box. Sized by the tightest clearances, both directly above and
 /// below the ring's vertical extremes: its lowest point (y = −86) rests in
@@ -322,6 +371,12 @@ const CAPTION: Color = nice_common::style::MUTED;
 const TRACK: Color = nice_common::style::BORE;
 const HOVER: Color = nice_common::style::CARD_HOVER;
 const FG: Color = nice_common::style::TEXT;
+/// The tube's glass, in the two colours the analyser's floor is drawn with:
+/// `PLOT` is the pit every graph in the family floats its trace over, `GRID`
+/// the hairlines that rule it. Taken from the palette rather than reinvented,
+/// so the scope reads as one instrument with the FFT and reskins with it.
+const PLOT: Color = nice_common::style::PLOT;
+const GRID: Color = nice_common::style::GRID;
 
 /// Static chrome: the background only. Gauge ticks are NOT here — they
 /// follow the panel-adjustable curve and are drawn per frame in
@@ -1069,6 +1124,32 @@ impl Process for TunerUi {
         let ring_r = (RING_R * fit).min(h / 2.0 - (WAVE_CY + 2.0) * fit).max(0.0);
         let ring_visible = ring_r > 2.0 * fit;
         if ring_visible {
+            // The tube's glass goes down first: the family's graph pit, so the
+            // phosphor has a dark to bleed across and the ring reads as the
+            // mouth of an analyser rather than a line over the page.
+            ctx.circle(0.0, WAVE_CY * fit, ring_r, PLOT, 0.05);
+            // The graticule is laid out in design units and scaled here: a
+            // chord `d` units from the centre of a tube of radius `r` is a
+            // chord `d·fit` from the centre of the tube actually drawn, whose
+            // radius is `ring_r = r·fit`. The rule's own z's keep it under the
+            // ring's ink at 0.15 and the trace at 0.2, and the pronounced
+            // strokes ride a higher z than the minors, so where the rule
+            // crosses itself the half-wave line wins.
+            for ((a, b), major) in graticule(ring_r / fit) {
+                ctx.line(
+                    a[0] * fit,
+                    WAVE_CY * fit + a[1] * fit,
+                    b[0] * fit,
+                    WAVE_CY * fit + b[1] * fit,
+                    if major {
+                        GRID
+                    } else {
+                        Color { a: 0.55, ..GRID }
+                    },
+                    if major { 1.25 } else { 0.75 } * fit,
+                    if major { 0.1 } else { 0.08 },
+                );
+            }
             ctx.ring(
                 0.0,
                 WAVE_CY * fit,
@@ -3656,10 +3737,10 @@ impl TunerUi {
 mod tests {
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
-        GAUGE_KNEE_OPTIONS, GAUGE_Y, METER_HALF, METER_Y, MUTE_ROOM, PHOSPHOR, POLYLINE_MAX_POINTS,
-        RING_R, ROW_REACH, WAVE_CY, WAVE_HH, WAVE_HW, a4_readout, cents_to_units,
-        clip_segment_to_disc, fmt_rate, frequency_readout, mute_word_x, name_room, polyline_chunks,
-        tabular_glyphs, trace_scene, trim_zeros, visible_chains,
+        GAUGE_KNEE_OPTIONS, GAUGE_Y, GRID_STEP, HALF_WAVE, METER_HALF, METER_Y, MUTE_ROOM,
+        PHOSPHOR, POLYLINE_MAX_POINTS, RING_R, ROW_REACH, WAVE_CY, WAVE_HH, WAVE_HW, a4_readout,
+        cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout, graticule, mute_word_x,
+        name_room, polyline_chunks, tabular_glyphs, trace_scene, trim_zeros, visible_chains,
     };
     use crate::TunerSharedState;
     use frost::{Color, Shape};
@@ -3834,6 +3915,112 @@ mod tests {
             assert!(pair[0].1 < pair[1].1, "and brighten inward");
         }
         assert!(PHOSPHOR[0].1 < 0.1, "the outermost pass is air, not a band");
+    }
+
+    /// The tube is ruled like the analyser it now shares a floor with: the
+    /// pronounced strokes stand one half-wave apart — the half-wave of the
+    /// sweep the trace actually shows, which is always three periods across
+    /// the box — so the bright columns land where the sine crosses its own
+    /// middle at every note. The minors halve that, and the loudest trace the
+    /// box can print stays clear of the first ruled horizontal.
+    #[test]
+    fn the_graticules_pronounced_strokes_measure_one_half_wave() {
+        // The box is 2·WAVE_HW = 480 units and the span `Waveform::traces`
+        // maps into it is three periods, so a half-wave is 80 units — exact,
+        // and the same whatever note is nearest.
+        assert_eq!(HALF_WAVE, 80.0);
+        assert_eq!(GRID_STEP, 40.0);
+        // And the rule as the mesh actually lays it, not the constant behind
+        // it: the loudest trace the box can print (±WAVE_HH) stops shy of the
+        // first ruled horizontal.
+        let first_rule = graticule(RING_R)
+            .iter()
+            .filter(|((a, b), _)| (a[1] - b[1]).abs() < 1e-6)
+            .map(|((a, _), _)| a[1].abs())
+            .filter(|y| *y > 0.5)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            WAVE_HH < first_rule,
+            "the loudest trace would touch the first horizontal rule"
+        );
+        let mut majors: Vec<f32> = graticule(RING_R)
+            .iter()
+            .filter(|(_, major)| *major)
+            .filter(|((a, b), _)| (a[0] - b[0]).abs() < 1e-6)
+            .map(|((a, _), _)| a[0])
+            .collect();
+        majors.sort_by(f32::total_cmp);
+        assert_eq!(
+            majors,
+            vec![-HALF_WAVE, 0.0, HALF_WAVE],
+            "at the design size the pronounced columns are the middle and one half-wave each way"
+        );
+    }
+
+    /// The mesh cannot escape the tube because there is nothing to escape:
+    /// every line is the circle's own chord, endpoints on the glass, half the
+    /// circle's ordinate at its offset. And it is mid-centred — every line has
+    /// its mirror, so the cross sits dead centre at every radius the squash
+    /// clamps to.
+    #[test]
+    fn every_graticule_line_is_a_chord_that_ends_on_the_glass() {
+        let r = RING_R;
+        let lines = graticule(r);
+        // Cross, then three steps each way on both axes: fourteen draws is a
+        // ruled tube, and anything much past that is graph paper.
+        assert_eq!(lines.len(), 14);
+        for ((a, b), _) in &lines {
+            for p in [a, b] {
+                let reach = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                assert!(
+                    (reach - r).abs() < 1e-3,
+                    "an endpoint left the glass: {p:?}"
+                );
+            }
+            assert!(
+                (a[0] - b[0]).abs() < 1e-6 || (a[1] - b[1]).abs() < 1e-6,
+                "not an axis line: {a:?}..{b:?}"
+            );
+            // The chord's law: half its length is the circle at its offset.
+            let (d, half) = if (a[0] - b[0]).abs() < 1e-6 {
+                (a[0], (b[1] - a[1]) / 2.0)
+            } else {
+                (a[1], (b[0] - a[0]) / 2.0)
+            };
+            assert!((half - (r * r - d * d).sqrt()).abs() < 1e-3);
+        }
+        let neg = |p: [f32; 2]| [-p[0], -p[1]];
+        for ((a, b), major) in &lines {
+            assert!(
+                lines.contains(&((neg(*b), neg(*a)), *major)),
+                "the mesh is not mid-centred: {a:?}..{b:?}"
+            );
+        }
+    }
+
+    /// A squashed window floors `fit` and clamps the radius; the mesh follows
+    /// the radius it is given rather than the one it was drawn at — a tube
+    /// narrower than one step keeps only the middle cross, and a radiusless
+    /// one keeps nothing, the same retreat the disc and ring make in `process`
+    /// where all three are gated on `ring_visible`.
+    #[test]
+    fn a_squashed_tube_keeps_the_cross_and_nothing_else() {
+        for r in [GRID_STEP, GRID_STEP * 0.5, 20.0] {
+            let lines = graticule(r);
+            assert_eq!(
+                lines.len(),
+                2,
+                "a tube of radius {r} should hold the cross alone"
+            );
+            assert!(
+                lines.iter().all(|(_, major)| *major),
+                "the cross is pronounced"
+            );
+            assert!(lines.iter().all(|((a, b), _)| {
+                (a[0] == b[0] && a[0] == 0.0) || (a[1] == b[1] && a[1] == 0.0)
+            }));
+        }
+        assert!(graticule(0.0).is_empty());
     }
 
     #[test]
