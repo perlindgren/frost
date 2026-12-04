@@ -31,12 +31,13 @@ use std::sync::{Arc, atomic::Ordering};
 // (Config::min_clarity, audio thread): the panel adds no level limit of its
 // own, so a window the detector is confident about is a verdict whatever its
 // dB level (see process()).
-/// Edge scale factor: ±50 ¢ spans ±240 fit units (the ±320 half-width
-/// keeps margins). NOTE: cents→position is NOT linear — see
-/// [`cents_to_units`]; CENTS_PX only fixes the outer scale.
-const CENTS_PX: f32 = 4.8;
-/// Half-width of the gauge, in fit units (50 ¢ × CENTS_PX).
-const GAUGE_HALF: f32 = 50.0 * CENTS_PX;
+/// Half-width of the gauge, in fit units: the reach of the rail under it, so
+/// the gauge's two ends stand exactly over the meter's `-48` and `0` and the two
+/// scales read as one instrument with one width. `cents_to_units` normalises its
+/// curve by the ±50 ¢ edge, so this is the gauge's width at every knee the panel
+/// offers — and forty-five units inside the window's ink border at every size,
+/// with nothing drawn out there to lean on.
+const GAUGE_HALF: f32 = METER_HALF;
 /// Default A4 reference, in hertz (the panel can change it live:
 /// `Settings::a4_ref`).
 const A4_REF_HZ: f32 = 440.0;
@@ -45,8 +46,10 @@ const A4_REF_HZ: f32 = 440.0;
 const GAUGE_KNEE_CENTS: f32 = 5.0;
 /// Gauge mapping: sign-preserving asinh with a knee (default ±5 ¢, panel
 /// param) — near-linear and readable inside a few cents, progressively
-/// compressing beyond it. At the default knee the ±3 ¢ verdict spans
-/// ~91 of 480 units, 3.2× the linear size; edges still reach ±50 ¢.
+/// compressing beyond it. The curve is normalised so ±50 ¢ lands on
+/// [`GAUGE_HALF`], the rail's reach; at the default knee the ±3 ¢ verdict zone
+/// spans ~98 of those 518 units, 3.2× its linear size, which is the whole
+/// reason the curve is there.
 /// asinh over a power curve: finite slope at 0, so needle jitter near
 /// perfect pitch stays calm even at steep settings.
 fn cents_to_units(cents: f32, knee: f32) -> f32 {
@@ -4505,11 +4508,12 @@ mod tests {
 
     #[test]
     fn gauge_scale_endpoints_symmetry_and_midroom() {
-        // Endpoints land exactly on the gauge edges, at EVERY selectable
-        // knee (the panel can pick any of them).
+        // Endpoints land exactly on the gauge edges — and those edges are the
+        // meter's `-48` and `0`, the two scales being drawn to one reach — at
+        // EVERY selectable knee (the panel can pick any of them).
         for &knee in &GAUGE_KNEE_OPTIONS {
-            assert!((cents_to_units(50.0, knee) - 240.0).abs() < 1e-2);
-            assert!((cents_to_units(-50.0, knee) + 240.0).abs() < 1e-2);
+            assert!((cents_to_units(50.0, knee) - METER_HALF).abs() < 1e-2);
+            assert!((cents_to_units(-50.0, knee) + METER_HALF).abs() < 1e-2);
             // Odd and monotone — the gauge never folds.
             let mut prev = f32::MIN;
             let mut c = -50.0f32;
@@ -4523,11 +4527,14 @@ mod tests {
                 prev = x;
                 c += 0.5;
             }
-            // The point of it all: the ±3 ¢ verdict zone is ≥ 3× the
-            // linear span (14.4 units) at the DEFAULT knee…
+            // The point of it all: the ±3 ¢ verdict zone is ≥ 3× its own linear
+            // span at the DEFAULT knee — stated against the gauge's width
+            // rather than a number, so growing the gauge cannot quietly
+            // weaken it.
             if (knee - 5.0).abs() < 0.01 {
+                let linear = 3.0 / 50.0 * METER_HALF;
                 assert!(
-                    cents_to_units(3.0, knee) >= 44.0,
+                    cents_to_units(3.0, knee) >= 3.0 * linear,
                     "mid gains too little room"
                 );
             }
@@ -4536,11 +4543,13 @@ mod tests {
                 assert!(cents_to_units(3.0, knee) >= cents_to_units(3.0, 5.0));
             }
             // Beyond-range input (EMA overshoot) cannot escape the gauge.
-            assert!(cents_to_units(80.0, knee) <= 240.0 + 1e-2);
+            assert!(cents_to_units(80.0, knee) <= METER_HALF + 1e-2);
         }
-        // The 10 ¢ mark sits before the gauge's midpoint at the default.
+        // The 10 ¢ mark sits inside the gauge's midpoint at the default knee:
+        // the edges really do compress. Measured against the width, not a
+        // number, so the gauge growing cannot weaken the claim.
         assert!(
-            cents_to_units(10.0, 5.0) < 120.0,
+            cents_to_units(10.0, 5.0) < METER_HALF / 2.0,
             "edges compress too weakly"
         );
     }
