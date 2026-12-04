@@ -15,6 +15,17 @@
 //!                               ending where the `Hz` above ends; the word at
 //!                               its end is the mute switch, click it
 //! ```
+//!
+//! The face wears one of two modes (`TunerMode`, F2 while its switch is still
+//! a decision): the chromatic face mapped above, and the string mode — the
+//! readouts move inside the glass, the frequency on the tube's upper rule and
+//! the cents on its lower, each haloed like the phosphor — and the shoulders
+//! wear dials: the count dial (4 right, 6 up, 7 mid-left, 8 far left) over
+//! the frequency's spine, the note dial over the reference's, the tuning's
+//! strings fanned across its top low to high and its centre wearing the
+//! latched note. A double-click on the note dial starts a tune-in session;
+//! every tick cleared is one string the instrument answers, and all clear is
+//! what in tune looks like.
 
 use crate::TunerSharedState;
 use crate::host_controls::{HostControls, HostParameter};
@@ -321,6 +332,27 @@ const GRID_STEP: f32 = HALF_WAVE / 2.0;
 /// lower panel down and let the canvas grow on both sides so the margins held.
 const RING_R: f32 = 142.5;
 
+/// The dial row's centre line: the middle of the tube's lower half — the
+/// height the two lower readouts used to print at before the string mode
+/// moved them inside the glass. The dials own the face's shoulders on the
+/// columns' spine, one each side of the tube.
+const DIAL_CY: f32 = WAVE_CY - RING_R / 2.0;
+/// The dials' radius: big and sturdy by request, and sized by what is
+/// clear of them — see the guard test's arithmetic on ring and gauge.
+const DIAL_R: f32 = 76.0;
+/// The tube's pronounced grid lines, which the string mode hangs its
+/// readouts on: the frequency on the upper, the cents on the lower, with
+/// the trace (±`WAVE_HH` plus its widest halo) between them, touching
+/// neither — the ruler was already laid out to hold them.
+const TUBE_LINE_UP: f32 = WAVE_CY + HALF_WAVE;
+const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
+/// The stepped falloff a readout draws behind itself before its core
+/// pass. Text cannot ride frost's bloom — the bloom reads a scene node's
+/// emission, and canvas text has none — so the halo is *stepped* exactly
+/// as the phosphor is: the same words wider and dimmer, the hot core
+/// last, three draws for a lit numeral.
+const TEXT_HALO: [(f32, f32); 2] = [(1.30, 0.12), (1.14, 0.28)];
+
 /// The columns flanking the ring: their centre line and the two row heights
 /// on either side of the ring's centre (+56.5), and the largest tabular
 /// pitch a column can print and still stop short of ring ink on one side and
@@ -389,6 +421,125 @@ fn icon_scale(fit: f32) -> f32 {
 /// that had wandered to the corner separately. One pitch makes them a band.
 const ICON_PITCH: f32 = 30.0;
 
+/// The two ways this face reads a pitch: the chromatic face the tuner has
+/// always worn, and the string mode — the same detector aimed at an
+/// instrument's strings, told which instrument. The choice is a preference
+/// like A4, riding the settings file; the switch that will offer it to the
+/// operator is a decision still being made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunerMode {
+    Chromatic,
+    Strings,
+}
+
+/// The string counts the dial offers, left to right across its top: 8 at
+/// the far left, 7 mid-left, 6 up, 4 at the right.
+const COUNT_DEGREES: [(u8, f32); 4] = [(4, 0.0), (6, 90.0), (7, 135.0), (8, 180.0)];
+
+/// The factory tunings, as MIDI numbers low string first (C4 = 60). Six is
+/// the guitar's EADGBE — E2 to E4; seven adds the seven-string's low B
+/// below it, eight the eight-string's low F#; four is the four lowest. One
+/// standard per count, the one the instruments leave the factory with.
+pub(crate) fn string_tuning(count: usize) -> &'static [i16] {
+    match count {
+        4 => &[40, 45, 50, 55],
+        7 => &[35, 40, 45, 50, 55, 59, 64],
+        8 => &[30, 35, 40, 45, 50, 55, 59, 64],
+        _ => &[40, 45, 50, 55, 59, 64],
+    }
+}
+
+/// The count the dial's detent stands under. The dial turns across its own
+/// top; a pointer under the centre answers as its mirror above it — a hand
+/// reaching under is aiming at a side, not at a detent the dial has not
+/// got. Exact ties fall to the smaller count: a hand dead between 4 and 6
+/// has not committed left.
+fn detent_at(dx: f32, dy: f32) -> u8 {
+    let deg = dy.atan2(dx).to_degrees().abs();
+    COUNT_DEGREES
+        .iter()
+        .min_by(|(_, a), (_, b)| (deg - a).abs().total_cmp(&(deg - b).abs()))
+        .map(|(n, _)| *n)
+        .unwrap_or(6)
+}
+
+/// The note dial's angle for string `i`: the lowest string at the left,
+/// the highest at the right, spread across the top half — the neck laid
+/// out low to high across the same arc the count dial turns in.
+fn string_angle(i: usize, count: usize) -> f32 {
+    180.0 - 180.0 * i as f32 / (count.max(2) - 1) as f32
+}
+
+/// Which of the dial's strings the latched note is, when it is one of
+/// them. A struck E#2 is nobody's string: the dial shows the note in its
+/// centre and its needle stays home — no indication, because there is
+/// nothing to indicate.
+fn string_slot(tuning: &[i16], midi: i16) -> Option<usize> {
+    tuning.iter().position(|m| *m == midi)
+}
+
+/// One frame's verdict spent on a tuning session: the string the dial
+/// stands on, in tune, is cleared; nothing else moves, and nothing
+/// returns. A fully cleared session keeps wearing its cleared look —
+/// that is what an in-tune instrument looks like — until a double-click
+/// starts the next one or the count dial changes the instrument.
+fn clear_tuned(
+    session: Option<Vec<bool>>,
+    slot: Option<usize>,
+    in_tune: bool,
+) -> Option<Vec<bool>> {
+    let mut session = session?;
+    // One breath for both halves of the verdict: an in-tune frame that is
+    // standing on this very string clears it, and nothing else moves.
+    if let Some(i) = slot.filter(|i| in_tune && *i < session.len()) {
+        session[i] = true;
+    }
+    Some(session)
+}
+
+/// A point `deg` degrees from +x at radius `rad`, about `at`: the dials'
+/// own geometry, y-up like the face they stand on.
+fn polar(at: [f32; 2], deg: f32, rad: f32) -> [f32; 2] {
+    let r = deg.to_radians();
+    [at[0] + r.cos() * rad, at[1] + r.sin() * rad]
+}
+
+/// The dial the pointer stands on, when it stands on one: the count's (and
+/// which detent the hand asked for) or the note's.
+fn dial_hit(
+    mouse: Option<[f32; 2]>,
+    count_at: [f32; 2],
+    note_at: [f32; 2],
+    reach: f32,
+) -> Option<Dial> {
+    let on = |at: [f32; 2]| mouse.is_some_and(|m| (m[0] - at[0]).hypot(m[1] - at[1]) <= reach);
+    if on(count_at) {
+        let m = mouse.unwrap();
+        Some(Dial::Count(detent_at(
+            m[0] - count_at[0],
+            m[1] - count_at[1],
+        )))
+    } else if on(note_at) {
+        Some(Dial::Tune)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dial {
+    Count(u8),
+    Tune,
+}
+
+/// The face's default string count: stored as no-key-at-all, like every
+/// other preference's factory row.
+const DEFAULT_STRINGS: u8 = 6;
+
+/// Two clicks inside this window on the note dial start (or restart) the
+/// tuning session.
+const DOUBLE_CLICK_MS: u64 = 400;
+
 // The tuner grew its own palette the year it learned to paint, in hex and
 // beside the house one — "deep indigo, frost-style" is what its ground
 // comment said all along. The census found the surfaces were the rack's
@@ -451,6 +602,16 @@ pub struct TunerUi {
     freq_shown: f64,
     stable_ms: f32,
     green_t: f32, // 0 = amber, 1 = green (lerped) // decayed meter fill, 0..1
+    /// A tuning session on the note dial: one flag per string, each cleared
+    /// as its string is brought in tune. `None` until the dial is
+    /// double-clicked; a fully cleared session keeps wearing its cleared
+    /// look — an in-tune instrument — until the next double-click.
+    tune_session: Option<Vec<bool>>,
+    /// The last click on the note dial (epoch ms): a second one inside
+    /// [`DOUBLE_CLICK_MS`] starts, or restarts, the session.
+    note_dial_click_ms: u64,
+    /// Rising-edge memory for F2 — the mode switch during its hidden season.
+    f2_held: bool,
     // ---- undo: what has been done at this window's controls ----
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin: a reopened editor is a new piece of work, and it starts
@@ -593,6 +754,9 @@ impl TunerUi {
             freq_shown: 0.0,
             stable_ms: 0.0,
             green_t: 0.0,
+            tune_session: None,
+            note_dial_click_ms: 0,
+            f2_held: false,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
@@ -956,6 +1120,36 @@ impl Process for TunerUi {
             && self.cents_shown.abs()
                 <= self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32) as f64;
 
+        // ---- string mode: the face's aim, and the string the needle found ----
+        // F2 flips the face while its switch is still a decision: the
+        // preference exists, persists, and nothing on the face offers it.
+        // A rising edge like Escape — one press, one flip.
+        let f2 = ctx.key_down(frost::KeyCode::F2);
+        if f2 && !self.f2_held {
+            self.settings.tuner_mode = match self.tuner_mode() {
+                TunerMode::Chromatic => Some("strings".to_owned()),
+                TunerMode::Strings => None,
+            };
+            // A session laid out for the other face is nobody's session.
+            self.tune_session = None;
+            self.commit_live_preferences();
+        }
+        self.f2_held = f2;
+        // The detector is the same instrument either way; what changes is who
+        // the reading is for. A latched note that is one of the dial's strings
+        // has a slot; any other struck note is nobody's string and gets the
+        // dial's centre and nothing else.
+        let mode = self.tuner_mode();
+        let tuning = string_tuning(self.string_count());
+        let slot = if signal {
+            string_slot(tuning, self.latch_midi)
+        } else {
+            None
+        };
+        if mode == TunerMode::Strings {
+            self.tune_session = clear_tuned(self.tune_session.take(), slot, in_tune);
+        }
+
         // ---- color lerp amber→green (≈200 ms) ------------------------------
         let target = if in_tune { 1.0 } else { 0.0 };
         let k = 1.0 - (-dt / 0.08).exp(); // EMA factor
@@ -1284,16 +1478,6 @@ impl Process for TunerUi {
         } else {
             format!("{}{}", self.latch_name, self.latch_oct)
         };
-        ctx.text(
-            -column_x,
-            column_top,
-            font,
-            label,
-            44.0 * fit,
-            700.0,
-            main,
-            0.2,
-        );
         // cents readout: TABULAR on a fixed pitch — every glyph lands in
         // its own digit-width slot (see draw_tabular). Constant glyph
         // count alone was not enough: `ctx.text` centers the INK box,
@@ -1311,44 +1495,117 @@ impl Process for TunerUi {
         } else {
             "—".to_string()
         };
-        self.draw_tabular(
-            ctx,
-            column_x,
-            column_top,
-            &cents_s,
-            Some('.'),
-            30.0 * fit,
-            600.0,
-            main,
-            0.2,
-        );
-        // Frequency and reference, the pair the old centred line carried
-        // through one midpoint dot: now each owns its column, the decimal
-        // pinned on the dot and the reference centred on the column it fills.
         let freq_s = frequency_readout(signal.then_some(self.freq_shown));
-        self.draw_tabular(
-            ctx,
-            -column_x,
-            column_bottom,
-            &freq_s,
-            Some('.'),
-            26.0 * fit,
-            550.0,
-            DIM,
-            0.2,
-        );
         let a4_s = a4_readout(a4);
-        self.draw_tabular(
-            ctx,
-            column_x,
-            column_bottom,
-            &a4_s,
-            None,
-            26.0 * fit,
-            550.0,
-            DIM,
-            0.2,
-        );
+        if mode == TunerMode::Chromatic {
+            ctx.text(
+                -column_x,
+                column_top,
+                font,
+                &label,
+                44.0 * fit,
+                700.0,
+                main,
+                0.2,
+            );
+            self.draw_tabular(
+                ctx,
+                column_x,
+                column_top,
+                &cents_s,
+                Some('.'),
+                30.0 * fit,
+                600.0,
+                main,
+                0.2,
+            );
+            // Frequency and reference, the pair the old centred line carried
+            // through one midpoint dot: now each owns its column, the decimal
+            // pinned on the dot and the reference centred on the column it fills.
+            self.draw_tabular(
+                ctx,
+                -column_x,
+                column_bottom,
+                &freq_s,
+                Some('.'),
+                26.0 * fit,
+                550.0,
+                DIM,
+                0.2,
+            );
+            self.draw_tabular(
+                ctx,
+                column_x,
+                column_bottom,
+                &a4_s,
+                None,
+                26.0 * fit,
+                550.0,
+                DIM,
+                0.2,
+            );
+        } else {
+            // String mode reclaims the tube and the shoulders together. The
+            // frequency stands on the tube's upper pronounced rule and the
+            // cents on its lower, both centred on the circle and each haloed
+            // the way the phosphor is — the same words wider and dimmer
+            // behind the core, so they read as lit furniture inside the
+            // glass rather than labels pasted over it. The trace swings
+            // between the rules and touches neither. The reference keeps the
+            // right shoulder's top seat (the dial below it needs the bottom
+            // one, and where the reference truly belongs is still undecided);
+            // the note has left the face for the dial's centre.
+            self.glow_tabular(
+                ctx,
+                0.0,
+                TUBE_LINE_UP * fit,
+                &freq_s,
+                Some('.'),
+                26.0 * fit,
+                550.0,
+                FG,
+                0.25,
+            );
+            self.glow_tabular(
+                ctx,
+                0.0,
+                TUBE_LINE_DOWN * fit,
+                &cents_s,
+                Some('.'),
+                30.0 * fit,
+                600.0,
+                main,
+                0.25,
+            );
+            self.draw_tabular(
+                ctx,
+                column_x,
+                column_top,
+                &a4_s,
+                None,
+                26.0 * fit,
+                550.0,
+                DIM,
+                0.2,
+            );
+            // The dials, one to a shoulder: what the instrument has, and
+            // what it just heard.
+            self.draw_count_dial(
+                ctx,
+                [-column_x, DIAL_CY * fit],
+                fit,
+                self.string_count() as u8,
+            );
+            self.draw_note_dial(
+                ctx,
+                [column_x, DIAL_CY * fit],
+                fit,
+                tuning,
+                slot,
+                &label,
+                main,
+            );
+        }
         // The drum's rail, minus the drum's knob — and minus its twin: a
         // tuner passes its signal through untouched, so the second bar
         // only ever echoed the first. One green rail owns the row, the
@@ -1425,14 +1682,37 @@ impl Process for TunerUi {
         // Selection goes through the same `pick` the settings page uses, so dirty
         // state, Apply and persistence cannot diverge between the two.
         let mouse = ctx.mouse_position();
+        // String mode's dials own their discs outright, and the reference's
+        // click follows the readout from the bottom row to the shoulder seat
+        // where the string face draws it.
+        let dials = mode == TunerMode::Strings;
+        let dial_cy = DIAL_CY * fit;
+        let dial = if dials {
+            dial_hit(
+                mouse,
+                [-column_x, dial_cy],
+                [column_x, dial_cy],
+                DIAL_R * fit,
+            )
+        } else {
+            None
+        };
         // The band is the drawn band, the gauge reaches its outermost tick and
         // the frequency column takes the reference — all of it scaled by the
         // same fit the drawing uses.
-        let wanted = if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
+        let wanted = if dial.is_some() {
+            None
+        } else if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
             Some(Dropdown::InTune)
         } else if point_in(mouse, 0.0, gauge_y, gauge_half, gauge_hh) {
             Some(Dropdown::GaugeCurve)
-        } else if point_in(mouse, column_x, column_bottom, 78.0 * fit, 16.0 * fit) {
+        } else if point_in(
+            mouse,
+            column_x,
+            if dials { column_top } else { column_bottom },
+            78.0 * fit,
+            16.0 * fit,
+        ) {
             Some(Dropdown::A4)
         } else {
             None
@@ -1455,7 +1735,21 @@ impl Process for TunerUi {
         // every region under it. Otherwise the mute asked first — and the
         // regions answer only what the mute and the dropdown both refused.
         if clicked && !consumed && !self.saver.active() {
-            if mute_asked {
+            if let Some(dial) = dial {
+                match dial {
+                    Dial::Count(n) => self.set_string_count(n),
+                    Dial::Tune => {
+                        // Two clicks inside the window start, or restart, the
+                        // session; a lone click only leaves its mark.
+                        let again = self.note_dial_click_ms != 0
+                            && now_ms.saturating_sub(self.note_dial_click_ms) < DOUBLE_CLICK_MS;
+                        if again {
+                            self.tune_session = Some(vec![false; tuning.len()]);
+                        }
+                        self.note_dial_click_ms = now_ms;
+                    }
+                }
+            } else if mute_asked {
                 self.set_muted(!muted);
             } else {
                 match wanted {
@@ -2963,6 +3257,161 @@ impl TunerUi {
         }
     }
 
+    /// Tabular numerals with a phosphor halo: the same words wider and
+    /// dimmer behind the core pass, stepped the way the trace's bleed is
+    /// stepped. Text carries no emission for frost's bloom to read, so the
+    /// halo is drawn, not lit — two halo passes for a lit numeral. The
+    /// slots come from each pass's own metrics: every pass shapes the same
+    /// string, and a wider pass spreads its slots proportionally, so the
+    /// anchor lands in one place and the halo is the word, grown.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
+    fn glow_tabular(
+        &self,
+        ctx: &mut Context,
+        cx: f32,
+        cy: f32,
+        text: &str,
+        anchor: Option<char>,
+        size: f32,
+        weight: f32,
+        color: Color,
+        z: f32,
+    ) {
+        for (scale, alpha) in TEXT_HALO {
+            self.draw_tabular(
+                ctx,
+                cx,
+                cy,
+                text,
+                anchor,
+                size * scale,
+                weight,
+                Color { a: alpha, ..color },
+                z,
+            );
+        }
+        self.draw_tabular(ctx, cx, cy, text, anchor, size, weight, color, z);
+    }
+
+    /// The count dial: what instrument the face is aimed at. Sturdy by
+    /// request — a pit, a rim, the four detents spelled as digits on the
+    /// arc the dial turns across (8 far left, 7 mid-left, 6 up, 4 right),
+    /// and a pointer standing on the current one. The digit stands in the
+    /// enabled colour with a bolder body; the others wait in chrome.
+    fn draw_count_dial(&self, ctx: &mut Context, at: [f32; 2], fit: f32, count: u8) {
+        let r = DIAL_R * fit;
+        ctx.circle(at[0], at[1], r, PLOT, 0.05);
+        ctx.ring(at[0], at[1], r, 2.0 * fit, Color { a: 0.45, ..DIM }, 0.15);
+        let font = std::sync::Arc::clone(&self.font);
+        for (n, deg) in COUNT_DEGREES {
+            let on = n == count;
+            let notch_a = polar(at, deg, r * 0.94);
+            let notch_b = polar(at, deg, r * 0.84);
+            ctx.line(
+                notch_a[0],
+                notch_a[1],
+                notch_b[0],
+                notch_b[1],
+                if on { AMBER } else { Color { a: 0.55, ..GRID } },
+                2.0 * fit,
+                0.1,
+            );
+            let text_at = polar(at, deg, r * 0.70);
+            ctx.text(
+                text_at[0],
+                text_at[1],
+                &font,
+                n.to_string(),
+                (if on { 30.0 } else { 22.0 }) * fit,
+                if on { 700.0 } else { 550.0 },
+                if on { AMBER } else { DIM },
+                0.2,
+            );
+        }
+        // The pointer: a stub from the hub out to the standing detent —
+        // the dial's one moving part, and the AMBER of a set control,
+        // because which instrument is aimed at is a decision, not a reading.
+        let deg = COUNT_DEGREES
+            .iter()
+            .find(|(n, _)| *n == count)
+            .map(|(_, d)| *d)
+            .unwrap_or(90.0);
+        let tip = polar(at, deg, r * 0.40);
+        ctx.line(at[0], at[1], tip[0], tip[1], AMBER, 3.0 * fit, 0.2);
+        ctx.circle(at[0], at[1], 3.5 * fit, AMBER, 0.22);
+    }
+
+    /// The note dial: what the instrument just heard, told against the
+    /// tuning. The strings fan across the dial's top — the neck laid out
+    /// low to high, the lowest string at the left — as ticks; the centre
+    /// wears the note the latch caught, `E2` or `E#2` when nobody's string
+    /// was struck. A session started by double-click lights every tick
+    /// the enabled colour; a string brought in tune goes back dimmer than
+    /// it was — cleared is spent — and all dim together is what an
+    /// in-tune instrument looks like. A struck off-tuning note moves
+    /// nothing on the arc: with no string to indicate, the needle stays
+    /// home and only the centre speaks.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
+    fn draw_note_dial(
+        &self,
+        ctx: &mut Context,
+        at: [f32; 2],
+        fit: f32,
+        tuning: &[i16],
+        slot: Option<usize>,
+        label: &str,
+        main: Color,
+    ) {
+        let r = DIAL_R * fit;
+        ctx.circle(at[0], at[1], r, PLOT, 0.05);
+        ctx.ring(at[0], at[1], r, 2.0 * fit, Color { a: 0.45, ..DIM }, 0.15);
+        let count = tuning.len();
+        let session = self.tune_session.clone();
+        for i in 0..count {
+            let deg = string_angle(i, count);
+            let done = session.as_deref().is_some_and(|s| s.get(i) == Some(&true));
+            let active = slot == Some(i);
+            let color = if done {
+                Color { a: 0.30, ..GRID }
+            } else if session.is_some() {
+                AMBER
+            } else {
+                Color { a: 0.70, ..DIM }
+            };
+            let a = polar(at, deg, r * (if active { 0.64 } else { 0.72 }));
+            let b = polar(at, deg, r * 0.94);
+            ctx.line(
+                a[0],
+                a[1],
+                b[0],
+                b[1],
+                color,
+                (if active { 3.0 } else { 2.0 }) * fit,
+                0.18,
+            );
+        }
+        // The needle follows a struck string and only a struck string.
+        if let Some(i) = slot.filter(|i| *i < count) {
+            let tip = polar(at, string_angle(i, count), r * 0.58);
+            ctx.line(at[0], at[1], tip[0], tip[1], main, 3.0 * fit, 0.2);
+        }
+        ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
+        // The centre's note: the fact itself, haloed the way the tube's
+        // readouts are, and struck in the face's live colour while a
+        // string answers for it. Under the hub, clear of the ticks' feet.
+        self.glow_tabular(
+            ctx,
+            at[0],
+            at[1] - r * 0.16,
+            label,
+            None,
+            30.0 * fit,
+            600.0,
+            if slot.is_some() { main } else { FG },
+            0.25,
+        );
+    }
+
     /// Defaults stay green while hovered or open. An unset value is a
     /// placeholder, not a concrete default, and keeps the regular colors.
     fn value_color(&self, dd: Dropdown, highlighted: bool) -> Color {
@@ -3643,6 +4092,39 @@ impl TunerUi {
         self.write_parameter(HostParameter::Mute, if muted { 1.0 } else { 0.0 });
     }
 
+    /// Which face this window wears. The mode is a preference like A4, not
+    /// a host parameter — the switch that will offer it is still being
+    /// decided — and F2 flips it while it waits.
+    fn tuner_mode(&self) -> TunerMode {
+        match self.settings.tuner_mode.as_deref() {
+            Some("strings") => TunerMode::Strings,
+            _ => TunerMode::Chromatic,
+        }
+    }
+
+    /// The instrument the dial stands for: one of its detents, or the
+    /// factory six. Any other stored number is a file from a stranger.
+    fn string_count(&self) -> usize {
+        match self.settings.strings {
+            Some(n @ (4 | 6 | 7 | 8)) => n as usize,
+            _ => DEFAULT_STRINGS as usize,
+        }
+    }
+
+    /// The dial's answer becomes the preference: the same door every live
+    /// change walks — write, persist. Not a host parameter (nothing
+    /// outside this window is asked to track an instrument), so history
+    /// keeps its silence; a session counted for the old string count is
+    /// nobody's session for the new one.
+    fn set_string_count(&mut self, count: u8) {
+        if !matches!(count, 4 | 6 | 7 | 8) || count as usize == self.string_count() {
+            return;
+        }
+        self.settings.strings = (count != DEFAULT_STRINGS).then_some(count);
+        self.tune_session = None;
+        self.commit_live_preferences();
+    }
+
     // ---- presets: the picture, the slot, the caption ----------------------
 
     /// The slot name the plugin's state carries: a DAW or the rack restored
@@ -3691,6 +4173,10 @@ impl TunerUi {
                 "mute".to_owned(),
                 self.shared.muted.load(Ordering::Relaxed) as u8 as f64,
             ),
+            // The instrument too: a picture of a six-string face is a
+            // six-string picture. Counted, never named — the dial's
+            // detents are the vocabulary.
+            ("strings".to_owned(), self.string_count() as f64),
         ]
     }
 
@@ -3703,6 +4189,20 @@ impl TunerUi {
     fn apply_picture(&mut self, values: &nice_common::presets::Values) {
         self.replaying = true;
         for (id, value) in values {
+            if id == "strings" {
+                // Not a host parameter — the instrument is this window's
+                // own business — so it walks in past the door, straight
+                // onto the preference. A number the dial has no detent for
+                // is some other panel's business entirely, and stays that.
+                let count = value.round() as u8;
+                if matches!(count, 4 | 6 | 7 | 8) && count as usize != self.string_count() {
+                    self.settings.strings = (count != DEFAULT_STRINGS).then_some(count);
+                    // A session counted for the old string count is
+                    // nobody's session for the new one.
+                    self.tune_session = None;
+                }
+                continue;
+            }
             let parameter = match id.as_str() {
                 "a4_ref" => HostParameter::A4,
                 "in_tune_cents" => HostParameter::InTune,
@@ -3732,6 +4232,10 @@ impl TunerUi {
                 born.gauge_knee_cents.value() as f64,
             ),
             ("mute".to_owned(), born.mute.value() as u8 as f64),
+            // The factory's instrument is not in TunerParams — no host
+            // parameter was ever carved for it — so the dial's own
+            // factory constant answers here, in the same voice.
+            ("strings".to_owned(), DEFAULT_STRINGS as f64),
         ]));
     }
 
@@ -3790,6 +4294,10 @@ impl TunerUi {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, clear_tuned, detent_at, string_angle, string_slot,
+        string_tuning,
+    };
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
         FIT_MIN, GAUGE_KNEE_OPTIONS, GAUGE_Y, GRID_STEP, HALF_WAVE, METER_HALF, METER_Y, MUTE_ROOM,
@@ -4378,6 +4886,28 @@ mod tests {
         assert_eq!(ui.shared.a4_ref(), 432.0);
         assert!(!ui.shared.muted.load(Ordering::Relaxed));
         assert!(!ui.history.can_undo());
+        // The instrument travels with the picture too — and it is the one
+        // setting that walks past the host's door, because no host was
+        // ever asked to track a string count. The dial's detents are the
+        // vocabulary, so a number without one is left where it was.
+        assert_eq!(
+            value_of("strings"),
+            Some(6.0),
+            "the factory face aims at six"
+        );
+        ui.apply_picture(&vec![("strings".to_owned(), 8.0)]);
+        assert_eq!(ui.string_count(), 8);
+        assert_eq!(
+            events.borrow().len(),
+            2,
+            "the instrument asks nothing of the host"
+        );
+        ui.apply_picture(&vec![("strings".to_owned(), 5.0)]);
+        assert_eq!(
+            ui.string_count(),
+            8,
+            "a count the dial has no detent for stays put"
+        );
     }
 
     #[test]
@@ -5322,5 +5852,220 @@ mod tests {
                 h / 2.0
             );
         }
+    }
+
+    // ---- string mode ------------------------------------------------------
+
+    /// The count dial's four detents — 8 far left, 7 mid-left, 6 up, 4
+    /// right — answer wherever the hand asks, mirror included: a hand
+    /// reaching under the centre is aiming at that side. Exact ties fall
+    /// to the smaller count.
+    #[test]
+    fn the_count_dial_answers_where_the_hand_asks() {
+        let detent = |deg: f32| {
+            let r = deg.to_radians();
+            detent_at(r.cos(), r.sin())
+        };
+        assert_eq!(detent(0.0), 4);
+        assert_eq!(detent(90.0), 6);
+        assert_eq!(detent(135.0), 7);
+        assert_eq!(detent(180.0), 8);
+        assert_eq!(detent(-90.0), 6, "below the centre answers the same side");
+        assert_eq!(detent(-135.0), 7);
+        assert_eq!(
+            detent(45.0),
+            4,
+            "dead between 4 and 6 has not committed left"
+        );
+        assert_eq!(
+            detent(112.5),
+            6,
+            "dead between 6 and 7 falls to the smaller"
+        );
+    }
+
+    /// The dial's factory tunings: six is the guitar's EADGBE — E2 up to
+    /// E4 — seven adds the seven-string's low B under the six's lowest,
+    /// eight the eight-string's low F# under that, and four keeps the
+    /// four lowest. Every one ascends: a string lower than the one below
+    /// it is a warped neck, not a tuning.
+    #[test]
+    fn the_tunings_are_what_the_instruments_leave_the_factory_with() {
+        let six = string_tuning(6);
+        assert_eq!(six, &[40, 45, 50, 55, 59, 64], "E2 A2 D3 G3 B3 E4");
+        let seven = string_tuning(7);
+        assert_eq!(seven[0], 35, "the seven-string's low B");
+        assert_eq!(&seven[1..], six, "above it stands the factory six");
+        let eight = string_tuning(8);
+        assert_eq!(eight[0], 30, "the eight-string's low F#");
+        assert_eq!(&eight[1..], seven, "above it stands the factory seven");
+        assert_eq!(string_tuning(4), &six[..4], "four keeps the four lowest");
+        for count in [4usize, 6, 7, 8] {
+            let tuning = string_tuning(count);
+            assert_eq!(tuning.len(), count);
+            assert!(
+                tuning.windows(2).all(|pair| pair[1] > pair[0]),
+                "the {count}-string tuning must ascend"
+            );
+        }
+    }
+
+    /// The strings fan across the dial's top, low to high — the neck as
+    /// an arc: lowest string at the left (180°), highest at the right
+    /// (0°), evenly between, at every count the dial offers.
+    #[test]
+    fn the_strings_fan_low_to_high_across_the_top() {
+        for count in [4usize, 6, 7, 8] {
+            // Const-fold this loop and the endpoint angles stop being
+            // computed and start being definitions: black_box keeps
+            // `string_angle` a live call whose answer the test learns
+            // rather than one it recites.
+            let count = std::hint::black_box(count);
+            assert_eq!(string_angle(0, count), 180.0, "lowest string at the left");
+            assert_eq!(string_angle(count - 1, count), 0.0, "highest at the right");
+            for i in 1..count {
+                assert!(
+                    string_angle(i, count) < string_angle(i - 1, count),
+                    "string {i} must sit right of its lower neighbour"
+                );
+                assert!((0.0..=180.0).contains(&string_angle(i, count)));
+            }
+        }
+    }
+
+    /// A latched note is somebody's string when — and only when — it is
+    /// exactly one. A struck E#2 (MIDI 41) is nobody's: the dial's centre
+    /// says so, and its needle stays home.
+    #[test]
+    fn only_a_struck_string_has_a_slot() {
+        let six = string_tuning(6);
+        assert_eq!(string_slot(six, 40), Some(0));
+        assert_eq!(string_slot(six, 64), Some(5));
+        assert_eq!(string_slot(six, 41), None, "E#2 is nobody's string");
+        assert_eq!(string_slot(six, 35), None, "the low B belongs to a seven");
+    }
+
+    /// A session spends its verdict on the string it stands on, in tune,
+    /// and nowhere else. Nothing moves before it is asked to — no
+    /// session, no verdict — and a fully cleared session keeps wearing
+    /// its cleared look: that is what an in-tune instrument looks like,
+    /// and the dial keeps saying so until the next double-click starts
+    /// the next session.
+    #[test]
+    fn a_session_clears_the_string_it_stands_on() {
+        let fresh = Some(vec![false; 6]);
+        assert_eq!(
+            clear_tuned(None, Some(0), true),
+            None,
+            "no session, no verdict"
+        );
+        assert_eq!(
+            clear_tuned(fresh.clone(), None, true),
+            fresh,
+            "in tune under nobody's string clears nothing"
+        );
+        assert_eq!(
+            clear_tuned(fresh.clone(), Some(2), false),
+            fresh,
+            "a string under someone else's window clears nothing"
+        );
+        assert_eq!(
+            clear_tuned(fresh, Some(2), true),
+            Some(vec![false, false, true, false, false, false])
+        );
+        let almost = Some(vec![true, true, true, true, true, false]);
+        let done = clear_tuned(almost, Some(5), true);
+        assert_eq!(
+            done,
+            Some(vec![true; 6]),
+            "the last string clears like any other"
+        );
+        assert_eq!(
+            clear_tuned(done, Some(5), false),
+            Some(vec![true; 6]),
+            "and nothing comes back: cleared is spent"
+        );
+    }
+
+    /// Each dial claims its own disc and no more: the pointer on a pit
+    /// answers to its dial — which detent it asked for is the count
+    /// dial's own law — and the air between the two belongs to neither,
+    /// so the face's other regions keep their clicks. The claim is a
+    /// disc, not a box: a corner of the bounding square is nobody's
+    /// target.
+    #[test]
+    fn the_dials_answer_for_their_own_discs() {
+        use super::{Dial, dial_hit};
+        let count_at = [-COLUMN_X, DIAL_CY];
+        let note_at = [COLUMN_X, DIAL_CY];
+        assert_eq!(dial_hit(None, count_at, note_at, DIAL_R), None);
+        assert_eq!(
+            dial_hit(
+                Some([count_at[0] + DIAL_R * 0.9, count_at[1]]),
+                count_at,
+                note_at,
+                DIAL_R
+            ),
+            Some(Dial::Count(4)),
+            "the count dial's right-hand detent"
+        );
+        assert_eq!(
+            dial_hit(Some(note_at), count_at, note_at, DIAL_R),
+            Some(Dial::Tune)
+        );
+        assert_eq!(
+            dial_hit(Some([0.0, DIAL_CY]), count_at, note_at, DIAL_R),
+            None
+        );
+        let corner = [count_at[0] - DIAL_R + 1.0, count_at[1] + DIAL_R - 1.0];
+        assert!(
+            dial_hit(Some(corner), count_at, note_at, DIAL_R).is_none(),
+            "the box corner stands {} units from the hub, beyond the disc",
+            (corner[0] - count_at[0]).hypot(corner[1] - count_at[1]),
+        );
+    }
+
+    /// The dials stand clear of everything they neighbour: the ring's
+    /// ink, the window's sides, the gauge under them and the rail below
+    /// that. The arithmetic is the drawing's own — a disc of `DIAL_R`
+    /// centred at (±`COLUMN_X`, `DIAL_CY`) — measured, not asserted from
+    /// the constants' definitions.
+    #[test]
+    fn the_dials_stand_clear_of_their_neighbours() {
+        // Measured at runtime on purpose: folded to their constants, these
+        // guards would recite the definitions' arithmetic back to
+        // themselves instead of measuring what the face draws.
+        let apart = std::hint::black_box(
+            (COLUMN_X * COLUMN_X + (WAVE_CY - DIAL_CY) * (WAVE_CY - DIAL_CY)).sqrt(),
+        );
+        assert!(
+            apart - RING_R - DIAL_R >= 12.0,
+            "the dials nick the ring's ink: {} units of air",
+            apart - RING_R - DIAL_R
+        );
+        let side_air = std::hint::black_box(DESIGN_W / 2.0 - (COLUMN_X + DIAL_R));
+        assert!(side_air >= 8.0, "the dials crowd the window's sides");
+        // The gauge's ink reaches 16 units up from its line (the drawn
+        // half-height, as the face draws it).
+        let gauge_air = std::hint::black_box(DIAL_CY - DIAL_R - (GAUGE_Y + 16.0));
+        assert!(gauge_air >= 20.0, "the dials crowd the gauge");
+        let rail_air = std::hint::black_box(DIAL_CY - DIAL_R - METER_Y);
+        assert!(rail_air >= 40.0, "the dials crowd the rail");
+    }
+
+    /// The tube's pronounced rules hold the readouts clear of the
+    /// phosphor: a trace swings to `WAVE_HH` plus the widest halo's own
+    /// half, and the rules — where the frequency and the cents stand —
+    /// are `HALF_WAVE` out. What is left between the trace's reach and
+    /// the rule must seat a numeral.
+    #[test]
+    fn the_readouts_stand_on_their_rules_clear_of_the_phosphor() {
+        let widest = PHOSPHOR.iter().map(|(width, _)| *width).fold(0.0, f32::max) / 2.0;
+        let air = HALF_WAVE - (WAVE_HH + widest);
+        assert!(
+            air >= 30.0,
+            "the rules stand {air} above the trace's widest reach: the numerals \
+             need their height and then some"
+        );
     }
 }

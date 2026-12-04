@@ -14,6 +14,13 @@ pub struct TunerPreferences {
     pub a4_ref: Option<f32>,
     pub in_tune_cents: Option<f32>,
     pub gauge_knee_cents: Option<f32>,
+    /// What the string mode is aimed at: 4, 6, 7 or 8 strings. Absent is
+    /// six — the guitar the dial was drawn for.
+    pub strings: Option<u8>,
+    /// Which face this window wears: `"chromatic"` (the absent default) or
+    /// `"strings"`. The switch that will offer the choice is a decision
+    /// still being made; the preference it will write is not.
+    pub tuner_mode: Option<String>,
     /// The slot this panel last saved into or loaded from. The name lives
     /// with the plugin state (the `#[persist]` field on `TunerParams`), and
     /// the standalone mirrors it here because the settings file is the
@@ -29,6 +36,8 @@ impl nice_common::Preferences for TunerPreferences {
             && self.a4_ref.is_none()
             && self.in_tune_cents.is_none()
             && self.gauge_knee_cents.is_none()
+            && self.strings.is_none()
+            && self.tuner_mode.is_none()
             // A remembered slot alone is still a decision the player made.
             && self.current_preset.is_none()
     }
