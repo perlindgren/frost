@@ -17,26 +17,27 @@
 //!                               its end is the mute switch, click it
 //! ```
 //!
-//! The face wears one of two modes (`TunerMode`, switched at the row on the
-//! tube's upper rule — the word stands right of the glass in both faces —
+//! The face wears one of two modes (`TunerMode`, switched at the word on
+//! the tube's upper rule — it stands right of the glass in both faces —
 //! or F2, its shortcut from the days
 //! before the row existed): the chromatic face mapped above, and Guided -
 //! the
-//! same shoulders and glass, plus one word more: the tuning's name on the
-//! grid's upper rule, the frequency's answer across the spine. One seat law
-//! rules both faces, one size and one pixel for every control they share:
-//! the reference on the rule's left shoulder, the face's own word on the
-//! right, and all four words — reference, word, tuning, frequency — print
-//! at one size. The string faces keep their two live numbers in the left
-//! column, flat and still: the frequency one grid step above the osc's
-//! middle, the cents on the row the note dial's latched word fills. The shoulders
-//! wear dials: the count dial (its digits standing 4 at nine o'clock, 8 at
-//! three, 6 at twelve) over the frequency's spine, the note dial over the
-//! reference's — a clock, its names `E2` to `E4` on the standard six
-//! wearing the ring from eight o'clock to four, the latched note in its
-//! open six. A double-click on the note dial starts a tune-in session;
-//! every name cleared is one string the instrument answers, and all clear
-//! is what in tune looks like.
+//! same face at the same seats, wearing two dials and one word more: the
+//! tuning's name on the grid's upper rule, the frequency's answer across
+//! the spine. One seat law rules both faces: every word they share —
+//! reference, face's word, frequency, cents, latched note — prints at
+//! one pixel and one size, and what Guided adds is only ever more, so
+//! the flip between faces moves nothing. The two live numbers stand in
+//! the left column, flat and still: the frequency one grid step above
+//! the osc's middle, the cents on the dials' foot row; the note answers
+//! across the spine where the note dial wears it at six. Guided's
+//! shoulders wear the dials: the count dial (its digits standing 4 at
+//! nine o'clock, 8 at three, 6 at twelve) over the frequency's spine,
+//! the note dial over the reference's — a clock, its names `E2` to `E4`
+//! on the standard six wearing the ring from eight o'clock to four, the
+//! latched note in its open six. A double-click on the note dial starts
+//! a tune-in session; every name cleared is one string the instrument
+//! answers, and all clear is what in tune looks like.
 
 use crate::TunerSharedState;
 use crate::host_controls::{HostControls, HostParameter};
@@ -347,8 +348,9 @@ const GRID_STEP: f32 = HALF_WAVE / 2.0;
 /// name's box ends at x = −160 however long the slot is named, and the row's
 /// outermost icon, the folder, stands so far back at the dense pitch that
 /// its ink begins near x = +122 — where the circle sits at y ≈ +130, more
-/// than fifty units under the glyph's own foot. The columns beside it — note over
-/// frequency, cents over A4 — are laid out from the ring's widest point
+/// than fifty units under the glyph's own foot. The columns beside it —
+/// reference, frequency and cents on the left, the face's word and the
+/// latched note on the right — are laid out from the ring's widest point
 /// outward, so the widest tabular row any of them can print still stops short
 /// of the ring's ink. The ring is also the trace's window — the wave is clipped
 /// to this circle — so the parts of the ±`WAVE_HW` box past the ring hold no
@@ -425,8 +427,8 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// place.
 const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
 
-/// The columns flanking the ring: their centre line and the two row heights
-/// on either side of the ring's centre (+56.5), and the largest tabular
+/// The columns flanking the ring — the spines every word on either side
+/// of the glass centres on, in both faces — and the largest tabular
 /// pitch a column can print and still stop short of ring ink on one side and
 /// the window margin on the other — a pair of eight-slot rows (`832.1Hz` and
 /// `A4 440Hz`) reaching ±294 with seventeen units of margin left, twenty-two
@@ -436,11 +438,11 @@ const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
 /// against the reach above it, and the mute word's box is what the rail gives
 /// back of it.
 const COLUMN_X: f32 = 232.0;
-const COLUMN_TOP: f32 = 89.5;
-const COLUMN_BOTTOM: f32 = 19.5;
-/// The words on the tube's upper rule — the reference and the face's
-/// name, in both faces — and the guided face's tuning one seat under
-/// the word all print at this one size, at seats common to both faces.
+/// The face's shoulder words — the reference and the face's name on the
+/// tube's upper rule, the frequency on the grid's upper rule in both
+/// faces, and the guided face's tuning as the frequency's answer across
+/// the spine — all print at this one size, at seats common to both
+/// faces.
 /// The size is pinned by the family's longest member: Bass Standard is
 /// thirteen tabular slots of 0.6·size, and at 20 that row runs 156
 /// units centred on the right spine — its ink ends on the seat's own
@@ -1570,8 +1572,6 @@ impl Process for TunerUi {
         // row ending the canvas on the drum's bottom margin.
         let meter_y = METER_Y * fit;
         let column_x = COLUMN_X * fit;
-        let column_top = COLUMN_TOP * fit;
-        let column_bottom = COLUMN_BOTTOM * fit;
 
         // Collar ring around the waveform view, concentric with the trace
         // box and sized by RING_R (see the constant for every clearance it
@@ -1701,11 +1701,19 @@ impl Process for TunerUi {
             2.5 * fit,
             0.2,
         );
-        // The ring's shoulders: the face's word over the cents on the
-        // right, note and frequency on the left — the same facts the
-        // stacked rows used to print, printed beside the wave they
-        // describe, and the rule above carrying the pair (reference,
-        // word) the two faces share.
+        // The faces share their seats: every word both of them own
+        // prints at one pixel and one size, so switching modes moves
+        // nothing — a calm flip is the law. What the chromatic face
+        // reports, the guided face reports at the same pixels; what
+        // Guided offers more (the tuning's word and the two dials,
+        // both on the row under the rule) is added around the shared
+        // ink without touching it. The reference holds the rule's left
+        // shoulder and the face's own word its right (drawn after this
+        // branch, in both); the two live readings stand in the left
+        // column — the frequency on the grid's upper rule, the cents
+        // on the dials' foot row — and the latched note answers across
+        // the spine at the note dial's open six, where the chromatic
+        // face prints the very same word in the bare air.
         // Nothing latched yet: a plain dash — not the octave-0 placeholder
         // that used to leak out as "–0".
         let label = if self.latch_midi < 0 {
@@ -1719,7 +1727,11 @@ impl Process for TunerUi {
         // and `+` versus `−` carry visibly different ink widths, so the
         // whole line shifted a hair whenever the sign flipped. Slotted
         // layout cannot: nothing depends on what the glyphs look like.
-        // No signal, no reading: a bare dash, not a confident "+00.0¢".
+        // No signal, no reading: a bare dash, not a confident "+00.0¢" —
+        // and in fact no dash either: the glass reports, it does not
+        // promise, and both faces have kept that law from the first
+        // frame the seats shared. The latched note and the A4 reference
+        // are memory and intent, not readings; those stay.
         let cents_s = if signal {
             let cents = self.cents_shown;
             trim_zeros(&format!(
@@ -1732,115 +1744,57 @@ impl Process for TunerUi {
         };
         let freq_s = frequency_readout(signal.then_some(self.freq_shown));
         let a4_s = a4_readout(a4);
-        if mode == TunerMode::Chromatic {
-            ctx.text(
+        if signal {
+            self.draw_tabular(
+                ctx,
                 -column_x,
-                column_top,
-                font,
-                &label,
-                44.0 * fit,
-                700.0,
+                GRID_RULE_UP * fit,
+                &freq_s,
+                Some('.'),
+                SHOULDER_TEXT * fit,
+                550.0,
+                FG,
+                0.2,
+            );
+            self.draw_tabular(
+                ctx,
+                -column_x,
+                (DIAL_CY - LABEL_PX) * fit,
+                &cents_s,
+                Some('.'),
+                30.0 * fit,
+                600.0,
                 main,
                 0.2,
             );
-            // No signal, no reading: the confident dash — `—` where the
-            // cents will stand, the hollow `-Hz` where the frequency
-            // will — is retired until the detector has something to
-            // say. This is the law the guided face has kept from its
-            // first frame: the glass reports, it does not promise. The
-            // latched note and the A4 reference are memory and intent,
-            // not readings; those stay.
-            if signal {
-                self.draw_tabular(
-                    ctx,
-                    column_x,
-                    column_top,
-                    &cents_s,
-                    Some('.'),
-                    30.0 * fit,
-                    600.0,
-                    main,
-                    0.2,
-                );
-                // Frequency keeps its lower column, the decimal pinned
-                // on the old centred line's dot.
-                self.draw_tabular(
-                    ctx,
-                    -column_x,
-                    column_bottom,
-                    &freq_s,
-                    Some('.'),
-                    26.0 * fit,
-                    550.0,
-                    DIM,
-                    0.2,
-                );
-            }
-            self.draw_tabular(
+        }
+        self.draw_tabular(
+            ctx,
+            -column_x,
+            TUBE_LINE_UP * fit,
+            &a4_s,
+            None,
+            SHOULDER_TEXT * fit,
+            550.0,
+            DIM,
+            0.2,
+        );
+        if mode == TunerMode::Chromatic {
+            // The bare face: no dial to turn, no tuning to name — and
+            // the note word stands in the air where the Guided dial
+            // wears it, one call and one pixel and one halo with it.
+            // The flip dresses the word in a dial or undresses it; the
+            // word itself never moves, never changes colour, never
+            // changes size.
+            self.draw_latched_word(
                 ctx,
-                -column_x,
-                TUBE_LINE_UP * fit,
-                &a4_s,
-                None,
-                SHOULDER_TEXT * fit,
-                550.0,
-                DIM,
-                0.2,
+                [column_x, DIAL_CY * fit],
+                fit,
+                &label,
+                slot.is_some(),
+                main,
             );
         } else {
-            // String mode reclaims the tube and the shoulders together.
-            // The frequency and the cents have left the glass for the
-            // left column, centred on the count dial: the frequency on
-            // the grid's upper rule (one GRID_STEP above the osc's
-            // middle, clear of the reference above and the standing
-            // digit below), the cents on the row the note dial's latched
-            // word fills at six - so the face's two live numbers read as
-            // one pair of bookends under the dials. They are drawn in
-            // one flat pass: no halo, no drift, a constant alpha —
-            // print, not discharge. What the readouts law is, the seats
-            // the two faces share still are, pixel for pixel: the
-            // reference on the rule's left shoulder, the face's own word
-            // on its right, one size in both. This face simply offers
-            // more - the tuning's name, one seat under the word, over
-            // the note dial the tuning names. And with no signal there
-            // is nothing to report: the seats stay bare - pit, rules,
-            // ring, chrome - rather than glowing a confident dash. The
-            // readouts return with the reading, not a frame before.
-            if signal {
-                self.draw_tabular(
-                    ctx,
-                    -column_x,
-                    GRID_RULE_UP * fit,
-                    &freq_s,
-                    Some('.'),
-                    SHOULDER_TEXT * fit,
-                    550.0,
-                    FG,
-                    0.2,
-                );
-                self.draw_tabular(
-                    ctx,
-                    -column_x,
-                    (DIAL_CY - LABEL_PX) * fit,
-                    &cents_s,
-                    Some('.'),
-                    30.0 * fit,
-                    600.0,
-                    main,
-                    0.2,
-                );
-            }
-            self.draw_tabular(
-                ctx,
-                -column_x,
-                TUBE_LINE_UP * fit,
-                &a4_s,
-                None,
-                SHOULDER_TEXT * fit,
-                550.0,
-                DIM,
-                0.2,
-            );
             // The tuning, on the grid's upper rule - the frequency's
             // answer across the spine, one row and one size with it,
             // under the face's word. This face's one added option:
@@ -1859,7 +1813,8 @@ impl Process for TunerUi {
                 0.2,
             );
             // The dials, one to a shoulder: what the instrument has, and
-            // what it just heard.
+            // what it just heard. The note dial wears the latched word
+            // at its open six - the same call the bare face draws.
             self.draw_count_dial(
                 ctx,
                 [-column_x, DIAL_CY * fit],
@@ -1974,9 +1929,10 @@ impl Process for TunerUi {
         // Selection goes through the same `pick` the settings page uses, so dirty
         // state, Apply and persistence cannot diverge between the two.
         let mouse = ctx.mouse_position();
-        // String mode's dials own their label rings outright, and the
-        // reference's click follows the readout from the bottom row to
-        // the shoulder seat where the string face draws it.
+        // String mode's dials own their label rings outright; the
+        // reference, the face's word and the gauge doors are identical
+        // in both faces, so a click that answers on one face answers
+        // the same on the other.
         let dials = mode == TunerMode::Strings;
         let dial_cy = DIAL_CY * fit;
         // The band is the drawn band, the gauge reaches its outermost
@@ -3859,25 +3815,41 @@ impl TunerUi {
             ctx.line(at[0], at[1], tip[0], tip[1], main, 3.0 * fit, 0.2);
         }
         ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
-        // The latched note: the fact itself, the face's one word still
-        // wearing a halo — three steady passes, constant alpha, on the
-        // letters' exact pixels; a dial's fact neither flickers nor
-        // flinches about what was struck. Struck in the face's
-        // live colour while a string answers for it. It rides the label
-        // ring at the clock's open six —
-        // midway between the eight and four o'clock names, the hub
-        // above it and every needle stopping short inside the disc:
-        // the one seat the dial's own clearance test proves free of
-        // both names and needles, and big enough now to read first.
+        // The latched note, at the clock's open six — midway between the
+        // eight and four o'clock names, the hub above it and every
+        // needle stopping short inside the disc: the one seat the dial's
+        // own clearance test proves free of both names and needles, and
+        // big enough now to read first.
+        self.draw_latched_word(ctx, at, fit, label, slot.is_some(), main);
+    }
+
+    /// The latched note: the fact itself, the face's one word still
+    /// wearing a halo — three steady passes, constant alpha, on the
+    /// letters' exact pixels; a dial's fact neither flickers nor
+    /// flinches about what was struck. Struck in the face's live colour
+    /// while a string answers for it, quiet ink while none does. Both
+    /// faces print it from this one call at this one seat — a `WORD_PX`
+    /// below the dial's hub — so Guided wears the dial around the word
+    /// and Chromatic lets the very same pixels stand in the bare air:
+    /// switching faces moves no word at all.
+    fn draw_latched_word(
+        &self,
+        ctx: &mut Context,
+        dial_at: [f32; 2],
+        fit: f32,
+        label: &str,
+        live: bool,
+        main: Color,
+    ) {
         self.glow_tabular_still(
             ctx,
-            at[0],
-            at[1] - LABEL_PX * fit,
+            dial_at[0],
+            dial_at[1] - LABEL_PX * fit,
             label,
             None,
             WORD_PX * fit,
             600.0,
-            if slot.is_some() { main } else { FG },
+            if live { main } else { FG },
             0.25,
         );
     }
