@@ -416,8 +416,9 @@ const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
 /// and the guided face's tuning word sits its answer across the spine,
 /// so the two read as one row of the grid.
 const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
-/// The stepped falloff a lit dial word draws behind itself before its
-/// core pass. Text cannot ride frost's bloom — the bloom reads a scene
+/// The stepped falloff a lit word draws behind itself before its
+/// core pass — the latched note and the column's two live readings,
+/// all three alike. Text cannot ride frost's bloom — the bloom reads a scene
 /// node's emission, and canvas text has none — so the halo is *stepped*
 /// exactly as the phosphor is: the same words wider and dimmer, the hot
 /// core last, three draws for a lit numeral. Air rather than band — the
@@ -1353,13 +1354,10 @@ impl Process for TunerUi {
         // on the upper rule — one press, one flip, a rising edge like Escape.
         let f2 = ctx.key_down(frost::KeyCode::F2);
         if f2 && !self.f2_held {
-            self.settings.tuner_mode = match self.tuner_mode() {
-                TunerMode::Chromatic => Some("strings".to_owned()),
-                TunerMode::Strings => None,
-            };
-            // A session laid out for the other face is nobody's session.
-            self.tune_session = None;
-            self.commit_live_preferences();
+            self.set_mode(match self.tuner_mode() {
+                TunerMode::Chromatic => TunerMode::Strings,
+                TunerMode::Strings => TunerMode::Chromatic,
+            });
         }
         self.f2_held = f2;
         // The detector is the same instrument either way; what changes is who
@@ -1441,8 +1439,11 @@ impl Process for TunerUi {
             }
             let mouse = ctx.mouse_position();
             // The preset icons answer next to the arrows: the disk only while
-            // there is work to keep, the folder always — there is always a
-            // picture to come back to. Both open the module's list, and the
+            // there is work to keep — and since every control on the face,
+            // the host's four and the window's own three alike, records its
+            // act, the history knows work wherever the operator left it.
+            // The folder is always live — there is always a picture to come
+            // back to. Both open the module's list, and the
             // module runs everything after that — the naming, the file, the
             // contract. While a list is up it owns the pointer, and while a
             // dropdown is up the corner waits with the arrows: no double-ask.
@@ -1745,7 +1746,10 @@ impl Process for TunerUi {
         let freq_s = frequency_readout(signal.then_some(self.freq_shown));
         let a4_s = a4_readout(a4);
         if signal {
-            self.draw_tabular(
+            // The two live readings wear the note's halo: the same
+            // three steady passes, constant alpha on exact pixels —
+            // the column reads as one family of lit glass, not print.
+            self.glow_tabular_still(
                 ctx,
                 -column_x,
                 GRID_RULE_UP * fit,
@@ -1756,7 +1760,7 @@ impl Process for TunerUi {
                 FG,
                 0.2,
             );
-            self.draw_tabular(
+            self.glow_tabular_still(
                 ctx,
                 -column_x,
                 (DIAL_CY - LABEL_PX) * fit,
@@ -1832,13 +1836,15 @@ impl Process for TunerUi {
             );
         }
         // The face's own name, on the rule's right shoulder in both
-        // faces, at the one common size: a click here switches faces,
-        // the same rising-edge flip F2 carries. It stands in both modes
-        // by necessity — a switch you can only reach from one side of
-        // the door is not a switch — and at the one pixel in both, the
-        // reference mirroring it from the rule's left shoulder; the
-        // hand learns one place for each and keeps it across the flip.
-        self.draw_tabular(
+        // faces, at the one common size and in the same halo the live
+        // words wear — the whole lit family reads as one dress. A click
+        // here switches faces, the same rising-edge flip F2 carries. It
+        // stands in both modes by necessity — a switch you can only
+        // reach from one side of the door is not a switch — and at the
+        // one pixel in both, the reference mirroring it from the rule's
+        // left shoulder; the hand learns one place for each and keeps it
+        // across the flip.
+        self.glow_tabular_still(
             ctx,
             column_x,
             TUBE_LINE_UP * fit,
@@ -2142,7 +2148,7 @@ const IN_TUNE_OPTIONS: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0];
 /// Gauge curvature knee choices, cents (5.0 = the original steep middle).
 const GAUGE_KNEE_OPTIONS: [f32; 6] = [3.0, 4.0, 5.0, 7.0, 10.0, 20.0];
 
-/// One act on one of the panel's four live controls, carrying both of its
+/// One act on one of the panel's live controls, carrying both of its
 /// values.
 ///
 /// Both are carried because the state a step walks back to may have moved on:
@@ -2152,12 +2158,18 @@ const GAUGE_KNEE_OPTIONS: [f32; 6] = [3.0, 4.0, 5.0, 7.0, 10.0, 20.0];
 /// remembers. That is the rule [`nice_common::history`] is built on; what lives
 /// here is only this panel's vocabulary.
 ///
-/// The four are everything this panel lets a pointer change by itself: the A4
-/// reference on the frequency column, the in-tune window on the green band, the
-/// gauge curve on the gauge, and the output mute on the word at the meter's
-/// end. Each is chosen from a list of rows, or toggled — nothing on this panel
-/// travels under the pointer, and the wheel is read nowhere — so every step is
-/// an act already whole, and nothing folds.
+/// The seven are everything this panel lets a pointer change by itself: the
+/// A4 reference on the frequency column, the in-tune window on the green
+/// band, the gauge curve on the gauge, the output mute on the word at the
+/// meter's end — and the three facts no host tracks: which face the window
+/// wears, how many strings the dial counts, and which tuning the dial
+/// expects. Each is chosen from a list of rows, or toggled, or clicked to
+/// a detent — nothing on this panel travels under the pointer, and the wheel
+/// is read nowhere — so every step is an act already whole, and nothing
+/// folds. The three the host does not own are steps for the same reason the
+/// four it does are: the disk opens on a history with work in it, and a
+/// face, a count or a stringing the operator changed and never saved is
+/// unsaved work as much as a moved reference is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     /// A4 reference, hertz.
@@ -2168,6 +2180,29 @@ enum Step {
     GaugeCurve { from: f32, to: f32 },
     /// Output mute, in the spelling the host parameter uses: 1.0 mutes.
     Mute { from: f32, to: f32 },
+    /// Which face the window wears — the window's own fact, no host
+    /// tracks it, but the operator acted on it and the disk must hear.
+    Mode { from: TunerMode, to: TunerMode },
+    /// The instrument the dial counts: 4..=8 strings.
+    Count { from: u8, to: u8 },
+    /// The tuning the dial expects, spelled the way the preference
+    /// spells it — a name of the list, which is append-only.
+    Tuning {
+        from: &'static str,
+        to: &'static str,
+    },
+}
+
+/// The door a history walk writes back through: one of the four the
+/// host owns, or one of the three the window owns outright — the face
+/// it wears, the instrument it counts, the tuning it expects. The host
+/// is asked nothing about the last three, and they belong to a preset
+/// just the same.
+enum Move {
+    Host(HostParameter, f32),
+    Mode(TunerMode),
+    Count(u8),
+    Tuning(&'static str),
 }
 
 impl Step {
@@ -2184,16 +2219,25 @@ impl Step {
 
     /// The door this step writes back through, and the end of it the walk is
     /// heading for: `from` going back, `to` going forward.
-    fn leg(&self, direction: Direction) -> (HostParameter, f32) {
-        let end = |from: f32, to: f32| match direction {
-            Direction::Undo => from,
-            Direction::Redo => to,
-        };
+    fn leg(&self, direction: Direction) -> Move {
+        fn end<T>(direction: Direction, from: T, to: T) -> T {
+            match direction {
+                Direction::Undo => from,
+                Direction::Redo => to,
+            }
+        }
         match self {
-            Step::A4 { from, to } => (HostParameter::A4, end(*from, *to)),
-            Step::InTune { from, to } => (HostParameter::InTune, end(*from, *to)),
-            Step::GaugeCurve { from, to } => (HostParameter::GaugeCurve, end(*from, *to)),
-            Step::Mute { from, to } => (HostParameter::Mute, end(*from, *to)),
+            Step::A4 { from, to } => Move::Host(HostParameter::A4, end(direction, *from, *to)),
+            Step::InTune { from, to } => {
+                Move::Host(HostParameter::InTune, end(direction, *from, *to))
+            }
+            Step::GaugeCurve { from, to } => {
+                Move::Host(HostParameter::GaugeCurve, end(direction, *from, *to))
+            }
+            Step::Mute { from, to } => Move::Host(HostParameter::Mute, end(direction, *from, *to)),
+            Step::Mode { from, to } => Move::Mode(end(direction, *from, *to)),
+            Step::Count { from, to } => Move::Count(end(direction, *from, *to)),
+            Step::Tuning { from, to } => Move::Tuning(end(direction, *from, *to)),
         }
     }
 }
@@ -2203,6 +2247,8 @@ impl Command for Step {
         // The words the control itself prints: the name its dropdown floats
         // under, and the value with the unit the row it was clicked on shows.
         // Mute has no dropdown — it is the caption, so it says the caption.
+        // The three facts no host owns say the words their own doors print:
+        // the rule's word, the tooltip's count, the tuning row's name.
         match self {
             Step::A4 { to, .. } => format!("A4 REFERENCE {to:.0} Hz"),
             Step::InTune { to, .. } => format!("IN-TUNE WINDOW {to:.0} \u{a2}"),
@@ -2214,6 +2260,15 @@ impl Command for Step {
                     "OUTPUT — MUTE OFF".to_string()
                 }
             }
+            Step::Mode { to, .. } => format!(
+                "MODE {}",
+                match to {
+                    TunerMode::Chromatic => "Chromatic",
+                    TunerMode::Strings => "Guided",
+                }
+            ),
+            Step::Count { to, .. } => format!("STRINGS {to}"),
+            Step::Tuning { to, .. } => format!("TUNING {to}"),
         }
     }
 
@@ -2237,6 +2292,9 @@ impl Command for Step {
             | Step::InTune { from, to }
             | Step::GaugeCurve { from, to }
             | Step::Mute { from, to } => from == to,
+            Step::Mode { from, to } => from == to,
+            Step::Count { from, to } => from == to,
+            Step::Tuning { from, to } => from == to,
         }
     }
 }
@@ -3545,31 +3603,25 @@ impl TunerUi {
             Dropdown::Mute => {
                 self.write_parameter(HostParameter::Mute, if raw == "1" { 1.0 } else { 0.0 })
             }
-            // The tuning is this window's own business — no host parameter,
-            // no undo step — but the note dial hears it on the very next
-            // frame: the strings it expects ARE this tuning's strings, so
-            // choosing Drop D moves the dial's lowest tick from E2 to D2
-            // with no other door to walk. A session started under the old
-            // tuning is nobody's session for the new one.
-            Dropdown::Tuning => {
-                self.settings.tuning = if at_default { None } else { Some(raw) };
-                self.tune_session = None;
-                self.commit_live_preferences();
-            }
-            // The face switch the function key once carried alone. The
-            // factory Chromatic leaves no trace; a session started on one
-            // face is nobody's session on the other, and the host is
-            // asked nothing — no parameter of its tracks which face a
-            // window wears.
-            Dropdown::Mode => {
-                self.settings.tuner_mode = if raw == "1" {
-                    Some("strings".to_owned())
-                } else {
-                    None
-                };
-                self.tune_session = None;
-                self.commit_live_preferences();
-            }
+            // The tuning is this window's own business — no host
+            // parameter — but it is an act all the same: the history
+            // records it, and the note dial hears it on the very next
+            // frame: the strings it expects ARE this tuning's strings,
+            // so choosing Drop D moves the dial's lowest tick from E2
+            // to D2 with no other door to walk.
+            Dropdown::Tuning => self.set_tuning(tuning_by_name(Some(raw.as_str()))),
+            // The face switch the function key once carried alone, and
+            // an act like any other: the history hears it too, so a
+            // face the operator changed unlocks the disk that saves it.
+            // The factory Chromatic leaves no trace; a session started
+            // on one face is nobody's session on the other, and the
+            // host is asked nothing — no parameter of its tracks which
+            // face a window wears.
+            Dropdown::Mode => self.set_mode(if raw == "1" {
+                TunerMode::Strings
+            } else {
+                TunerMode::Chromatic
+            }),
         }
         self.open_dropdown = None;
         self.list_scroll = 0.0;
@@ -3823,10 +3875,10 @@ impl TunerUi {
         self.draw_latched_word(ctx, at, fit, label, slot.is_some(), main);
     }
 
-    /// The latched note: the fact itself, the face's one word still
-    /// wearing a halo — three steady passes, constant alpha, on the
-    /// letters' exact pixels; a dial's fact neither flickers nor
-    /// flinches about what was struck. Struck in the face's live colour
+    /// The latched note: the fact itself, haloed the way the column's
+    /// two live readings are — three steady passes, constant alpha, on
+    /// the letters' exact pixels; a fact neither flickers nor flinches
+    /// about what was struck. Struck in the face's live colour
     /// while a string answers for it, quiet ink while none does. Both
     /// faces print it from this one call at this one seat — a `WORD_PX`
     /// below the dial's hub — so Guided wears the dial around the word
@@ -4529,9 +4581,18 @@ impl TunerUi {
         .copied() else {
             return;
         };
-        let (parameter, value) = step.leg(direction);
+        let movement = step.leg(direction);
         self.replaying = true;
-        self.write_parameter(parameter, value);
+        match movement {
+            Move::Host(parameter, value) => self.write_parameter(parameter, value),
+            Move::Mode(mode) => self.set_mode(mode),
+            Move::Count(count) => self.set_string_count(count),
+            Move::Tuning(name) => {
+                if let Some(row) = TUNINGS.iter().find(|t| t.name == name) {
+                    self.set_tuning(row)
+                }
+            }
+        }
         self.replaying = false;
         self.history.commit(direction);
     }
@@ -4602,17 +4663,53 @@ impl TunerUi {
     }
 
     /// The dial's answer becomes the preference: the same door every live
-    /// change walks — write, persist. Not a host parameter (nothing
-    /// outside this window is asked to track an instrument), so history
-    /// keeps its silence; a session counted for the old string count is
-    /// nobody's session for the new one. The count says how many strings,
+    /// change walks — write, record, persist. Not a host parameter
+    /// (nothing outside this window is asked to track an instrument),
+    /// but the history hears it just the same: an instrument changed
+    /// and never undone is unsaved work, and the disk must open for
+    /// it. A session counted for the old string count is nobody's
+    /// session for the new one. The count says how many strings,
     /// never which notes: the chosen tuning answers that, bass or not.
     fn set_string_count(&mut self, count: u8) {
         if !matches!(count, 4..=8) || count as usize == self.string_count() {
             return;
         }
+        let from = self.string_count() as u8;
         self.settings.strings = (count as usize != DEFAULT_STRINGS as usize).then_some(count);
         self.tune_session = None;
+        self.record(Step::Count { from, to: count });
+        self.commit_live_preferences();
+    }
+
+    /// Which face this window wears: the one door the rule's word, F2
+    /// and the dropdown's row all walk. A preference, not a host
+    /// parameter — no host tracks which face a window shows — but an
+    /// act like any other, recorded so a face the operator changed
+    /// unlocks the disk that saves it. A session laid out on one face
+    /// is nobody's session on the other.
+    fn set_mode(&mut self, mode: TunerMode) {
+        let from = self.tuner_mode();
+        self.settings.tuner_mode = match mode {
+            TunerMode::Chromatic => None,
+            TunerMode::Strings => Some("strings".to_owned()),
+        };
+        self.tune_session = None;
+        self.record(Step::Mode { from, to: mode });
+        self.commit_live_preferences();
+    }
+
+    /// The tuning the dial expects: the dropdown's chosen row, through
+    /// the one door that writes it. The window's own business — no
+    /// host is asked to track an instrument's strings — but an act
+    /// like any other, recorded so the disk opens for it; and the
+    /// dial hears it on the very next frame, the strings it expects
+    /// being this tuning's strings. A session started under one
+    /// tuning is nobody's session for the next.
+    fn set_tuning(&mut self, row: &'static Tuning) {
+        let from = self.tuning().name;
+        self.settings.tuning = (row.name != TUNINGS[0].name).then(|| row.name.to_owned());
+        self.tune_session = None;
+        self.record(Step::Tuning { from, to: row.name });
         self.commit_live_preferences();
     }
 
@@ -4643,11 +4740,14 @@ impl TunerUi {
         self.settings.preferences.current_preset = name;
     }
 
-    /// The panel's whole picture, in the vocabulary a preset is written in:
-    /// the four settings the face owns, each at the value the face itself
-    /// shows, under the id the host sees — and [`Self::apply_picture`] is the
-    /// same vocabulary read back. The values are the plain numbers (Hz and
-    /// cents), the mute at 1 or 0, so a preset stays honest across a rebuild
+    /// The panel's whole picture, in the vocabulary a preset is written
+    /// in: every setting the face owns, each at the value the face
+    /// itself shows, under the id the host sees — the four it tracks
+    /// (reference, window, curve, mute) and the three it does not (the
+    /// face worn, the strings counted, the tuning expected). And
+    /// [`Self::apply_picture`] is the same vocabulary read back. The
+    /// values are the plain numbers (Hz and cents), the mute and the
+    /// face at 1 or 0, so a preset stays honest across a rebuild
     /// that reorders nothing but certainly renames no ids.
     fn capture_picture(&self) -> nice_common::presets::Values {
         vec![
@@ -4663,6 +4763,13 @@ impl TunerUi {
             (
                 "mute".to_owned(),
                 self.shared.muted.load(Ordering::Relaxed) as u8 as f64,
+            ),
+            // Which face the picture wears: the Guided dials are half
+            // the face, and a picture of a Guided face that loads bare
+            // is no picture of it at all.
+            (
+                "mode".to_owned(),
+                (self.tuner_mode() == TunerMode::Strings) as u8 as f64,
             ),
             // The instrument too: a picture of a six-string face is a
             // six-string picture. Counted, never named — the dial's
@@ -4716,6 +4823,18 @@ impl TunerUi {
                 }
                 continue;
             }
+            if id == "mode" {
+                // 1 is the Guided face, 0 the Chromatic one; any other
+                // number is some other panel's vocabulary, and the face
+                // stays as it was. A session started on one face is
+                // nobody's session on the other.
+                let worn = value.round();
+                if worn == 0.0 || worn == 1.0 {
+                    self.settings.tuner_mode = (worn == 1.0).then(|| "strings".to_owned());
+                    self.tune_session = None;
+                }
+                continue;
+            }
             let parameter = match id.as_str() {
                 "a4_ref" => HostParameter::A4,
                 "in_tune_cents" => HostParameter::InTune,
@@ -4751,6 +4870,9 @@ impl TunerUi {
             ("strings".to_owned(), DEFAULT_STRINGS as f64),
             // And row 0 of the tuning list is the factory's stringing.
             ("tuning".to_owned(), 0.0),
+            // The factory wears the bare Chromatic face — the one face
+            // the tuner has always worn, and the mode row's default.
+            ("mode".to_owned(), 0.0),
         ]));
     }
 
@@ -5539,6 +5661,31 @@ mod tests {
             ui.tuning().name,
             "Drop D",
             "a row the list has not grown to is left alone"
+        );
+        // The face travels with the picture too: 1 wears the Guided
+        // dials, 0 the bare Chromatic face, and a picture of a Guided
+        // face that loads bare is no picture of it at all. A number
+        // neither 0 nor 1 is some other panel's vocabulary.
+        assert_eq!(value_of("mode"), Some(0.0), "the factory face is Chromatic");
+        ui.set_mode(TunerMode::Strings);
+        let guided = ui.capture_picture();
+        assert_eq!(
+            guided.iter().find(|(k, _)| k == "mode").map(|(_, v)| *v),
+            Some(1.0),
+            "a Guided face captures its face"
+        );
+        ui.apply_picture(&vec![("mode".to_owned(), 0.0)]);
+        assert_eq!(
+            ui.tuner_mode(),
+            TunerMode::Chromatic,
+            "and the picture dresses the face back"
+        );
+        ui.apply_picture(&vec![("mode".to_owned(), 7.0)]);
+        assert_eq!(ui.tuner_mode(), TunerMode::Chromatic, "7 is nobody's face");
+        assert_eq!(
+            events.borrow().len(),
+            2,
+            "the face asks nothing of the host either"
         );
     }
 
@@ -7048,7 +7195,8 @@ mod tests {
     /// stores the name (Standard, the default, leaves no trace), the
     /// dial hears it through the same preference the next frame, and the
     /// host is asked nothing — no parameter of its tracks an
-    /// instrument's strings.
+    /// instrument's strings. It is an act all the same: the history
+    /// hears it, as the disk-door test beside this one proves.
     #[test]
     fn picking_a_tuning_moves_the_dial_and_leaves_the_default_nameless() {
         let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -7073,6 +7221,8 @@ mod tests {
     /// decision (Chromatic, the default, leaves no trace), retires a
     /// session started on the other side of the door, and asks the host
     /// nothing — no parameter of its tracks which face a window wears.
+    /// The act still reaches the history: the face is half the picture
+    /// a preset keeps.
     #[test]
     fn the_face_switches_its_own_face() {
         let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -7092,5 +7242,71 @@ mod tests {
             events.borrow().is_empty(),
             "the host is asked nothing about faces"
         );
+    }
+
+    /// The three facts no host tracks — which face the window wears,
+    /// how many strings the dial counts, which tuning the dial expects
+    /// — are acts like any other: the pick, the dial click and the
+    /// function key each leave one step, so a board touched only at
+    /// Guided's own controls opens the disk exactly as one with a moved
+    /// reference does. The undo walk takes them back one at a time,
+    /// asks the host nothing on the way (none of them is its business),
+    /// and the redo walk puts the whole board back.
+    #[test]
+    fn the_owns_three_facts_are_acts_the_disk_and_undo_hear() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        assert!(!ui.history.can_undo(), "a board nobody touched is no work");
+        ui.pick(Dropdown::Mode, 1);
+        assert!(ui.history.can_undo(), "a face changed is work");
+        ui.set_string_count(7);
+        ui.pick(Dropdown::Tuning, 1);
+        assert_eq!(
+            Step::Mode {
+                from: TunerMode::Chromatic,
+                to: TunerMode::Strings
+            }
+            .label(),
+            "MODE Guided"
+        );
+        assert_eq!(Step::Count { from: 6, to: 7 }.label(), "STRINGS 7");
+        assert_eq!(
+            Step::Tuning {
+                from: "Standard",
+                to: "Drop D"
+            }
+            .label(),
+            "TUNING Drop D"
+        );
+        events.borrow_mut().clear();
+        ui.apply_history(Direction::Undo);
+        assert_eq!(
+            ui.tuning().name,
+            "Standard",
+            "the stringing steps back first"
+        );
+        ui.apply_history(Direction::Undo);
+        assert_eq!(ui.string_count(), 6, "then the instrument");
+        ui.apply_history(Direction::Undo);
+        assert_eq!(ui.tuner_mode(), TunerMode::Chromatic, "then the face");
+        assert!(
+            !ui.history.can_undo(),
+            "and the board started with nothing to take back"
+        );
+        assert!(
+            events.borrow().is_empty(),
+            "not one step back asked anything of the host"
+        );
+        ui.apply_history(Direction::Redo);
+        ui.apply_history(Direction::Redo);
+        ui.apply_history(Direction::Redo);
+        assert_eq!(ui.tuner_mode(), TunerMode::Strings);
+        assert_eq!(ui.string_count(), 7);
+        assert_eq!(ui.tuning().name, "Drop D");
+        // A slip the walk leaves nothing to walk: re-picking the row the
+        // board already holds changes nothing and records no step.
+        let before = ui.history.can_redo();
+        ui.pick(Dropdown::Mode, 1);
+        assert_eq!(ui.history.can_redo(), before, "a no-act eats no redo");
     }
 }
