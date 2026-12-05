@@ -3812,8 +3812,9 @@ impl TunerUi {
     /// the latch caught,
     /// `E2` or `E#2` when nobody's string was struck. A session started
     /// by double-click lights every name in the enabled colour; a string
-    /// brought in tune goes back dimmer than it was - cleared is spent -
-    /// and all dim together is what an in-tune instrument looks like. A
+    /// brought in tune puts its name back to the resting tone - cleared
+    /// is done, not spent - and all resting together is what an in-tune
+    /// instrument looks like. A
     /// struck off-tuning note moves nothing on the arc: with no name to
     /// light, the needle stays home and only the centre speaks.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
@@ -3837,20 +3838,25 @@ impl TunerUi {
             let deg = string_angle(i, count);
             let done = session.as_deref().is_some_and(|s| s.get(i) == Some(&true));
             let active = slot == Some(i);
-            let color = if done {
-                Color { a: 0.45, ..GRID }
-            } else if session.is_some() {
-                AMBER
-            } else {
+            let color = if done || session.is_none() {
+                // At rest, and again once a string is brought in tune:
+                // the fan's own resting tone. A cleared name does not
+                // fade to spent chrome — the operator asked for the
+                // resting colour back — so the session tells its story
+                // through what stays amber, not through what goes dark.
+                // All resting-tone together is what an in-tune
+                // instrument looks like.
                 Color { a: 0.95, ..DIM }
+            } else {
+                AMBER
             };
             // The name stands well out toward the ring — these are the
             // words you tune to, and dim chrome they were not — and
-            // wears the tick's old light: spent once cleared, amber
-            // through a live session, wire at rest. The struck string's
-            // name takes the needle's own ink and the bolder body; it
-            // grows no size, so every seat stays clear of the word in
-            // the south.
+            // wears the dial's resting tone at rest and once cleared;
+            // only the session's waiting strings burn amber. The struck
+            // string's name takes the needle's own ink and the bolder
+            // body; it grows no size, so every seat stays clear of the
+            // word in the south.
             let at_word = polar(at, deg, r * Self::DIAL_NAME_R);
             ctx.text(
                 at_word[0],
