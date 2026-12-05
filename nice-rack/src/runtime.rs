@@ -80,6 +80,24 @@ impl Card {
             outputs,
         })
     }
+    /// Asks this card to wear another bus: the same question the rack puts to
+    /// a card arriving from outside, put to one it already owns. A card is
+    /// dragged off one wire and onto another, and the wire it lands on carries
+    /// a width, so the plugin is asked to put that width on through its own
+    /// config list. The card reports what it ended up wearing: a plugin with no
+    /// config of that width keeps the one it had, and the graph is the one that
+    /// says whether that fits where the card was dragged to.
+    pub fn take_width(&mut self, want: Channels) -> (Channels, Channels) {
+        if let Ok((inputs, outputs)) = self
+            .binding
+            .entry
+            .main_channels_taking(&self.binding.class, Some(want))
+        {
+            self.inputs = inputs;
+            self.outputs = outputs;
+        }
+        (self.inputs, self.outputs)
+    }
 }
 /// One lane of a stage: its cards in chain order, and the columns it runs
 /// between. `start` is the split its wire leaves and `end` the join it
@@ -2783,6 +2801,89 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+    /// A card the rack already owns is asked to wear the wire it is dragged
+    /// onto, through the same config list a visiting card is asked through. The
+    /// door offers the console pair and one lane, so one card reports whichever
+    /// bus the wire carries: asked for stereo it answers stereo, asked for mono
+    /// it answers mono, and the graph wires it on the strength of that answer —
+    /// a door wearing stereo on a rack that is mono at both ends is handed
+    /// circles at the rack's own ends rather than a refusal, and the same door
+    /// back on its lane needs no circle at all. `NICE_RACK_TEST_CLAP` names the
+    /// built nice-gate export, the one bundle here that wears either bus.
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_CLAP pointing to a freshly built repository CLAP export"]
+    #[allow(unsafe_code)]
+    fn a_card_dragged_onto_another_wire_is_asked_to_wear_it() {
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP").expect("Set NICE_RACK_TEST_CLAP"),
+        );
+        // SAFETY: explicit test opt-in to this repository's own plugin export.
+        let entry = unsafe { nice_clap_host::Entry::load(&path).unwrap() };
+        let class = entry
+            .descriptors()
+            .unwrap()
+            .first()
+            .expect("the test export contains at least one plugin")
+            .id
+            .clone();
+        // The card starts as a drop aimed at a mono lane leaves it.
+        let mut door = Card::new(
+            NodeId(2),
+            path,
+            entry,
+            class,
+            "Door".into(),
+            Some(Channels::Mono),
+        )
+        .unwrap();
+        assert_eq!(
+            (door.inputs, door.outputs),
+            (Channels::Mono, Channels::Mono),
+            "the door came in wearing the lane"
+        );
+        assert_eq!(
+            door.take_width(Channels::Stereo),
+            (Channels::Stereo, Channels::Stereo),
+            "dragged onto the pair, the door answers with the pair"
+        );
+        assert_eq!(
+            (door.inputs, door.outputs),
+            (Channels::Stereo, Channels::Stereo),
+            "and keeps that as the shape the rack draws and wires"
+        );
+        let lane = Route {
+            input: Channels::Mono,
+            input_rate: None,
+            output: Channels::Mono,
+            output_rate: None,
+        };
+        // The graph takes the card's word, and a stereo door on a rack that is
+        // mono at both ends is legal rather than refused: making the pair on
+        // the way in and taking it apart again on the way out are the rack's
+        // two own places, so it puts a circle there and not in the middle of
+        // anybody's wire.
+        let (graph, _) =
+            chain(&[door.clone()], lane).expect("a stereo door still wires onto a mono rack");
+        assert_eq!(
+            junctions(&graph)
+                .iter()
+                .map(|circle| (circle.inputs, circle.outputs))
+                .collect::<Vec<_>>(),
+            vec![
+                (Channels::Mono, Channels::Stereo),
+                (Channels::Stereo, Channels::Mono),
+            ],
+            "one circle at each end of the rack, none between cards"
+        );
+        // And back onto the lane it puts mono on again, with no circle left.
+        assert_eq!(
+            door.take_width(Channels::Mono),
+            (Channels::Mono, Channels::Mono),
+            "dragged back onto the lane, it wears the lane"
+        );
+        let (graph, _) = chain(&[door], lane).expect("the mono door runs the mono rack");
+        assert_eq!(junctions(&graph), vec![], "no conversion anywhere");
     }
     /// What refusing a wrong-width drop actually gives the operator: the
     /// rack answers at the drop, names the card, says which width it wanted

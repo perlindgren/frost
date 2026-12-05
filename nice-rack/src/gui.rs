@@ -2397,24 +2397,27 @@ impl RackUi {
                     Some(target) => crate::runtime::arrange(cards, id, target),
                     None => Ok(cards),
                 };
-                // What the plugin could not put on is then judged by the one
-                // authority on what a wire can be handed to: the graph. Where
-                // the engine can stand a card up with a conversion circle at
-                // its end, it stands the card up; where no wire can be bent to
-                // it, the operator hears the engine's own refusal, in the
-                // engine's own words, and the rack keeps every card it already
-                // had — a drop is never answered with a card sitting in the
-                // rack and nothing to hook to it.
-                let wired = seated.and_then(|cards| {
-                    let route = self.runtime.route();
-                    crate::runtime::refuse(crate::runtime::chain(&cards, route), &cards)
-                        .map(|(_, _)| cards)
-                });
-                match wired {
-                    Ok(cards) => self.edit(cards),
+                match seated {
+                    Ok(cards) => self.seat(cards),
                     Err(error) => self.runtime.message = error,
                 }
             }
+            Err(error) => self.runtime.message = error,
+        }
+    }
+    /// Puts an arrangement in the rack once the graph has agreed to run it.
+    /// A drop and a drag both come through here, because a card moved inside
+    /// the rack is a card arriving on a new wire like any other: the engine is
+    /// asked what it can wire, and it is the engine that answers. Where it can
+    /// hand the cards their wires it does; where it cannot, the operator hears
+    /// its own sentence with the offending card's name in it and the rack keeps
+    /// the arrangement it already had — a refused gesture never leaves a card
+    /// sitting in the rack with nothing to hook to it.
+    fn seat(&mut self, cards: Vec<Card>) {
+        let route = self.runtime.route();
+        let wired = crate::runtime::refuse(crate::runtime::chain(&cards, route), &cards);
+        match wired {
+            Ok(_) => self.edit(cards),
             Err(error) => self.runtime.message = error,
         }
     }
@@ -5006,8 +5009,22 @@ impl Process for RackUi {
                     );
                 }
                 if released && let Some(id) = self.drag {
-                    match crate::runtime::arrange(self.runtime.cards.clone(), id, target) {
-                        Ok(cards) => self.edit(cards),
+                    // A card the rack already owns is asked the very question a
+                    // visiting one is asked: the aim above named the wire this
+                    // drop lands on and what that wire carries, so the card is
+                    // put on that width before the engine is asked to wire it.
+                    // A door that knows both buses walks out of a mono lane and
+                    // onto the stereo pair and wears the pair; one that knows
+                    // only the bus it came with stays where it stands, answered
+                    // by the engine's own refusal rather than by a rule of thumb.
+                    let mut cards = self.runtime.cards.clone();
+                    if let Some((width, _)) = aimed
+                        && let Some(moving) = cards.iter_mut().find(|card| card.id == id)
+                    {
+                        moving.take_width(width);
+                    }
+                    match crate::runtime::arrange(cards, id, target) {
+                        Ok(cards) => self.seat(cards),
                         Err(error) => self.runtime.message = error,
                     }
                     self.drag = None;
