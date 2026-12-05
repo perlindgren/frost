@@ -2158,7 +2158,23 @@ pub fn run(
             entry,
             saved.class.clone(),
             saved.name.clone(),
+            saved.width.and_then(Channels::new),
         )?;
+        // A card saved at one width and coming back at another — the plugin
+        // behind it no longer offering the bus the rack put it on — stops the
+        // restore in words. The chain's wires were cut for the width that
+        // card carried; rebuilding the rack around whatever the plugin
+        // prefers now would be rewiring, and a silent one.
+        if let Some(width) = saved.width
+            && card.inputs.count() != width as usize
+        {
+            return Err(format!(
+                "Could not restore '{}': {} no longer carries {width} channels on its main input",
+                saved.path.display(),
+                card.name,
+            )
+            .into());
+        }
         card.stage = saved.stage;
         card.branch = saved.branch;
         card.span = saved.span;
@@ -2322,15 +2338,19 @@ impl RackUi {
             choosing.entry,
             descriptor.id.clone(),
             descriptor.name.clone(),
+            choosing.want,
         ) {
             Ok(card) => {
-                // An aim at one side of the rack's conversion is an aim at the
-                // wire that side carries, and the drop promised it in words on
-                // the canvas. A card taking another width than that wire does
-                // is answered with the refusal the engine already has for a
-                // wire of the wrong width, rather than being put in the rack
-                // and left unhooked: the rack is still empty, and the operator
-                // is told what the rack cannot hand them.
+                // Everything the rack can promise at the drop, it asks the
+                // plugin for first: an aim at a wire hands the card that
+                // wire's width, and a plugin with a bus of that width on its
+                // list puts it on, so a door built for the console pair comes
+                // down to a mono lane wearing mono. What remains refused is
+                // only what the plugin cannot wear at all — and that card is
+                // answered with the refusal the engine already has for a wire
+                // of the wrong width, rather than being put in the rack and
+                // left unhooked: the rack is still empty, and the operator is
+                // told what the rack cannot hand them.
                 if let Some(want) = choosing.want
                     && want != card.inputs
                 {

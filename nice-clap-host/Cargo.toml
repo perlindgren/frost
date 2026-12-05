@@ -20,7 +20,7 @@ nice-rack-engine = { path = "../nice-rack-engine" }
 nice-common = { path = "../nice-common" }
 retrace = { path = "../nice-tuner/crates/retrace" }
 clack-host = "=0.2.0"
-clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "state", "latency", "gui", "params", "raw-window-handle_06"] }
+clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "audio-ports-config", "state", "latency", "gui", "params", "raw-window-handle_06"] }
 
 [target.'cfg(windows)'.dependencies]
 # Public Win32 show/paint operations for embedded editor children. No private

@@ -1013,7 +1013,7 @@ mod tests {
             .expect("the test export contains at least one plugin")
             .id
             .clone();
-        let card = Card::new(NodeId(2), path, entry, class, "Test plugin".into()).unwrap();
+        let card = Card::new(NodeId(2), path, entry, class, "Test plugin".into(), None).unwrap();
         // A route wide enough for the plugin both ways: this test witnesses
         // the frame, not the width transitions.
         let route = Route {
@@ -1099,7 +1099,7 @@ mod tests {
             .expect("the plugin named by NICE_RACK_TEST_CLAP has no entry")
             .id
             .clone();
-        let card = Card::new(NodeId(2), path, entry, class, "Probe plugin".into()).unwrap();
+        let card = Card::new(NodeId(2), path, entry, class, "Probe plugin".into(), None).unwrap();
         let route = Route {
             input: crate::routing::Channels::Stereo,
             input_rate: None,
@@ -1300,7 +1300,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} has no entry", path.display()))
                 .id
                 .clone();
-            cards.push(Card::new(id, path.clone(), entry, class, format!("Probe {nth}")).unwrap());
+            cards.push(
+                Card::new(id, path.clone(), entry, class, format!("Probe {nth}"), None).unwrap(),
+            );
             ids.push(id);
         }
         let route = Route {

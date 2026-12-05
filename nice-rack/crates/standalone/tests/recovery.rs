@@ -26,6 +26,7 @@ fn native_rack_edits_and_device_independent_shutdown() {
             entry.clone(),
             "com.nice-tuner.nice-tuner".into(),
             "Nice Tuner".into(),
+            None,
         )
         .unwrap()
     };

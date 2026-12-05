@@ -52,13 +52,20 @@ impl Card {
         entry: Entry,
         class: String,
         name: String,
+        want: Option<Channels>,
     ) -> Result<Self, String> {
         let details = entry
             .descriptors()?
             .into_iter()
             .find(|d| d.id == class)
             .ok_or("Plugin class not found")?;
-        let (inputs, outputs) = entry.main_channels(&class)?;
+        // The card takes the width the rack aims it at, when the plugin
+        // has a bus of that width to put on; when it has none, the card
+        // reports its own default and whoever aimed at a different wire
+        // hears the conflict in words instead of hooking up an unhookable
+        // card. `None` — the card nobody aimed — is the default bus every
+        // card wore before drops carried aims.
+        let (inputs, outputs) = entry.main_channels_taking(&class, want)?;
         Ok(Self {
             routing: None,
             id,
@@ -1748,6 +1755,11 @@ impl Runtime {
                 stage: card.stage,
                 branch: card.branch,
                 span: card.span,
+                // The width the chain was built around is a fact about
+                // this rack, not a fact about the plugin: the plugin may
+                // offer several, and the rack remembers the one it aimed
+                // the card at.
+                width: Some(card.inputs.count() as u8),
                 path: card.path.clone(),
                 class: card.binding.class.clone(),
                 name: card.name.clone(),
@@ -2698,6 +2710,7 @@ mod tests {
             entry,
             class.clone(),
             "Test plugin".into(),
+            None,
         )
         .unwrap();
         let file = frost::scratch::claim("rack-cold-drop").join("nice-rack-settings.ron");
@@ -2745,6 +2758,7 @@ mod tests {
             second_entry,
             second_class.clone(),
             "Second plugin".into(),
+            None,
         )
         .unwrap();
         let mut cards = runtime.cards.clone();
@@ -2812,6 +2826,7 @@ mod tests {
             wide_entry,
             wide_class,
             "Stereo card".into(),
+            None,
         )
         .unwrap();
         // SAFETY: explicit test opt-in to this repository's own plugin export.
@@ -2829,6 +2844,7 @@ mod tests {
             narrow_entry,
             narrow_class,
             "Mono card".into(),
+            None,
         )
         .unwrap();
         // Both halves of the test are statements about these bundles'
@@ -2930,7 +2946,15 @@ mod tests {
             .expect("the test export contains at least one plugin")
             .id
             .clone();
-        let card = Card::new(NodeId(2), path, entry, class.clone(), "Test plugin".into()).unwrap();
+        let card = Card::new(
+            NodeId(2),
+            path,
+            entry,
+            class.clone(),
+            "Test plugin".into(),
+            None,
+        )
+        .unwrap();
         let file = frost::scratch::claim("rack-gain-staging").join("nice-rack-settings.ron");
         let _ = std::fs::remove_file(&file);
 
@@ -3160,6 +3184,7 @@ mod tests {
             stage: 1,
             branch: None,
             span: None,
+            width: None,
             path: "/plugins/tuner.clap".into(),
             class: "same-class".into(),
             name: "Tuner".into(),
@@ -3242,6 +3267,7 @@ mod tests {
             entry,
             class.clone(),
             "First plugin".into(),
+            None,
         )
         .unwrap();
         let second_path = std::env::var_os("NICE_RACK_TEST_CLAP_2")
@@ -3301,6 +3327,7 @@ mod tests {
             entry,
             second_class,
             "Second plugin".into(),
+            None,
         )
         .unwrap();
         mark("second plugin opened", &runtime);
@@ -3380,6 +3407,7 @@ mod tests {
             entry,
             class.clone(),
             "Test plugin".into(),
+            None,
         )
         .unwrap();
 
@@ -3461,6 +3489,7 @@ mod tests {
                     entry,
                     class,
                     format!("Plugin {}", index + 1),
+                    None,
                 )
                 .unwrap()
             })
@@ -3568,6 +3597,7 @@ mod tests {
             entry,
             "com.nice-tuner.nice-tuner".into(),
             "Tuner".into(),
+            None,
         )
         .unwrap();
         let mut runtime = Runtime::new(Settings::default());
@@ -3675,6 +3705,7 @@ mod card_mode_tests {
             stage: 7,
             branch: None,
             span: None,
+            width: None,
             path: "/plugins/test.clap".into(),
             class: "test".into(),
             name: "Test".into(),

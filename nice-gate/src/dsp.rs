@@ -662,6 +662,30 @@ mod tests {
     }
 
     #[test]
+    fn one_lane_alone_gates_on_itself_and_leaves_its_equal() {
+        // The mono layout, measured: one lane in, one lane out. The
+        // door opens on that lane alone, passes it untouched while it
+        // holds above the threshold, and shuts to silence when it
+        // drops — the same linked law with the second speaker simply
+        // not there, and no lane written that nobody handed us.
+        let mut gate = Gate::new(48_000.0, &controls(-30.0, 20.0));
+        let c = controls(-30.0, 20.0);
+        let loud = [0.5f32; 64];
+        let mut a = [0.0f32; 64];
+        for _ in 0..8 {
+            gate.process(&c, &[&loud], &mut [&mut a]);
+        }
+        assert_eq!(gate.gain(), 1.0, "the single lane opened the door");
+        assert_eq!(a, loud, "an open gate is invisible");
+        let hush = [0.001f32; 64];
+        for _ in 0..192 {
+            gate.process(&c, &[&hush], &mut [&mut a]);
+        }
+        assert_eq!(gate.gain(), 0.0, "the lane fell below and shut it");
+        assert_eq!(a, [0.0f32; 64], "the shut door passes nothing");
+    }
+
+    #[test]
     fn the_open_gain_is_one_and_the_shut_gain_is_zero_exactly() {
         // The color morph reads `gain()` as a mix, so its endpoints are
         // paint law as much as DSP law: green is exactly 1.0, amber is

@@ -349,16 +349,28 @@ impl Plugin for GatePlugin {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    /// Stereo in, stereo out: a gate lives on the channel a console hands
-    /// it — a vocal, a bass DI, the room pair, the bus — and the linked
-    /// detector behind [`dsp::Gate`] keeps a stereo pair moving as one
-    /// door. A mono host layout narrows to the left lane and the plugin
-    /// processes exactly what arrived; it never widens or folds.
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
-        main_input_channels: NonZeroU32::new(2),
-        main_output_channels: NonZeroU32::new(2),
-        ..AudioIOLayout::const_default()
-    }];
+    /// Stereo first — a gate lives on the channel a console hands it,
+    /// and the bus pair is the shape most consoles hand a gate — and
+    /// mono next, because a door fits whatever bus it is hung on. The
+    /// host picks one before it activates: a rack wiring this card into
+    /// a mono lane selects the mono entry and the plugin then answers
+    /// mono in every port question, and the linked detector behind
+    /// [`dsp::Gate`] keeps whatever lanes arrived moving as one door —
+    /// it opens on the louder of the two and, given one lane, opens on
+    /// it. Mono in is mono out, stereo in is stereo out; the plugin
+    /// never widens or folds.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(1),
+            ..AudioIOLayout::const_default()
+        },
+    ];
 
     type Editor = GateEditor;
     type SysExMessage = ();
@@ -543,6 +555,39 @@ mod tests {
         let mut ids: Vec<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["release_ms", "threshold_db"]);
+    }
+
+    #[test]
+    fn the_door_offers_stereo_first_and_mono_next() {
+        // The rack asks and the door answers: both bus shapes are on
+        // the list, the console pair first so every host defaults to it
+        // before it is asked otherwise, and the mono entry narrowing
+        // both directions — a door never hears more lanes than it
+        // speaks back with, and never fewer.
+        let layouts = GatePlugin::AUDIO_IO_LAYOUTS;
+        let width = |l: &AudioIOLayout| {
+            (
+                l.main_input_channels.map(|c| c.get()),
+                l.main_output_channels.map(|c| c.get()),
+            )
+        };
+        assert_eq!(layouts.len(), 2, "a stereo default and a mono answer");
+        assert_eq!(
+            width(&layouts[0]),
+            (Some(2), Some(2)),
+            "stereo is the default"
+        );
+        assert_eq!(
+            width(&layouts[1]),
+            (Some(1), Some(1)),
+            "mono narrows both ways"
+        );
+        for layout in layouts {
+            assert!(
+                layout.aux_input_ports.is_empty() && layout.aux_output_ports.is_empty(),
+                "one door on one bus, no side-chain lane"
+            );
+        }
     }
 
     #[test]
