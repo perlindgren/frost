@@ -51,10 +51,11 @@ const TEXT_WEIGHT: f32 = 700.0;
 /// The design canvas behind the face: `process` scales everything by
 /// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the window is locked to
 /// this ratio, so the face below is the face you get at every size.
-/// The canvas grew when the state column moved out of the glass — the
-/// trace earns its width back rather than sharing it with the readouts.
+/// The canvas grew when the state column moved out of the glass, and
+/// shrank when the meters were pulled up under the lever — the height
+/// is exactly the stack from chrome to meter feet, and nothing else.
 pub const DESIGN_W: f32 = 720.0;
-pub const DESIGN_H: f32 = 458.0;
+pub const DESIGN_H: f32 = 368.0;
 
 // One skin, read from the shared palette, as every nice panel keeps it:
 // these are aliases, not new colours, so a theme pass reaches the gate the
@@ -81,18 +82,26 @@ const PITCH: f32 = 32.0;
 const TOUCH: f32 = 14.0;
 const COG_AIR: f32 = 10.0;
 
-// The CRT: a box whose top rail is full scale and whose bottom rail is the
-// floor, so the whole face speaks decibels. The ladder is exactly
-// `FLOOR_DB` tall; every rule, label and click converts through `y_of_db`.
-// The glass gives its right-hand strip to the state column, and the lever
-// below it spans the glass edge to edge.
-const CRT_CX: f32 = -61.0;
-const CRT_HALF: f32 = 261.0;
+// The CRT: a box whose top rail is full scale and whose bottom rail is
+// the floor, so the whole face speaks decibels. The ladder is exactly
+// `FLOOR_DB` tall; every rule, label and click converts through
+// `y_of_db`. The face is three columns by law: a left strip carrying
+// the ladder's names and the follower's own number, the glass between,
+// and a right strip for the door's state — and the two strips are ONE
+// width, derived from the same constant, so the glass stands centred
+// between equals. The lever under the glass spans the glass edge to
+// edge.
+const EDGE: f32 = DESIGN_W / 2.0 - MARGIN;
+/// The one width of both strips, and the air each keeps from the glass.
+const STRIP: f32 = 120.0;
+const STRIP_AIR: f32 = 14.0;
+const CRT_CX: f32 = 0.0;
+const CRT_HALF: f32 = EDGE - STRIP - STRIP_AIR;
 const CRT_TOP: f32 = 136.0;
 const CRT_BOTTOM: f32 = -92.0;
-/// Decibel grid rules: nine of them, every twelve, each labelled on the
-/// glass's left strip — the marks a player counts between when placing a
-/// door, at the spacing the eye expects off a log-scale meter.
+/// Decibel grid rules: nine of them, every twelve, each named in the
+/// left strip — the marks a player counts between when placing a door,
+/// at the spacing the eye expects off a log-scale meter.
 const RULE_STEP_DB: f32 = 12.0;
 /// The rules' captions, written out rather than formatted: a static pool
 /// the engine shapes once per pixel size, never a string rebuilt per
@@ -100,40 +109,72 @@ const RULE_STEP_DB: f32 = 12.0;
 const RULE_LABELS: [&str; 9] = [
     "0 dB", "-12", "-24", "-36", "-48", "-60", "-72", "-84", "-96 dB",
 ];
+/// The legends stand six inside the content border - the outer edge of
+/// the left strip; the follower's number ends flush against the glass's
+/// air, its three cells and the caption's six sharing one strip without
+/// ever touching. Ten points each.
+const LEGEND_LEFT: f32 = 6.0 - EDGE;
 /// Trace columns: a max-hold per column, one per design pixel of the
 /// glass, newest on the right where the next sample lands.
-const TRACE_COLUMNS: usize = 522;
+const TRACE_COLUMNS: usize = 408;
 
-/// The door's state, spelled out in the column right of the glass: the
-/// word, the level the follower reads, the door's own number off the
-/// ladder, the gain the door is applying — and below the glass, in the
-/// same column, RELEASE over its editable field. Nothing of it rides the
-/// phosphor any more; the waveform keeps the whole glass to itself.
-const STAT_CX: f32 = 284.0;
+/// The door's state, spelled out in the right strip: the word, the
+/// door's own number off the ladder, the gain the door is applying —
+/// and below the glass, in the same strip, RELEASE over its editable
+/// field. Nothing of it rides the phosphor any more; the waveform keeps
+/// the whole glass to itself.
+const STAT_CX: f32 = EDGE - STRIP / 2.0;
 
 // The release lever: one rail under the glass, spanning the glass from
-// edge to edge. Its editable number stands in the state column beside
-// the glass — RELEASE written above the field, the way a caption belongs
+// edge to edge. Its editable number stands in the right strip above
+// the rail — RELEASE written above the field, the way a caption belongs
 // to the thing it names. Double-click rail or field and the number goes
 // home.
 const LEVER_Y: f32 = -118.0;
 const LEVER_CX: f32 = CRT_CX;
 const LEVER_HALF: f32 = CRT_HALF;
-const RELEASE_LABEL_Y: f32 = -140.0;
-const VALUE_CY: f32 = -162.0;
+const RELEASE_LABEL_Y: f32 = -60.0;
+const VALUE_CY: f32 = -84.0;
 const VALUE_HALF: f32 = 44.0;
 
-// The stack below the rail, checked where it is written: the field keeps
-// its own height clear of the rail, and RELEASE stays the caption that
-// sits above its field — a compile-time law, since nothing but these
-// constants moves them.
+// The vertical law, checked where it is written. The rail hangs the
+// same twenty-six under the glass that the meters now hang under the
+// rail — one spacing, stated once and true twice, and `DESIGN_H` is
+// what the shared meter foot (`40` above the bottom border) makes of
+// it. The field stands in the strip above the rail, its caption above
+// it, clear of the knob's swing.
 const _: () = {
-    assert!(VALUE_CY + 14.0 < LEVER_Y, "the field sits below the rail");
-    assert!(RELEASE_LABEL_Y > VALUE_CY && RELEASE_LABEL_Y < LEVER_Y);
-    // And the column stands clear of both borders and glass: its widest
-    // ink is `FALLING` at twenty-four points, seven six-tenths cells.
-    assert!(STAT_CX - 7.0 * GLYPH_CELL * 24.0 / 2.0 > CRT_CX + CRT_HALF + 12.0);
-    assert!(STAT_CX + 7.0 * GLYPH_CELL * 24.0 / 2.0 < DESIGN_W / 2.0 - MARGIN);
+    assert!(
+        CRT_BOTTOM - LEVER_Y == LEVER_Y - (40.0 - DESIGN_H / 2.0),
+        "the meters sit as far under the rail as the rail under the glass"
+    );
+    assert!(
+        VALUE_CY - 13.0 > LEVER_Y + 10.0,
+        "the field stands clear of the knob"
+    );
+    assert!(
+        RELEASE_LABEL_Y > VALUE_CY + 13.0 + 3.0,
+        "RELEASE sits above its field"
+    );
+    // The right strip holds the column's widest ink — `FALLING` at
+    // twenty-four points, seven six-tenths cells — clear of the glass's
+    // air on one side and the border on the other.
+    assert!(
+        STAT_CX - 7.0 * GLYPH_CELL * 24.0 / 2.0 > CRT_CX + CRT_HALF + STRIP_AIR,
+        "the state column keeps the glass its air"
+    );
+    assert!(
+        STAT_CX + 7.0 * GLYPH_CELL * 24.0 / 2.0 < EDGE,
+        "the state column stands inside its strip"
+    );
+    // And the left strip's two tenants never touch: the widest name,
+    // `-96 dB` at ten points from the strip's outer edge, ends well
+    // short of where the follower's widest number, `-96`, begins its
+    // run to the glass's air.
+    assert!(
+        LEGEND_LEFT + 6.0 * GLYPH_CELL * 10.0 < -CRT_HALF - 16.0 - 3.0 * GLYPH_CELL * 10.0,
+        "the legend and the follower share the strip in order"
+    );
 };
 
 /// FiraCode is monospaced at six-tenths of an em: one glyph's cell, as a
@@ -1315,15 +1356,29 @@ impl Process for GateUi {
                 1.0 * fit,
                 0.05,
             );
-            // The legend rides the glass's left strip, flush in from its
-            // edge: the scale is read from the rail it names.
+            // The names ride the left strip, outside the glass, flush to
+            // its outer edge and centred ON their rule — `ctx.text`
+            // places the centre, so the caption and the divider it names
+            // share one line. A short tick carries the name across the
+            // air; the scale reads from the glass, not from over the
+            // waveform.
+            let cells = caption.chars().count() as f32 * GLYPH_CELL * 10.0;
             self.glyph_line(
                 ctx,
-                crt_lx + 18.0 * fit,
-                y - 8.0 * fit,
+                (LEGEND_LEFT + cells / 2.0) * fit,
+                y,
                 caption,
                 10.0 * fit,
                 if ends || dragging_door { FG } else { MUTED },
+            );
+            ctx.line(
+                (CRT_CX - CRT_HALF - 8.0) * fit,
+                y,
+                crt_lx,
+                y,
+                Color { a: 0.55, ..GRID },
+                1.0 * fit,
+                0.05,
             );
         }
 
@@ -1366,39 +1421,41 @@ impl Process for GateUi {
             0.25,
         );
 
-        // The LEVEL readout, on the legend's own strip: the number is
-        // the meter, pinned at the height the follower actually reads
-        // and marked on the ladder it measures, with a chevron at the
-        // glass's edge pointing at its rung. Painted after the trace, so
-        // phosphor never comes over it; when it passes a rule caption
-        // mid-strip, the legend is MUTED and the readout is not.
+        // The follower's own number, in the legend's strip: no caption
+        // and no unit — the ladder is the unit — the rounded number
+        // ending flush against the glass's air and a caret pointing at
+        // the rung it reads. It rides at the height the follower
+        // actually reads, so the number is the meter. Painted after the
+        // trace, so phosphor never comes over it; when it passes a rule
+        // caption mid-strip, the legend is MUTED and the readout is not.
         let level_y = y_of_db(level) * fit;
-        ctx.line(
-            crt_lx + 8.0 * fit,
-            level_y + 5.0 * fit,
-            crt_lx + 2.0 * fit,
-            level_y,
-            ink,
-            1.5 * fit,
-            0.45,
-        );
-        ctx.line(
-            crt_lx + 2.0 * fit,
-            level_y,
-            crt_lx + 8.0 * fit,
-            level_y - 5.0 * fit,
-            ink,
-            1.5 * fit,
-            0.45,
-        );
-        let level_word = format!("{level:.1} dB");
-        self.number(
+        let shown = level.round().max(0.0);
+        let level_word = format!("{shown:.0}");
+        self.number_right(
             ctx,
-            crt_lx + 34.0 * fit,
+            (CRT_CX - CRT_HALF - 16.0) * fit,
             level_y,
             &level_word,
             10.0 * fit,
             FG,
+        );
+        ctx.line(
+            (CRT_CX - CRT_HALF - 12.0) * fit,
+            level_y + 4.5 * fit,
+            (CRT_CX - CRT_HALF - 4.0) * fit,
+            level_y,
+            ink,
+            1.5 * fit,
+            0.45,
+        );
+        ctx.line(
+            (CRT_CX - CRT_HALF - 4.0) * fit,
+            level_y,
+            (CRT_CX - CRT_HALF - 12.0) * fit,
+            level_y - 4.5 * fit,
+            ink,
+            1.5 * fit,
+            0.45,
         );
 
         // The state column, right of the glass: the word, the door's own
@@ -1429,7 +1486,7 @@ impl Process for GateUi {
         };
         for (label, value, y) in [
             ("THRESHOLD", format!("{threshold:.1} dB"), 28.0),
-            ("GAIN", format!("{gain_db:.1} dB"), -44.0),
+            ("GAIN", format!("{gain_db:.1} dB"), -40.0),
         ] {
             self.glyph_line(
                 ctx,
@@ -1443,9 +1500,9 @@ impl Process for GateUi {
         }
 
         // The lever: a rail under the glass spanning the glass itself, a
-        // filled road to its cap. Below it, RELEASE over its field — the
-        // caption over the thing it names, the way every caption on this
-        // family's faces does.
+        // filled road to its cap. Its number stands in the right strip
+        // above, RELEASE over the field — the caption over the thing it
+        // names, the way every caption on this family's faces does.
         ctx.rectangle(
             LEVER_CX * fit,
             lever_y,
@@ -1484,7 +1541,7 @@ impl Process for GateUi {
         );
         self.glyph_line(
             ctx,
-            LEVER_CX * fit,
+            STAT_CX * fit,
             RELEASE_LABEL_Y * fit,
             "RELEASE",
             12.0 * fit,
