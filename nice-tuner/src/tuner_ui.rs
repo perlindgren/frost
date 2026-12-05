@@ -19,7 +19,9 @@
 //! The face wears one of two modes (`TunerMode`, F2 while its switch is still
 //! a decision): the chromatic face mapped above, and the string mode — the
 //! readouts move inside the glass, the frequency on the tube's upper rule and
-//! the cents on its lower, each haloed like the phosphor — and the shoulders
+//! the cents on its lower, each haloed like the phosphor, and the reference
+//! rides the frequency's line out on the shoulder, the tuning's name one seat
+//! under it. The shoulders
 //! wear dials: the count dial (4 right, 6 up, 7 mid-left, 8 far left) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! strings fanned across its top low to high and its centre wearing the
@@ -350,8 +352,24 @@ const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
 /// pass. Text cannot ride frost's bloom — the bloom reads a scene node's
 /// emission, and canvas text has none — so the halo is *stepped* exactly
 /// as the phosphor is: the same words wider and dimmer, the hot core
-/// last, three draws for a lit numeral.
-const TEXT_HALO: [(f32, f32); 2] = [(1.30, 0.12), (1.14, 0.28)];
+/// last, three draws for a lit numeral. Air rather than band, though —
+/// a lit numeral breathes, it does not wear a coat — and the alphas ride
+/// [`halo_gain`], so they breathe too.
+const TEXT_HALO: [(f32, f32); 2] = [(1.30, 0.05), (1.14, 0.10)];
+
+/// The lit text's flicker at second `t`: a slow breath through a fast
+/// shimmer, centred on one. A real glow is never steady — a halo of
+/// constant alpha reads as a smudge printed under the word rather than
+/// light coming off it — so the halo's air waxes and wanes around its
+/// nominal value while the core stays put. The clock it rides is folded
+/// to keep the phase exact, and the product is bounded well inside the
+/// halo's alphas: the band never dips to nothing nor reaches band
+/// strength.
+fn halo_gain(t: f32) -> f32 {
+    let breath = (t * 0.4).fract() * std::f32::consts::TAU;
+    let shimmer = (t * 1.7 + 0.9).fract() * std::f32::consts::TAU;
+    1.0 + 0.28 * breath.sin() * shimmer.sin()
+}
 
 /// The columns flanking the ring: their centre line and the two row heights
 /// on either side of the ring's centre (+56.5), and the largest tabular
@@ -436,16 +454,88 @@ pub(crate) enum TunerMode {
 /// the far left, 7 mid-left, 6 up, 4 at the right.
 const COUNT_DEGREES: [(u8, f32); 4] = [(4, 0.0), (6, 90.0), (7, 135.0), (8, 180.0)];
 
-/// The factory tunings, as MIDI numbers low string first (C4 = 60). Six is
-/// the guitar's EADGBE — E2 to E4; seven adds the seven-string's low B
-/// below it, eight the eight-string's low F#; four is the four lowest. One
-/// standard per count, the one the instruments leave the factory with.
-pub(crate) fn string_tuning(count: usize) -> &'static [i16] {
+/// One named tuning of the dial's family: the six middle strings as MIDI
+/// numbers low string first (C4 = 60), under the name players use. Four,
+/// seven and eight derive from the six (see [`tuning_strings`]), so one
+/// row of six numbers answers every count the dial offers.
+struct Tuning {
+    name: &'static str,
+    six: [i16; 6],
+}
+
+/// The tunings the dropdown offers: the standard set every hardware
+/// tuner in the wild carries — the lowered standards, the two drops,
+/// DADGAD and the open positions. The list is APPEND-ONLY: presets carry
+/// a tuning's position, so a row may join but none may move.
+const TUNINGS: &[Tuning] = &[
+    Tuning {
+        name: "Standard",
+        six: [40, 45, 50, 55, 59, 64],
+    },
+    Tuning {
+        name: "Drop D",
+        six: [38, 45, 50, 55, 59, 64],
+    },
+    Tuning {
+        name: "Drop C",
+        six: [36, 41, 48, 53, 57, 62],
+    },
+    Tuning {
+        name: "D standard",
+        six: [38, 43, 48, 53, 57, 62],
+    },
+    Tuning {
+        name: "Eb standard",
+        six: [39, 44, 49, 54, 58, 63],
+    },
+    Tuning {
+        name: "DADGAD",
+        six: [38, 45, 50, 55, 57, 62],
+    },
+    Tuning {
+        name: "Open G",
+        six: [38, 43, 50, 55, 59, 62],
+    },
+    Tuning {
+        name: "Open D",
+        six: [38, 45, 50, 54, 57, 62],
+    },
+    Tuning {
+        name: "Open E",
+        six: [40, 47, 52, 56, 59, 64],
+    },
+    Tuning {
+        name: "Open A",
+        six: [40, 45, 52, 57, 61, 64],
+    },
+    Tuning {
+        name: "Open C",
+        six: [36, 43, 48, 55, 60, 64],
+    },
+];
+
+/// The tuning a name asks for; an absent or unknown name is row 0, the
+/// factory Standard — the same law every other preference follows when
+/// the file carries no decision.
+fn tuning_by_name(name: Option<&str>) -> &'static Tuning {
+    TUNINGS
+        .iter()
+        .find(|t| Some(t.name) == name)
+        .unwrap_or(&TUNINGS[0])
+}
+
+/// The dial's strings for a tuning at a count: the four lowest for four
+/// strings; the tuning's own six for six; seven and eight keep the
+/// extended-range low strings the factory instruments add — the
+/// seven-string's B and the eight-string's low F# — whatever the six are
+/// strung to. Every row ascends, so the derivation cannot invent a
+/// string lower than the one below it.
+fn tuning_strings(tuning: &Tuning, count: usize) -> Vec<i16> {
     match count {
-        4 => &[40, 45, 50, 55],
-        7 => &[35, 40, 45, 50, 55, 59, 64],
-        8 => &[30, 35, 40, 45, 50, 55, 59, 64],
-        _ => &[40, 45, 50, 55, 59, 64],
+        4 => tuning.six[..4].to_vec(),
+        7 => [&[35], &tuning.six[..]].concat(),
+        8 => [&[30, 35], &tuning.six[..]].concat(),
+        _ => tuning.six.to_vec(),
     }
 }
 
@@ -612,6 +702,11 @@ pub struct TunerUi {
     note_dial_click_ms: u64,
     /// Rising-edge memory for F2 — the mode switch during its hidden season.
     f2_held: bool,
+    /// The glow clock in seconds, folded to a thousand so the sine's
+    /// argument stays honest: the lit text's halo breathes against this
+    /// (see [`halo_gain`]), and an unfolded epoch would have f32
+    /// rounding off the fraction long before a flicker ever formed.
+    glow_t: f32,
     // ---- undo: what has been done at this window's controls ----
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin: a reopened editor is a new piece of work, and it starts
@@ -757,6 +852,7 @@ impl TunerUi {
             tune_session: None,
             note_dial_click_ms: 0,
             f2_held: false,
+            glow_t: 0.0,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
@@ -1098,6 +1194,11 @@ impl Process for TunerUi {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let signal = last_ms != 0 && now_ms.saturating_sub(last_ms) < 500;
+        // The glow clock: folded to a thousand seconds so the sines'
+        // arguments keep their fractions, and both halo rates (0.4 and
+        // 1.7 Hz) complete whole cycles in that window — the fold leaves
+        // no hitch in the breath.
+        self.glow_t = (now_ms % 1_000_000) as f32 / 1000.0;
 
         // ---- note latch / stability ---------------------------------------
         if let Some(note) = signal.then(|| freq_to_note(freq, a4)) {
@@ -1140,9 +1241,9 @@ impl Process for TunerUi {
         // has a slot; any other struck note is nobody's string and gets the
         // dial's centre and nothing else.
         let mode = self.tuner_mode();
-        let tuning = string_tuning(self.string_count());
+        let tuning = tuning_strings(self.tuning(), self.string_count());
         let slot = if signal {
-            string_slot(tuning, self.latch_midi)
+            string_slot(&tuning, self.latch_midi)
         } else {
             None
         };
@@ -1350,7 +1451,9 @@ impl Process for TunerUi {
 
         // Collar ring around the waveform view, concentric with the trace
         // box and sized by RING_R (see the constant for every clearance it
-        // keeps). The ring is also the trace's window: the wave is clipped to
+        // keeps). Collar, not hairline: a stroke five times the graticule's
+        // own, so the mouth of the analyser reads as cast rather than
+        // drawn. The ring is also the trace's window: the wave is clipped to
         // its circle, so the ring reads as the aperture the signal shines
         // through rather than a line laid over it. A window squashed below
         // the design height floors `fit` at 0.35, which can pull the top
@@ -1389,7 +1492,7 @@ impl Process for TunerUi {
                 0.0,
                 WAVE_CY * fit,
                 ring_r,
-                1.5 * fit,
+                6.5 * fit,
                 Color { a: 0.45, ..DIM },
                 0.15,
             );
@@ -1551,10 +1654,12 @@ impl Process for TunerUi {
             // the way the phosphor is — the same words wider and dimmer
             // behind the core, so they read as lit furniture inside the
             // glass rather than labels pasted over it. The trace swings
-            // between the rules and touches neither. The reference keeps the
-            // right shoulder's top seat (the dial below it needs the bottom
-            // one, and where the reference truly belongs is still undecided);
-            // the note has left the face for the dial's centre.
+            // between the rules and touches neither. The reference rides
+            // the frequency's line too, out on the right shoulder — the
+            // row reads as one pair, what was struck and what it was
+            // struck against — well above the dial below it; where the
+            // reference truly belongs is still undecided. The note has
+            // left the face for the dial's centre.
             self.glow_tabular(
                 ctx,
                 0.0,
@@ -1580,8 +1685,23 @@ impl Process for TunerUi {
             self.draw_tabular(
                 ctx,
                 column_x,
-                column_top,
+                TUBE_LINE_UP * fit,
                 &a4_s,
+                None,
+                26.0 * fit,
+                550.0,
+                DIM,
+                0.2,
+            );
+            // The tuning, one seat under the reference: what the dial
+            // expects to hear. Its click opens the dropdown the face's
+            // whole tuning story hangs from — the dial's strings ARE this
+            // row's tuning, frame by frame.
+            self.draw_tabular(
+                ctx,
+                column_x,
+                column_top,
+                self.tuning().name,
                 None,
                 26.0 * fit,
                 550.0,
@@ -1600,7 +1720,7 @@ impl Process for TunerUi {
                 ctx,
                 [column_x, DIAL_CY * fit],
                 fit,
-                tuning,
+                &tuning,
                 slot,
                 &label,
                 main,
@@ -1709,11 +1829,17 @@ impl Process for TunerUi {
         } else if point_in(
             mouse,
             column_x,
-            if dials { column_top } else { column_bottom },
+            if dials {
+                TUBE_LINE_UP * fit
+            } else {
+                column_bottom
+            },
             78.0 * fit,
             16.0 * fit,
         ) {
             Some(Dropdown::A4)
+        } else if dials && point_in(mouse, column_x, column_top, 78.0 * fit, 16.0 * fit) {
+            Some(Dropdown::Tuning)
         } else {
             None
         };
@@ -1777,6 +1903,36 @@ impl Process for TunerUi {
             let text = format!("{}  {}", setting_name(dd), rows.swap_remove(at).0);
             nice_common::tooltip::draw(ctx, &self.font, &text, fit);
         }
+        // The dials speak too, in the same voice: what they are, and what
+        // the session has cleared so far. A dial under the pointer leaves
+        // `wanted` empty on purpose, so these words and the region words
+        // above cannot ever draw over one another in one frame.
+        if self.open_dropdown.is_none() && !self.saver.active() && mouse.is_some() {
+            match dial {
+                Some(Dial::Count(_)) => {
+                    let text = format!(
+                        "STRINGS  {}  ·  click to aim at another instrument",
+                        self.string_count()
+                    );
+                    nice_common::tooltip::draw(ctx, &self.font, &text, fit);
+                }
+                Some(Dial::Tune) => {
+                    let text = match &self.tune_session {
+                        None => "TUNE-IN  double-click the dial, then tune each string".to_owned(),
+                        Some(done) => {
+                            let cleared = done.iter().filter(|cleared| **cleared).count();
+                            if cleared == done.len() {
+                                "TUNE-IN  in tune".to_owned()
+                            } else {
+                                format!("TUNE-IN  {} of {} strings cleared", cleared, done.len())
+                            }
+                        }
+                    };
+                    nice_common::tooltip::draw(ctx, &self.font, &text, fit);
+                }
+                None => {}
+            }
+        }
     }
 }
 
@@ -1813,6 +1969,10 @@ enum Dropdown {
     /// The output mute, as a row beside its three siblings — the same
     /// BoolParam the word at the meter's end answers to.
     Mute,
+    /// The dial's tuning (string mode): a preference like the string
+    /// count, not a host parameter — no host is asked to track which
+    /// strings an instrument wears.
+    Tuning,
 }
 
 /// What a centred popup calls the setting it is offering: it floats in the middle
@@ -1832,6 +1992,7 @@ fn setting_name(dd: Dropdown) -> &'static str {
         Dropdown::InTune => "IN-TUNE WINDOW",
         Dropdown::GaugeCurve => "GAUGE CURVE",
         Dropdown::Mute => "OUTPUT MUTE",
+        Dropdown::Tuning => "TUNING",
     }
 }
 
@@ -2813,6 +2974,7 @@ impl TunerUi {
             Dropdown::InTune => format!("{IN_TUNE_CENTS:.0}"),
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
             Dropdown::Mute => "Off".to_owned(),
+            Dropdown::Tuning => TUNINGS[0].name.to_owned(),
         })
     }
 
@@ -2893,6 +3055,10 @@ impl TunerUi {
                 .map(|v| (format!("{v:.0} \u{a2} knee"), format!("{v:.0}")))
                 .collect(),
             Dropdown::Mute => vec![("Off".into(), "0".into()), ("Muted".into(), "1".into())],
+            Dropdown::Tuning => TUNINGS
+                .iter()
+                .map(|t| (t.name.to_owned(), t.name.to_owned()))
+                .collect(),
         };
         // Raw value of the default row ("" when unknowable: the row
         // still exists — "\u{2014}" — and still means follow).
@@ -2907,7 +3073,11 @@ impl TunerUi {
         // its own row.
         if matches!(
             dd,
-            Dropdown::A4 | Dropdown::InTune | Dropdown::GaugeCurve | Dropdown::Mute
+            Dropdown::A4
+                | Dropdown::InTune
+                | Dropdown::GaugeCurve
+                | Dropdown::Mute
+                | Dropdown::Tuning
         ) {
             return (opts, def_raw);
         }
@@ -2954,6 +3124,7 @@ impl TunerUi {
             Dropdown::InTune => format!("{IN_TUNE_CENTS:.0}"),
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
             Dropdown::Mute => "0".to_owned(),
+            Dropdown::Tuning => TUNINGS[0].name.to_owned(),
         }
     }
 
@@ -3031,6 +3202,7 @@ impl TunerUi {
                 "0"
             })
             .to_owned(),
+            Dropdown::Tuning => self.tuning().name.to_owned(),
         }
     }
 
@@ -3208,6 +3380,17 @@ impl TunerUi {
             Dropdown::Mute => {
                 self.write_parameter(HostParameter::Mute, if raw == "1" { 1.0 } else { 0.0 })
             }
+            // The tuning is this window's own business — no host parameter,
+            // no undo step — but the note dial hears it on the very next
+            // frame: the strings it expects ARE this tuning's strings, so
+            // choosing Drop D moves the dial's lowest tick from E2 to D2
+            // with no other door to walk. A session started under the old
+            // tuning is nobody's session for the new one.
+            Dropdown::Tuning => {
+                self.settings.tuning = if at_default { None } else { Some(raw) };
+                self.tune_session = None;
+                self.commit_live_preferences();
+            }
         }
         self.open_dropdown = None;
         self.list_scroll = 0.0;
@@ -3277,6 +3460,7 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
+        let gain = halo_gain(self.glow_t);
         for (scale, alpha) in TEXT_HALO {
             self.draw_tabular(
                 ctx,
@@ -3286,7 +3470,10 @@ impl TunerUi {
                 anchor,
                 size * scale,
                 weight,
-                Color { a: alpha, ..color },
+                Color {
+                    a: alpha * gain,
+                    ..color
+                },
                 z,
             );
         }
@@ -3398,11 +3585,13 @@ impl TunerUi {
         ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
         // The centre's note: the fact itself, haloed the way the tube's
         // readouts are, and struck in the face's live colour while a
-        // string answers for it. Under the hub, clear of the ticks' feet.
+        // string answers for it. Half a radius under the hub — the middle
+        // of the lower radius, the dial's own still point well clear of
+        // the ticks' feet and the needle's swing.
         self.glow_tabular(
             ctx,
             at[0],
-            at[1] - r * 0.16,
+            at[1] - r * 0.5,
             label,
             None,
             30.0 * fit,
@@ -3568,6 +3757,7 @@ impl TunerUi {
                     "Off".into()
                 }
             }
+            Dropdown::Tuning => self.tuning().name.to_owned(),
         }
     }
 
@@ -4111,6 +4301,11 @@ impl TunerUi {
         }
     }
 
+    /// The tuning the dial expects: the dropdown's choice, or Standard.
+    fn tuning(&self) -> &'static Tuning {
+        tuning_by_name(self.settings.tuning.as_deref())
+    }
+
     /// The dial's answer becomes the preference: the same door every live
     /// change walks — write, persist. Not a host parameter (nothing
     /// outside this window is asked to track an instrument), so history
@@ -4177,6 +4372,15 @@ impl TunerUi {
             // six-string picture. Counted, never named — the dial's
             // detents are the vocabulary.
             ("strings".to_owned(), self.string_count() as f64),
+            // And strung to its tuning: a position on the list, which is
+            // append-only so a saved position always finds its row.
+            (
+                "tuning".to_owned(),
+                TUNINGS
+                    .iter()
+                    .position(|t| t.name == self.tuning().name)
+                    .unwrap_or(0) as f64,
+            ),
         ]
     }
 
@@ -4199,6 +4403,18 @@ impl TunerUi {
                     self.settings.strings = (count != DEFAULT_STRINGS).then_some(count);
                     // A session counted for the old string count is
                     // nobody's session for the new one.
+                    self.tune_session = None;
+                }
+                continue;
+            }
+            if id == "tuning" {
+                // A row of the tuning list, by position — and a position
+                // the list has not grown to is another panel's business.
+                if let Some(row) = TUNINGS.get(value.round() as usize)
+                    && row.name != self.tuning().name
+                {
+                    self.settings.tuning =
+                        (row.name != TUNINGS[0].name).then(|| row.name.to_owned());
                     self.tune_session = None;
                 }
                 continue;
@@ -4236,6 +4452,8 @@ impl TunerUi {
             // parameter was ever carved for it — so the dial's own
             // factory constant answers here, in the same voice.
             ("strings".to_owned(), DEFAULT_STRINGS as f64),
+            // And row 0 of the tuning list is the factory's stringing.
+            ("tuning".to_owned(), 0.0),
         ]));
     }
 
@@ -4295,8 +4513,8 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, clear_tuned, detent_at, string_angle, string_slot,
-        string_tuning,
+        COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, TEXT_HALO, TUNINGS, clear_tuned, detent_at, halo_gain,
+        string_angle, string_slot, tuning_by_name, tuning_strings,
     };
     use super::{Dropdown, Step, TunerUi, setting_name};
     use super::{
@@ -4907,6 +5125,26 @@ mod tests {
             ui.string_count(),
             8,
             "a count the dial has no detent for stays put"
+        );
+        // The tuning travels with the picture too — a position on the
+        // list, whose head is the factory Standard.
+        assert_eq!(
+            value_of("tuning"),
+            Some(0.0),
+            "the factory face is strung Standard"
+        );
+        ui.apply_picture(&vec![("tuning".to_owned(), 1.0)]);
+        assert_eq!(ui.tuning().name, "Drop D");
+        assert_eq!(
+            events.borrow().len(),
+            2,
+            "the tuning asks nothing of the host either"
+        );
+        ui.apply_picture(&vec![("tuning".to_owned(), 999.0)]);
+        assert_eq!(
+            ui.tuning().name,
+            "Drop D",
+            "a row the list has not grown to is left alone"
         );
     }
 
@@ -5884,30 +6122,102 @@ mod tests {
         );
     }
 
-    /// The dial's factory tunings: six is the guitar's EADGBE — E2 up to
-    /// E4 — seven adds the seven-string's low B under the six's lowest,
-    /// eight the eight-string's low F# under that, and four keeps the
-    /// four lowest. Every one ascends: a string lower than the one below
-    /// it is a warped neck, not a tuning.
+    /// The tuning list is the wild's standard set — lowered standards,
+    /// the two drops, DADGAD and the open positions — with the factory
+    /// six, the guitar's EADGBE from E2 up to E4, at its head: an absent
+    /// name answers Standard, an unknown name answers nothing, and no two
+    /// rows may share a name, or the stored name would be ambiguous.
     #[test]
-    fn the_tunings_are_what_the_instruments_leave_the_factory_with() {
-        let six = string_tuning(6);
-        assert_eq!(six, &[40, 45, 50, 55, 59, 64], "E2 A2 D3 G3 B3 E4");
-        let seven = string_tuning(7);
-        assert_eq!(seven[0], 35, "the seven-string's low B");
-        assert_eq!(&seven[1..], six, "above it stands the factory six");
-        let eight = string_tuning(8);
-        assert_eq!(eight[0], 30, "the eight-string's low F#");
-        assert_eq!(&eight[1..], seven, "above it stands the factory seven");
-        assert_eq!(string_tuning(4), &six[..4], "four keeps the four lowest");
-        for count in [4usize, 6, 7, 8] {
-            let tuning = string_tuning(count);
-            assert_eq!(tuning.len(), count);
+    fn the_tuning_list_is_the_wilds_standard_set() {
+        assert_eq!(TUNINGS[0].name, "Standard");
+        assert_eq!(TUNINGS[0].six, [40, 45, 50, 55, 59, 64], "EADGBE");
+        for row in TUNINGS {
             assert!(
-                tuning.windows(2).all(|pair| pair[1] > pair[0]),
-                "the {count}-string tuning must ascend"
+                row.six.windows(2).all(|pair| pair[1] > pair[0]),
+                "{}/{} must ascend",
+                row.name,
+                row.six.len()
+            );
+            assert_eq!(
+                TUNINGS
+                    .iter()
+                    .filter(|other| other.name == row.name)
+                    .count(),
+                1,
+                "two rows answer to {}",
+                row.name
             );
         }
+        assert_eq!(tuning_by_name(Some("Drop D")).name, "Drop D");
+        assert_eq!(tuning_by_name(None).name, "Standard");
+        assert_eq!(
+            tuning_by_name(Some("Some Stranger's Tuning")).name,
+            "Standard",
+            "an unknown name is no decision at all"
+        );
+    }
+
+    /// Four, seven and eight derive from whichever six the operator
+    /// chose: four keeps the four lowest, seven adds the seven-string's
+    /// low B, eight the eight-string's low F# — and the law holds for
+    /// every row, so Drop D's seven-string is that row's own six under a
+    /// low B. Every count ascends: a string lower than the one below it
+    /// is a warped neck, not a tuning.
+    #[test]
+    fn four_seven_and_eight_derive_from_whichever_six() {
+        for row in TUNINGS {
+            assert_eq!(tuning_strings(row, 6), row.six.to_vec());
+            assert_eq!(
+                tuning_strings(row, 4),
+                row.six[..4].to_vec(),
+                "four keeps {}/{}'s four lowest",
+                row.name,
+                row.six.len()
+            );
+            let seven = tuning_strings(row, 7);
+            assert_eq!(
+                seven[0],
+                35,
+                "the seven-string's low B, in {}/{}",
+                row.name,
+                row.six.len()
+            );
+            assert_eq!(&seven[1..], &row.six[..]);
+            let eight = tuning_strings(row, 8);
+            assert_eq!(
+                &eight[..2],
+                &[30, 35],
+                "and the eight-string's low F# under it"
+            );
+            assert_eq!(&eight[2..], &row.six[..]);
+            for count in [4usize, 6, 7, 8] {
+                let strings = tuning_strings(row, count);
+                assert_eq!(strings.len(), count);
+                assert!(
+                    strings.windows(2).all(|pair| pair[1] > pair[0]),
+                    "{} at {count} must ascend: {strings:?}",
+                    row.name
+                );
+            }
+        }
+    }
+
+    /// The dropdown and the dial are one story: the dial's expected
+    /// notes ARE the chosen tuning's strings, frame by frame. Under Drop
+    /// D the needle answers the low D and not the open E; under Standard
+    /// it is the other way round.
+    #[test]
+    fn the_dial_expects_the_tunings_notes() {
+        let drop_d = tuning_strings(tuning_by_name(Some("Drop D")), 6);
+        assert_eq!(string_slot(&drop_d, 38), Some(0), "D2 is Drop D's lowest");
+        assert_eq!(
+            string_slot(&drop_d, 40),
+            None,
+            "E2 is nobody's under Drop D"
+        );
+        let standard = tuning_strings(tuning_by_name(None), 6);
+        assert_eq!(string_slot(&standard, 40), Some(0));
+        assert_eq!(string_slot(&standard, 38), None);
     }
 
     /// The strings fan across the dial's top, low to high — the neck as
@@ -5938,7 +6248,7 @@ mod tests {
     /// says so, and its needle stays home.
     #[test]
     fn only_a_struck_string_has_a_slot() {
-        let six = string_tuning(6);
+        let six = &tuning_by_name(None).six;
         assert_eq!(string_slot(six, 40), Some(0));
         assert_eq!(string_slot(six, 64), Some(5));
         assert_eq!(string_slot(six, 41), None, "E#2 is nobody's string");
@@ -6066,6 +6376,59 @@ mod tests {
             air >= 30.0,
             "the rules stand {air} above the trace's widest reach: the numerals \
              need their height and then some"
+        );
+    }
+
+    /// The lit text's halo is air and it breathes. No pass reaches the
+    /// phosphor's middle stroke — a numeral wears a glow, not a coat —
+    /// and `halo_gain` wanders about one: never near enough to zero to
+    /// vanish, never near band strength, and moving enough to read as
+    /// light coming off the word rather than print under it.
+    #[test]
+    fn the_halo_is_air_and_it_breathes() {
+        for (scale, alpha) in TEXT_HALO {
+            assert!(scale > 1.0, "a halo pass is the word grown");
+            assert!(
+                alpha < PHOSPHOR[PHOSPHOR.len() - 2].1,
+                "no text pass reaches the trace's own middle stroke: {alpha}"
+            );
+        }
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        for step in 0..10_000 {
+            let t = std::hint::black_box(step as f32) * 0.010_101_7;
+            let gain = halo_gain(std::hint::black_box(t));
+            low = low.min(gain);
+            high = high.max(gain);
+        }
+        assert!(
+            low > 0.5 && high < 1.5 && high - low > 0.2,
+            "the breath stays air and still moves: {low}..{high}"
+        );
+    }
+
+    /// The dropdown's pick is the tuning's one door: choosing a row
+    /// stores the name (Standard, the default, leaves no trace), the
+    /// dial hears it through the same preference the next frame, and the
+    /// host is asked nothing — no parameter of its tracks an
+    /// instrument's strings.
+    #[test]
+    fn picking_a_tuning_moves_the_dial_and_leaves_the_default_nameless() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        ui.tune_session = Some(vec![false; 6]);
+        ui.pick(Dropdown::Tuning, 1);
+        assert_eq!(ui.settings.tuning.as_deref(), Some("Drop D"));
+        assert_eq!(ui.tuning().name, "Drop D");
+        assert_eq!(ui.tune_session, None, "the old tuning's session retires");
+        ui.pick(Dropdown::Tuning, 0);
+        assert_eq!(
+            ui.settings.tuning, None,
+            "Standard is the default: no decision to store"
+        );
+        assert!(
+            events.borrow().is_empty(),
+            "the host is asked nothing about strings"
         );
     }
 }

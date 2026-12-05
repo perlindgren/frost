@@ -17,6 +17,9 @@ pub struct TunerPreferences {
     /// What the string mode is aimed at: 4, 6, 7 or 8 strings. Absent is
     /// six — the guitar the dial was drawn for.
     pub strings: Option<u8>,
+    /// The dial's tuning by name — "Standard", "Drop D", ... Absent is
+    /// Standard, like every other preference's factory row.
+    pub tuning: Option<String>,
     /// Which face this window wears: `"chromatic"` (the absent default) or
     /// `"strings"`. The switch that will offer the choice is a decision
     /// still being made; the preference it will write is not.
@@ -37,6 +40,7 @@ impl nice_common::Preferences for TunerPreferences {
             && self.in_tune_cents.is_none()
             && self.gauge_knee_cents.is_none()
             && self.strings.is_none()
+            && self.tuning.is_none()
             && self.tuner_mode.is_none()
             // A remembered slot alone is still a decision the player made.
             && self.current_preset.is_none()
