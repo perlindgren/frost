@@ -1742,32 +1742,39 @@ impl Process for TunerUi {
                 main,
                 0.2,
             );
-            self.draw_tabular(
-                ctx,
-                column_x,
-                column_top,
-                &cents_s,
-                Some('.'),
-                30.0 * fit,
-                600.0,
-                main,
-                0.2,
-            );
-            // Frequency keeps its lower column, the decimal pinned on
-            // the old centred line's dot; the reference has climbed to
-            // the rule — the seat the guided face gave it, so the pair
-            // the two faces share stands at one pixel in both.
-            self.draw_tabular(
-                ctx,
-                -column_x,
-                column_bottom,
-                &freq_s,
-                Some('.'),
-                26.0 * fit,
-                550.0,
-                DIM,
-                0.2,
-            );
+            // No signal, no reading: the confident dash — `—` where the
+            // cents will stand, the hollow `- Hz` where the frequency
+            // will — is retired until the detector has something to
+            // say. This is the law the guided face has kept from its
+            // first frame: the glass reports, it does not promise. The
+            // latched note and the A4 reference are memory and intent,
+            // not readings; those stay.
+            if signal {
+                self.draw_tabular(
+                    ctx,
+                    column_x,
+                    column_top,
+                    &cents_s,
+                    Some('.'),
+                    30.0 * fit,
+                    600.0,
+                    main,
+                    0.2,
+                );
+                // Frequency keeps its lower column, the decimal pinned
+                // on the old centred line's dot.
+                self.draw_tabular(
+                    ctx,
+                    -column_x,
+                    column_bottom,
+                    &freq_s,
+                    Some('.'),
+                    26.0 * fit,
+                    550.0,
+                    DIM,
+                    0.2,
+                );
+            }
             self.draw_tabular(
                 ctx,
                 -column_x,
