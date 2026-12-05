@@ -2080,6 +2080,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nice-gate"
+version = "0.1.0"
+dependencies = [
+ "allocation-counter",
+ "crossbeam",
+ "frost",
+ "nice-common",
+ "nice-plug",
+ "nice-plugin",
+ "plugin-buffer",
+ "ron",
+ "rtrb 0.4.1",
+ "serde",
+]
+
+[[package]]
 name = "nice-log"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

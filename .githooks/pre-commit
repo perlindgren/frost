@@ -223,6 +223,19 @@ cargo clippy -p nice-eq --all-targets -- -D warnings || {
     exit 1
 }
 
+# The gate, by the same named-not-swept-in logic as its neighbours, with the
+# same deliberate omission: no `--features standalone`, which has a job of its
+# own in the gate on both platforms. Nothing extra is asked of a machine: a
+# one-pole follower and a decibel ramp are plain Rust, no engine under them
+# refuses the default baseline. What the lint is paid to watch is the same
+# arithmetic and handoff as everywhere else in the family: the door's sample
+# loop, and a rectified ring handed from the audio thread to the CRT.
+printf 'pre-commit: clippy -D warnings (the gate)...\n'
+cargo clippy -p nice-gate --all-targets -- -D warnings || {
+    printf 'pre-commit: clippy failed in nice-gate - commit aborted.\n' >&2
+    exit 1
+}
+
 # The rack, its host adapter and the two crates under them, named for the reason
 # this file has now written out eight times: the five sit in `members` and not in
 # `default-members`, so the clippy near the top of this file compiles none of them

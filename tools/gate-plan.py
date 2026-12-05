@@ -61,6 +61,7 @@ SUITES = {
     "echo": ["nice-echo"],
     "clone": ["nice-dist"],
     "eq": ["nice-eq"],
+    "gate": ["nice-gate"],
     "rack": [
         "nice-rack",
         "nice-rack-engine",
@@ -92,6 +93,7 @@ LABEL = {
     "echo": "the Space Echo",
     "clone": "Nice Dist",
     "eq": "the graphic equaliser",
+    "gate": "the gate",
     "rack": "the rack and its host adapter",
     ENGINE_SUITE: "the engine and its games",
     GRAPH_SUITE: "the two graph claims",

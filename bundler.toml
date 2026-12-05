@@ -25,3 +25,6 @@ name = "Nice Dist"
 
 [nice-eq]
 name = "Nice Eq"
+
+[nice-gate]
+name = "Nice Gate"

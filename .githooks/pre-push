@@ -322,6 +322,17 @@ cargo test -p nice-dist || fail 'cargo test -p nice-dist'
 printf 'pre-push: running `cargo test -p nice-eq`...\n'
 cargo test -p nice-eq || fail 'cargo test -p nice-eq'
 
+# The gate, named like every plugin above it. Its suite measures the door
+# rather than trusting it: the fall timed against its own window at three
+# sample rates, the comparator at zero release, the reopen that is not a
+# second ramp, a 41 Hz note held open through its own troughs, and one
+# linked gain across two lanes — plus the parameter list, the wave ring's
+# read-back order, the editor's geometry, the settings round trip, and
+# `tests/no_alloc.rs` carrying no `cfg` so it runs here on Windows too.
+# None of it opens a device or a window.
+printf 'pre-push: running `cargo test -p nice-gate`...\n'
+cargo test -p nice-gate || fail 'cargo test -p nice-gate'
+
 # The rack, its host adapter and the two crates under it, named like every
 # plugin before it. Nothing above reaches them: `cargo test` follows
 # `default-members`, which is the engine and its games, and the rack joined the

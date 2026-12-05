@@ -25,6 +25,7 @@ we link to drawings/manuals rather than package their images or scans.
 | Nice Phase | MXR Phase 90/45 family and Phase 95 switching descriptions | unchanged |
 | Nice Wah | General wah/filter methods and documented voice approximations | unchanged |
 | Nice Eq | BOSS GE-7 graphic equaliser (1987): control layout, band ladder and range | unchanged |
+| Nice Gate | General studio gating method: level detection with an attack/release follower and an output ramp; no specific hardware unit imitated | new plugin |
 
 Nice Echo retains its CLAP/VST3 identities, existing Tape parameter IDs and
 bundle filenames. `echo_type` adds Tape (0, the default for old sessions) and

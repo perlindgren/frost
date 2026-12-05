@@ -11,7 +11,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ('nice-tuner', 'nice-nam', 'nice-dist', 'nice-phase',
             'nice-echo', 'nice-wah', 'nice-pi-face', 'nice-eq',
-            'nice-rack')
+            'nice-gate', 'nice-rack')
 FLAGS = {
     'aarch64-apple-darwin': '-Ctarget-cpu=apple-m1',
     'x86_64-pc-windows-msvc': '-Ctarget-cpu=x86-64-v3 -Ctarget-feature=+crt-static',

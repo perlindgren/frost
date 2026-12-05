@@ -27,9 +27,9 @@ $env:RUST_LOG="info"; cargo run --example gizmos
 
 ## Plugins and the rack
 
-Eight cards live in this workspace — `nice-tuner`, `nice-nam`, `nice-wah`,
+Nine cards live in this workspace - `nice-tuner`, `nice-nam`, `nice-wah`,
 `nice-phase`, `nice-pi-face`, `nice-echo`,
-`nice-dist` and `nice-eq` — and each one is a single editor and `process`
+`nice-dist`, `nice-eq` and `nice-gate` - and each one is a single editor and `process`
 implementation in two shapes: a plugin, built from the crate's `cdylib`, and a
 standalone application, built from its `src/main.rs`.
 
@@ -38,7 +38,9 @@ The Clone circuit lives in `nice-common::clone_drive`; its separate plugin is re
 Nice Echo now contains Tape and Drum models; the separate nice-ecomplex plugin is retired.
 `nice-eq` is the graphic equaliser: seven
 faders on an octave ladder from 100 Hz to 6.4 kHz, ±15 dB each, with a spectrum
-analyser drawn under them.
+analyser drawn under them. `nice-gate` is the noise gate: one model, a CRT of
+the rectified input on a ninety-six-decibel ladder, the door line dragged on the
+glass itself and a single lever for the release.
 
 The `RUSTFLAGS` in the commands below is an instruction-set baseline and not
 decoration: NeuralAmpModeler-rs wants AVX2, so `nice-nam` has no working models
@@ -77,7 +79,7 @@ Several at once takes `-p` per package, there being no `all`:
 RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo xtask bundle \
   -p nice-tuner -p nice-nam -p nice-wah -p nice-phase \
   -p nice-pi-face -p nice-echo \
-  -p nice-dist -p nice-eq --release
+  -p nice-dist -p nice-eq -p nice-gate --release
 ```
 
 Bundles land in `target/bundled/` under the display name from

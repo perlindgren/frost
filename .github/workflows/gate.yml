@@ -119,6 +119,7 @@ jobs:
       echo: ${{ steps.decide.outputs.echo || 'true' }}
       clone: ${{ steps.decide.outputs.clone || 'true' }}
       eq: ${{ steps.decide.outputs.eq || 'true' }}
+      gate: ${{ steps.decide.outputs.gate || 'true' }}
       rack: ${{ steps.decide.outputs.rack || 'true' }}
       engine: ${{ steps.decide.outputs.engine || 'true' }}
       graph: ${{ steps.decide.outputs.graph || 'true' }}
@@ -384,6 +385,19 @@ jobs:
       - name: Clippy, zero warnings, the standalone equaliser
         run: cargo clippy -p nice-eq --features standalone --all-targets -- -D warnings
 
+      # The gate, named like every plugin above it for the same reason: a
+      # member `cargo clippy` with no `-p` would never compile it, and
+      # membership is not coverage. No RUSTFLAGS — a one-pole follower and
+      # a decibel ramp are plain Rust, with no SIMD engine under them.
+      - name: Clippy, zero warnings, the gate
+        run: cargo clippy -p nice-gate --all-targets -- -D warnings
+
+      # Its standalone half beside theirs: the binary, the audio owner and
+      # the settings file live behind `standalone`. ASIO is not fetched
+      # here either.
+      - name: Clippy, zero warnings, the standalone gate
+        run: cargo clippy -p nice-gate --features standalone --all-targets -- -D warnings
+
       # The rack and its four crates, named for the reason this file has now
       # written out eight times: `nice-rack`,
       # `nice-rack-engine`, `nice-clap-host`, `nice-rack-standalone` and
@@ -627,6 +641,21 @@ jobs:
           cargo test --no-fail-fast -p nice-eq
           cargo test --no-fail-fast -p nice-eq --features standalone
 
+      # The gate. Its suite is the door — the ramp measured against the
+      # clock it promises at three sample rates, the comparator at zero,
+      # the reopen that is not a second ramp, the bass note that must not
+      # buzz in its own troughs, and the stereo link holding one gain on
+      # two lanes — plus the host-facing parameter list, the wave ring's
+      # read-back order, the editor's geometry, the settings round trip,
+      # the standalone pump, and `tests/no_alloc.rs` as the audio thread's
+      # witness. None of it opens a device or a window, so the standalone
+      # half runs here too.
+      - name: Tests, the gate
+        if: needs.plan.outputs.gate == 'true'
+        run: |
+          cargo test --no-fail-fast -p nice-gate
+          cargo test --no-fail-fast -p nice-gate --features standalone
+
       # The rack's suites. `cargo test` does not run ignored tests unless asked,
       # so what runs here is the routing graph and its cycle rules, the live
       # graph's block boundary, the drop zones and stage layout, the
@@ -861,8 +890,8 @@ jobs:
       # once.
       - name: Clippy, zero warnings, the plugins that use the shared audio
         run: |
-          cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq --all-targets -- -D warnings
-          cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq --features standalone --all-targets -- -D warnings
+          cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq -p nice-gate --all-targets -- -D warnings
+          cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq -p nice-gate --features standalone --all-targets -- -D warnings
 
       # The rack and its four crates, on the machine whose audio they now use.
       # Same reason as every named step in this job — `members` without
@@ -950,6 +979,10 @@ jobs:
       - name: Tests, the equaliser, standalone
         if: needs.plan.outputs.eq == 'true'
         run: cargo test --no-fail-fast -p nice-eq --features standalone
+
+      - name: Tests, the gate, standalone
+        if: needs.plan.outputs.gate == 'true'
+        run: cargo test --no-fail-fast -p nice-gate --features standalone
 
       # The rack, on the platform its binary ships on. This step passes no
       # `--ignored` either, so the opt-ins listed on the Linux twin above stand
