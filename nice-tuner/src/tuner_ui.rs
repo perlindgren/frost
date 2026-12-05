@@ -431,8 +431,11 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// pass grows a tenth of the size — and the halo passes breathe under
 /// [`halo_gain`]'s flicker while the core and every pixel's place stay
 /// dead steady: the light is never quite still, and a fact never
-/// leaves its place.
-const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
+/// leaves its place. The alphas sit at a half and eight ninths of
+/// the trace's middle stroke: the inner pass rides just under the
+/// brightest a text pass may be under its own law, and no dimmer —
+/// the old pair, a tenth and less, read as nothing at all on glass.
+const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.09), (1.05, 0.16)];
 
 /// The lit halo's flicker at second `t`: two sines that never align,
 /// a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±27 % of nominal
