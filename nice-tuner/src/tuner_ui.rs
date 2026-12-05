@@ -391,37 +391,31 @@ const WORD_PX: f32 = 30.0;
 /// the word must answer; the shoulder seats above keep first refusal,
 /// because their boxes are named regions.
 const DIAL_REACH: f32 = 88.0;
-/// The tube's pronounced grid lines, which the string mode hangs its
-/// readouts on: the frequency on the upper, the cents on the lower, with
-/// the trace (±`WAVE_HH` plus its widest halo) between them, touching
-/// neither — the ruler was already laid out to hold them.
+
+/// The count dial's click sill: half the standing digit's caps
+/// (0.72 × 30 / 2, in design units). The door covers the knob and the
+/// arc its digits stand on; below the sill it stays silent, because
+/// the cents row — a report, not a control — now stands under this
+/// dial in the same column, and no click on a readout may turn the
+/// instrument's count.
+const COUNT_SILL: f32 = 10.8;
+/// The tube's pronounced grid lines. The upper carries the shoulders'
+/// shared seats — the A4 reference on the left, the face's own word on
+/// the right; the lower carries the dial row, whose hubs hang on it.
+/// The trace (±`WAVE_HH` plus its widest halo) swings between them and
+/// touches neither — the ruler was already laid out to hold them.
 const TUBE_LINE_UP: f32 = WAVE_CY + HALF_WAVE;
 const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
-/// The stepped falloff a readout draws behind itself before its core
-/// pass. Text cannot ride frost's bloom — the bloom reads a scene node's
-/// emission, and canvas text has none — so the halo is *stepped* exactly
-/// as the phosphor is: the same words wider and dimmer, the hot core
-/// last, three draws for a lit numeral. Air rather than band — the
+/// The stepped falloff a lit dial word draws behind itself before its
+/// core pass. Text cannot ride frost's bloom — the bloom reads a scene
+/// node's emission, and canvas text has none — so the halo is *stepped*
+/// exactly as the phosphor is: the same words wider and dimmer, the hot
+/// core last, three draws for a lit numeral. Air rather than band — the
 /// growth is barely a size, so the halo hugs its numeral instead of
-/// echoing it — and the whole word, halo and core alike, rides the
-/// frame's [`jitter_u`] offset and [`halo_gain`]’s flicker: a glow is
-/// never steady, never perfectly parked, and an unstable numeral reads
-/// as light coming off the glass rather than print under it.
+/// echoing it — and every pass breathes under [`halo_gain`]'s flicker
+/// while standing on the word's exact pixels: the light is never steady,
+/// and an instrument's fact never leaves its place.
 const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
-
-/// A deterministic pseudo-random number in `-1.0..1.0` from a frame
-/// counter and a salt: splitmix64's finalizer, so consecutive frames
-/// answer with unrelated values and the same frame always answers the
-/// same. The lit text's unsteadiness needs no entropy — only a value
-/// that never repeats a pattern and never leaves its bounds, drawn
-/// fresh from the clock every frame.
-fn jitter_u(from: u64, salt: u64) -> f32 {
-    let mut z = from.wrapping_add(salt);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-}
 
 /// The lit text's flicker at second `t`: two sines that never align, a
 /// nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±40 % of nominal.
@@ -732,23 +726,28 @@ fn polar(at: [f32; 2], deg: f32, rad: f32) -> [f32; 2] {
 }
 
 /// The dial the pointer stands on, when it stands on one: the count's (and
-/// which detent the hand asked for) or the note's. Both answer out to the
-/// label ring's ink ([`DIAL_REACH`]) — the hand aims at the word it reads,
-/// and the word must answer.
+/// which detent the hand asked for) or the note's. Both reach their label
+/// ring's ink ([`DIAL_REACH`]) — the hand aims at the word it reads, and
+/// the word must answer. The count dial stops at its sill ([`COUNT_SILL`]):
+/// below the seats' line only the knob itself answers, because the cents
+/// row reports under the dial and must never be taken for a control. The
+/// note dial keeps its full circle — its names and its six o'clock word
+/// are all its own.
 fn dial_hit(
     mouse: Option<[f32; 2]>,
     count_at: [f32; 2],
     note_at: [f32; 2],
     reach: f32,
+    knob: f32,
+    sill: f32,
 ) -> Option<Dial> {
-    let on = |at: [f32; 2]| mouse.is_some_and(|m| (m[0] - at[0]).hypot(m[1] - at[1]) <= reach);
-    if on(count_at) {
-        let m = mouse.unwrap();
-        Some(Dial::Count(detent_at(
-            m[0] - count_at[0],
-            m[1] - count_at[1],
-        )))
-    } else if on(note_at) {
+    let m = mouse?;
+    let dx = m[0] - count_at[0];
+    let dy = m[1] - count_at[1];
+    let d = dx.hypot(dy);
+    if d <= knob || (d <= reach && dy >= -sill) {
+        Some(Dial::Count(detent_at(dx, dy)))
+    } else if (m[0] - note_at[0]).hypot(m[1] - note_at[1]) <= reach {
         Some(Dial::Tune)
     } else {
         None
@@ -850,12 +849,6 @@ pub struct TunerUi {
     /// (see [`halo_gain`]), and an unfolded epoch would have f32
     /// rounding off the fraction long before a flicker ever formed.
     glow_t: f32,
-    /// The frame's unsteadiness, two unrelated `-1..1` draws of the
-    /// clock (see [`jitter_u`]): lit text drifts a fraction of its own
-    /// size with this, halo and core together, because a glow parked on
-    /// exact pixels is a decal. Redrawn from the clock every frame, so
-    /// the drift is as unsteady as the refresh itself.
-    glow_jitter: [f32; 2],
     // ---- undo: what has been done at this window's controls ----
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin: a reopened editor is a new piece of work, and it starts
@@ -1003,7 +996,6 @@ impl TunerUi {
             note_dial_click_ms: 0,
             f2_held: false,
             glow_t: 0.0,
-            glow_jitter: [0.0; 2],
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
@@ -1348,12 +1340,9 @@ impl Process for TunerUi {
         // The glow clock: folded to a thousand seconds so the sines'
         // arguments keep their fractions, and both flicker rates (2.9 and
         // 8.3 Hz) complete whole cycles in that window — the fold leaves
-        // no jump in the buzz. The unsteadiness is drawn fresh from the
-        // clock's milliseconds: a different unrelated pair of offsets
-        // every frame, which is exactly the speed at which it has to move
-        // to read as a discharge and not as a wobble.
+        // no jump in the buzz. This is all the unsteadiness the face keeps
+        // now: a breath in the alpha, never a drift of the pixels.
         self.glow_t = (now_ms % 1_000_000) as f32 / 1000.0;
-        self.glow_jitter = [jitter_u(now_ms, 1), jitter_u(now_ms, 2)];
 
         // ---- note latch / stability ---------------------------------------
         if let Some(note) = signal.then(|| freq_to_note(freq, a4)) {
@@ -1818,44 +1807,46 @@ impl Process for TunerUi {
                 0.2,
             );
         } else {
-            // String mode reclaims the tube and the shoulders together. The
-            // frequency stands on the tube's upper pronounced rule and the
-            // cents on its lower, both centred on the circle and each haloed
-            // the way the phosphor is — the same words wider and dimmer
-            // behind the core, so they read as lit furniture inside the
-            // glass rather than labels pasted over it. The trace swings
-            // between the rules and touches neither. The seats the two
-            // faces share are common now, pixel for pixel: the
-            // reference on the rule's left shoulder, the face's own
-            // word on its right, one size in both. This face simply
-            // offers more — the tuning's name, one seat under the word,
-            // over the note dial the tuning names. The note has
-            // left the face for the dial's centre. And with no signal
-            // there is nothing to light: the glass stays bare — pit,
-            // rules, ring, chrome — rather than glowing a confident dash.
-            // The readouts return with the reading, not a frame before.
+            // String mode reclaims the tube and the shoulders together.
+            // The frequency and the cents have left the glass for the
+            // left column, centred on the count dial: the frequency on
+            // the grid's upper rule (one GRID_STEP above the osc's
+            // middle, clear of the reference above and the standing
+            // digit below), the cents on the row the note dial's latched
+            // word fills at six - so the face's two live numbers read as
+            // one pair of bookends under the dials. They are drawn in
+            // the calm voice: no halo, no drift, only the flicker's
+            // breath in the alpha. What the readouts law is, the seats
+            // the two faces share still are, pixel for pixel: the
+            // reference on the rule's left shoulder, the face's own word
+            // on its right, one size in both. This face simply offers
+            // more - the tuning's name, one seat under the word, over
+            // the note dial the tuning names. And with no signal there
+            // is nothing to report: the seats stay bare - pit, rules,
+            // ring, chrome - rather than glowing a confident dash. The
+            // readouts return with the reading, not a frame before.
             if signal {
-                self.glow_tabular(
+                self.calm_tabular(
                     ctx,
-                    0.0,
-                    TUBE_LINE_UP * fit,
+                    -column_x,
+                    (WAVE_CY + GRID_STEP) * fit,
                     &freq_s,
                     Some('.'),
                     26.0 * fit,
                     550.0,
                     FG,
-                    0.25,
+                    0.2,
                 );
-                self.glow_tabular(
+                self.calm_tabular(
                     ctx,
-                    0.0,
-                    TUBE_LINE_DOWN * fit,
+                    -column_x,
+                    (DIAL_CY - LABEL_PX) * fit,
                     &cents_s,
                     Some('.'),
                     30.0 * fit,
                     600.0,
                     main,
-                    0.25,
+                    0.2,
                 );
             }
             self.draw_tabular(
@@ -2035,6 +2026,8 @@ impl Process for TunerUi {
                 [-column_x, dial_cy],
                 [column_x, dial_cy],
                 DIAL_REACH * fit,
+                DISC_PX * fit,
+                COUNT_SILL * fit,
             )
         } else {
             None
@@ -3684,18 +3677,14 @@ impl TunerUi {
         }
     }
 
-    /// Tabular numerals with a phosphor halo: the same words a size
-    /// wider and dimmer behind the core pass, stepped the way the trace's
-    /// bleed is stepped. Text carries no emission for frost's bloom to
-    /// read, so the halo is drawn, not lit — two halo passes for a lit
-    /// numeral. And the whole word, halo and core alike, rides the
-    /// frame's jitter: a fraction of its own size off its nominal pixels
-    /// in a direction drawn fresh from the clock, the alphas flickering
-    /// under [`halo_gain`]. A glow parked on exact pixels is a decal;
-    /// this one is a discharge the eye is meant to catch a little off
-    /// balance.
+    /// The calm readout voice: the lit word with the flicker's breath
+    /// in its alpha and none of the CRT's dress. No halo layers, no
+    /// drift — the pixels never leave their place — yet the numeral
+    /// still rides a damped quarter of [`halo_gain`], exactly as a
+    /// glow's core pass did. Calm is not stone: a readout is still lit
+    /// glass, and lit glass breathes.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
-    fn glow_tabular(
+    fn calm_tabular(
         &self,
         ctx: &mut Context,
         cx: f32,
@@ -3707,12 +3696,29 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
-        self.glow_passes(ctx, cx, cy, text, anchor, size, weight, color, z, true);
+        let gain = halo_gain(self.glow_t);
+        self.draw_tabular(
+            ctx,
+            cx,
+            cy,
+            text,
+            anchor,
+            size,
+            weight,
+            Color {
+                a: color.a * (1.0 + (gain - 1.0) * 0.4),
+                ..color
+            },
+            z,
+        );
     }
 
-    /// The same lit word that refuses to move: the halo breathes under
-    /// [`halo_gain`] exactly as the drifting readouts do, but stands on
-    /// its exact pixels. The dial's centre is an instrument's fact, not
+    /// Tabular numerals under a breathing halo, parked on exact pixels:
+    /// the same words a size wider and dimmer behind the core pass,
+    /// stepped the way the trace's bleed is stepped. Text carries no
+    /// emission for frost's bloom to read, so the halo is drawn, not
+    /// lit — and it breathes under [`halo_gain`] while the word itself
+    /// refuses to move. The dial's centre is an instrument's fact, not
     /// the tube's glow — a flinch there would be the face's own
     /// uncertainty about what was struck, and the face has none.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
@@ -3728,12 +3734,12 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
-        self.glow_passes(ctx, cx, cy, text, anchor, size, weight, color, z, false);
+        self.glow_passes(ctx, cx, cy, text, anchor, size, weight, color, z);
     }
 
-    /// The three passes behind both lit voices: stepped halo, hot core,
-    /// alphas under `halo_gain`, positions under the frame's jitter
-    /// where `drift` allows it.
+    /// The passes behind the lit dial word: stepped halo, hot core,
+    /// alphas under `halo_gain`. Every pass stands on the word's exact
+    /// pixels — what breathes is the light, never the place.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_passes(
         &self,
@@ -3746,22 +3752,13 @@ impl TunerUi {
         weight: f32,
         color: Color,
         z: f32,
-        drift: bool,
     ) {
         let gain = halo_gain(self.glow_t);
-        let (jx, jy) = if drift {
-            (
-                self.glow_jitter[0] * size * 0.025,
-                self.glow_jitter[1] * size * 0.025,
-            )
-        } else {
-            (0.0, 0.0)
-        };
         for (scale, alpha) in TEXT_HALO {
             self.draw_tabular(
                 ctx,
-                cx + jx,
-                cy + jy,
+                cx,
+                cy,
                 text,
                 anchor,
                 size * scale,
@@ -3775,8 +3772,8 @@ impl TunerUi {
         }
         self.draw_tabular(
             ctx,
-            cx + jx,
-            cy + jy,
+            cx,
+            cy,
             text,
             anchor,
             size,
@@ -3918,11 +3915,12 @@ impl TunerUi {
             ctx.line(at[0], at[1], tip[0], tip[1], main, 3.0 * fit, 0.2);
         }
         ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
-        // The latched note: the fact itself, haloed the way the tube's
-        // readouts are and struck in the face's live colour while a
-        // string answers for it — but standing still. The glow's drift
-        // belongs to the tube; a dial's fact holds its place and merely
-        // breathes. It rides the label ring at the clock's open six —
+        // The latched note: the fact itself, the face's one word still
+        // wearing a halo — its light breathes under the flicker's gain
+        // while the letters hold their exact pixels; a dial's fact
+        // never flinches about what was struck. Struck in the face's
+        // live colour while a string answers for it. It rides the label
+        // ring at the clock's open six —
         // midway between the eight and four o'clock names, the hub
         // above it and every needle stopping short inside the disc:
         // the one seat the dial's own clearance test proves free of
@@ -4896,9 +4894,10 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_TOP, COLUMN_X, COUNT_DEGREES, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX, LABEL_PX,
-        POINTER_PX, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, WORD_PX, clear_tuned,
-        detent_at, halo_gain, jitter_u, string_angle, string_slot, tuning_by_name, tuning_strings,
+        COLUMN_TOP, COLUMN_X, COUNT_DEGREES, COUNT_SILL, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX,
+        LABEL_PX, POINTER_PX, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, WORD_PX,
+        clear_tuned, detent_at, halo_gain, string_angle, string_slot, tuning_by_name,
+        tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -6926,34 +6925,52 @@ mod tests {
     /// digit or a name answers to its dial — which detent the hand asked
     /// for is the count dial's own law — and the air between the two
     /// belongs to neither, so the face's other regions keep their clicks.
-    /// The claim is a disc about the hub out to the widest ink corner of
-    /// a label box; the corner of the bounding square beyond it is
-    /// nobody's target.
+    /// The note dial's claim is the full disc out to the widest ink
+    /// corner of a label box; the count dial's stops at its sill, because
+    /// the cents row reports beneath it and no readout may turn the
+    /// count — the knob below the sill stays the knob, all the same.
+    /// Corners of the bounding square are nobody's target.
     #[test]
     fn the_dials_answer_for_their_own_rings() {
         use super::{Dial, dial_hit};
         let count_at = [-COLUMN_X, DIAL_CY];
         let note_at = [COLUMN_X, DIAL_CY];
-        assert_eq!(dial_hit(None, count_at, note_at, DIAL_REACH), None);
+        let door =
+            |m: Option<[f32; 2]>| dial_hit(m, count_at, note_at, DIAL_REACH, DISC_PX, COUNT_SILL);
+        assert_eq!(door(None), None);
         assert_eq!(
-            dial_hit(
-                Some([count_at[0] - DIAL_REACH + 1.0, count_at[1]]),
-                count_at,
-                note_at,
-                DIAL_REACH
-            ),
+            door(Some([count_at[0] - DIAL_REACH + 1.0, count_at[1]])),
             Some(Dial::Count(4)),
             "the count dial answers out where its digits stand"
         );
         assert_eq!(
-            dial_hit(
-                Some([count_at[0], count_at[1] + LABEL_PX]),
-                count_at,
-                note_at,
-                DIAL_REACH
-            ),
+            door(Some([count_at[0], count_at[1] + LABEL_PX])),
             Some(Dial::Count(6)),
             "a click on the standing digit answers: the door reaches the numbers"
+        );
+        // The seats stand ON the sill's line, so the sill sits at the
+        // standing digit's half cap: even the lowest ink of the 0° and
+        // 180° digits answers.
+        assert_eq!(
+            door(Some([
+                count_at[0] + LABEL_PX,
+                count_at[1] - COUNT_SILL + 0.5
+            ])),
+            Some(Dial::Count(8)),
+            "the rightmost seat answers across its whole digit"
+        );
+        // The cents row: dead south under the hub, six times the sill
+        // deep. A report, not a control - it answers nothing.
+        assert_eq!(
+            door(Some([count_at[0], count_at[1] - LABEL_PX])),
+            None,
+            "the cents row under the dial answers nothing"
+        );
+        // The knob is the knob everywhere: below the sill too.
+        assert_eq!(
+            door(Some([count_at[0], count_at[1] - DISC_PX + 1.0])),
+            Some(Dial::Count(6)),
+            "the knob answers under the sill too - it is the knob"
         );
         // The widest name's outer corner — the three-ish o'clock seat's
         // box reaches 87.1 units from its hub — still stands inside the
@@ -6965,31 +6982,27 @@ mod tests {
             note_at[1] + LABEL_PX * th.sin() - hh,
         ];
         assert_eq!(
-            dial_hit(Some(ink), count_at, note_at, DIAL_REACH),
+            door(Some(ink)),
             Some(Dial::Tune),
             "a click on a name's outer corner still starts the tuning"
         );
+        assert_eq!(door(Some(note_at)), Some(Dial::Tune));
+        // The note dial keeps its whole circle: the latched word at six,
+        // same depth as the cents, answers in full — its own voice.
         assert_eq!(
-            dial_hit(Some(note_at), count_at, note_at, DIAL_REACH),
-            Some(Dial::Tune)
+            door(Some([note_at[0], note_at[1] - LABEL_PX])),
+            Some(Dial::Tune),
+            "the latched word answers: the note dial has no sill"
         );
         assert_eq!(
-            dial_hit(
-                Some([note_at[0], note_at[1] + DIAL_REACH + 1.0]),
-                count_at,
-                note_at,
-                DIAL_REACH
-            ),
+            door(Some([note_at[0], note_at[1] + DIAL_REACH + 1.0])),
             None,
             "one unit past the door's reach answers nothing"
         );
-        assert_eq!(
-            dial_hit(Some([0.0, DIAL_CY]), count_at, note_at, DIAL_REACH),
-            None
-        );
+        assert_eq!(door(Some([0.0, DIAL_CY])), None);
         let corner = [count_at[0] - 75.0, count_at[1] + 75.0];
         assert!(
-            dial_hit(Some(corner), count_at, note_at, DIAL_REACH).is_none(),
+            door(Some(corner)).is_none(),
             "the box corner stands {} units from the hub, past the door",
             (corner[0] - count_at[0]).hypot(corner[1] - count_at[1]),
         );
@@ -7072,19 +7085,20 @@ mod tests {
         assert!(rail_air >= 40.0, "the labels crowd the rail: {rail_air}");
     }
 
-    /// The tube's pronounced rules hold the readouts clear of the
-    /// phosphor: a trace swings to `WAVE_HH` plus the widest halo's own
-    /// half, and the rules — where the frequency and the cents stand —
-    /// are `HALF_WAVE` out. What is left between the trace's reach and
-    /// the rule must seat a numeral.
+    /// The tube's pronounced rules hold the phosphor in its bed: the
+    /// trace swings to `WAVE_HH` plus the widest halo's own half, and
+    /// the rules are `HALF_WAVE` out. The readouts left the rules for
+    /// the calm left column, but the gap they leave still seats a
+    /// numeral's height and then some — which is why the ruler was
+    /// worth keeping when the words moved out.
     #[test]
-    fn the_readouts_stand_on_their_rules_clear_of_the_phosphor() {
+    fn the_trace_swings_between_its_rules_clear_of_both() {
         let widest = PHOSPHOR.iter().map(|(width, _)| *width).fold(0.0, f32::max) / 2.0;
         let air = HALF_WAVE - (WAVE_HH + widest);
         assert!(
             air >= 30.0,
-            "the rules stand {air} above the trace's widest reach: the numerals \
-             need their height and then some"
+            "the rules stand {air} above the trace's widest reach: a numeral \
+             would have its height and then some"
         );
     }
 
@@ -7127,40 +7141,6 @@ mod tests {
         assert!(
             per_frame > 0.06,
             "the buzz is too steady to notice: {per_frame:.3} of nominal per frame"
-        );
-    }
-
-    /// The unsteadiness is a bounded, unrelated, repeatable draw:
-    /// `jitter_u` never leaves -1..1, successive frames (17 ms apart, the
-    /// refresh's own stride) almost never agree with the frame before,
-    /// and one millisecond never changes its mind. Random enough to read
-    /// as drift, deterministic enough to never redraw a frame
-    /// differently from itself.
-    #[test]
-    fn the_jitter_is_bounded_and_unsteady() {
-        let mut low = f32::MAX;
-        let mut high = f32::MIN;
-        let mut differing = 0;
-        let mut last = jitter_u(0, 1);
-        for frame in 1..10_000 {
-            let v = jitter_u(std::hint::black_box(frame * 17), 1);
-            assert!((-1.0..=1.0).contains(&v), "the jitter left its bounds: {v}");
-            if (v - last).abs() > 0.01 {
-                differing += 1;
-            }
-            last = v;
-            low = low.min(v);
-            high = high.max(v);
-        }
-        assert!(high - low > 1.5, "the drift barely moves: {low}..{high}");
-        assert!(
-            differing > 9_000,
-            "successive frames agree too often for drift: {differing}/9999 differ"
-        );
-        assert_eq!(
-            jitter_u(123_456_789, 2),
-            jitter_u(123_456_789, 2),
-            "the same millisecond, the same answer"
         );
     }
 
