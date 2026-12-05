@@ -439,17 +439,17 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 const TEXT_HALO: [(f32, f32); 2] = [(1.15, 0.09), (1.075, 0.16)];
 
 /// The lit halo's flicker at second `t`: two sines that never align,
-/// a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±27 % of nominal
-/// — past a quarter, so the breath reads as light off glass rather
-/// than as a print that happens to shimmer, yet well under the ±40 %
-/// the old CRT dress wore, because this is an afterglow and not a
-/// discharge. The halo alphas ride it; the core and the word's pixels
-/// never do. Both rates complete whole cycles in the folded clock's
+/// a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±40 % of nominal
+/// — as deep a swing as the old CRT dress ever wore. The depth is no
+/// longer what separates this light from that discharge; the seat is:
+/// the halo alphas ride the breath and the core, the colour and every
+/// pixel never do. An afterglow may pulse like a sign; it may not
+/// become one. Both rates complete whole cycles in the folded clock's
 /// window, so the fold leaves no jump in the breath.
 fn halo_gain(t: f32) -> f32 {
     let roll = (t * 2.9).fract() * std::f32::consts::TAU;
     let buzz = (t * 8.3 + 0.9).fract() * std::f32::consts::TAU;
-    1.0 + 0.16 * roll.sin() + 0.11 * buzz.sin()
+    1.0 + 0.24 * roll.sin() + 0.165 * buzz.sin()
 }
 
 /// The columns flanking the ring — the spines every word on either side
@@ -7270,9 +7270,11 @@ mod tests {
     /// grows it about each letter's own centre rather
     /// than the line's (the layout rides the core's slots). `halo_gain` wanders
     /// about one on two rates that never align, and the breath shows:
-    /// past a quarter of nominal, yet never past a third either way,
-    /// because this light is an afterglow and not a discharge - and it
-    /// never stands quite
+    /// deep as the old CRT's own swing - two-fifths of nominal - yet
+    /// never reaching half either way. What keeps it an afterglow and
+    /// not a discharge is no longer its depth but its seat: only the
+    /// halo alphas ride the
+    /// breath, and it never stands quite
     /// still, because light off glass never does. The core's alpha and
     /// every pixel's place are outside this law on purpose: they move
     /// for nobody.
@@ -7302,8 +7304,8 @@ mod tests {
             high = high.max(gain);
         }
         assert!(
-            low > 0.7 && high < 1.3 && high - low > 0.3,
-            "the breath shows and still stays an afterglow: {low}..{high}"
+            low > 0.5 && high < 1.5 && high - low > 0.75,
+            "the breath runs deep and still stays an afterglow: {low}..{high}"
         );
         let per_frame = wobble / 9_999.0;
         assert!(
