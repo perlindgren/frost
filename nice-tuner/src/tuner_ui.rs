@@ -353,11 +353,12 @@ const GRID_STEP: f32 = HALF_WAVE / 2.0;
 /// lower panel down and let the canvas grow on both sides so the margins held.
 const RING_R: f32 = 142.5;
 
-/// The dial row's centre line: the middle of the tube's lower half — the
-/// height the two lower readouts used to print at before the string mode
-/// moved them inside the glass. The dials own the face's shoulders on the
-/// columns' spine, one each side of the tube.
-const DIAL_CY: f32 = WAVE_CY - RING_R / 2.0;
+/// The dial row's centre line: the dials hang on the tube's lower rule,
+/// the pronounced grid line at `WAVE_CY - HALF_WAVE` — the hub stands
+/// at a rule's height and the row reads as one more line of the
+/// graticule. The dials own the face's shoulders on the columns' spine,
+/// one each side of the tube.
+const DIAL_CY: f32 = TUBE_LINE_DOWN;
 /// The knob's disc, on either dial: a circle only the size of the
 /// pointer's ground. The labels left the disc for the air outside it —
 /// the operator's redesign — so what is drawn is the needle's beat and
@@ -2011,9 +2012,10 @@ impl Process for TunerUi {
         // face's word on its right — with one added door for the guided
         // face, the tuning under the word. All of it scaled by the same
         // fit the drawing uses. The named seats are tested BEFORE the
-        // dials: the doors reach their label rings now (DIAL_REACH),
-        // and the tuning box's lowest row dips into the note dial's
-        // circle — the word you aimed at answers, not the dial under it.
+        // dials: the door already stands nine units under the tuning
+        // box's lowest row (hub to box: 97, reach: 88), and the order
+        // keeps that law whatever the ring grows to — the word you
+        // aimed at answers, never the dial under it.
         let wanted = if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
             Some(Dropdown::InTune)
         } else if point_in(mouse, 0.0, gauge_y, gauge_half, gauge_hh) {
