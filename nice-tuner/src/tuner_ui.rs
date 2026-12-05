@@ -26,10 +26,11 @@
 //! under it. The shoulders
 //! wear dials: the count dial (4 right, 6 up, 7 mid-left, 8 far left) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
-//! strings fanned across its top low to high and its centre wearing the
-//! latched note. A double-click on the note dial starts a tune-in session;
-//! every tick cleared is one string the instrument answers, and all clear is
-//! what in tune looks like.
+//! expected names — `E2` to `E4` on the standard six — horseshod from due
+//! south-west to due south-east around the latched note in its centre.
+//! A double-click on the note dial starts a tune-in session; every name
+//! cleared is one string the instrument answers, and all clear is what
+//! in tune looks like.
 
 use crate::TunerSharedState;
 use crate::host_controls::{HostControls, HostParameter};
@@ -39,7 +40,7 @@ use nice_common::chord::Chords;
 use nice_common::dropdown::Placement;
 use nice_common::history::buttons::{Ink, Pair};
 use nice_common::history::{Command, Direction, History};
-use pitch::freq_to_note;
+use pitch::{freq_to_note, note_name};
 use std::sync::{Arc, atomic::Ordering};
 
 // The only threshold in the whole tuner is the detector's own clarity check
@@ -220,6 +221,19 @@ fn graticule(r: f32) -> Vec<Rule> {
         k += 1;
     }
     lines
+}
+
+/// Where the collar's stroke stands around a glass of radius `ring_r`: a
+/// stroke `stroke` wide centred one unit clear of the glass's edge, so the
+/// wave is clipped to clean rim rather than drawn under iron. `room` is
+/// the distance from the ring's centre to the window's top border, plus
+/// the two-unit margin the glass itself keeps; a squashed window backs
+/// the collar down toward the glass — never into it, and never past the
+/// border's own margin, in that order of regret.
+fn collar_r(ring_r: f32, stroke: f32, room: f32) -> f32 {
+    (ring_r + 1.0 + stroke / 2.0)
+        .min(room - stroke / 2.0)
+        .max(ring_r)
 }
 
 /// The trace as scene nodes: every visible chain of both sweeps, stroked once
@@ -474,6 +488,16 @@ pub(crate) enum TunerMode {
 /// the far left, 7 mid-left, 6 up, 4 at the right.
 const COUNT_DEGREES: [(u8, f32); 4] = [(4, 0.0), (6, 90.0), (7, 135.0), (8, 180.0)];
 
+/// The dial's remembered instrument: the tuning and count it was built
+/// for — the cache key spelled beside its answer — the expected notes
+/// low string first, and the words the note dial prints at the fan.
+struct DialWords {
+    tuning: &'static str,
+    count: u8,
+    notes: Vec<i16>,
+    words: Vec<String>,
+}
+
 /// One named tuning of the dial's family: the six middle strings as MIDI
 /// numbers low string first (C4 = 60), under the name players use. Four,
 /// seven and eight derive from the six (see [`tuning_strings`]), so one
@@ -573,11 +597,16 @@ fn detent_at(dx: f32, dy: f32) -> u8 {
         .unwrap_or(6)
 }
 
-/// The note dial's angle for string `i`: the lowest string at the left,
-/// the highest at the right, spread across the top half — the neck laid
-/// out low to high across the same arc the count dial turns in.
+/// The note dial's angle for string `i`: the fan's anchors are seats,
+/// not halves — the lowest string stands due south-west (225°), the
+/// highest due south-east (−45°), and the strings between divide the
+/// 270° that sweeps up through the top. The seat due south belongs to
+/// the centre's reading alone, so the names always make a horseshoe
+/// around the note, never a clock face, and even the eight-string fan
+/// keeps the standard six's comfortable pitch.
 fn string_angle(i: usize, count: usize) -> f32 {
-    180.0 - 180.0 * i as f32 / (count.max(2) - 1) as f32
+    let gaps = (count.max(2) - 1) as f32;
+    225.0 - 270.0 * i as f32 / gaps
 }
 
 /// Which of the dial's strings the latched note is, when it is one of
@@ -717,6 +746,10 @@ pub struct TunerUi {
     /// double-clicked; a fully cleared session keeps wearing its cleared
     /// look — an in-tune instrument — until the next double-click.
     tune_session: Option<Vec<bool>>,
+    /// The dial's expected notes and their printed words, cached by
+    /// `(tuning name, count)` — see [`TunerUi::dial_words`]. `None` until
+    /// string mode first asks, and again whenever the instrument changes.
+    dial_words: Option<std::rc::Rc<DialWords>>,
     /// The last click on the note dial (epoch ms): a second one inside
     /// [`DOUBLE_CLICK_MS`] starts, or restarts, the session.
     note_dial_click_ms: u64,
@@ -876,6 +909,7 @@ impl TunerUi {
             stable_ms: 0.0,
             green_t: 0.0,
             tune_session: None,
+            dial_words: None,
             note_dial_click_ms: 0,
             f2_held: false,
             glow_t: 0.0,
@@ -1271,9 +1305,9 @@ impl Process for TunerUi {
         // has a slot; any other struck note is nobody's string and gets the
         // dial's centre and nothing else.
         let mode = self.tuner_mode();
-        let tuning = tuning_strings(self.tuning(), self.string_count());
+        let words = self.dial_words(self.string_count());
         let slot = if signal {
-            string_slot(&tuning, self.latch_midi)
+            string_slot(&words.notes, self.latch_midi)
         } else {
             None
         };
@@ -1483,15 +1517,21 @@ impl Process for TunerUi {
         // box and sized by RING_R (see the constant for every clearance it
         // keeps). Collar, not hairline: a stroke five times the graticule's
         // own, so the mouth of the analyser reads as cast rather than
-        // drawn. The ring is also the trace's window: the wave is clipped to
-        // its circle, so the ring reads as the aperture the signal shines
+        // drawn — and the collar stands outside the glass rather than on
+        // its edge [`collar_r`], a unit of bare tube between the two, so
+        // the wave reaches a clean rim instead of being drawn under cast
+        // iron. The window is still the glass: the wave is clipped to
+        // `ring_r`, so the ring reads as the aperture the signal shines
         // through rather than a line laid over it. A window squashed below
         // the design height floors `fit` at 0.35, which can pull the top
-        // border into the ring's margin; clamping the radius to the room
-        // above the centre keeps the whole circle visible there.
+        // border into the ring's margin; clamping keeps the whole collar
+        // inside the room above the centre, backing down onto the glass's
+        // own edge before it would cross the border or bite into the tube.
         let ring_r = (RING_R * fit).min(h / 2.0 - (WAVE_CY + 2.0) * fit).max(0.0);
         let ring_visible = ring_r > 2.0 * fit;
         if ring_visible {
+            let collar_w = 6.5 * fit;
+            let ring_out = collar_r(ring_r, collar_w, h / 2.0 - (WAVE_CY + 2.0) * fit);
             // The tube's glass goes down first: the family's graph pit, so the
             // phosphor has a dark to bleed across and the ring reads as the
             // mouth of an analyser rather than a line over the page.
@@ -1521,8 +1561,8 @@ impl Process for TunerUi {
             ctx.ring(
                 0.0,
                 WAVE_CY * fit,
-                ring_r,
-                6.5 * fit,
+                ring_out,
+                collar_w,
                 Color { a: 0.45, ..DIM },
                 0.15,
             );
@@ -1755,7 +1795,7 @@ impl Process for TunerUi {
                 ctx,
                 [column_x, DIAL_CY * fit],
                 fit,
-                &tuning,
+                &words,
                 slot,
                 &label,
                 main,
@@ -1929,7 +1969,7 @@ impl Process for TunerUi {
                         let again = self.note_dial_click_ms != 0
                             && now_ms.saturating_sub(self.note_dial_click_ms) < DOUBLE_CLICK_MS;
                         if again {
-                            self.tune_session = Some(vec![false; tuning.len()]);
+                            self.tune_session = Some(vec![false; self.string_count()]);
                         }
                         self.note_dial_click_ms = now_ms;
                     }
@@ -3509,7 +3549,18 @@ impl TunerUi {
         z: f32,
     ) {
         let font = std::sync::Arc::clone(&self.font);
-        let pitch = ctx.text_width(&font, "0", size, weight);
+        // The advance is the face's law, not a measurement: FiraCode is
+        // monospaced at 0.6 em at every weight, so one digit's slot is
+        // six tenths of the size it is drawn at — nice-echo measures the
+        // same face by the same arithmetic and pins it in a test. Asking
+        // the shaper was the lazy way, and it is the resize's enemy:
+        // every new fractional size meant a shaping query per pass per
+        // readout, exactly in the frames drawn inside a mouse message.
+        // Nothing here measures font at all now; the rasters are frost's
+        // to cache, lazily, whole-pixel into the atlas as glyphs land.
+        // If the shipped face ever changes, this constant changes with
+        // it — same law, same warning, as nice-echo's estimate.
+        let pitch = 0.6 * size;
         if pitch <= 0.0 {
             // Font cannot be shaped: fall back to a plain draw rather
             // than silently vanishing.
@@ -3598,8 +3649,8 @@ impl TunerUi {
         let gain = halo_gain(self.glow_t);
         let (jx, jy) = if drift {
             (
-                self.glow_jitter[0] * size * 0.05,
-                self.glow_jitter[1] * size * 0.05,
+                self.glow_jitter[0] * size * 0.025,
+                self.glow_jitter[1] * size * 0.025,
             )
         } else {
             (0.0, 0.0)
@@ -3648,17 +3699,9 @@ impl TunerUi {
         let font = std::sync::Arc::clone(&self.font);
         for (n, deg) in COUNT_DEGREES {
             let on = n == count;
-            let notch_a = polar(at, deg, r * 0.94);
-            let notch_b = polar(at, deg, r * 0.84);
-            ctx.line(
-                notch_a[0],
-                notch_a[1],
-                notch_b[0],
-                notch_b[1],
-                if on { AMBER } else { Color { a: 0.55, ..GRID } },
-                2.0 * fit,
-                0.1,
-            );
+            // Bare digits, no ticks: the pointer standing under one of
+            // them already says which detent is chosen, and a marker
+            // beside a number only repeats the answer twice.
             let text_at = polar(at, deg, r * 0.70);
             ctx.text(
                 text_at[0],
@@ -3684,23 +3727,47 @@ impl TunerUi {
         ctx.circle(at[0], at[1], 3.5 * fit, AMBER, 0.22);
     }
 
+    /// Where the fanned names stand: the mid-fan radius — where the
+    /// ticks' feet used to be — on a roomy fan, and two hundredths
+    /// further out when seven or eight names share the horseshoe, to
+    /// keep the dense fan's inner row clear of the centre's reading.
+    fn dial_name_r(count: usize) -> f32 {
+        if count >= 7 { 0.86 } else { 0.84 }
+    }
+
+    /// How the fanned names are spelled: two dozen units, and the
+    /// struck one bolder still. The size bump the roomy fans give the
+    /// struck name (20 → 22) is the one thing a dense fan cannot afford
+    /// toward the centre's reading; there the colour and weight carry
+    /// the indication alone.
+    fn dial_name_size(count: usize, active: bool) -> f32 {
+        if count >= 7 {
+            20.0
+        } else if active {
+            22.0
+        } else {
+            20.0
+        }
+    }
+
     /// The note dial: what the instrument just heard, told against the
-    /// tuning. The strings fan across the dial's top — the neck laid out
-    /// low to high, the lowest string at the left — as ticks; the centre
-    /// wears the note the latch caught, `E2` or `E#2` when nobody's string
-    /// was struck. A session started by double-click lights every tick
-    /// the enabled colour; a string brought in tune goes back dimmer than
-    /// it was — cleared is spent — and all dim together is what an
-    /// in-tune instrument looks like. A struck off-tuning note moves
-    /// nothing on the arc: with no string to indicate, the needle stays
-    /// home and only the centre speaks.
+    /// tuning. The strings fan across the dial's top - the neck laid out
+    /// low to high, the lowest string at the left - as the note names
+    /// they expect, `E2` to `E4` on the standard six and whatever the
+    /// chosen tuning spells; the centre wears the note the latch caught,
+    /// `E2` or `E#2` when nobody's string was struck. A session started
+    /// by double-click lights every name in the enabled colour; a string
+    /// brought in tune goes back dimmer than it was - cleared is spent -
+    /// and all dim together is what an in-tune instrument looks like. A
+    /// struck off-tuning note moves nothing on the arc: with no name to
+    /// light, the needle stays home and only the centre speaks.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn draw_note_dial(
         &self,
         ctx: &mut Context,
         at: [f32; 2],
         fit: f32,
-        tuning: &[i16],
+        dial: &DialWords,
         slot: Option<usize>,
         label: &str,
         main: Color,
@@ -3708,8 +3775,9 @@ impl TunerUi {
         let r = DIAL_R * fit;
         ctx.circle(at[0], at[1], r, PLOT, 0.05);
         ctx.ring(at[0], at[1], r, 2.0 * fit, Color { a: 0.45, ..DIM }, 0.15);
-        let count = tuning.len();
+        let count = dial.notes.len();
         let session = self.tune_session.clone();
+        let font = std::sync::Arc::clone(&self.font);
         for i in 0..count {
             let deg = string_angle(i, count);
             let done = session.as_deref().is_some_and(|s| s.get(i) == Some(&true));
@@ -3721,16 +3789,22 @@ impl TunerUi {
             } else {
                 Color { a: 0.70, ..DIM }
             };
-            let a = polar(at, deg, r * (if active { 0.64 } else { 0.72 }));
-            let b = polar(at, deg, r * 0.94);
-            ctx.line(
-                a[0],
-                a[1],
-                b[0],
-                b[1],
-                color,
-                (if active { 3.0 } else { 2.0 }) * fit,
-                0.18,
+            // The name stands where the tick did — the mid-fan radius,
+            // widened a hair for a dense fan — and wears the tick's
+            // light: spent once cleared, amber through a live session,
+            // chrome at rest. The struck string's name takes the
+            // needle's own ink and the bolder body, so the arc says
+            // which one it is pointing at.
+            let at_word = polar(at, deg, r * Self::dial_name_r(count));
+            ctx.text(
+                at_word[0],
+                at_word[1],
+                &font,
+                dial.words.get(i).map(String::as_str).unwrap_or(""),
+                Self::dial_name_size(count, active) * fit,
+                if active { 700.0 } else { 550.0 },
+                if active { main } else { color },
+                0.2,
             );
         }
         // The needle follows a struck string and only a struck string.
@@ -3743,16 +3817,19 @@ impl TunerUi {
         // readouts are and struck in the face's live colour while a
         // string answers for it — but standing still. The glow's drift
         // belongs to the tube; a dial's fact holds its place and merely
-        // breathes. Half a radius under the hub — the middle of the
-        // lower radius, the dial's own still point well clear of the
-        // ticks' feet and the needle's swing.
+        // breathes. A third of a radius above the hub: high enough that
+        // the needle's tip always stops under it, low and small enough
+        // that no name on the densest fan crowds its ink — the horseshoe
+        // seats the fan's outermost names at the dial's south-west and
+        // south-east, and this is the seat the tests found clear of both
+        // the names and every needle the dial can point.
         self.glow_tabular_still(
             ctx,
             at[0],
-            at[1] - r * 0.5,
+            at[1] - r * 0.36,
             label,
             None,
-            30.0 * fit,
+            26.0 * fit,
             600.0,
             if slot.is_some() { main } else { FG },
             0.25,
@@ -4471,6 +4548,40 @@ impl TunerUi {
         tuning_by_name(self.settings.tuning.as_deref())
     }
 
+    /// The dial's instrument, remembered: the expected notes and the
+    /// words the note dial prints for them, rebuilt only when the
+    /// tuning's name or the count says the instrument changed —
+    /// nice-echo's geometry-cache law, aimed at the words: formatted
+    /// once per instrument and never per frame, so a resize step costs
+    /// the dial no formatting and no shaping, only frost's own lazy
+    /// atlas hits as the glyphs land at their new whole-pixel size.
+    /// An `Rc` rather than a borrow so the frame can keep reading the
+    /// words across the mutable stretches of `process`.
+    fn dial_words(&mut self, count: usize) -> std::rc::Rc<DialWords> {
+        let tuning = self.tuning();
+        if self
+            .dial_words
+            .as_ref()
+            .is_none_or(|w| w.tuning != tuning.name || w.count as usize != count)
+        {
+            let notes = tuning_strings(tuning, count);
+            let words = notes
+                .iter()
+                .map(|&midi| {
+                    let (name, oct) = note_name(midi);
+                    format!("{name}{oct}")
+                })
+                .collect();
+            self.dial_words = Some(std::rc::Rc::new(DialWords {
+                tuning: tuning.name,
+                count: count as u8,
+                notes,
+                words,
+            }));
+        }
+        std::rc::Rc::clone(self.dial_words.as_ref().expect("just cached"))
+    }
+
     /// The dial's answer becomes the preference: the same door every live
     /// change walks — write, persist. Not a host parameter (nothing
     /// outside this window is asked to track an instrument), so history
@@ -4685,9 +4796,9 @@ mod tests {
     use super::{
         FIT_MIN, GAUGE_KNEE_OPTIONS, GAUGE_Y, GRID_STEP, HALF_WAVE, METER_HALF, METER_Y, MUTE_ROOM,
         PHOSPHOR, POLYLINE_MAX_POINTS, RING_R, ROW_REACH, WAVE_CY, WAVE_HH, WAVE_HW, a4_readout,
-        cents_to_units, clip_segment_to_disc, fmt_rate, frequency_readout, graticule, icon_scale,
-        mute_word_x, name_room, polyline_chunks, tabular_glyphs, trace_scene, trim_zeros,
-        visible_chains,
+        cents_to_units, clip_segment_to_disc, collar_r, fmt_rate, frequency_readout, graticule,
+        icon_scale, mute_word_x, name_room, polyline_chunks, tabular_glyphs, trace_scene,
+        trim_zeros, visible_chains,
     };
     use crate::TunerSharedState;
     use frost::{Color, Shape};
@@ -4968,6 +5079,82 @@ mod tests {
             }));
         }
         assert!(graticule(0.0).is_empty());
+    }
+
+    /// The collar stands off the glass, not on it: in a roomy window its
+    /// inner edge clears the aperture by a unit, so the trace is clipped
+    /// to a clean rim; a squashed window backs it down toward the glass
+    /// and stops at the glass's own edge — never into the tube — while
+    /// the border's margin keeps the whole stroke inside the canvas.
+    #[test]
+    fn the_collar_stands_off_the_glass_and_yields_to_the_border() {
+        let stroke = 6.5;
+        let r = std::hint::black_box(84.0);
+        let roomy = collar_r(r, stroke, 200.0);
+        assert!(
+            roomy - stroke / 2.0 > r,
+            "the stroke's inner edge stands off the glass"
+        );
+        // Room to the border minus the margin, give or take: as it closes
+        // in, the collar backs toward the glass...
+        let snug = collar_r(r, stroke, roomy + stroke / 2.0);
+        assert!(snug <= roomy && snug >= r);
+        // ...and a window with no room at all parks it on the glass edge,
+        // never inside the aperture the wave shines through.
+        let crushed = collar_r(r, stroke, 10.0);
+        assert_eq!(crushed, r, "no room: the collar rides the glass edge");
+        assert!(crushed - stroke / 2.0 <= r);
+    }
+
+    /// The horseshoe's seats and the centre's reading are ink-apart at
+    /// every count and every needle. With the anchors at 225° and −45°
+    /// the names stand clear of the note in the middle: box the centre
+    /// at its seat (a third of a radius above the hub, three glyphs of
+    /// tabular at 26), box every name at the radius and size the dial
+    /// actually draws it at — the struck name's size bump included —
+    /// and box every needle tip. No box pairs overlap at 4, 6, 7 or 8
+    /// strings: the centre reads, the fan names, the needle points, and
+    /// the three never share a pixel.
+    #[test]
+    fn the_fan_never_walks_over_the_centre_s_reading() {
+        // The face's own arithmetic: tabular slots are 0.6 of the size,
+        // FiraCode's caps are 0.72 of it, and the needle is 3 wide.
+        let slot = |s: f64| 0.6 * s / 2.0;
+        let cap = |s: f64| 0.72 * s / 2.0;
+        let r = f64::from(super::DIAL_R);
+        let centre = [0.0, f64::from(super::DIAL_CY) - 0.36 * r];
+        let word = (slot(26.0) * 3.0, cap(26.0));
+        for count in [4usize, 6, 7, 8] {
+            let count = std::hint::black_box(count);
+            let name_r = f64::from(TunerUi::dial_name_r(count)) * r;
+            for i in 0..count {
+                let th = f64::from(string_angle(i, count)).to_radians();
+                let p = [
+                    name_r * th.cos(),
+                    f64::from(super::DIAL_CY) - name_r * th.sin(),
+                ];
+                let hw = slot(f64::from(TunerUi::dial_name_size(count, true)));
+                let hh = cap(f64::from(TunerUi::dial_name_size(count, true)));
+                assert!(
+                    (p[0] - centre[0]).abs() > word.0 + hw
+                        || (p[1] - centre[1]).abs() > word.1 + hh,
+                    "the {count}-string name {i} at ({}, {}) crowds the centre",
+                    p[0],
+                    p[1]
+                );
+                // And the needle that points at it stops short of the
+                // centre's ink too: its tip is a disc of its half-width.
+                let tip = [
+                    0.58 * r * th.cos(),
+                    f64::from(super::DIAL_CY) - 0.58 * r * th.sin(),
+                ];
+                assert!(
+                    (tip[0] - centre[0]).abs() > word.0 + 1.5
+                        || (tip[1] - centre[1]).abs() > word.1 + 1.5,
+                    "the needle at name {i} of {count} stabs the centre's word"
+                );
+            }
+        }
     }
 
     /// The toolbar's scale law: the family's fixed pixels — a 28 px glyph
@@ -6367,6 +6554,35 @@ mod tests {
         }
     }
 
+    /// The dial's expected notes and the names it fans are one cached
+    /// answer, spelled the way players read them: the standard six is
+    /// E2 to E4, a picked row re-names the arc from its own six, and the
+    /// derived counts carry the factory lows by name — the same sharp
+    /// spelling the latched centre wears, so dial and centre cannot
+    /// disagree about what a string is called.
+    #[test]
+    fn the_note_dial_fans_the_expected_names() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events);
+        assert_eq!(
+            ui.dial_words(6).words,
+            ["E2", "A2", "D3", "G3", "B3", "E4"],
+            "the standard six, low to high"
+        );
+        ui.pick(Dropdown::Tuning, 1); // Drop D
+        assert_eq!(
+            ui.dial_words(6).words[0],
+            "D2",
+            "the arc re-names with the chosen row"
+        );
+        let eight = ui.dial_words(8);
+        assert_eq!(
+            eight.words.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["F#1", "B1", "D2", "A2", "D3", "G3", "B3", "E4"],
+            "the extended lows keep their names under the dropped sixth"
+        );
+    }
+
     /// The dropdown and the dial are one story: the dial's expected
     /// notes ARE the chosen tuning's strings, frame by frame. Under Drop
     /// D the needle answers the low D and not the open E; under Standard
@@ -6385,25 +6601,53 @@ mod tests {
         assert_eq!(string_slot(&standard, 38), None);
     }
 
-    /// The strings fan across the dial's top, low to high — the neck as
-    /// an arc: lowest string at the left (180°), highest at the right
-    /// (0°), evenly between, at every count the dial offers.
+    /// The fan's anchors are seats, not halves: the lowest string stands
+    /// due south-west (225°), the highest due south-east (−45°), and the
+    /// strings between divide the 270° through the top — at every count.
+    /// The seat due south belongs to the centre's reading alone, so the
+    /// names make a horseshoe around the note, never a clock face; even
+    /// the eight-string pitch stays as comfortable as the standard six's,
+    /// and an odd count stands one name due north.
     #[test]
-    fn the_strings_fan_low_to_high_across_the_top() {
+    fn the_strings_fan_from_south_west_to_south_east() {
         for count in [4usize, 6, 7, 8] {
-            // Const-fold this loop and the endpoint angles stop being
+            // Const-fold this loop and the anchor angles stop being
             // computed and start being definitions: black_box keeps
             // `string_angle` a live call whose answer the test learns
             // rather than one it recites.
             let count = std::hint::black_box(count);
-            assert_eq!(string_angle(0, count), 180.0, "lowest string at the left");
-            assert_eq!(string_angle(count - 1, count), 0.0, "highest at the right");
-            for i in 1..count {
+            assert_eq!(
+                string_angle(0, count),
+                225.0,
+                "lowest string due south-west"
+            );
+            assert_eq!(
+                string_angle(count - 1, count),
+                -45.0,
+                "highest due south-east"
+            );
+            for i in 1..count - 1 {
                 assert!(
                     string_angle(i, count) < string_angle(i - 1, count),
                     "string {i} must sit right of its lower neighbour"
                 );
-                assert!((0.0..=180.0).contains(&string_angle(i, count)));
+                assert!(
+                    string_angle(i, count) > -45.0 && string_angle(i, count) < 225.0,
+                    "and every interior name inside the horseshoe"
+                );
+            }
+            // The widest fan is the eight-string's, and even its pitch
+            // keeps the standard six's room.
+            let pitch = string_angle(0, count) - string_angle(1, count);
+            assert!(pitch > 35.9, "the {count}-string pitch is {pitch}°");
+            // Anchors mirrored about the top, and the odd count's middle
+            // name standing due north: the fan is centred, not rotated.
+            assert!(
+                (string_angle(0, count) + string_angle(count - 1, count) - 180.0).abs() < 1e-3,
+                "the fan stays centred on the top"
+            );
+            if count % 2 == 1 {
+                assert_eq!(string_angle(count / 2, count), 90.0);
             }
         }
     }

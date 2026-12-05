@@ -60,7 +60,7 @@
 
 mod note;
 
-pub use note::{freq_to_note, Note};
+pub use note::{freq_to_note, note_name, Note};
 
 /// Tuner / detector configuration.
 #[derive(Debug, Clone, Copy)]

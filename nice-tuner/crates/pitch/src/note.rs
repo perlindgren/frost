@@ -21,6 +21,20 @@ pub struct Note {
     pub nearest_freq: f64,
 }
 
+/// The name and scientific octave (A4 = octave 4) of a MIDI number
+/// (C4 = 60), in the same sharp spelling `freq_to_note` answers with.
+/// The note dial names its expected strings through this, so the fan of
+/// names and the latched note in the centre cannot disagree about what
+/// a number is called.
+pub fn note_name(midi: i16) -> (&'static str, i8) {
+    let name_idx = ((midi as i32 % 12) + 12) % 12;
+    let octave = (midi as i32).div_euclid(12) - 1;
+    (
+        SHARP_NAMES[name_idx as usize],
+        octave.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+    )
+}
+
 /// Map `freq` (Hz) to the nearest equal-tempered note assuming A4 = `a4` Hz
 /// (typically 440.0).
 ///
@@ -52,12 +66,11 @@ pub fn freq_to_note(freq: f64, a4: f64) -> Note {
     let cents = if cents == 0.0 { 0.0 } else { cents };
     let cents = cents.clamp(-50.0, 50.0);
 
-    let name_idx = ((midi as i32 % 12) + 12) % 12;
-    let octave = (midi as i32).div_euclid(12) - 1;
+    let (name, octave) = note_name(midi);
 
     Note {
-        name: SHARP_NAMES[name_idx as usize],
-        octave: octave.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
+        name,
+        octave,
         midi,
         cents,
         nearest_freq: semitone_freq(midi, a4),
@@ -82,6 +95,20 @@ mod tests {
         assert_eq!(n.midi, 69);
         assert!(n.cents.abs() < 1e-6);
         assert!((n.nearest_freq - 440.0).abs() < 1e-9);
+    }
+
+    /// The dial's spelling door answers with the detector's names: the
+    /// standard six from E2 up, the drops, the augmented low string, and
+    /// a frequency round-tripped through either door says the same words.
+    #[test]
+    fn note_names_answer_both_doors() {
+        assert_eq!(note_name(40), ("E", 2));
+        assert_eq!(note_name(64), ("E", 4));
+        assert_eq!(note_name(38), ("D", 2));
+        assert_eq!(note_name(30), ("F#", 1));
+        assert_eq!(note_name(60), ("C", 4));
+        let f = freq_to_note(82.41, 440.0);
+        assert_eq!(note_name(f.midi), (f.name, f.octave));
     }
 
     #[test]
