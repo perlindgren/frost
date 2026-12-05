@@ -3842,15 +3842,15 @@ impl TunerUi {
             } else if session.is_some() {
                 AMBER
             } else {
-                Color { a: 0.95, ..DIM }
+                FG
             };
             // The name stands well out toward the ring — these are the
-            // words you tune to, and dim chrome they were not — and
-            // wears the tick's old light: spent once cleared, amber
-            // through a live session, wire at rest. The struck string's
-            // name takes the needle's own ink and the bolder body; it
-            // grows no size, so every seat stays clear of the word in
-            // the south.
+            // words you tune to, and dim chrome they were not — in the
+            // face's own reading ink at rest, the very one the centre's
+            // word wears. Amber through a live session; spent chrome
+            // once cleared. The struck string's name takes the needle's
+            // own ink and the bolder body; it grows no size, so every
+            // seat stays clear of the word in the south.
             let at_word = polar(at, deg, r * Self::DIAL_NAME_R);
             ctx.text(
                 at_word[0],
