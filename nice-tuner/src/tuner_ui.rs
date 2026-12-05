@@ -358,20 +358,38 @@ const RING_R: f32 = 142.5;
 /// moved them inside the glass. The dials own the face's shoulders on the
 /// columns' spine, one each side of the tube.
 const DIAL_CY: f32 = WAVE_CY - RING_R / 2.0;
-/// The dials' radius: big and sturdy by request, and sized by what is
-/// clear of them — see the guard test's arithmetic on ring and gauge.
-const DIAL_R: f32 = 76.0;
+/// The knob's disc, on either dial: a circle only the size of the
+/// pointer's ground. The labels left the disc for the air outside it —
+/// the operator's redesign — so what is drawn is the needle's beat and
+/// a rim, and every word stands clear of the chrome, of the borders
+/// and of one another; the guard test measures all of it.
+const DISC_PX: f32 = 36.0;
 
-/// The count dial's seat digits: 80 units out from the hub — four
-/// past the rim, so the digits ride the chrome the way the hours ride
-/// a clock face. The operator's call; the click door reaches them too
-/// (see [`COUNT_REACH`]).
-const COUNT_DIGIT_PX: f32 = 80.0;
-/// The count dial's click reach: not its rim but its digit ring — the
-/// taller standing digit's ink ends at 90.8 (80 plus half of 30's
-/// caps) — because the hand aims at the number it reads, and the
-/// number must answer.
-const COUNT_REACH: f32 = 92.0;
+/// The needle's reach on either dial: six short of the disc's rim, so
+/// its 3-unit ink never touches the chrome.
+const POINTER_PX: f32 = 30.0;
+
+/// The label ring, one law for both dials: the string names ride this
+/// circle OUTSIDE the disc, from eight o'clock to four (see
+/// [`string_angle`]), the count's seat digits share it at their five
+/// detents, and the latched word fills the clock's open six. Measured
+/// clearances: a name's box misses the disc's chrome by near five
+/// units at its closest corner, the window's side by five and a bit,
+/// and the ring's ink by thirteen; the widest label-ink corner stands
+/// 87.3 units from the hub, inside the click door.
+const LABEL_PX: f32 = 64.0;
+
+/// The latched word out-grows the names it sits among — thirty to
+/// twenty-four, the bigness the eight-to-four clock frees at six
+/// o'clock pays for.
+const WORD_PX: f32 = 30.0;
+
+/// The click door on either dial: one reach, past the label ring's
+/// widest ink corner (a name's box corner stands at most 87.3 units
+/// from its hub) rounded up. The hand aims at the word it reads, and
+/// the word must answer; the shoulder seats above keep first refusal,
+/// because their boxes are named regions.
+const DIAL_REACH: f32 = 88.0;
 /// The tube's pronounced grid lines, which the string mode hangs its
 /// readouts on: the frequency on the upper, the cents on the lower, with
 /// the trace (±`WAVE_HH` plus its widest halo) between them, touching
@@ -667,16 +685,15 @@ fn detent_at(dx: f32, dy: f32) -> u8 {
         .unwrap_or(6)
 }
 
-/// The note dial's angle for string `i`: the fan's anchors are seats,
-/// not halves — the lowest string stands due south-west (225°), the
-/// highest due south-east (−45°), and the strings between divide the
-/// 270° that sweeps up through the top. The seat due south belongs to
-/// the centre's reading alone, so the names always make a horseshoe
-/// around the note, never a clock face, and even the eight-string fan
-/// keeps the standard six's comfortable pitch.
+/// The note dial's angle for string `i`, on a clock face: the lowest
+/// string stands at eight o'clock (210°), the highest at four (−30°),
+/// and the strings between divide the eight hours — 240° — that sweep
+/// up through the top. Six o'clock belongs to the latched word alone,
+/// and the clock leaves 120° of open air at the bottom for it; even
+/// the eight-string fan keeps a full hour between neighbours.
 fn string_angle(i: usize, count: usize) -> f32 {
     let gaps = (count.max(2) - 1) as f32;
-    225.0 - 270.0 * i as f32 / gaps
+    210.0 - 240.0 * i as f32 / gaps
 }
 
 /// Which of the dial's strings the latched note is, when it is one of
@@ -714,25 +731,23 @@ fn polar(at: [f32; 2], deg: f32, rad: f32) -> [f32; 2] {
 }
 
 /// The dial the pointer stands on, when it stands on one: the count's (and
-/// which detent the hand asked for) or the note's. The count dial answers
-/// out to its digit ring ([`COUNT_REACH`]); the note dial keeps its rim.
+/// which detent the hand asked for) or the note's. Both answer out to the
+/// label ring's ink ([`DIAL_REACH`]) — the hand aims at the word it reads,
+/// and the word must answer.
 fn dial_hit(
     mouse: Option<[f32; 2]>,
     count_at: [f32; 2],
     note_at: [f32; 2],
-    count_reach: f32,
-    note_reach: f32,
+    reach: f32,
 ) -> Option<Dial> {
-    let on = |at: [f32; 2], reach: f32| {
-        mouse.is_some_and(|m| (m[0] - at[0]).hypot(m[1] - at[1]) <= reach)
-    };
-    if on(count_at, count_reach) {
+    let on = |at: [f32; 2]| mouse.is_some_and(|m| (m[0] - at[0]).hypot(m[1] - at[1]) <= reach);
+    if on(count_at) {
         let m = mouse.unwrap();
         Some(Dial::Count(detent_at(
             m[0] - count_at[0],
             m[1] - count_at[1],
         )))
-    } else if on(note_at, note_reach) {
+    } else if on(note_at) {
         Some(Dial::Tune)
     } else {
         None
@@ -1985,31 +2000,21 @@ impl Process for TunerUi {
         // Selection goes through the same `pick` the settings page uses, so dirty
         // state, Apply and persistence cannot diverge between the two.
         let mouse = ctx.mouse_position();
-        // String mode's dials own their discs outright, and the reference's
-        // click follows the readout from the bottom row to the shoulder seat
-        // where the string face draws it.
+        // String mode's dials own their label rings outright, and the
+        // reference's click follows the readout from the bottom row to
+        // the shoulder seat where the string face draws it.
         let dials = mode == TunerMode::Strings;
         let dial_cy = DIAL_CY * fit;
-        let dial = if dials {
-            dial_hit(
-                mouse,
-                [-column_x, dial_cy],
-                [column_x, dial_cy],
-                COUNT_REACH * fit,
-                DIAL_R * fit,
-            )
-        } else {
-            None
-        };
         // The band is the drawn band, the gauge reaches its outermost
         // tick, and the common controls answer at their one seats in
         // both faces — the reference on the rule's left shoulder, the
         // face's word on its right — with one added door for the guided
         // face, the tuning under the word. All of it scaled by the same
-        // fit the drawing uses.
-        let wanted = if dial.is_some() {
-            None
-        } else if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
+        // fit the drawing uses. The named seats are tested BEFORE the
+        // dials: the doors reach their label rings now (DIAL_REACH),
+        // and the tuning box's lowest row dips into the note dial's
+        // circle — the word you aimed at answers, not the dial under it.
+        let wanted = if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
             Some(Dropdown::InTune)
         } else if point_in(mouse, 0.0, gauge_y, gauge_half, gauge_hh) {
             Some(Dropdown::GaugeCurve)
@@ -2019,6 +2024,16 @@ impl Process for TunerUi {
             Some(Dropdown::Tuning)
         } else if point_in(mouse, column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Mode)
+        } else {
+            None
+        };
+        let dial = if dials && wanted.is_none() {
+            dial_hit(
+                mouse,
+                [-column_x, dial_cy],
+                [column_x, dial_cy],
+                DIAL_REACH * fit,
+            )
         } else {
             None
         };
@@ -3778,7 +3793,7 @@ impl TunerUi {
     /// a pointer standing on the current one. The digit stands in the
     /// enabled colour with a bolder body; the others wait in chrome.
     fn draw_count_dial(&self, ctx: &mut Context, at: [f32; 2], fit: f32, count: u8) {
-        let r = DIAL_R * fit;
+        let r = DISC_PX * fit;
         ctx.circle(at[0], at[1], r, PLOT, 0.05);
         ctx.ring(at[0], at[1], r, 2.0 * fit, Color { a: 0.45, ..DIM }, 0.15);
         let font = std::sync::Arc::clone(&self.font);
@@ -3786,8 +3801,10 @@ impl TunerUi {
             let on = n == count;
             // Bare digits, no ticks: the pointer standing under one of
             // them already says which detent is chosen, and a marker
-            // beside a number only repeats the answer twice.
-            let text_at = polar(at, deg, COUNT_DIGIT_PX * fit);
+            // beside a number only repeats the answer twice. They ride
+            // the label ring outside the disc ([`LABEL_PX`]) — the same
+            // law the note dial's names keep.
+            let text_at = polar(at, deg, LABEL_PX * fit);
             ctx.text(
                 text_at[0],
                 text_at[1],
@@ -3807,44 +3824,40 @@ impl TunerUi {
             .find(|(n, _)| *n == count)
             .map(|(_, d)| *d)
             .unwrap_or(90.0);
-        let tip = polar(at, deg, r * 0.40);
+        let tip = polar(at, deg, POINTER_PX * fit);
         ctx.line(at[0], at[1], tip[0], tip[1], AMBER, 3.0 * fit, 0.2);
         ctx.circle(at[0], at[1], 3.5 * fit, AMBER, 0.22);
     }
 
     /// How the fanned names are spelled: two and a half dozen units on
-    /// the roomy fans, two and a quarter when seven or eight share the
-    /// horseshoe and stand nearer the centre's reading. The struck name
-    /// grows no size — colour and weight carry the indication — because
-    /// every seat must stay clear of the word in the south.
+    /// the clocks with hours to spare, stepping down as the seats crowd
+    /// — twenty-two at seven, twenty at eight — so the crown pair's ink
+    /// keeps its gap on the label ring. The struck name grows no size:
+    /// colour and weight carry the indication, and every seat must stay
+    /// clear of its neighbours and of the word at six.
     fn dial_name_size(count: usize) -> f32 {
-        if count >= 7 { 22.0 } else { 24.0 }
+        match count {
+            0..=6 => 24.0,
+            7 => 22.0,
+            _ => 20.0,
+        }
     }
 
-    /// The fanned names' radius: far out toward the ring for
-    /// readability, near enough that the widest three-glyph name and
-    /// the centre's word in the open south never crowd.
-    const DIAL_NAME_R: f32 = 0.86;
-
-    /// The south line: where the horseshoe's two end names stand —
-    /// [`Self::DIAL_NAME_R`] at forty-five degrees shy of due south, the
-    /// sine of which is 0.7071 of the radius. The centre's word rides
-    /// this line too, so the three southern words share one row.
-    const DIAL_SOUTH_R: f32 = Self::DIAL_NAME_R * std::f32::consts::FRAC_1_SQRT_2;
-
     /// The note dial: what the instrument just heard, told against the
-    /// tuning. The strings fan across the dial's top - the neck laid out
-    /// low to high, the lowest string at the left - as the note names
-    /// they expect, `E2` to `E4` on the standard six and whatever the
-    /// chosen tuning spells; the horseshoe's open south wears the note
-    /// the latch caught,
-    /// `E2` or `E#2` when nobody's string was struck. A session started
-    /// by double-click lights every name in the enabled colour; a string
+    /// tuning. The strings ride the label ring OUTSIDE the disc as a
+    /// clock face — the neck laid out low to high, the lowest string at
+    /// eight o'clock, the highest at four (see [`string_angle`]) — the
+    /// note names they expect, `E2` to `E4` on the standard six and
+    /// whatever the chosen tuning spells; the clock's open six wears the
+    /// note the latch caught, `E2` or `E#2` when nobody's string was
+    /// struck, out-grown to [`WORD_PX`]. A session started by
+    /// double-click lights every name in the enabled colour; a string
     /// brought in tune puts its name back to the resting tone - cleared
     /// is done, not spent - and all resting together is what an in-tune
     /// instrument looks like. A
-    /// struck off-tuning note moves nothing on the arc: with no name to
-    /// light, the needle stays home and only the centre speaks.
+    /// struck off-tuning note moves nothing on the ring: with no name to
+    /// light, the needle stays home and only the six o'clock word
+    /// speaks.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn draw_note_dial(
         &self,
@@ -3856,7 +3869,7 @@ impl TunerUi {
         label: &str,
         main: Color,
     ) {
-        let r = DIAL_R * fit;
+        let r = DISC_PX * fit;
         ctx.circle(at[0], at[1], r, PLOT, 0.05);
         ctx.ring(at[0], at[1], r, 2.0 * fit, Color { a: 0.45, ..DIM }, 0.15);
         let count = dial.notes.len();
@@ -3878,14 +3891,14 @@ impl TunerUi {
             } else {
                 AMBER
             };
-            // The name stands well out toward the ring — these are the
-            // words you tune to, and dim chrome they were not — and
-            // wears the dial's resting tone at rest and once cleared;
-            // only the session's waiting strings burn amber. The struck
-            // string's name takes the needle's own ink and the bolder
-            // body; it grows no size, so every seat stays clear of the
-            // word in the south.
-            let at_word = polar(at, deg, r * Self::DIAL_NAME_R);
+            // The name rides the label ring outside the disc — these
+            // are the words you tune to, and dim chrome they were not —
+            // and wears the dial's resting tone at rest and once
+            // cleared; only the session's waiting strings burn amber.
+            // The struck string's name takes the needle's own ink and
+            // the bolder body; it grows no size, so every seat stays
+            // clear of its neighbours and of the word at six.
+            let at_word = polar(at, deg, LABEL_PX * fit);
             ctx.text(
                 at_word[0],
                 at_word[1],
@@ -3899,27 +3912,26 @@ impl TunerUi {
         }
         // The needle follows a struck string and only a struck string.
         if let Some(i) = slot.filter(|i| *i < count) {
-            let tip = polar(at, string_angle(i, count), r * 0.58);
+            let tip = polar(at, string_angle(i, count), POINTER_PX * fit);
             ctx.line(at[0], at[1], tip[0], tip[1], main, 3.0 * fit, 0.2);
         }
         ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
-        // The centre's note: the fact itself, haloed the way the tube's
+        // The latched note: the fact itself, haloed the way the tube's
         // readouts are and struck in the face's live colour while a
         // string answers for it — but standing still. The glow's drift
         // belongs to the tube; a dial's fact holds its place and merely
-        // breathes. It sits in the horseshoe's open south, on the south
-        // line — the very row the two end names stand on, so the three
-        // southern words share one line — midway between them, where the
-        // fan reaches no further, with the hub above it and every needle
-        // stopping short: the one seat the dial's own clearance test
-        // proves free of both names and needles.
+        // breathes. It rides the label ring at the clock's open six —
+        // midway between the eight and four o'clock names, the hub
+        // above it and every needle stopping short inside the disc:
+        // the one seat the dial's own clearance test proves free of
+        // both names and needles, and big enough now to read first.
         self.glow_tabular_still(
             ctx,
             at[0],
-            at[1] - r * Self::DIAL_SOUTH_R,
+            at[1] - LABEL_PX * fit,
             label,
             None,
-            24.0 * fit,
+            WORD_PX * fit,
             600.0,
             if slot.is_some() { main } else { FG },
             0.25,
@@ -4882,9 +4894,9 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_TOP, COLUMN_X, COUNT_DIGIT_PX, COUNT_REACH, DESIGN_W, DIAL_CY, DIAL_R,
-        SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, clear_tuned, detent_at, halo_gain,
-        jitter_u, string_angle, string_slot, tuning_by_name, tuning_strings,
+        COLUMN_TOP, COLUMN_X, COUNT_DEGREES, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX, LABEL_PX,
+        POINTER_PX, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, WORD_PX, clear_tuned,
+        detent_at, halo_gain, jitter_u, string_angle, string_slot, tuning_by_name, tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -5200,46 +5212,72 @@ mod tests {
         assert!(crushed - stroke / 2.0 <= r);
     }
 
-    /// The horseshoe's seats and the centre's reading are ink-apart at
-    /// every count. The word sits in the horseshoe's open south — on the
-    /// south line, the very row the two end names stand on, midway
-    /// between them — and every name box, three glyphs wide
-    /// because sharp-spelled strings exist, is separated from it on at
-    /// least one axis; so is every needle tip that points at a name.
-    /// The centre reads, the fan names, the needle points, and the
-    /// three never share a pixel at 4, 5, 6, 7 or 8 strings.
+    /// The clock's seats are ink-apart at every count. The names ride
+    /// the label ring — three glyphs wide because sharp-spelled strings
+    /// exist — the latched word fills the open six, and every name box
+    /// is separated from the word's box on at least one axis; every
+    /// adjacent pair of names keeps its hour, every box stands clear of
+    /// the disc's chrome, and every needle tip stays inside the disc
+    /// and out of the word. The clock names, the word reads, the needle
+    /// points, and none of them share a pixel at 4, 5, 6, 7 or 8 strings.
     #[test]
-    fn the_fan_never_walks_over_the_centre_s_reading() {
+    fn the_clock_seats_never_walk_over_one_another() {
         // The face's own arithmetic: tabular slots are 0.6 of the size,
         // FiraCode's caps are 0.72 of it, the needle is 3 wide, and the
-        // word is three glyphs of 24 at its widest.
-        let r = f64::from(super::DIAL_R);
-        let word_y = -f64::from(TunerUi::DIAL_SOUTH_R) * r;
-        let word_hw = 0.6 * 24.0 * 1.5;
-        let word_hh = 0.72 * 24.0 / 2.0;
+        // word is three glyphs of WORD_PX at its widest.
+        let r = f64::from(LABEL_PX);
+        let word_y = -r;
+        let word_hw = 0.6 * f64::from(WORD_PX) * 1.5;
+        let word_hh = 0.72 * f64::from(WORD_PX) / 2.0;
+        let disc = f64::from(DISC_PX);
         for count in [4usize, 5, 6, 7, 8] {
+            // Const-fold this loop and the seats stop being computed
+            // and start being definitions: black_box keeps the angles
+            // live calls whose answers the test learns.
             let count = std::hint::black_box(count);
-            let name_r = f64::from(TunerUi::DIAL_NAME_R) * r;
             let s = f64::from(TunerUi::dial_name_size(count));
             let name_hw = 0.6 * s * 1.5;
             let name_hh = 0.72 * s / 2.0;
+            let mut prev: Option<[f64; 2]> = None;
             for i in 0..count {
                 let th = f64::from(string_angle(i, count)).to_radians();
-                // polar(), frost's y up: the names hang around the top
-                // and the word sits south of the hub.
-                let p = [name_r * th.cos(), name_r * th.sin()];
+                // polar(), frost's y up: the names ride the ring and
+                // the word sits south of the hub.
+                let p = [r * th.cos(), r * th.sin()];
                 assert!(
                     p[0].abs() > word_hw + name_hw || (p[1] - word_y).abs() > word_hh + name_hh,
-                    "the {count}-string name {i} at ({}, {}) crowds the centre",
+                    "the {count}-string name {i} at ({}, {}) crowds the six o'clock word",
                     p[0],
                     p[1]
                 );
-                let tip = [0.58 * r * th.cos(), 0.58 * r * th.sin()];
+                // The box's closest possible reach toward the hub is the
+                // radius less its half-diagonal: even turned worstwise,
+                // it must not lean on the disc's chrome.
+                assert!(
+                    r - (name_hw * name_hw + name_hh * name_hh).sqrt() >= disc + 3.0,
+                    "name {i} of {count} leans on the disc"
+                );
+                if let Some(q) = prev {
+                    assert!(
+                        (p[0] - q[0]).abs() > 2.0 * name_hw || (p[1] - q[1]).abs() > 2.0 * name_hh,
+                        "names {i} and {} of {count} share a pixel",
+                        i - 1
+                    );
+                }
+                prev = Some(p);
+                let tip = [
+                    f64::from(POINTER_PX) * th.cos(),
+                    f64::from(POINTER_PX) * th.sin(),
+                ];
                 assert!(
                     tip[0].abs() > word_hw + 1.5 || (tip[1] - word_y).abs() > word_hh + 1.5,
-                    "the needle at name {i} of {count} stabs the centre's word"
+                    "the needle at name {i} of {count} stabs the latched word"
                 );
             }
+            assert!(
+                r - word_hh >= disc + 3.0,
+                "the latched word leans on the disc"
+            );
         }
     }
 
@@ -6784,50 +6822,43 @@ mod tests {
         assert_eq!(string_slot(&standard, 38), None);
     }
 
-    /// The fan's anchors are seats, not halves: the lowest string stands
-    /// due south-west (225°), the highest due south-east (−45°), and the
-    /// strings between divide the 270° through the top — at every count.
-    /// The seat due south belongs to the centre's reading alone, so the
-    /// names make a horseshoe around the note, never a clock face; even
-    /// the eight-string pitch stays as comfortable as the standard six's,
-    /// and an odd count stands one name due north.
+    /// The note dial is a clock: the lowest string stands at eight
+    /// o'clock (210°), the highest at four (−30°), and the strings
+    /// between divide the 240° through the top — at every count. Six
+    /// o'clock belongs to the latched word alone, so no seat crosses
+    /// past its anchor into the open 120°; even the eight-string pitch
+    /// keeps more than a full clock hour of arch between neighbours, and
+    /// an odd count stands one name due north.
     #[test]
-    fn the_strings_fan_from_south_west_to_south_east() {
+    fn the_strings_stand_clock_from_eight_to_four() {
         for count in [4usize, 5, 6, 7, 8] {
             // Const-fold this loop and the anchor angles stop being
             // computed and start being definitions: black_box keeps
             // `string_angle` a live call whose answer the test learns
             // rather than one it recites.
             let count = std::hint::black_box(count);
-            assert_eq!(
-                string_angle(0, count),
-                225.0,
-                "lowest string due south-west"
-            );
-            assert_eq!(
-                string_angle(count - 1, count),
-                -45.0,
-                "highest due south-east"
-            );
+            assert_eq!(string_angle(0, count), 210.0, "lowest string at eight");
+            assert_eq!(string_angle(count - 1, count), -30.0, "highest at four");
             for i in 1..count - 1 {
                 assert!(
                     string_angle(i, count) < string_angle(i - 1, count),
                     "string {i} must sit right of its lower neighbour"
                 );
                 assert!(
-                    string_angle(i, count) > -45.0 && string_angle(i, count) < 225.0,
-                    "and every interior name inside the horseshoe"
+                    string_angle(i, count) > -30.0 && string_angle(i, count) < 210.0,
+                    "and every interior name inside the clock's arch"
                 );
             }
-            // The widest fan is the eight-string's, and even its pitch
-            // keeps the standard six's room.
+            // The widest clock is the eight-string's, and even its
+            // hours stand far enough apart for their boxes to keep the
+            // clearance law's gap.
             let pitch = string_angle(0, count) - string_angle(1, count);
-            assert!(pitch > 35.9, "the {count}-string pitch is {pitch}°");
+            assert!(pitch > 34.0, "the {count}-string pitch is {pitch}°");
             // Anchors mirrored about the top, and the odd count's middle
-            // name standing due north: the fan is centred, not rotated.
+            // name standing due north: the clock is centred, not rotated.
             assert!(
                 (string_angle(0, count) + string_angle(count - 1, count) - 180.0).abs() < 1e-3,
-                "the fan stays centred on the top"
+                "the clock stays centred on the top"
             );
             if count % 2 == 1 {
                 assert_eq!(string_angle(count / 2, count), 90.0);
@@ -6889,93 +6920,154 @@ mod tests {
         );
     }
 
-    /// Each dial claims its own disc and no more: the pointer on a pit
-    /// answers to its dial — which detent it asked for is the count
-    /// dial's own law — and the air between the two belongs to neither,
-    /// so the face's other regions keep their clicks. The claim is a
-    /// disc, not a box: a corner of the bounding square is nobody's
-    /// target.
+    /// Each dial claims its own label ring and no more: a click on a
+    /// digit or a name answers to its dial — which detent the hand asked
+    /// for is the count dial's own law — and the air between the two
+    /// belongs to neither, so the face's other regions keep their clicks.
+    /// The claim is a disc about the hub out to the widest ink corner of
+    /// a label box; the corner of the bounding square beyond it is
+    /// nobody's target.
     #[test]
-    fn the_dials_answer_for_their_own_discs() {
+    fn the_dials_answer_for_their_own_rings() {
         use super::{Dial, dial_hit};
         let count_at = [-COLUMN_X, DIAL_CY];
         let note_at = [COLUMN_X, DIAL_CY];
-        assert_eq!(dial_hit(None, count_at, note_at, COUNT_REACH, DIAL_R), None);
+        assert_eq!(dial_hit(None, count_at, note_at, DIAL_REACH), None);
         assert_eq!(
             dial_hit(
-                Some([count_at[0] - COUNT_REACH + 1.0, count_at[1]]),
+                Some([count_at[0] - DIAL_REACH + 1.0, count_at[1]]),
                 count_at,
                 note_at,
-                COUNT_REACH,
-                DIAL_R
+                DIAL_REACH
             ),
             Some(Dial::Count(4)),
             "the count dial answers out where its digits stand"
         );
         assert_eq!(
             dial_hit(
-                Some([count_at[0], count_at[1] + COUNT_DIGIT_PX]),
+                Some([count_at[0], count_at[1] + LABEL_PX]),
                 count_at,
                 note_at,
-                COUNT_REACH,
-                DIAL_R
+                DIAL_REACH
             ),
             Some(Dial::Count(6)),
             "a click on the standing digit answers: the door reaches the numbers"
         );
+        // The widest name's outer corner — the three-ish o'clock seat's
+        // box reaches 87.1 units from its hub — still stands inside the
+        // door, because the hand aims at the ink it reads.
+        let th = (-30.0_f32).to_radians();
+        let (hw, hh) = (0.6 * 24.0 * 1.5, 0.72 * 24.0 / 2.0);
+        let ink = [
+            note_at[0] + LABEL_PX * th.cos() + hw,
+            note_at[1] + LABEL_PX * th.sin() - hh,
+        ];
         assert_eq!(
-            dial_hit(Some(note_at), count_at, note_at, COUNT_REACH, DIAL_R),
+            dial_hit(Some(ink), count_at, note_at, DIAL_REACH),
+            Some(Dial::Tune),
+            "a click on a name's outer corner still starts the tuning"
+        );
+        assert_eq!(
+            dial_hit(Some(note_at), count_at, note_at, DIAL_REACH),
             Some(Dial::Tune)
         );
         assert_eq!(
             dial_hit(
-                Some([note_at[0], note_at[1] + DIAL_R + 1.0]),
+                Some([note_at[0], note_at[1] + DIAL_REACH + 1.0]),
                 count_at,
                 note_at,
-                COUNT_REACH,
-                DIAL_R
+                DIAL_REACH
             ),
             None,
-            "the note dial keeps its rim: one unit past it answers nothing"
+            "one unit past the door's reach answers nothing"
         );
         assert_eq!(
-            dial_hit(Some([0.0, DIAL_CY]), count_at, note_at, COUNT_REACH, DIAL_R),
+            dial_hit(Some([0.0, DIAL_CY]), count_at, note_at, DIAL_REACH),
             None
         );
-        let corner = [count_at[0] - DIAL_R + 1.0, count_at[1] + DIAL_R - 1.0];
+        let corner = [count_at[0] - 75.0, count_at[1] + 75.0];
         assert!(
-            dial_hit(Some(corner), count_at, note_at, COUNT_REACH, DIAL_R).is_none(),
-            "the box corner stands {} units from the hub, beyond even the digits",
+            dial_hit(Some(corner), count_at, note_at, DIAL_REACH).is_none(),
+            "the box corner stands {} units from the hub, past the door",
             (corner[0] - count_at[0]).hypot(corner[1] - count_at[1]),
         );
     }
 
     /// The dials stand clear of everything they neighbour: the ring's
     /// ink, the window's sides, the gauge under them and the rail below
-    /// that. The arithmetic is the drawing's own — a disc of `DIAL_R`
-    /// centred at (±`COLUMN_X`, `DIAL_CY`) — measured, not asserted from
-    /// the constants' definitions.
+    /// that. The arithmetic is the drawing's own — a disc of `DISC_PX`
+    /// centred at (±`COLUMN_X`, `DIAL_CY`) and every label box riding
+    /// the `LABEL_PX` ring outside it, the names and latched word three
+    /// glyphs wide, the count's digits one — measured, not asserted
+    /// from the constants' definitions.
     #[test]
     fn the_dials_stand_clear_of_their_neighbours() {
         // Measured at runtime on purpose: folded to their constants, these
         // guards would recite the definitions' arithmetic back to
-        // themselves instead of measuring what the face draws.
-        let apart = std::hint::black_box(
-            (COLUMN_X * COLUMN_X + (WAVE_CY - DIAL_CY) * (WAVE_CY - DIAL_CY)).sqrt(),
+        // themselves instead of measuring what the face draws. The ink
+        // model is the face's own: tabular slots 0.6 of the size, and
+        // FiraCode's caps 0.72 of it.
+        let (mut ring_air, mut side_air, mut gauge_air, mut rail_air) =
+            (f64::MAX, f64::MAX, f64::MAX, f64::MAX);
+        let mut seat = |p: [f64; 2], hw: f64, hh: f64| {
+            for sx in [-hw, hw] {
+                for sy in [-hh, hh] {
+                    let c = [p[0] + sx, p[1] + sy];
+                    // The gauge ring's ink rides RING_R about (0, WAVE_CY).
+                    ring_air =
+                        ring_air.min(c[0].hypot(c[1] - f64::from(WAVE_CY)) - f64::from(RING_R));
+                    side_air = side_air.min(f64::from(DESIGN_W) / 2.0 - c[0].abs());
+                    // The gauge's ink reaches 16 units up from its line.
+                    gauge_air = gauge_air.min(c[1] - (f64::from(GAUGE_Y) + 16.0));
+                    rail_air = rail_air.min(c[1] - f64::from(METER_Y));
+                }
+            }
+        };
+        let x = f64::from(COLUMN_X);
+        let y = f64::from(DIAL_CY);
+        let r = f64::from(LABEL_PX);
+        // The discs, square-boxed: conservative over their own roundness.
+        for side in [x, -x] {
+            seat([side, y], f64::from(DISC_PX), f64::from(DISC_PX));
+        }
+        for count in [4usize, 5, 6, 7, 8] {
+            let count = std::hint::black_box(count);
+            let s = f64::from(TunerUi::dial_name_size(count));
+            for i in 0..count {
+                let th = f64::from(string_angle(i, count)).to_radians();
+                seat(
+                    [x + r * th.cos(), y + r * th.sin()],
+                    0.6 * s * 1.5,
+                    0.72 * s / 2.0,
+                );
+            }
+            // The latched word at six — three glyphs of WORD_PX.
+            seat(
+                [x, y - r],
+                0.6 * f64::from(WORD_PX) * 1.5,
+                0.72 * f64::from(WORD_PX) / 2.0,
+            );
+            // And every seat the count dial could be standing on.
+            for (n, deg) in COUNT_DEGREES {
+                let s = if usize::from(n) == count { 30.0 } else { 22.0 };
+                let th = f64::from(deg).to_radians();
+                seat(
+                    [-x + r * th.cos(), y + r * th.sin()],
+                    0.6 * s / 2.0,
+                    0.72 * s / 2.0,
+                );
+            }
+        }
+        assert!(
+            ring_air >= 8.0,
+            "the labels nick the ring's ink: {ring_air} units of air"
         );
         assert!(
-            apart - RING_R - DIAL_R >= 12.0,
-            "the dials nick the ring's ink: {} units of air",
-            apart - RING_R - DIAL_R
+            side_air >= 5.0,
+            "the labels crowd the window's sides: {side_air}"
         );
-        let side_air = std::hint::black_box(DESIGN_W / 2.0 - (COLUMN_X + DIAL_R));
-        assert!(side_air >= 8.0, "the dials crowd the window's sides");
-        // The gauge's ink reaches 16 units up from its line (the drawn
-        // half-height, as the face draws it).
-        let gauge_air = std::hint::black_box(DIAL_CY - DIAL_R - (GAUGE_Y + 16.0));
-        assert!(gauge_air >= 20.0, "the dials crowd the gauge");
-        let rail_air = std::hint::black_box(DIAL_CY - DIAL_R - METER_Y);
-        assert!(rail_air >= 40.0, "the dials crowd the rail");
+        assert!(gauge_air >= 20.0, "the labels crowd the gauge: {gauge_air}");
+        assert!(rail_air >= 40.0, "the labels crowd the rail: {rail_air}");
     }
 
     /// The tube's pronounced rules hold the readouts clear of the
