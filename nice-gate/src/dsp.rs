@@ -458,6 +458,36 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_strum_from_silence_opens_within_three_samples() {
+        // The transient law, pinned: a hard pick does not creep over a
+        // door set for room noise — it arrives tens of decibels above
+        // it, and the follower chases the peak a transient is headed
+        // for, not the line it is crossing. Twenty-six decibels of
+        // margin over a -36 dB door clears in three samples: two
+        // slivers of the attack edge at zero gain, shorter than the
+        // string's own rise time, and the sample that opens passes
+        // bit-identical.
+        let c = controls(-36.0, 40.0);
+        let mut gate = Gate::new(48_000.0, &c);
+        for _ in 0..(10 * 48) {
+            tick(&mut gate, &c, 0.0);
+        }
+        assert_eq!(gate.gain(), 0.0, "shut before the pick");
+        let strum = db_to_lin(-10.0);
+        let mut opened = None;
+        for i in 0..8 {
+            let y = tick(&mut gate, &c, strum);
+            if gate.gain() == 1.0 {
+                assert_eq!(y, strum, "the opening sample passes untouched");
+                opened = Some(i + 1);
+                break;
+            }
+        }
+        let k = opened.expect("the strum opened the door");
+        assert!(k <= 3, "a 26 dB transient opened after {k} samples");
+    }
+
+    #[test]
     fn a_zero_release_is_a_comparator() {
         // The lever's left stop: the moment the reading falls below the
         // door, the output is exactly zero — the same instant, not the

@@ -51,7 +51,9 @@ const TEXT_WEIGHT: f32 = 700.0;
 /// The design canvas behind the face: `process` scales everything by
 /// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the window is locked to
 /// this ratio, so the face below is the face you get at every size.
-pub const DESIGN_W: f32 = 640.0;
+/// The canvas grew when the state column moved out of the glass — the
+/// trace earns its width back rather than sharing it with the readouts.
+pub const DESIGN_W: f32 = 720.0;
 pub const DESIGN_H: f32 = 458.0;
 
 // One skin, read from the shared palette, as every nice panel keeps it:
@@ -82,39 +84,43 @@ const COG_AIR: f32 = 10.0;
 // The CRT: a box whose top rail is full scale and whose bottom rail is the
 // floor, so the whole face speaks decibels. The ladder is exactly
 // `FLOOR_DB` tall; every rule, label and click converts through `y_of_db`.
-// The glass sits centred between the margins, and the lever below it
-// spans the glass edge to edge.
-const CRT_CX: f32 = 0.0;
-const CRT_HALF: f32 = 236.0;
+// The glass gives its right-hand strip to the state column, and the lever
+// below it spans the glass edge to edge.
+const CRT_CX: f32 = -61.0;
+const CRT_HALF: f32 = 261.0;
 const CRT_TOP: f32 = 136.0;
 const CRT_BOTTOM: f32 = -92.0;
-/// Decibel grid rules: five of them, every twenty-four, each labelled —
-/// coarse enough to read at a glance, fine enough to place a door by.
-const RULE_STEP_DB: f32 = 24.0;
+/// Decibel grid rules: nine of them, every twelve, each labelled on the
+/// glass's left strip — the marks a player counts between when placing a
+/// door, at the spacing the eye expects off a log-scale meter.
+const RULE_STEP_DB: f32 = 12.0;
 /// The rules' captions, written out rather than formatted: a static pool
 /// the engine shapes once per pixel size, never a string rebuilt per
 /// frame. The ends carry the unit; the middle rules need none.
-const RULE_LABELS: [&str; 5] = ["0 dB", "-24", "-48", "-72", "-96 dB"];
-/// Trace columns: a max-hold per column, one per design pixel, newest on
-/// the right where the next sample lands.
-const TRACE_COLUMNS: usize = 480;
+const RULE_LABELS: [&str; 9] = [
+    "0 dB", "-12", "-24", "-36", "-48", "-60", "-72", "-84", "-96 dB",
+];
+/// Trace columns: a max-hold per column, one per design pixel of the
+/// glass, newest on the right where the next sample lands.
+const TRACE_COLUMNS: usize = 522;
 
-/// The door's state, spelled out inside the glass at its right: the word,
-/// the level the follower reads, and the gain the door is applying. It
-/// rides inside the glass because the lever wants the whole window, and
-/// phosphor behind a MUTED caption is legible — the tuner prints its own
-/// numbers on its own aperture the same way.
-const STAT_CX: f32 = 150.0;
+/// The door's state, spelled out in the column right of the glass: the
+/// word, the level the follower reads, the door's own number off the
+/// ladder, the gain the door is applying — and below the glass, in the
+/// same column, RELEASE over its editable field. Nothing of it rides the
+/// phosphor any more; the waveform keeps the whole glass to itself.
+const STAT_CX: f32 = 284.0;
 
 // The release lever: one rail under the glass, spanning the glass from
-// edge to edge, with the number below it in a small field — RELEASE
-// written above the field, the way a caption belongs to the thing it
-// names. Double-click rail or field and the number goes home.
+// edge to edge. Its editable number stands in the state column beside
+// the glass — RELEASE written above the field, the way a caption belongs
+// to the thing it names. Double-click rail or field and the number goes
+// home.
 const LEVER_Y: f32 = -118.0;
-const LEVER_CX: f32 = 0.0;
+const LEVER_CX: f32 = CRT_CX;
 const LEVER_HALF: f32 = CRT_HALF;
-const RELEASE_LABEL_Y: f32 = -146.0;
-const VALUE_CY: f32 = -168.0;
+const RELEASE_LABEL_Y: f32 = -140.0;
+const VALUE_CY: f32 = -162.0;
 const VALUE_HALF: f32 = 44.0;
 
 // The stack below the rail, checked where it is written: the field keeps
@@ -124,6 +130,10 @@ const VALUE_HALF: f32 = 44.0;
 const _: () = {
     assert!(VALUE_CY + 14.0 < LEVER_Y, "the field sits below the rail");
     assert!(RELEASE_LABEL_Y > VALUE_CY && RELEASE_LABEL_Y < LEVER_Y);
+    // And the column stands clear of both borders and glass: its widest
+    // ink is `FALLING` at twenty-four points, seven six-tenths cells.
+    assert!(STAT_CX - 7.0 * GLYPH_CELL * 24.0 / 2.0 > CRT_CX + CRT_HALF + 12.0);
+    assert!(STAT_CX + 7.0 * GLYPH_CELL * 24.0 / 2.0 < DESIGN_W / 2.0 - MARGIN);
 };
 
 /// FiraCode is monospaced at six-tenths of an em: one glyph's cell, as a
@@ -935,7 +945,7 @@ impl Process for GateUi {
         let lever_y = LEVER_Y * fit;
         let lever_l = (LEVER_CX - LEVER_HALF) * fit;
         let lever_r = (LEVER_CX + LEVER_HALF) * fit;
-        let value_at = [LEVER_CX * fit, VALUE_CY * fit];
+        let value_at = [STAT_CX * fit, VALUE_CY * fit];
 
         // The meter row, reading inward from the borders like the family's:
         // word, air, rail — mirrored. Every width is the glyph count times
@@ -1291,7 +1301,8 @@ impl Process for GateUi {
         for (rule, caption) in RULE_LABELS.into_iter().enumerate() {
             let db = -RULE_STEP_DB * rule as f32;
             let y = y_of_db(db) * fit;
-            let ends = rule == 0 || rule == 4;
+            let last = RULE_LABELS.len() - 1;
+            let ends = rule == 0 || rule == last;
             ctx.line(
                 crt_lx,
                 y,
@@ -1304,12 +1315,14 @@ impl Process for GateUi {
                 1.0 * fit,
                 0.05,
             );
+            // The legend rides the glass's left strip, flush in from its
+            // edge: the scale is read from the rail it names.
             self.glyph_line(
                 ctx,
-                crt_lx + 22.0 * fit,
-                y - 9.0 * fit,
+                crt_lx + 18.0 * fit,
+                y - 8.0 * fit,
                 caption,
-                11.0 * fit,
+                10.0 * fit,
                 if ends || dragging_door { FG } else { MUTED },
             );
         }
@@ -1336,7 +1349,9 @@ impl Process for GateUi {
         ctx.draw_scene(&Scene::new(trace));
 
         // The door itself: one rule across the glass, the threshold the
-        // pointer has been dragging, with its number riding at the rail.
+        // pointer has been dragging. Its number no longer rides the line
+        // — it is read in the column beside the glass, where nothing
+        // paints over it.
         let door_hot = self.drag == Some(Drag::Crt) || hover == Some(Hover::Crt);
         ctx.line(
             crt_lx,
@@ -1350,20 +1365,47 @@ impl Process for GateUi {
             1.5 * fit,
             0.25,
         );
-        let door_word = format!("{threshold:.1} dB");
+
+        // The LEVEL readout, on the legend's own strip: the number is
+        // the meter, pinned at the height the follower actually reads
+        // and marked on the ladder it measures, with a chevron at the
+        // glass's edge pointing at its rung. Painted after the trace, so
+        // phosphor never comes over it; when it passes a rule caption
+        // mid-strip, the legend is MUTED and the readout is not.
+        let level_y = y_of_db(level) * fit;
+        ctx.line(
+            crt_lx + 8.0 * fit,
+            level_y + 5.0 * fit,
+            crt_lx + 2.0 * fit,
+            level_y,
+            ink,
+            1.5 * fit,
+            0.45,
+        );
+        ctx.line(
+            crt_lx + 2.0 * fit,
+            level_y,
+            crt_lx + 8.0 * fit,
+            level_y - 5.0 * fit,
+            ink,
+            1.5 * fit,
+            0.45,
+        );
+        let level_word = format!("{level:.1} dB");
         self.number(
             ctx,
-            crt_rx - 40.0 * fit,
-            door_y + 10.0 * fit,
-            &door_word,
-            13.0 * fit,
-            if door_hot { FG } else { ink },
+            crt_lx + 34.0 * fit,
+            level_y,
+            &level_word,
+            10.0 * fit,
+            FG,
         );
 
-        // The state column, inside the glass: the word, the level the
-        // follower reads, and the gain the door applies — all three from
-        // the audio thread's own published numbers, not this frame's
-        // opinion.
+        // The state column, right of the glass: the word, the door's own
+        // number off the ladder, and the gain the door applies — every
+        // one of them from the audio thread's published numbers or the
+        // parameter's authoritative value, never this frame's opinion.
+        // The waveform keeps the glass entire.
         let word = if gain >= 0.999 {
             "OPEN"
         } else if gain <= 0.001 {
@@ -1379,20 +1421,20 @@ impl Process for GateUi {
             12.0 * fit,
             MUTED,
         );
-        self.glyph_line(ctx, STAT_CX * fit, 92.0 * fit, word, 24.0 * fit, ink);
+        self.glyph_line(ctx, STAT_CX * fit, 96.0 * fit, word, 24.0 * fit, ink);
         let gain_db = if gain <= 0.0 {
             dsp::FLOOR_DB
         } else {
             (20.0f32 * gain.log10()).max(dsp::FLOOR_DB)
         };
         for (label, value, y) in [
-            ("LEVEL", format!("{level:.1} dB"), 44.0),
-            ("GAIN", format!("{gain_db:.1} dB"), -28.0),
+            ("THRESHOLD", format!("{threshold:.1} dB"), 28.0),
+            ("GAIN", format!("{gain_db:.1} dB"), -44.0),
         ] {
             self.glyph_line(
                 ctx,
                 STAT_CX * fit,
-                (y + 22.0) * fit,
+                (y + 20.0) * fit,
                 label,
                 12.0 * fit,
                 MUTED,
@@ -1765,6 +1807,32 @@ mod tests {
             shared.window_title.lock().unwrap().as_deref(),
             Some("live - Undo - Release 20.0 ms")
         );
+    }
+
+    #[test]
+    fn the_legend_marks_the_ladder_every_twelve_decibels() {
+        // The left strip is a ruler, so its captions are its rungs: nine
+        // of them from full scale to the floor, each naming the rule it
+        // stands on, the ends carrying the unit the strip is drawn in.
+        assert_eq!(
+            RULE_LABELS.len(),
+            (dsp::FLOOR_DB.abs() / RULE_STEP_DB + 1.0) as usize,
+            "a caption for every rule the ladder has"
+        );
+        assert_eq!(RULE_LABELS[0], "0 dB");
+        assert_eq!(RULE_LABELS[RULE_LABELS.len() - 1], "-96 dB");
+        // From the first rung down: the top rule is full scale, and full
+        // scale times anything is the trouble called negative zero, so
+        // the top caption is compared as written and the rungs below
+        // against the ladder's own arithmetic.
+        for (rule, caption) in RULE_LABELS.iter().enumerate().skip(1) {
+            let db = -RULE_STEP_DB * rule as f32;
+            let rung = format!("{db:.0}");
+            assert!(
+                caption.starts_with(&rung),
+                "rule {rule} says {caption}, the ladder says {rung}"
+            );
+        }
     }
 
     #[test]
