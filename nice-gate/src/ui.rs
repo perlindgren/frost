@@ -130,15 +130,16 @@ const TRACE_COLUMNS: usize = 444;
 const STAT_CX: f32 = EDGE - STRIP_R / 2.0;
 
 // The release lever: one rail under the glass, spanning the glass from
-// edge to edge. Its editable number stands in the right strip above
-// the rail — RELEASE written above the field, the way a caption belongs
-// to the thing it names. Double-click rail or field and the number goes
-// home.
+// edge to edge. Its editable number stands in the right strip ON the
+// rail's own line — the value paired with the rail it edits, rail and
+// field one row — and RELEASE is written above the field, the caption
+// riding down with the thing it names. Double-click rail or field and
+// the number goes home.
 const LEVER_Y: f32 = -118.0;
 const LEVER_CX: f32 = CRT_CX;
 const LEVER_HALF: f32 = CRT_HALF;
-const RELEASE_LABEL_Y: f32 = -60.0;
-const VALUE_CY: f32 = -84.0;
+const RELEASE_LABEL_Y: f32 = -96.0;
+const VALUE_CY: f32 = LEVER_Y;
 const VALUE_HALF: f32 = 40.0;
 
 // The vertical law, checked where it is written. The rail hangs the
@@ -153,8 +154,12 @@ const _: () = {
         "the meters sit as far under the rail as the rail under the glass"
     );
     assert!(
-        VALUE_CY - 13.0 > LEVER_Y + 10.0,
-        "the field stands clear of the knob"
+        VALUE_CY == LEVER_Y,
+        "the field sits on the rail's own line, its value beside its lever"
+    );
+    assert!(
+        STAT_CX - VALUE_HALF > LEVER_CX + LEVER_HALF + 13.0,
+        "the field stands clear of the rail and the knob's swing"
     );
     assert!(
         RELEASE_LABEL_Y > VALUE_CY + 13.0 + 3.0,
@@ -1513,8 +1518,9 @@ impl Process for GateUi {
 
         // The lever: a rail under the glass spanning the glass itself, a
         // filled road to its cap. Its number stands in the right strip
-        // above, RELEASE over the field — the caption over the thing it
-        // names, the way every caption on this family's faces does.
+        // on the rail's own line, RELEASE over the field — the caption
+        // over the thing it names, the way every caption on this
+        // family's faces does.
         ctx.rectangle(
             LEVER_CX * fit,
             lever_y,
