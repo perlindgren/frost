@@ -424,12 +424,15 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// scene node's emission, and canvas text has none — so the halo is
 /// *stepped* exactly as the phosphor is: the same words a little
 /// wider and dimmer behind the hot core, three draws for a lit
-/// numeral. Air rather than band — the widest pass grows a twentieth
-/// of the size, so the halo hugs its numeral instead of echoing it —
-/// and the halo passes breathe under [`halo_gain`]'s flicker
-/// while the core and every pixel's place stay dead steady: the light
-/// is never quite still, and a fact never leaves its place.
-const TEXT_HALO: [(f32, f32); 2] = [(1.05, 0.06), (1.02, 0.11)];
+/// numeral. And the halo is the characters', not the line's: every
+/// ghost glyph stands in the core glyph's own slot and grows about
+/// its own centre — the layout never scales, so no letter drifts
+/// sideways from the one it haloes. Air rather than band — the widest
+/// pass grows a tenth of the size — and the halo passes breathe under
+/// [`halo_gain`]'s flicker while the core and every pixel's place stay
+/// dead steady: the light is never quite still, and a fact never
+/// leaves its place.
+const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
 
 /// The lit halo's flicker at second `t`: two sines that never align,
 /// a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±27 % of nominal
@@ -3684,7 +3687,6 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
-        let font = std::sync::Arc::clone(&self.font);
         // The advance is the face's law, not a measurement: FiraCode is
         // monospaced at 0.6 em at every weight, so one digit's slot is
         // six tenths of the size it is drawn at — nice-echo measures the
@@ -3696,14 +3698,47 @@ impl TunerUi {
         // to cache, lazily, whole-pixel into the atlas as glyphs land.
         // If the shipped face ever changes, this constant changes with
         // it — same law, same warning, as nice-echo's estimate.
-        let pitch = 0.6 * size;
-        if pitch <= 0.0 {
+        self.draw_tabular_in_slots(
+            ctx,
+            cx,
+            cy,
+            text,
+            anchor,
+            0.6 * size,
+            size,
+            weight,
+            color,
+            z,
+        );
+    }
+
+    /// The same words laid on slots of one's own choosing — the pass
+    /// that grows a halo needs the core's slots, not slots grown with
+    /// its own size, or every letter would drift sideways from the one
+    /// it haloes and the glow would belong to the line, not to the
+    /// characters.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
+    fn draw_tabular_in_slots(
+        &self,
+        ctx: &mut Context,
+        cx: f32,
+        cy: f32,
+        text: &str,
+        anchor: Option<char>,
+        slot: f32,
+        size: f32,
+        weight: f32,
+        color: Color,
+        z: f32,
+    ) {
+        let font = std::sync::Arc::clone(&self.font);
+        if slot <= 0.0 {
             // Font cannot be shaped: fall back to a plain draw rather
             // than silently vanishing.
             ctx.text(cx, cy, &font, text, size, weight, color, z);
             return;
         }
-        for (ch, offset) in tabular_glyphs(text, pitch, anchor) {
+        for (ch, offset) in tabular_glyphs(text, slot, anchor) {
             let mut buf = [0u8; 4];
             ctx.text(
                 cx + offset,
@@ -3719,8 +3754,9 @@ impl TunerUi {
     }
 
     /// Tabular numerals under a breathing halo, parked on exact
-    /// pixels: the same words a little wider and dimmer behind the
-    /// core pass, stepped the way the trace's bleed is stepped. Text
+    /// pixels: each letter a little bigger, dimmer, in its own slot,
+    /// behind the core pass — stepped the way the trace's bleed is
+    /// stepped. Text
     /// carries no emission for frost's bloom to read, so the halo is
     /// drawn, not lit — and the halo passes breathe under
     /// [`halo_gain`] while the core holds its alpha and every pass
@@ -3760,13 +3796,20 @@ impl TunerUi {
         z: f32,
     ) {
         let gain = halo_gain(self.glow_t);
+        // The ghosts ride the CORE's slots: each letter grows in its
+        // own place and about its own centre, so the glow is local to
+        // every character. Had the ghosts scaled their slots with
+        // their size, letters away from the anchor would have slid
+        // sideways off their cores and the halo would have smeared
+        // along the line.
         for (scale, alpha) in TEXT_HALO {
-            self.draw_tabular(
+            self.draw_tabular_in_slots(
                 ctx,
                 cx,
                 cy,
                 text,
                 anchor,
+                0.6 * size,
                 size * scale,
                 weight,
                 Color {
@@ -7218,8 +7261,9 @@ mod tests {
 
     /// The lit text's halo is air and it breathes. No pass
     /// reaches the phosphor's middle stroke - a numeral wears a glow,
-    /// not a coat - and the widest pass grows a twentieth of the size,
-    /// hugging the word instead of echoing it. `halo_gain` wanders
+    /// not a coat - and the widest pass grows no more than a tenth of
+    /// the size, and grows it about each letter's own centre rather
+    /// than the line's (the layout rides the core's slots). `halo_gain` wanders
     /// about one on two rates that never align, and the breath shows:
     /// past a quarter of nominal, yet never past a third either way,
     /// because this light is an afterglow and not a discharge - and it
@@ -7231,7 +7275,7 @@ mod tests {
     fn the_halo_is_air_and_it_breathes() {
         for (scale, alpha) in TEXT_HALO {
             assert!(
-                scale > 1.0 && scale < 1.10,
+                scale > 1.0 && scale <= 1.10,
                 "a halo pass hugs the word: {scale}"
             );
             assert!(
