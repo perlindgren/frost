@@ -85,15 +85,15 @@ const COG_AIR: f32 = 10.0;
 // The CRT: a box whose top rail is full scale and whose bottom rail is
 // the floor, so the whole face speaks decibels. The ladder is exactly
 // `FLOOR_DB` tall; every rule, label and click converts through
-// `y_of_db`. The face is three columns: a left strip wide enough for
-// two tenants — the follower's number riding the border, the ladder's
-// names riding the glass — the glass itself, and a right strip shrunk
-// to the word and its numbers at their smaller sizes. Whatever the
-// strips do not spend, the glass earns; the lever under it spans the
-// glass edge to edge.
+// `y_of_db`. The face is three columns: a left strip shrunk to its two
+// tenants — the follower's number and caret, then the ladder's names,
+// snugged together nearest the glass — the glass itself, and a right
+// strip for the word and its numbers. The strips are no longer
+// symmetric; whatever they do not spend, the glass earns; the lever
+// under it spans the glass edge to edge.
 const EDGE: f32 = DESIGN_W / 2.0 - MARGIN;
 /// The two strips' widths, and the air each keeps from the glass.
-const STRIP_L: f32 = 120.0;
+const STRIP_L: f32 = 92.0;
 const STRIP_R: f32 = 84.0;
 const STRIP_AIR: f32 = 14.0;
 const CRT_LX: f32 = MARGIN - DESIGN_W / 2.0 + STRIP_L + STRIP_AIR;
@@ -106,21 +106,24 @@ const CRT_BOTTOM: f32 = -92.0;
 /// left strip — the marks a player counts between when placing a door,
 /// at the spacing the eye expects off a log-scale meter.
 const RULE_STEP_DB: f32 = 12.0;
-/// The rules' captions, written out rather than formatted: a static pool
-/// the engine shapes once per pixel size, never a string rebuilt per
-/// frame. The ends carry the unit; the middle rules need none.
+/// The rules' captions, written out rather than formatted: a static
+/// pool the engine shapes once per pixel size, never a string rebuilt
+/// per frame. Only the floor carries the unit — full scale is named by
+/// a bare `0`, one glyph wide, and the bottom rung says `dB` for the
+/// whole ladder.
 const RULE_LABELS: [&str; 9] = [
-    "0 dB", "-12", "-24", "-36", "-48", "-60", "-72", "-84", "-96 dB",
+    "0", "-12", "-24", "-36", "-48", "-60", "-72", "-84", "-96 dB",
 ];
-/// The follower's number stands at the strip's outer edge, six inside
-/// the content border, the ladder's names at the strip's inner edge,
-/// twelve off the glass — the number read leftmost, its names beside
-/// the rails they name, and the two never touching. Ten points each.
-const LEVEL_LEFT: f32 = 6.0 - EDGE;
+/// The left strip reads outward-in: names twelve off the glass, the
+/// follower's caret short of them, and the number — the eye's own mark
+/// — short of the caret, nearest the border. Every number at fifteen
+/// points, the names at ten.
 const NAMES_RIGHT: f32 = CRT_LX - 12.0;
+const CARET_TIP: f32 = CRT_LX - 54.0;
+const LEVEL_RIGHT: f32 = CRT_LX - 66.0;
 /// Trace columns: a max-hold per column, one per design pixel of the
 /// glass, newest on the right where the next sample lands.
-const TRACE_COLUMNS: usize = 444;
+const TRACE_COLUMNS: usize = 472;
 
 /// The door's state, spelled out in the shrunk right strip: the word,
 /// the door's own number off the ladder, the gain the door is applying
@@ -176,13 +179,22 @@ const _: () = {
         STAT_CX + 7.0 * GLYPH_CELL * 18.0 / 2.0 < EDGE,
         "the state column stands inside its strip"
     );
-    // And the left strip's two tenants never touch: the follower's
-    // widest number, `-96` and its caret at ten points, ends from the
-    // border well short of where the widest name, `-96 dB`, begins its
-    // run back from the glass.
+    // And the left strip's tenants keep their ranks: the follower's
+    // widest number, `-96` at fifteen points, stands inside the border;
+    // its caret has the number's right edge to lean on and never more;
+    // and the tip never reaches the widest name's left edge, whatever
+    // rung the level is reading — a 0 dB input included.
     assert!(
-        LEVEL_LEFT + 3.0 * GLYPH_CELL * 10.0 + 12.0 < NAMES_RIGHT - 6.0 * GLYPH_CELL * 10.0,
-        "the follower and the legend share the strip in order"
+        LEVEL_RIGHT - 3.0 * GLYPH_CELL * 15.0 > 2.0 - EDGE,
+        "the follower's number stands inside the border"
+    );
+    assert!(
+        CARET_TIP - 8.0 > LEVEL_RIGHT,
+        "the caret leaves the number its edge"
+    );
+    assert!(
+        CARET_TIP < NAMES_RIGHT - 6.0 * GLYPH_CELL * 10.0,
+        "the caret never reaches the names"
     );
 };
 
@@ -1439,36 +1451,28 @@ impl Process for GateUi {
             0.25,
         );
 
-        // The follower's own number, at the strip's outer edge: no
-        // caption and no unit — the ladder is the unit — the rounded
-        // number standing leftmost where the eye starts, and a caret
-        // after it pointing the way to its rung. It rides at the height
-        // the follower actually reads, so the number is the meter.
-        // Painted after the trace, so phosphor never comes over it.
+        // The follower's own number, snugged against the ladder: no
+        // caption and no unit — the ladder is the unit — at the size the
+        // eye chases it at, its right edge short of the caret, and the
+        // caret pointing the way to the rung. It rides at the height the
+        // follower actually reads, so the number is the meter. Painted
+        // after the trace, so phosphor never comes over it.
         let level_y = y_of_db(level) * fit;
         let level_word = level_word(level);
-        self.number_shift(
-            ctx,
-            LEVEL_LEFT * fit,
-            level_y,
-            &level_word,
-            10.0 * fit,
-            0.0,
-            FG,
-        );
+        self.number_right(ctx, LEVEL_RIGHT * fit, level_y, &level_word, 15.0 * fit, FG);
         ctx.line(
-            (LEVEL_LEFT + 22.0) * fit,
+            (CARET_TIP - 8.0) * fit,
             level_y + 4.5 * fit,
-            (LEVEL_LEFT + 30.0) * fit,
+            CARET_TIP * fit,
             level_y,
             ink,
             1.5 * fit,
             0.45,
         );
         ctx.line(
-            (LEVEL_LEFT + 30.0) * fit,
+            CARET_TIP * fit,
             level_y,
-            (LEVEL_LEFT + 22.0) * fit,
+            (CARET_TIP - 8.0) * fit,
             level_y - 4.5 * fit,
             ink,
             1.5 * fit,
@@ -1894,7 +1898,7 @@ mod tests {
             (dsp::FLOOR_DB.abs() / RULE_STEP_DB + 1.0) as usize,
             "a caption for every rule the ladder has"
         );
-        assert_eq!(RULE_LABELS[0], "0 dB");
+        assert_eq!(RULE_LABELS[0], "0");
         assert_eq!(RULE_LABELS[RULE_LABELS.len() - 1], "-96 dB");
         // From the first rung down: the top rule is full scale, and full
         // scale times anything is the trouble called negative zero, so
