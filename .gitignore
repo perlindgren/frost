@@ -107,3 +107,10 @@ nice-rack-settings.ron.*
 # sibling rule as the settings files, for the same reason.
 nice-echo-presets.ron
 nice-echo-presets.ron.*
+
+# The slots this door has been saved into, written beside the app by its own
+# save chrome: the operator's names for a threshold and a release, useful on
+# one machine and meaningless on the next. The same .* sibling rule, for the
+# same reason as every other file the panels write.
+nice-gate-presets.ron
+nice-gate-presets.ron.*

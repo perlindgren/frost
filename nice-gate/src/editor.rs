@@ -12,9 +12,10 @@ pub(crate) fn create(params: Arc<GateParams>, shared: Arc<GateSharedState>) -> G
             min_size: nice_plug::editor::dpi::LogicalSize::new(MIN_SIZE.width, MIN_SIZE.height),
             resize_hint: RESIZE_HINT,
         },
-        move |context, _chords| {
+        move |context, chords| {
             let mut ui = crate::ui::GateUi::new(Arc::clone(&shared), nice_plugin::font());
             ui.set_params(Arc::clone(&params));
+            ui.set_chords(chords);
             if let Some(context) = context {
                 ui.set_gui_context(context);
             }
@@ -68,6 +69,18 @@ impl nice_plugin::WindowState for GateSharedState {
     #[cfg(feature = "standalone")]
     fn save_geometry(&self, geometry: nice_common::WindowGeom) -> Result<(), String> {
         crate::settings::Settings::save_window(geometry)
+    }
+    /// The caption this panel offers above its window — the kept preset
+    /// name and this frame's news, left by the view in `window_title` each
+    /// frame. A window this process owns is renamed from it; a host of this
+    /// family takes it for the frame above the editor and says so through
+    /// `host_took_title`, which is what tells the panel to keep its own
+    /// amber line off the drawing.
+    fn title_suffix(&self) -> Option<String> {
+        self.window_title.lock().unwrap().clone()
+    }
+    fn host_took_title(&self, taken: bool) {
+        self.title_taken.store(taken, Ordering::Relaxed);
     }
 }
 

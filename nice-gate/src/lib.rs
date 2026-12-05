@@ -27,7 +27,6 @@ use std::sync::{
 
 #[cfg(feature = "standalone")]
 pub use nice_common::devices;
-#[cfg(feature = "standalone")]
 use std::sync::Mutex;
 
 use nice_plug::prelude::*;
@@ -96,6 +95,17 @@ pub struct GateSharedState {
     scale_factor: AtomicCell<f64>,
     open: AtomicBool,
     maximized: AtomicBool,
+    /// The caption this panel would like above its window: the kept preset
+    /// name plus this frame's news, put here by the view each frame and read
+    /// back by `nice_plugin::WindowState::title_suffix` — the platform
+    /// renames its own window from it, a host of this family takes it for
+    /// the frame above the editor. Echo's law, because a caption is a
+    /// caption.
+    window_title: Mutex<Option<String>>,
+    /// Whether that host took the caption. A host that did has said the
+    /// news out loud, and the panel leaves its amber line undrawn; a host
+    /// that did not hears the news from the panel's own drawing instead.
+    title_taken: AtomicBool,
     /// The window's top-left, as the platform last reported it. Standalone
     /// only: a window inside a host belongs to the host, position included.
     #[cfg(feature = "standalone")]
@@ -171,6 +181,15 @@ pub struct GateParams {
     /// The release, milliseconds: the time the fall from 0 dB takes.
     #[id = "release_ms"]
     pub release_ms: FloatParam,
+
+    /// The slot this panel last saved into or loaded from — the name the
+    /// header shows. Not a parameter no host turns: it is the plugin's own
+    /// state, written down beside the parameters by every DAW and the rack
+    /// and brought back with the session, so a reopened panel opens knowing
+    /// its own name. The standalone keeps the same name in its settings
+    /// file. Echo's law, word for word, because a name is a name.
+    #[persist = "current_preset"]
+    pub current_preset: std::sync::RwLock<Option<String>>,
 }
 
 impl Default for GateParams {
@@ -194,6 +213,7 @@ impl Default for GateParams {
                 },
             )
             .with_unit(" ms"),
+            current_preset: std::sync::RwLock::new(None),
         }
     }
 }
@@ -250,6 +270,12 @@ pub(crate) fn seed_standalone_params(
         prefs.threshold_db,
     );
     seed(&shared.release_ms, &params.release_ms, prefs.release_ms);
+    // The kept slot rides the same file: a reopened standalone opens
+    // knowing its own name, exactly as a restored plugin instance does
+    // from the state the host kept beside the parameters.
+    if let Ok(mut slot) = params.current_preset.write() {
+        *slot = prefs.current_preset.clone();
+    }
 }
 
 impl Default for GatePlugin {
@@ -271,6 +297,8 @@ impl Default for GatePlugin {
             scale_factor: AtomicCell::new(1.0),
             open: AtomicBool::new(false),
             maximized: AtomicBool::new(false),
+            window_title: Mutex::new(None),
+            title_taken: AtomicBool::new(false),
             #[cfg(feature = "standalone")]
             window_pos: Mutex::new(None),
             #[cfg(feature = "standalone")]
@@ -492,6 +520,8 @@ pub(crate) fn test_shared() -> Arc<GateSharedState> {
         scale_factor: AtomicCell::new(1.0),
         open: AtomicBool::new(false),
         maximized: AtomicBool::new(false),
+        window_title: Mutex::new(None),
+        title_taken: AtomicBool::new(false),
         #[cfg(feature = "standalone")]
         window_pos: Mutex::new(None),
         #[cfg(feature = "standalone")]
@@ -597,11 +627,17 @@ mod tests {
             &settings::GatePreferences {
                 threshold_db: Some(-48.0),
                 release_ms: Some(66.0),
+                current_preset: Some("soft door".into()),
             },
         );
         let seeded = plugin.shared.controls();
         assert_eq!(seeded.threshold_db, -48.0);
         assert_eq!(seeded.release_ms, 66.0);
+        // The kept slot seeds too: the standalone opens knowing its name.
+        assert_eq!(
+            plugin.params.current_preset.read().unwrap().as_deref(),
+            Some("soft door")
+        );
         // A control the file never mentions keeps the parameter's own
         // default: the file records moves, it does not restate the plugin.
         // A fresh plugin, because that is the only situation a seed runs
@@ -613,10 +649,12 @@ mod tests {
             &settings::GatePreferences {
                 threshold_db: Some(-48.0),
                 release_ms: None,
+                ..Default::default()
             },
         );
         assert_eq!(fresh.shared.threshold_db.load(), -48.0);
         assert_eq!(fresh.shared.release_ms.load(), defaults.release_ms);
+        assert_eq!(fresh.params.current_preset.read().unwrap().as_deref(), None);
         // A hand-edited file cannot push a parameter off its range; the
         // round-trip clamps the way a host's write would have.
         let edited = GatePlugin::default();
@@ -626,6 +664,7 @@ mod tests {
             &settings::GatePreferences {
                 threshold_db: Some(40.0),
                 release_ms: Some(-9.0),
+                ..Default::default()
             },
         );
         assert_eq!(edited.shared.threshold_db.load(), 0.0);

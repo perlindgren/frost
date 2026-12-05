@@ -15,6 +15,11 @@ pub type Settings = nice_common::Settings<GatePreferences>;
 pub struct GatePreferences {
     pub threshold_db: Option<f32>,
     pub release_ms: Option<f32>,
+    /// The slot the kept picture lives under — the name the title bar
+    /// carries. The parameters are where the picture is; this is the
+    /// picture's name, and a standalone that forgot it would open a panel
+    /// that contradicted its own save icon.
+    pub current_preset: Option<String>,
 }
 
 impl nice_common::Preferences for GatePreferences {
@@ -22,7 +27,7 @@ impl nice_common::Preferences for GatePreferences {
     const APP_NAME: &'static str = "nice-gate";
 
     fn is_blank(&self) -> bool {
-        self.threshold_db.is_none() && self.release_ms.is_none()
+        self.threshold_db.is_none() && self.release_ms.is_none() && self.current_preset.is_none()
     }
 }
 
@@ -39,6 +44,7 @@ mod tests {
             preferences: GatePreferences {
                 threshold_db: Some(-48.5),
                 release_ms: Some(35.0),
+                current_preset: Some("soft door".into()),
             },
             ..Default::default()
         };

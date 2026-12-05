@@ -8,9 +8,12 @@
 //! is what stops a bass note — whose waveform crosses zero sixty-odd times
 //! a second — from being read as silence in every trough. The output ramp
 //! then runs in decibels, not in amplitude: it leaves the fully open door at
-//! 0 dB of gain and falls at a constant decibels-per-second until it lands
-//! on the floor, [`FLOOR_DB`], where the gate is shut and the output is
-//! exactly zero. Coming back above the threshold reopens the gate at once —
+//! 0 dB and falls along an exponential curve ([`fall_curve`]) that starts
+//! gently and steepens, landing on the floor, [`FLOOR_DB`], at the exact end
+//! of the release window — where the gate is shut and the output is exactly
+//! zero. A gentle start keeps a decaying note's attack intact; the steep
+//! finish slams the door once the tail has clearly gone. Coming back above
+//! the threshold reopens the gate to full gain on the very sample it clears —
 //! an attack is a decision, a release is a courtesy.
 //!
 //! Everything here is fixed-size and allocation-free so the audio thread
@@ -59,6 +62,38 @@ const DETECT_ATTACK: f32 = 0.001;
 /// every one of them as silence. Thirty milliseconds drinks a whole
 /// half-cycle and still calls a two-hundred-millisecond gap what it is.
 const DETECT_RELEASE: f32 = 0.030;
+
+/// How hard the fall leans forward, in e-folds across the release window.
+/// The door leaves 0 dB slowly and arrives at the floor quickly: gain in
+/// decibels follows [`fall_curve`], which starts at a trickle — one unit
+/// of road per `e^k − 1` of window — and accelerates to `k·e^k/(e^k−1)`
+/// times the average rate as it lands. With `k = 3` the first quarter of
+/// the window gives up barely three decibels and the last quarter gives
+/// up sixty-five: the tail hangs, then the door slams. `k = 1` would
+/// already lean; `k = 3` says so.
+pub const FALL_CURVE: f32 = 3.0;
+
+/// The fall's shape: progress `s` through the release window, `0..=1`,
+/// mapped to progress down the decibel ladder, `0..=1`. Exponential in
+/// the sense the operator hears — slow at first, faster at the end — and
+/// exact at both ends: `0` in, `0` out; `1` in, `1` out, bit for bit, so
+/// the door holds unity while it is open and lands on the floor's exact
+/// zero when the window closes.
+pub fn fall_curve(s: f32) -> f32 {
+    if s <= 0.0 {
+        0.0
+    } else if s >= 1.0 {
+        1.0
+    } else {
+        // (e^(k·s) − 1) / (e^k − 1) in exp2 terms: the `e^k − 1` divides
+        // out to make `fall_curve(1) == 1` exactly, and the numerator's
+        // own zero makes `fall_curve(0) == 0` the same way. `k` is the
+        // curve's lean, pre-multiplied by log2(e) so the hardware
+        // exponent unit does the rest.
+        let k = FALL_CURVE * std::f32::consts::LOG2_E;
+        ((s * k).exp2() - 1.0) / (k.exp2() - 1.0)
+    }
+}
 
 /// The decibel-to-octet slope: `2^(db * DB_LOG2)` is `10^(db / 20)`. One
 /// multiply and the hardware's own exponent unit, per sample.
@@ -109,6 +144,11 @@ pub struct Gate {
     /// block finishes inside the next, and the host's block boundaries are
     /// not the door's business.
     gain_db: f32,
+    /// The fall's progress through the release window, `0..=1`: the clock
+    /// [`fall_curve`] shapes. It starts at zero again the instant the
+    /// reading clears the door, so an interrupted fall costs a sample, not
+    /// the window it had spent.
+    ramp: f32,
     /// The follower's step up and down at `sample_rate`.
     attack: f32,
     decay: f32,
@@ -123,6 +163,7 @@ impl Gate {
             sample_rate: 0.0,
             env: 0.0,
             gain_db: FLOOR_DB,
+            ramp: 1.0,
             attack: 1.0,
             decay: 1.0,
         };
@@ -145,7 +186,17 @@ impl Gate {
     /// no past, and a half-faded gain would say otherwise.
     pub fn reset(&mut self) {
         self.env = 0.0;
+        self.ramp = 1.0;
         self.gain_db = FLOOR_DB;
+    }
+
+    /// The applied gain in decibels, the law's own number: 0 open,
+    /// [`FLOOR_DB`] shut, anything between is a fall in progress. The
+    /// tests measure the curve through this; the editor reads the linear
+    /// [`Gate::gain`], which is also the morph's mix.
+    #[cfg(test)]
+    pub fn gain_db(&self) -> f32 {
+        self.gain_db
     }
 
     /// What the editor is allowed to see: the applied gain, 1 open and 0
@@ -178,11 +229,12 @@ impl Gate {
             .min()
             .unwrap_or(0);
         let threshold = db_to_lin(controls.threshold_db);
-        // The ramp's fall rate, in decibels per sample: ninety-six of them
-        // spread over the lever's window. A window of zero is the instant
-        // shut; anything the caller feeds below zero is treated the same.
-        let fall = if controls.release_ms > 0.0 {
-            FLOOR_DB.abs() / (controls.release_ms * 1e-3 * self.sample_rate)
+        // How far one sample walks the fall's clock: the window is the
+        // lever's, the shape is [`fall_curve`]'s. A window of zero walks
+        // the whole road in one sample — the comparator's answer — and
+        // anything the caller feeds below zero is treated the same.
+        let walk = if controls.release_ms > 0.0 {
+            1.0 / (controls.release_ms * 1e-3 * self.sample_rate)
         } else {
             f32::INFINITY
         };
@@ -200,11 +252,21 @@ impl Gate {
                 (level - self.env) * self.decay
             };
             self.gain_db = if self.env > threshold {
+                // The reading cleared the door: full gain, on this very
+                // sample, and the fall's clock resets — the interrupted
+                // fall leaves no debt. This is point five: any reading
+                // above the line returns unity on the sample it clears.
+                self.ramp = 0.0;
                 0.0
-            } else if self.gain_db > FLOOR_DB {
-                (self.gain_db - fall).max(FLOOR_DB)
-            } else {
+            } else if self.ramp >= 1.0 {
+                self.gain_db = FLOOR_DB;
                 FLOOR_DB
+            } else {
+                // Walk the clock, shape the road. Slow off the mark, faster
+                // as it goes, exactly the floor when the window closes.
+                self.ramp = (self.ramp + walk).min(1.0);
+                self.gain_db = FLOOR_DB * fall_curve(self.ramp);
+                self.gain_db
             };
             let g = gain_lin(self.gain_db);
             for c in 0..channels {
@@ -265,52 +327,134 @@ mod tests {
     }
 
     #[test]
-    fn the_door_falls_from_zero_db_in_a_straight_line_to_the_floor() {
-        // The release law, measured: the gain leaves 0 dB, crosses -48 dB
-        // half a window later, and is silent a whole window after it left.
-        // Measured from the crossing, not from the input's last sound,
-        // because the detector's own release is a separate clock and the
-        // lever speaks only to this one.
-        let mut gate = Gate::new(48_000.0, &controls(-24.0, 40.0));
+    fn the_fall_hangs_then_slams() {
+        // The exponential law, measured: the first quarter of the window
+        // gives up barely three decibels of ninety-six, half the road ar-
+        // rives at three quarters of the window, and the floor is reached
+        // exactly at the window's end — measured from the sample the door
+        // starts falling on, because the detector's release is a separate
+        // clock and the lever speaks only to this one. Between the marks,
+        // the successive quarter-drops strictly grow: slow off the mark,
+        // faster as it goes.
+        let rate = 48_000.0f32;
         let c = controls(-24.0, 40.0);
+        let mut gate = Gate::new(rate, &c);
         for _ in 0..500 {
             tick(&mut gate, &c, 0.5);
         }
-        assert_eq!(gate.gain(), 1.0);
-        // Silence: the follower decays; watch for the sample the ramp
-        // starts on — the first one that is not full gain and not yet shut.
-        // The window is generous (200 ms) because the detector's own
-        // release spends most of it: half a second of a 30 ms pole from
-        // unity to a −24 dB threshold is sixty-odd milliseconds before the
-        // door even sees the fall.
+        assert_eq!(gate.gain_db(), 0.0);
+        let window = (40.0 * 1e-3 * rate) as usize; // 1 920 samples
+        let quarter = window / 4;
         let mut start = None;
-        let mut half = None;
-        let mut shut = None;
+        let mut marks = [0.0f32; 4]; // gain_db at ¼, ½, ¾ and the full window
+        // The generous bound pays for the detector's own release first: a
+        // 30 ms pole takes sixty-odd milliseconds to fall from unity to a
+        // −24 dB threshold, and only then does the door's window start.
         for i in 0..(200 * 48) {
             tick(&mut gate, &c, 0.0);
-            if gate.gain() == 1.0 {
-                continue;
-            }
-            let elapsed_ms = (i - start.unwrap_or(i)) as f32 * 1_000.0 / 48_000.0;
-            if start.is_none() {
+            if gate.gain_db() < 0.0 && start.is_none() {
                 start = Some(i);
-            } else if half.is_none() && gate.gain() <= gain_lin(-48.0) {
-                half = Some(elapsed_ms);
-            } else if shut.is_none() && gate.gain() == 0.0 {
-                shut = Some(elapsed_ms);
+            }
+            if let Some(s) = start {
+                let el = i - s;
+                for (m, q) in marks.iter_mut().enumerate() {
+                    if el == quarter * (m + 1) {
+                        *q = gate.gain_db();
+                    }
+                }
+            }
+        }
+        let _ = start.expect("the gate fell");
+        let [q1, q2, q3, full] = marks;
+        assert!(
+            full == FLOOR_DB,
+            "the window's end is the floor, bit for bit: {full}"
+        );
+        // The exponential `(e^(ks)−1)/(e^k−1)` with k=3, read as decibels
+        // off the ninety-six: a quarter of the window is one-twentieth of
+        // the road, the first half almost a sixth, and the last quarter
+        // alone carries more than half of it — the hang is the first two
+        // marks, the slam the last.
+        assert!(
+            q1 > -8.0 && q1 < -2.0,
+            "a quarter of the window, a fifth of the road: {q1} dB"
+        );
+        assert!(
+            q2 > -21.0 && q2 < -14.0,
+            "half the window, a sixth of the road: {q2} dB"
+        );
+        assert!(
+            q3 > -47.0 && q3 < -38.0,
+            "three quarters, under half the road: {q3} dB"
+        );
+        let drops = [-q1, q1 - q2, q2 - q3, q3 - FLOOR_DB];
+        assert!(
+            drops[0] < drops[1] && drops[1] < drops[2] && drops[2] < drops[3],
+            "the fall must accelerate, not coast: {drops:?}"
+        );
+    }
+
+    #[test]
+    fn the_fall_shape_is_exact_at_both_ends_and_monotonic() {
+        // The curve is the promise; its endpoints are paint law too: the
+        // open door holds 0 dB exactly and the shut one lands on −96
+        // exactly, because everything downstream reads those two numbers
+        // as bit-exact states (unity pass-through, and the morph's stops).
+        assert_eq!(fall_curve(0.0), 0.0);
+        assert_eq!(fall_curve(1.0), 1.0);
+        assert_eq!(fall_curve(-1.0), 0.0);
+        assert_eq!(fall_curve(9.0), 1.0);
+        // Convex throughout: an accelerating fall has spent less of the road
+        // than the clock has spent of the window at every interior moment,
+        // and makes the whole difference up at the very end. (The mirror of
+        // a natural decay, which starts fast — that is the shape point four
+        // refused.)
+        for s in 1..=99 {
+            let p = s as f32 / 100.0;
+            assert!(
+                fall_curve(p) < p,
+                "slow at first: {p} of the window spent less"
+            );
+        }
+        let mut previous = 0.0;
+        for s in 1..=99 {
+            let u = fall_curve(s as f32 / 100.0);
+            assert!(u > previous, "the fall never climbs back: at {s}%");
+            previous = u;
+        }
+    }
+
+    #[test]
+    fn a_signal_at_the_smallest_margin_over_the_line_reopens_at_once() {
+        // Point five, audited at its worst case: a signal a single deciBel
+        // over the door, arriving after long silence. The follower climbs
+        // from zero at a millisecond's pole, so the line is cleared inside
+        // a millisecond — and on the sample it clears, the output passes
+        // bit-identical. No second ramp, no courtesy fade: 0 dB.
+        let c = controls(-60.0, 30.0);
+        let mut gate = Gate::new(48_000.0, &c);
+        for _ in 0..(20 * 48) {
+            tick(&mut gate, &c, 0.0);
+        }
+        assert_eq!(gate.gain(), 0.0, "shut while the room is silent");
+        let x = db_to_lin(-59.0);
+        let mut reopened_ms = None;
+        for i in 0..(5 * 48) {
+            let y = tick(&mut gate, &c, x);
+            if gate.gain() == 1.0 {
+                assert_eq!(y, x, "the sample that reopens passes untouched");
+                reopened_ms = Some(i as f32 / 48.0);
                 break;
             }
         }
-        let start = start.expect("the gate fell");
-        let half = half.expect("crossed -48");
-        assert!(
-            (half - 20.0).abs() < 1.5,
-            "half the window to half the road: {half} ms"
-        );
-        assert!(
-            (shut.expect("reached the floor") - 40.0).abs() < 1.5,
-            "a whole window to the floor, from {start}"
-        );
+        let ms = reopened_ms.expect("a decibel over the line opens the door");
+        // Point five is the *reset*, not a stopwatch: the fall aborts the
+        // instant the reading clears the line, with no ramp on the way
+        // back. The handful of samples here is the detector's own one-milli-
+        // second attack climbing the last decibel from silence, not the
+        // door being slow to let go — the release is over the moment the
+        // door reopens, as the bit-exact pass-through above proves.
+        assert!(ms < 3.0, "a 1 dB margin reopened in {ms:.2} ms");
     }
 
     #[test]
