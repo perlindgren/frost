@@ -17,13 +17,14 @@
 //! ```
 //!
 //! The face wears one of two modes (`TunerMode`, switched at the row on the
-//! tube's upper rule, left of the glass — or F2, its shortcut from the days
-//! before the row existed): the chromatic face mapped above, and Guided —
+//! tube's upper rule — the chromatic face wears the word left of the glass,
+//! the guided face right of it — or F2, its shortcut from the days
+//! before the row existed): the chromatic face mapped above, and Guided -
 //! the
 //! readouts move inside the glass, the frequency on the tube's upper rule and
 //! the cents on its lower, each haloed like the phosphor, and the reference
-//! rides the frequency's line out on the shoulder, the tuning's name one seat
-//! under it. The shoulders
+//! crosses to the left shoulder, the face's own word over the tuning's name
+//! on the right. The shoulders
 //! wear dials: the count dial (4 far left, 5, 6 up, 7, 8 right) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! expected names — `E2` to `E4` on the standard six — horseshod from due
@@ -418,6 +419,14 @@ fn halo_gain(t: f32) -> f32 {
 const COLUMN_X: f32 = 232.0;
 const COLUMN_TOP: f32 = 89.5;
 const COLUMN_BOTTOM: f32 = 19.5;
+/// The guided face's shoulder words — the face's own name, the reference
+/// and the tuning — all print at this one size. The size is pinned by the
+/// family's longest member: Bass Standard is thirteen tabular slots of
+/// 0.6·size, and at 20 that row runs 156 units centred on the right
+/// spine — its ink ends on the seat's own 78-half click box, ten units
+/// short of the design frame, and some five clear of the ring's chrome
+/// at the line it stands on.
+const SHOULDER_TEXT: f32 = 20.0;
 /// The bottom row's reach: the same line the widest tabular row above ends on,
 /// so the row is measured ink-to-ink the way the drum's is and the mute word's
 /// ink ends flush with the `Hz` over it.
@@ -1771,10 +1780,13 @@ impl Process for TunerUi {
             // behind the core, so they read as lit furniture inside the
             // glass rather than labels pasted over it. The trace swings
             // between the rules and touches neither. The reference rides
-            // the frequency's line too, out on the right shoulder — the
-            // row reads as one pair, what was struck and what it was
-            // struck against — well above the dial below it; where the
-            // reference truly belongs is still undecided. The note has
+            // the frequency's line too, across the glass on the left
+            // shoulder — the row reads as one pair, what was struck and
+            // what it was struck against — well above the dial below it.
+            // The left is the roomier shoulder: a fixed nine-slot
+            // reference never grows, while the right column carries the
+            // words that do, the face's name and the tuning under it.
+            // The note has
             // left the face for the dial's centre. And with no signal
             // there is nothing to light: the glass stays bare — pit,
             // rules, ring, chrome — rather than glowing a confident dash.
@@ -1805,26 +1817,26 @@ impl Process for TunerUi {
             }
             self.draw_tabular(
                 ctx,
-                column_x,
+                -column_x,
                 TUBE_LINE_UP * fit,
                 &a4_s,
                 None,
-                26.0 * fit,
+                SHOULDER_TEXT * fit,
                 550.0,
                 DIM,
                 0.2,
             );
-            // The tuning, one seat under the reference: what the dial
-            // expects to hear. Its click opens the dropdown the face's
-            // whole tuning story hangs from — the dial's strings ARE this
-            // row's tuning, frame by frame.
+            // The tuning, one seat under the face's own name: what the
+            // dial expects to hear. Its click opens the dropdown the
+            // face's whole tuning story hangs from — the dial's strings
+            // ARE this row's tuning, frame by frame.
             self.draw_tabular(
                 ctx,
                 column_x,
                 column_top,
                 self.tuning().name,
                 None,
-                26.0 * fit,
+                SHOULDER_TEXT * fit,
                 550.0,
                 DIM,
                 0.2,
@@ -1852,11 +1864,18 @@ impl Process for TunerUi {
         // It stands in both modes by necessity — a switch you can only
         // reach from one side of the door is not a switch — and it rides
         // the tube's upper rule so the top row reads as one line across
-        // the glass: what this face is, what it heard, what it was
-        // measured against.
+        // the glass. The chromatic face wears it on the left, as drawn
+        // at the head of this file; the guided face crosses it to the
+        // right, over the tuning it governs, leaving the fixed reference
+        // the roomier left shoulder.
+        let (name_x, name_size) = if mode == TunerMode::Strings {
+            (column_x, SHOULDER_TEXT)
+        } else {
+            (-column_x, 26.0)
+        };
         self.draw_tabular(
             ctx,
-            -column_x,
+            name_x,
             TUBE_LINE_UP * fit,
             if mode == TunerMode::Strings {
                 "Guided"
@@ -1864,7 +1883,7 @@ impl Process for TunerUi {
                 "Chromatic"
             },
             None,
-            26.0 * fit,
+            name_size * fit,
             550.0,
             DIM,
             0.2,
@@ -1961,8 +1980,9 @@ impl Process for TunerUi {
             None
         };
         // The band is the drawn band, the gauge reaches its outermost tick and
-        // the frequency column takes the reference — all of it scaled by the
-        // same fit the drawing uses.
+        // the reference answers at whichever shoulder it wears — the guided
+        // face crossed it to the left — all of it scaled by the same fit the
+        // drawing uses.
         let wanted = if dial.is_some() {
             None
         } else if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
@@ -1971,7 +1991,7 @@ impl Process for TunerUi {
             Some(Dropdown::GaugeCurve)
         } else if point_in(
             mouse,
-            column_x,
+            if dials { -column_x } else { column_x },
             if dials {
                 TUBE_LINE_UP * fit
             } else {
@@ -1983,7 +2003,13 @@ impl Process for TunerUi {
             Some(Dropdown::A4)
         } else if dials && point_in(mouse, column_x, column_top, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Tuning)
-        } else if point_in(mouse, -column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
+        } else if point_in(
+            mouse,
+            if dials { column_x } else { -column_x },
+            TUBE_LINE_UP * fit,
+            78.0 * fit,
+            16.0 * fit,
+        ) {
             Some(Dropdown::Mode)
         } else {
             None
@@ -3787,6 +3813,12 @@ impl TunerUi {
     /// the centre's word in the open south never crowd.
     const DIAL_NAME_R: f32 = 0.86;
 
+    /// The south line: where the horseshoe's two end names stand —
+    /// [`Self::DIAL_NAME_R`] at forty-five degrees shy of due south, the
+    /// sine of which is 0.7071 of the radius. The centre's word rides
+    /// this line too, so the three southern words share one row.
+    const DIAL_SOUTH_R: f32 = Self::DIAL_NAME_R * std::f32::consts::FRAC_1_SQRT_2;
+
     /// The note dial: what the instrument just heard, told against the
     /// tuning. The strings fan across the dial's top - the neck laid out
     /// low to high, the lowest string at the left - as the note names
@@ -3856,15 +3888,16 @@ impl TunerUi {
         // readouts are and struck in the face's live colour while a
         // string answers for it — but standing still. The glow's drift
         // belongs to the tube; a dial's fact holds its place and merely
-        // breathes. It sits in the horseshoe's open south, sixty-two
-        // hundredths of a radius below the hub: midway between the two
-        // end names, where the fan never reaches, with the hub above it
-        // and every needle stopping short — the one seat the dial's own
-        // clearance test proves free of both names and needles.
+        // breathes. It sits in the horseshoe's open south, on the south
+        // line — the very row the two end names stand on, so the three
+        // southern words share one line — midway between them, where the
+        // fan reaches no further, with the hub above it and every needle
+        // stopping short: the one seat the dial's own clearance test
+        // proves free of both names and needles.
         self.glow_tabular_still(
             ctx,
             at[0],
-            at[1] - r * 0.62,
+            at[1] - r * Self::DIAL_SOUTH_R,
             label,
             None,
             24.0 * fit,
@@ -4830,8 +4863,9 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, TEXT_HALO, TUNINGS, clear_tuned, detent_at, halo_gain,
-        jitter_u, string_angle, string_slot, tuning_by_name, tuning_strings,
+        COLUMN_TOP, COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, SHOULDER_TEXT, TEXT_HALO, TUNINGS,
+        clear_tuned, detent_at, halo_gain, jitter_u, string_angle, string_slot, tuning_by_name,
+        tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -5148,20 +5182,20 @@ mod tests {
     }
 
     /// The horseshoe's seats and the centre's reading are ink-apart at
-    /// every count. The word sits in the horseshoe's open south —
-    /// sixty-two hundredths of a radius below the hub, midway between
-    /// the two end names — and every name box, three glyphs wide
+    /// every count. The word sits in the horseshoe's open south — on the
+    /// south line, the very row the two end names stand on, midway
+    /// between them — and every name box, three glyphs wide
     /// because sharp-spelled strings exist, is separated from it on at
     /// least one axis; so is every needle tip that points at a name.
     /// The centre reads, the fan names, the needle points, and the
-    /// three never share a pixel at 4, 6, 7 or 8 strings.
+    /// three never share a pixel at 4, 5, 6, 7 or 8 strings.
     #[test]
     fn the_fan_never_walks_over_the_centre_s_reading() {
         // The face's own arithmetic: tabular slots are 0.6 of the size,
         // FiraCode's caps are 0.72 of it, the needle is 3 wide, and the
         // word is three glyphs of 24 at its widest.
         let r = f64::from(super::DIAL_R);
-        let word_y = -0.62 * r;
+        let word_y = -f64::from(TunerUi::DIAL_SOUTH_R) * r;
         let word_hw = 0.6 * 24.0 * 1.5;
         let word_hh = 0.72 * 24.0 / 2.0;
         for count in [4usize, 5, 6, 7, 8] {
@@ -6620,6 +6654,43 @@ mod tests {
         assert_eq!(
             tuning_by_name(Some("Bass Drop D")).six,
             [23, 26, 33, 38, 43, 48]
+        );
+    }
+
+    /// The guided face's shoulder words print at one size, and the size
+    /// is pinned by the family's longest member: Bass Standard —
+    /// thirteen tabular slots — must end on its seat's own click box,
+    /// short of the design frame, and clear of the ring's chrome at the
+    /// line it stands on. Nothing else on a shoulder is longer: the
+    /// face's name is nine slots, the reference a fixed nine.
+    #[test]
+    fn the_widest_row_fits_its_shoulder() {
+        let widest = TUNINGS
+            .iter()
+            .map(|t| t.name.chars().count())
+            .max()
+            .unwrap();
+        assert_eq!(widest, 13, "Bass Standard is the family's longest word");
+        assert!("Chromatic".chars().count() <= widest);
+        assert_eq!(a4_readout(440.0).chars().count(), 9);
+        let half = 0.3 * SHOULDER_TEXT * widest as f32;
+        assert!(half <= 78.0, "the ink ends on the seat's own click box");
+        assert!(
+            COLUMN_X + half <= DESIGN_W / 2.0 - 8.0,
+            "and stops short of the frame"
+        );
+        // The row's worst corner: the ring's chord at the word's own
+        // height — the bottom edge, nearest the ring's centre — with
+        // the chrome (ring, collar, stroke) reckoned inside eight units
+        // of RING_R.
+        let reach = RING_R + 8.0;
+        let dy = (COLUMN_TOP - WAVE_CY) - 0.36 * SHOULDER_TEXT;
+        let chord = (reach * reach - dy * dy).sqrt();
+        assert!(
+            COLUMN_X - half >= chord + 2.0,
+            "the word clears the glass at its row: {} against {}",
+            COLUMN_X - half,
+            chord,
         );
     }
 
