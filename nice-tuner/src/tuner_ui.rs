@@ -1745,12 +1745,15 @@ impl Process for TunerUi {
         // on the dials' foot row — and the latched note answers across
         // the spine at the note dial's open six, where the chromatic
         // face prints the very same word in the bare air.
-        // Nothing latched yet: a plain dash — not the octave-0 placeholder
-        // that used to leak out as "–0".
+        // Nothing latched yet: no word at all. The plain dash this seat
+        // used to wear — and, before it, the octave-0 placeholder that
+        // leaked out as "–0" — are retired: the glass reports, it does
+        // not promise, and neither face has anything to say about a
+        // note it has never heard.
         let label = if self.latch_midi < 0 {
-            "–".to_string()
+            None
         } else {
-            format!("{}{}", self.latch_name, self.latch_oct)
+            Some(format!("{}{}", self.latch_name, self.latch_oct))
         };
         // cents readout: TABULAR on a fixed pitch — every glyph lands in
         // its own digit-width slot (see draw_tabular). Constant glyph
@@ -1825,7 +1828,7 @@ impl Process for TunerUi {
                 ctx,
                 [column_x, DIAL_CY * fit],
                 fit,
-                &label,
+                label.as_deref(),
                 slot.is_some(),
                 main,
             );
@@ -1862,7 +1865,7 @@ impl Process for TunerUi {
                 fit,
                 &words,
                 slot,
-                &label,
+                label.as_deref(),
                 main,
             );
         }
@@ -3854,7 +3857,7 @@ impl TunerUi {
         fit: f32,
         dial: &DialWords,
         slot: Option<usize>,
-        label: &str,
+        label: Option<&str>,
         main: Color,
     ) {
         let r = DISC_PX * fit;
@@ -3927,10 +3930,13 @@ impl TunerUi {
         ctx: &mut Context,
         dial_at: [f32; 2],
         fit: f32,
-        label: &str,
+        label: Option<&str>,
         live: bool,
         main: Color,
     ) {
+        // Nothing heard yet: the six stays empty. A seat reports a
+        // fact or holds its air; it never wears a placeholder.
+        let Some(label) = label else { return };
         self.glow_tabular_still(
             ctx,
             dial_at[0],
