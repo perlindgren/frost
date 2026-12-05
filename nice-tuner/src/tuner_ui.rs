@@ -16,8 +16,10 @@
 //!                               its end is the mute switch, click it
 //! ```
 //!
-//! The face wears one of two modes (`TunerMode`, F2 while its switch is still
-//! a decision): the chromatic face mapped above, and the string mode — the
+//! The face wears one of two modes (`TunerMode`, switched at the row on the
+//! tube's upper rule, left of the glass — or F2, its shortcut from the days
+//! before the row existed): the chromatic face mapped above, and Chromatic +
+//! — the
 //! readouts move inside the glass, the frequency on the tube's upper rule and
 //! the cents on its lower, each haloed like the phosphor, and the reference
 //! rides the frequency's line out on the shoulder, the tuning's name one seat
@@ -352,23 +354,41 @@ const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
 /// pass. Text cannot ride frost's bloom — the bloom reads a scene node's
 /// emission, and canvas text has none — so the halo is *stepped* exactly
 /// as the phosphor is: the same words wider and dimmer, the hot core
-/// last, three draws for a lit numeral. Air rather than band, though —
-/// a lit numeral breathes, it does not wear a coat — and the alphas ride
-/// [`halo_gain`], so they breathe too.
-const TEXT_HALO: [(f32, f32); 2] = [(1.30, 0.05), (1.14, 0.10)];
+/// last, three draws for a lit numeral. Air rather than band — the
+/// growth is barely a size, so the halo hugs its numeral instead of
+/// echoing it — and the whole word, halo and core alike, rides the
+/// frame's [`jitter_u`] offset and [`halo_gain`]’s flicker: a glow is
+/// never steady, never perfectly parked, and an unstable numeral reads
+/// as light coming off the glass rather than print under it.
+const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
 
-/// The lit text's flicker at second `t`: a slow breath through a fast
-/// shimmer, centred on one. A real glow is never steady — a halo of
-/// constant alpha reads as a smudge printed under the word rather than
-/// light coming off it — so the halo's air waxes and wanes around its
-/// nominal value while the core stays put. The clock it rides is folded
-/// to keep the phase exact, and the product is bounded well inside the
-/// halo's alphas: the band never dips to nothing nor reaches band
-/// strength.
+/// A deterministic pseudo-random number in `-1.0..1.0` from a frame
+/// counter and a salt: splitmix64's finalizer, so consecutive frames
+/// answer with unrelated values and the same frame always answers the
+/// same. The lit text's unsteadiness needs no entropy — only a value
+/// that never repeats a pattern and never leaves its bounds, drawn
+/// fresh from the clock every frame.
+fn jitter_u(from: u64, salt: u64) -> f32 {
+    let mut z = from.wrapping_add(salt);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+/// The lit text's flicker at second `t`: two sines that never align, a
+/// nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±40 % of nominal.
+/// A real glow is never steady — and never merely slow about it either,
+/// which the first attempt was: a halo of constant alpha reads as a
+/// smudge printed under the word, and one that breathes only twice a
+/// second reads as a metronome, not a discharge. Both rates complete
+/// whole cycles in the folded clock's window, so the fold leaves no
+/// jump; the halo's alphas ride the gain whole, and the core's a damped
+/// quarter of it — the light wobbles harder than the filament.
 fn halo_gain(t: f32) -> f32 {
-    let breath = (t * 0.4).fract() * std::f32::consts::TAU;
-    let shimmer = (t * 1.7 + 0.9).fract() * std::f32::consts::TAU;
-    1.0 + 0.28 * breath.sin() * shimmer.sin()
+    let roll = (t * 2.9).fract() * std::f32::consts::TAU;
+    let buzz = (t * 8.3 + 0.9).fract() * std::f32::consts::TAU;
+    1.0 + 0.20 * roll.sin() + 0.20 * buzz.sin()
 }
 
 /// The columns flanking the ring: their centre line and the two row heights
@@ -700,13 +720,19 @@ pub struct TunerUi {
     /// The last click on the note dial (epoch ms): a second one inside
     /// [`DOUBLE_CLICK_MS`] starts, or restarts, the session.
     note_dial_click_ms: u64,
-    /// Rising-edge memory for F2 — the mode switch during its hidden season.
+    /// Rising-edge memory for F2 - the keyboard shortcut for the mode row.
     f2_held: bool,
     /// The glow clock in seconds, folded to a thousand so the sine's
     /// argument stays honest: the lit text's halo breathes against this
     /// (see [`halo_gain`]), and an unfolded epoch would have f32
     /// rounding off the fraction long before a flicker ever formed.
     glow_t: f32,
+    /// The frame's unsteadiness, two unrelated `-1..1` draws of the
+    /// clock (see [`jitter_u`]): lit text drifts a fraction of its own
+    /// size with this, halo and core together, because a glow parked on
+    /// exact pixels is a decal. Redrawn from the clock every frame, so
+    /// the drift is as unsteady as the refresh itself.
+    glow_jitter: [f32; 2],
     // ---- undo: what has been done at this window's controls ----
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin: a reopened editor is a new piece of work, and it starts
@@ -853,6 +879,7 @@ impl TunerUi {
             note_dial_click_ms: 0,
             f2_held: false,
             glow_t: 0.0,
+            glow_jitter: [0.0; 2],
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
@@ -1195,10 +1222,14 @@ impl Process for TunerUi {
             .unwrap_or(0);
         let signal = last_ms != 0 && now_ms.saturating_sub(last_ms) < 500;
         // The glow clock: folded to a thousand seconds so the sines'
-        // arguments keep their fractions, and both halo rates (0.4 and
-        // 1.7 Hz) complete whole cycles in that window — the fold leaves
-        // no hitch in the breath.
+        // arguments keep their fractions, and both flicker rates (2.9 and
+        // 8.3 Hz) complete whole cycles in that window — the fold leaves
+        // no jump in the buzz. The unsteadiness is drawn fresh from the
+        // clock's milliseconds: a different unrelated pair of offsets
+        // every frame, which is exactly the speed at which it has to move
+        // to read as a discharge and not as a wobble.
         self.glow_t = (now_ms % 1_000_000) as f32 / 1000.0;
+        self.glow_jitter = [jitter_u(now_ms, 1), jitter_u(now_ms, 2)];
 
         // ---- note latch / stability ---------------------------------------
         if let Some(note) = signal.then(|| freq_to_note(freq, a4)) {
@@ -1222,9 +1253,8 @@ impl Process for TunerUi {
                 <= self.settings.in_tune_cents.unwrap_or(IN_TUNE_CENTS as f32) as f64;
 
         // ---- string mode: the face's aim, and the string the needle found ----
-        // F2 flips the face while its switch is still a decision: the
-        // preference exists, persists, and nothing on the face offers it.
-        // A rising edge like Escape — one press, one flip.
+        // F2 flips the face by keyboard, the same flip the mode row offers
+        // on the upper rule — one press, one flip, a rising edge like Escape.
         let f2 = ctx.key_down(frost::KeyCode::F2);
         if f2 && !self.f2_held {
             self.settings.tuner_mode = match self.tuner_mode() {
@@ -1731,6 +1761,28 @@ impl Process for TunerUi {
                 main,
             );
         }
+        // The face's own name, on the seat that mirrors the reference: a
+        // click here switches faces, the same rising-edge flip F2 carries.
+        // It stands in both modes by necessity — a switch you can only
+        // reach from one side of the door is not a switch — and it rides
+        // the tube's upper rule so the top row reads as one line across
+        // the glass: what this face is, what it heard, what it was
+        // measured against.
+        self.draw_tabular(
+            ctx,
+            -column_x,
+            TUBE_LINE_UP * fit,
+            if mode == TunerMode::Strings {
+                "Chromatic +"
+            } else {
+                "Chromatic"
+            },
+            None,
+            26.0 * fit,
+            550.0,
+            DIM,
+            0.2,
+        );
         // The drum's rail, minus the drum's knob — and minus its twin: a
         // tuner passes its signal through untouched, so the second bar
         // only ever echoed the first. One green rail owns the row, the
@@ -1845,6 +1897,8 @@ impl Process for TunerUi {
             Some(Dropdown::A4)
         } else if dials && point_in(mouse, column_x, column_top, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Tuning)
+        } else if point_in(mouse, -column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
+            Some(Dropdown::Mode)
         } else {
             None
         };
@@ -1978,6 +2032,10 @@ enum Dropdown {
     /// count, not a host parameter — no host is asked to track which
     /// strings an instrument wears.
     Tuning,
+    /// Which face the window wears: Chromatic, or Chromatic + with its
+    /// dials and tunings. Also this window's own preference — a face is
+    /// how the player reads, not a parameter the host should own.
+    Mode,
 }
 
 /// What a centred popup calls the setting it is offering: it floats in the middle
@@ -1998,6 +2056,7 @@ fn setting_name(dd: Dropdown) -> &'static str {
         Dropdown::GaugeCurve => "GAUGE CURVE",
         Dropdown::Mute => "OUTPUT MUTE",
         Dropdown::Tuning => "TUNING",
+        Dropdown::Mode => "MODE",
     }
 }
 
@@ -2980,6 +3039,7 @@ impl TunerUi {
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
             Dropdown::Mute => "Off".to_owned(),
             Dropdown::Tuning => TUNINGS[0].name.to_owned(),
+            Dropdown::Mode => "Chromatic".to_owned(),
         })
     }
 
@@ -3064,6 +3124,10 @@ impl TunerUi {
                 .iter()
                 .map(|t| (t.name.to_owned(), t.name.to_owned()))
                 .collect(),
+            Dropdown::Mode => vec![
+                ("Chromatic".into(), "0".into()),
+                ("Chromatic +".into(), "1".into()),
+            ],
         };
         // Raw value of the default row ("" when unknowable: the row
         // still exists — "\u{2014}" — and still means follow).
@@ -3083,6 +3147,7 @@ impl TunerUi {
                 | Dropdown::GaugeCurve
                 | Dropdown::Mute
                 | Dropdown::Tuning
+                | Dropdown::Mode
         ) {
             return (opts, def_raw);
         }
@@ -3130,6 +3195,7 @@ impl TunerUi {
             Dropdown::GaugeCurve => format!("{GAUGE_KNEE_CENTS:.0}"),
             Dropdown::Mute => "0".to_owned(),
             Dropdown::Tuning => TUNINGS[0].name.to_owned(),
+            Dropdown::Mode => "0".to_owned(),
         }
     }
 
@@ -3208,6 +3274,12 @@ impl TunerUi {
             })
             .to_owned(),
             Dropdown::Tuning => self.tuning().name.to_owned(),
+            Dropdown::Mode => (if self.tuner_mode() == TunerMode::Strings {
+                "1"
+            } else {
+                "0"
+            })
+            .to_owned(),
         }
     }
 
@@ -3396,6 +3468,20 @@ impl TunerUi {
                 self.tune_session = None;
                 self.commit_live_preferences();
             }
+            // The face switch the function key once carried alone. The
+            // factory Chromatic leaves no trace; a session started on one
+            // face is nobody's session on the other, and the host is
+            // asked nothing — no parameter of its tracks which face a
+            // window wears.
+            Dropdown::Mode => {
+                self.settings.tuner_mode = if raw == "1" {
+                    Some("strings".to_owned())
+                } else {
+                    None
+                };
+                self.tune_session = None;
+                self.commit_live_preferences();
+            }
         }
         self.open_dropdown = None;
         self.list_scroll = 0.0;
@@ -3445,13 +3531,16 @@ impl TunerUi {
         }
     }
 
-    /// Tabular numerals with a phosphor halo: the same words wider and
-    /// dimmer behind the core pass, stepped the way the trace's bleed is
-    /// stepped. Text carries no emission for frost's bloom to read, so the
-    /// halo is drawn, not lit — two halo passes for a lit numeral. The
-    /// slots come from each pass's own metrics: every pass shapes the same
-    /// string, and a wider pass spreads its slots proportionally, so the
-    /// anchor lands in one place and the halo is the word, grown.
+    /// Tabular numerals with a phosphor halo: the same words a size
+    /// wider and dimmer behind the core pass, stepped the way the trace's
+    /// bleed is stepped. Text carries no emission for frost's bloom to
+    /// read, so the halo is drawn, not lit — two halo passes for a lit
+    /// numeral. And the whole word, halo and core alike, rides the
+    /// frame's jitter: a fraction of its own size off its nominal pixels
+    /// in a direction drawn fresh from the clock, the alphas flickering
+    /// under [`halo_gain`]. A glow parked on exact pixels is a decal;
+    /// this one is a discharge the eye is meant to catch a little off
+    /// balance.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_tabular(
         &self,
@@ -3466,11 +3555,13 @@ impl TunerUi {
         z: f32,
     ) {
         let gain = halo_gain(self.glow_t);
+        let jx = self.glow_jitter[0] * size * 0.05;
+        let jy = self.glow_jitter[1] * size * 0.05;
         for (scale, alpha) in TEXT_HALO {
             self.draw_tabular(
                 ctx,
-                cx,
-                cy,
+                cx + jx,
+                cy + jy,
                 text,
                 anchor,
                 size * scale,
@@ -3482,7 +3573,20 @@ impl TunerUi {
                 z,
             );
         }
-        self.draw_tabular(ctx, cx, cy, text, anchor, size, weight, color, z);
+        self.draw_tabular(
+            ctx,
+            cx + jx,
+            cy + jy,
+            text,
+            anchor,
+            size,
+            weight,
+            Color {
+                a: color.a * (1.0 + (gain - 1.0) * 0.4),
+                ..color
+            },
+            z,
+        );
     }
 
     /// The count dial: what instrument the face is aimed at. Sturdy by
@@ -3763,6 +3867,13 @@ impl TunerUi {
                 }
             }
             Dropdown::Tuning => self.tuning().name.to_owned(),
+            Dropdown::Mode => {
+                if self.tuner_mode() == TunerMode::Strings {
+                    "Chromatic +".into()
+                } else {
+                    "Chromatic".into()
+                }
+            }
         }
     }
 
@@ -4288,8 +4399,8 @@ impl TunerUi {
     }
 
     /// Which face this window wears. The mode is a preference like A4, not
-    /// a host parameter — the switch that will offer it is still being
-    /// decided — and F2 flips it while it waits.
+    /// a host parameter — no host parameter tracks which face a window
+    /// shows — and the mode row on the upper rule, and F2, both flip it.
     fn tuner_mode(&self) -> TunerMode {
         match self.settings.tuner_mode.as_deref() {
             Some("strings") => TunerMode::Strings,
@@ -4519,9 +4630,9 @@ impl TunerUi {
 mod tests {
     use super::{
         COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, TEXT_HALO, TUNINGS, clear_tuned, detent_at, halo_gain,
-        string_angle, string_slot, tuning_by_name, tuning_strings,
+        jitter_u, string_angle, string_slot, tuning_by_name, tuning_strings,
     };
-    use super::{Dropdown, Step, TunerUi, setting_name};
+    use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
         FIT_MIN, GAUGE_KNEE_OPTIONS, GAUGE_Y, GRID_STEP, HALF_WAVE, METER_HALF, METER_Y, MUTE_ROOM,
         PHOSPHOR, POLYLINE_MAX_POINTS, RING_R, ROW_REACH, WAVE_CY, WAVE_HH, WAVE_HW, a4_readout,
@@ -6384,15 +6495,20 @@ mod tests {
         );
     }
 
-    /// The lit text's halo is air and it breathes. No pass reaches the
+    /// The lit text's halo is air and it buzzes. No pass reaches the
     /// phosphor's middle stroke — a numeral wears a glow, not a coat —
-    /// and `halo_gain` wanders about one: never near enough to zero to
-    /// vanish, never near band strength, and moving enough to read as
-    /// light coming off the word rather than print under it.
+    /// and its offset is a tenth of a size, hugging the word instead of
+    /// echoing it. `halo_gain` wanders about one on two rates that never
+    /// align, and wanders fast: successive 17 ms frames must disagree
+    /// noticeably, because a flicker you can tap a foot to is a
+    /// metronome, not a discharge.
     #[test]
-    fn the_halo_is_air_and_it_breathes() {
+    fn the_halo_is_air_and_it_buzzes() {
         for (scale, alpha) in TEXT_HALO {
-            assert!(scale > 1.0, "a halo pass is the word grown");
+            assert!(
+                scale > 1.0 && scale < 1.2,
+                "a halo pass hugs the word: {scale}"
+            );
             assert!(
                 alpha < PHOSPHOR[PHOSPHOR.len() - 2].1,
                 "no text pass reaches the trace's own middle stroke: {alpha}"
@@ -6400,15 +6516,58 @@ mod tests {
         }
         let mut low = f32::MAX;
         let mut high = f32::MIN;
-        for step in 0..10_000 {
-            let t = std::hint::black_box(step as f32) * 0.010_101_7;
+        let mut wobble = 0.0_f32;
+        let mut last = halo_gain(0.0);
+        for step in 1..10_000 {
+            let t = std::hint::black_box(step as f32) * 0.017;
             let gain = halo_gain(std::hint::black_box(t));
+            wobble += (gain - last).abs();
+            last = gain;
             low = low.min(gain);
             high = high.max(gain);
         }
         assert!(
             low > 0.5 && high < 1.5 && high - low > 0.2,
-            "the breath stays air and still moves: {low}..{high}"
+            "the flicker stays air and still moves: {low}..{high}"
+        );
+        let per_frame = wobble / 9_999.0;
+        assert!(
+            per_frame > 0.06,
+            "the buzz is too steady to notice: {per_frame:.3} of nominal per frame"
+        );
+    }
+
+    /// The unsteadiness is a bounded, unrelated, repeatable draw:
+    /// `jitter_u` never leaves -1..1, successive frames (17 ms apart, the
+    /// refresh's own stride) almost never agree with the frame before,
+    /// and one millisecond never changes its mind. Random enough to read
+    /// as drift, deterministic enough to never redraw a frame
+    /// differently from itself.
+    #[test]
+    fn the_jitter_is_bounded_and_unsteady() {
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        let mut differing = 0;
+        let mut last = jitter_u(0, 1);
+        for frame in 1..10_000 {
+            let v = jitter_u(std::hint::black_box(frame * 17), 1);
+            assert!((-1.0..=1.0).contains(&v), "the jitter left its bounds: {v}");
+            if (v - last).abs() > 0.01 {
+                differing += 1;
+            }
+            last = v;
+            low = low.min(v);
+            high = high.max(v);
+        }
+        assert!(high - low > 1.5, "the drift barely moves: {low}..{high}");
+        assert!(
+            differing > 9_000,
+            "successive frames agree too often for drift: {differing}/9999 differ"
+        );
+        assert_eq!(
+            jitter_u(123_456_789, 2),
+            jitter_u(123_456_789, 2),
+            "the same millisecond, the same answer"
         );
     }
 
@@ -6434,6 +6593,31 @@ mod tests {
         assert!(
             events.borrow().is_empty(),
             "the host is asked nothing about strings"
+        );
+    }
+
+    /// The face switches its own face: the mode row's pick stores the
+    /// decision (Chromatic, the default, leaves no trace), retires a
+    /// session started on the other side of the door, and asks the host
+    /// nothing — no parameter of its tracks which face a window wears.
+    #[test]
+    fn the_face_switches_its_own_face() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut ui = hosted_ui(events.clone());
+        assert_eq!(ui.tuner_mode(), TunerMode::Chromatic, "the factory face");
+        ui.pick(Dropdown::Mode, 1);
+        assert_eq!(ui.settings.tuner_mode.as_deref(), Some("strings"));
+        assert_eq!(ui.tuner_mode(), TunerMode::Strings);
+        ui.tune_session = Some(vec![false; 6]);
+        ui.pick(Dropdown::Mode, 0);
+        assert_eq!(
+            ui.settings.tuner_mode, None,
+            "Chromatic is the default: no decision to store"
+        );
+        assert_eq!(ui.tune_session, None, "the other face's session retires");
+        assert!(
+            events.borrow().is_empty(),
+            "the host is asked nothing about faces"
         );
     }
 }
