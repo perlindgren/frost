@@ -71,16 +71,24 @@ const PLOT: Color = nice_common::style::PLOT;
 const GREEN: Color = nice_common::style::GREEN;
 const AMBER: Color = nice_common::style::AMBER;
 
-// The chrome across the top, on nice-echo's margins: a name 22 inside the
-// left border, icon slots on a 32 pitch, the rightmost standing 39 from
-// the right edge (the 26 of the margin plus the 13 that half a 26-point
-// glyph needs), and the cog taking that slot — with its own air before
-// it — wherever this process owns its own window.
+// The chrome across the top, on nice-echo's margins: a name 22 inside
+// the left border, the corner's glyphs on the family's measure, and
+// the cog taking the rightmost slot wherever this process owns its
+// own window. The measure is the tuner's law: the toolbar's family
+// sizes — a 28 px glyph on a 30 px pitch, a target of half a pitch —
+// are what this corner draws at this face's SMALLEST window, and every
+// larger window grows the row with it. Same width, same corner, every
+// plugin; the design units below are those pixels divided by the
+// minimum's fit, so scaling by `fit` lands on the family size exactly
+// at 480 wide and grows with the window from there.
 const MARGIN: f32 = 22.0;
-const ICON: f32 = 26.0;
-const PITCH: f32 = 32.0;
-const TOUCH: f32 = 14.0;
-const COG_AIR: f32 = 10.0;
+/// The fit at the smallest window the shell allows: 480 of the 720
+/// design units — the floor the corner never shrinks below.
+const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
+const ICON: f32 = nice_common::fonts::TOOLBAR_ICON_SIZE / FIT_MIN;
+const PITCH: f32 = 30.0 / FIT_MIN;
+const TOUCH: f32 = 15.0 / FIT_MIN;
+const COG_AIR: f32 = 10.0 / FIT_MIN;
 
 // The CRT: a box whose top rail is full scale and whose bottom rail is
 // the floor, so the whole face speaks decibels. The ladder is exactly
@@ -980,9 +988,14 @@ impl Process for GateUi {
         // and the hit tests read these numbers, so what you can click is
         // exactly what you can see.
         let s = fit;
-        let y_title = h / 2.0 - 26.0 * s;
+        // The chrome row never shrinks below the family size: at the
+        // minimum window it is the family's measure exactly, and bigger
+        // windows grow it with the width — the tuner's law, floored the
+        // tuner's way.
+        let chrome = fit.max(FIT_MIN);
+        let y_title = h / 2.0 - 26.0 * chrome;
         let cog = standalone;
-        let chrome_right = w / 2.0 - (ICON + ICON / 2.0) * s;
+        let chrome_right = w / 2.0 - (ICON + ICON / 2.0) * chrome;
         let mut arrows = Pair::toolbar(
             [0.0, y_title],
             Ink {
@@ -990,21 +1003,27 @@ impl Process for GateUi {
                 ..Default::default()
             },
         );
-        arrows.pitch = PITCH * s;
-        arrows.size = ICON * s;
-        arrows.touch = TOUCH * s;
+        arrows.pitch = PITCH * chrome;
+        arrows.size = ICON * chrome;
+        arrows.touch = TOUCH * chrome;
         // The cog takes the rightmost slot and extra air before it:
         // another kind of control earns its own space. With no cog — a
         // hosted panel's devices belong to its host — the redo stands
         // there, and the arrows step left exactly one slot.
-        arrows.at[0] =
-            chrome_right - arrows.pitch - if cog { arrows.pitch + COG_AIR * s } else { 0.0 };
+        arrows.at[0] = chrome_right
+            - arrows.pitch
+            - if cog {
+                arrows.pitch + COG_AIR * chrome
+            } else {
+                0.0
+            };
         let [load_at, _save_at] = presets::positions(&arrows);
         let cog_x = chrome_right;
         // Everything the header says stands between the left margin and
-        // the leftmost icon: the name at one end, the news at the other.
+        // the leftmost icon: the name at one end, the news ending clear
+        // of the corner's own half-glyph and its air at the other.
         let border = -w / 2.0 + MARGIN * s;
-        let chrome_left = load_at[0] - 20.0 * s;
+        let chrome_left = load_at[0] - (ICON / 2.0 + 8.0) * chrome;
         let name_size = 22.0 * s;
 
         let crt_lx = (CRT_CX - CRT_HALF) * fit;
@@ -1073,7 +1092,7 @@ impl Process for GateUi {
         let mut press_at: Option<[f32; 2]> = None;
         if let Some(at) = mouse {
             if !chrome_up {
-                if standalone && point_in(mouse, cog_x, y_title, 20.0 * s, 20.0 * s) {
+                if standalone && point_in(mouse, cog_x, y_title, TOUCH * chrome, TOUCH * chrome) {
                     hover = Some(Hover::Cog);
                 } else if point_in(
                     mouse,
@@ -1360,7 +1379,7 @@ impl Process for GateUi {
                 y_title,
                 &self.icon_font,
                 nice_common::fonts::ICON_SETTINGS,
-                ICON * s,
+                ICON * chrome,
                 400.0,
                 if hot { AMBER } else { nice_common::style::LIVE },
                 1.0,
@@ -1926,6 +1945,28 @@ mod tests {
         assert_eq!(level_word(-24.3), "-24");
         assert_eq!(level_word(-51.6), "-52");
         assert_eq!(level_word(dsp::FLOOR_DB), "-96");
+    }
+
+    #[test]
+    fn the_corner_wears_the_family_size_at_the_minimum() {
+        // The tuner's law, now this face's too: the toolbar's family
+        // measure — a 28 px glyph on a 30 px pitch, a target of half a
+        // pitch — is what the corner draws at the SMALLEST window this
+        // panel allows, and every wider window grows the row with it.
+        // Same width, same corner, every plugin in the family.
+        assert_eq!(crate::MIN_SIZE.width, 480.0, "the family's minimum window");
+        assert!(
+            (ICON * FIT_MIN - nice_common::fonts::TOOLBAR_ICON_SIZE).abs() < 0.01,
+            "a 28 px glyph at the minimum, the tuner's size exactly"
+        );
+        assert!(
+            (PITCH * FIT_MIN - 30.0).abs() < 0.01,
+            "a 30 px pitch at the minimum"
+        );
+        assert!(
+            (TOUCH * FIT_MIN * 2.0 - PITCH * FIT_MIN).abs() < 0.01,
+            "targets tile the pitch"
+        );
     }
 
     #[test]
