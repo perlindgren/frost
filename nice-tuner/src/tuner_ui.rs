@@ -428,14 +428,15 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// ghost glyph stands in the core glyph's own slot and grows about
 /// its own centre — the layout never scales, so no letter drifts
 /// sideways from the one it haloes. Air rather than band — the widest
-/// pass grows a tenth of the size — and the halo passes breathe under
+/// pass grows three twentieths of the size, the inner half that —
+/// and the halo passes breathe under
 /// [`halo_gain`]'s flicker while the core and every pixel's place stay
 /// dead steady: the light is never quite still, and a fact never
 /// leaves its place. The alphas sit at a half and eight ninths of
 /// the trace's middle stroke: the inner pass rides just under the
 /// brightest a text pass may be under its own law, and no dimmer —
 /// the old pair, a tenth and less, read as nothing at all on glass.
-const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.09), (1.05, 0.16)];
+const TEXT_HALO: [(f32, f32); 2] = [(1.15, 0.09), (1.075, 0.16)];
 
 /// The lit halo's flicker at second `t`: two sines that never align,
 /// a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±27 % of nominal
@@ -7264,8 +7265,9 @@ mod tests {
 
     /// The lit text's halo is air and it breathes. No pass
     /// reaches the phosphor's middle stroke - a numeral wears a glow,
-    /// not a coat - and the widest pass grows no more than a tenth of
-    /// the size, and grows it about each letter's own centre rather
+    /// not a coat - and the widest pass grows no more than three
+    /// twentieths of the size, the inner no more than half that, and
+    /// grows it about each letter's own centre rather
     /// than the line's (the layout rides the core's slots). `halo_gain` wanders
     /// about one on two rates that never align, and the breath shows:
     /// past a quarter of nominal, yet never past a third either way,
@@ -7276,10 +7278,11 @@ mod tests {
     /// for nobody.
     #[test]
     fn the_halo_is_air_and_it_breathes() {
-        for (scale, alpha) in TEXT_HALO {
+        for (i, &(scale, alpha)) in TEXT_HALO.iter().enumerate() {
+            let sill = if i == 0 { 1.15 } else { 1.075 };
             assert!(
-                scale > 1.0 && scale <= 1.10,
-                "a halo pass hugs the word: {scale}"
+                scale > 1.0 && scale <= sill,
+                "a halo pass hugs the word: {scale} over {sill}"
             );
             assert!(
                 alpha < PHOSPHOR[PHOSPHOR.len() - 2].1,
