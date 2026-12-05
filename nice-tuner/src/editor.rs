@@ -89,11 +89,11 @@ impl nice_plugin::WindowState for TunerSharedState {
             return;
         }
         if let Some(g) = crate::settings::Settings::load().0.window {
+            // Width remembered, height derived — the window opens on its
+            // locked ratio (see `restored_editor_size`), so the first drag
+            // has no off-ratio predecessor to correct against.
             self.logical_size
-                .store(nice_plug::editor::dpi::LogicalSize::new(
-                    g.width.max(MIN_SIZE.width),
-                    g.height.max(MIN_SIZE.height),
-                ));
+                .store(crate::restored_editor_size(g.width, g.height));
             *self.pending_geom.lock().unwrap() = g.x.zip(g.y);
         }
     }

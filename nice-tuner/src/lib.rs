@@ -35,6 +35,19 @@ const RESIZE_HINT: ResizeHint = ResizeHint {
         .with_aspect_ratio(tuner_ui::DESIGN_W as u32, tuner_ui::DESIGN_H as u32)
 };
 
+/// The size a stored width asks for on restart: the width is the player's
+/// decision and survives (clamped to what the face can be drawn in), the
+/// height is derived from the canvas's own ratio. A stored height is
+/// history — the window may have been maximized, or predates the lock,
+/// when it was written — and a window that OPENS off the locked ratio
+/// gives every resize the window answers a previous to argue with, which
+/// is the noise. nice-echo's restoration law, same words, its numbers.
+#[cfg(feature = "standalone")]
+pub(crate) fn restored_editor_size(width: f32, _height: f32) -> LogicalSize<f32> {
+    let width = width.max(MIN_SIZE.width);
+    LogicalSize::new(width, width * tuner_ui::DESIGN_H / tuner_ui::DESIGN_W)
+}
+
 // ---------------------------------------------------------------------------------------------------
 // GUI <-> audio-thread shared state
 
@@ -255,6 +268,32 @@ mod tests {
         );
         let ratio = tuner_ui::DESIGN_W / tuner_ui::DESIGN_H;
         assert!((MIN_SIZE.height - MIN_SIZE.width / ratio).abs() < 1e-3);
+    }
+
+    /// The saved width is a decision and survives the restart; the saved
+    /// height is history — a maximized window, or one from before the
+    /// lock, wrote it. Restoration keeps the first and derives the
+    /// second from the locked ratio, so the window opens already wearing
+    /// the shape every later resize assumes and no correction has a
+    /// previous to fight. nice-echo's law, the tuner's numbers.
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn restored_geometry_keeps_the_width_and_derives_the_height() {
+        for (width, height) in [
+            (900.0, 520.0),
+            (1100.0, 600.0),
+            (640.0, 554.0),
+            (400.0, 900.0),
+        ] {
+            let size = restored_editor_size(width, height);
+            assert_eq!(size.width, width.max(MIN_SIZE.width));
+            assert!(
+                (size.height / size.width - tuner_ui::DESIGN_H / tuner_ui::DESIGN_W).abs() < 1e-3,
+                "{width} x {height} must return on the canvas ratio, got {} x {}",
+                size.width,
+                size.height
+            );
+        }
     }
 
     #[test]
