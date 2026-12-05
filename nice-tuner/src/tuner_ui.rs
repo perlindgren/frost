@@ -28,7 +28,7 @@
 //! reference, face's word, frequency, cents, latched note — prints at
 //! one pixel and one size, and what Guided adds is only ever more, so
 //! the flip between faces moves nothing. The three facts the detector
-//! finds — frequency, cents and the latched note — wear a faint,
+//! finds — frequency, cents and the latched note — wear a living,
 //! breathing halo and never move; the rest print in quiet ink. They
 //! stand: the frequency one grid step above
 //! the osc's middle, the cents on the dials' foot row; the note answers
@@ -426,22 +426,23 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// wider and dimmer behind the hot core, three draws for a lit
 /// numeral. Air rather than band — the widest pass grows a twentieth
 /// of the size, so the halo hugs its numeral instead of echoing it —
-/// and the halo passes breathe under [`halo_gain`]'s faint flicker
+/// and the halo passes breathe under [`halo_gain`]'s flicker
 /// while the core and every pixel's place stay dead steady: the light
 /// is never quite still, and a fact never leaves its place.
 const TEXT_HALO: [(f32, f32); 2] = [(1.05, 0.06), (1.02, 0.11)];
 
-/// The lit halo's faint flicker at second `t`: two sines that never
-/// align, a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±17 % of
-/// nominal — a quarter of what the old CRT dress wore, because this
-/// light is an afterglow, not a discharge. The halo alphas ride it;
-/// the core and the word's pixels never do. Both rates complete
-/// whole cycles in the folded clock's window, so the fold leaves no
-/// jump in the breath.
+/// The lit halo's flicker at second `t`: two sines that never align,
+/// a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±27 % of nominal
+/// — past a quarter, so the breath reads as light off glass rather
+/// than as a print that happens to shimmer, yet well under the ±40 %
+/// the old CRT dress wore, because this is an afterglow and not a
+/// discharge. The halo alphas ride it; the core and the word's pixels
+/// never do. Both rates complete whole cycles in the folded clock's
+/// window, so the fold leaves no jump in the breath.
 fn halo_gain(t: f32) -> f32 {
     let roll = (t * 2.9).fract() * std::f32::consts::TAU;
     let buzz = (t * 8.3 + 0.9).fract() * std::f32::consts::TAU;
-    1.0 + 0.10 * roll.sin() + 0.07 * buzz.sin()
+    1.0 + 0.16 * roll.sin() + 0.11 * buzz.sin()
 }
 
 /// The columns flanking the ring — the spines every word on either side
@@ -1781,7 +1782,7 @@ impl Process for TunerUi {
         if signal {
             // The two live readings wear the note's halo: the same
             // three passes on exact pixels — the halo breathing
-            // faintly, the core fixed — so the column reads as one
+            // openly, the core fixed — so the column reads as one
             // family of lit glass, not print.
             self.glow_tabular_still(
                 ctx,
@@ -3721,7 +3722,7 @@ impl TunerUi {
     /// pixels: the same words a little wider and dimmer behind the
     /// core pass, stepped the way the trace's bleed is stepped. Text
     /// carries no emission for frost's bloom to read, so the halo is
-    /// drawn, not lit — and the halo passes breathe faintly under
+    /// drawn, not lit — and the halo passes breathe under
     /// [`halo_gain`] while the core holds its alpha and every pass
     /// holds its pixel. The detected fact neither drifts nor flinches;
     /// only its light moves, and only a little.
@@ -3743,7 +3744,7 @@ impl TunerUi {
 
     /// The passes behind a lit word: stepped halo, hot core, every
     /// pass on the word's exact pixels. The halo alphas ride
-    /// [`halo_gain`]'s faint flicker; the core's alpha is the colour
+    /// [`halo_gain`]'s flicker; the core's alpha is the colour
     /// it was given. What breathes is the afterglow, never the fact.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_passes(
@@ -3917,7 +3918,7 @@ impl TunerUi {
 
     /// The latched note: the fact itself, haloed the way the column's
     /// two live readings are — three passes on the letters' exact
-    /// pixels, the halo breathing faintly, the core and its place
+    /// pixels, the halo breathing, the core and its place
     /// fixed; a fact neither drifts nor flinches about what was
     /// struck. Struck in the face's live colour
     /// while a string answers for it, quiet ink while none does. Both
@@ -7215,18 +7216,19 @@ mod tests {
         );
     }
 
-    /// The lit text's halo is air and it breathes, faintly. No pass
-    /// reaches the phosphor's middle stroke — a numeral wears a glow,
-    /// not a coat — and the widest pass grows a twentieth of the size,
+    /// The lit text's halo is air and it breathes. No pass
+    /// reaches the phosphor's middle stroke - a numeral wears a glow,
+    /// not a coat - and the widest pass grows a twentieth of the size,
     /// hugging the word instead of echoing it. `halo_gain` wanders
-    /// about one on two rates that never align, but wanders faintly:
-    /// never past a fifth of nominal either way, because this light is
-    /// an afterglow and not a discharge — and it never stands quite
+    /// about one on two rates that never align, and the breath shows:
+    /// past a quarter of nominal, yet never past a third either way,
+    /// because this light is an afterglow and not a discharge - and it
+    /// never stands quite
     /// still, because light off glass never does. The core's alpha and
     /// every pixel's place are outside this law on purpose: they move
     /// for nobody.
     #[test]
-    fn the_halo_is_air_and_it_breathes_faintly() {
+    fn the_halo_is_air_and_it_breathes() {
         for (scale, alpha) in TEXT_HALO {
             assert!(
                 scale > 1.0 && scale < 1.10,
@@ -7250,8 +7252,8 @@ mod tests {
             high = high.max(gain);
         }
         assert!(
-            low > 0.8 && high < 1.2 && high - low > 0.15,
-            "the breath stays faint and still moves: {low}..{high}"
+            low > 0.7 && high < 1.3 && high - low > 0.3,
+            "the breath shows and still stays an afterglow: {low}..{high}"
         );
         let per_frame = wobble / 9_999.0;
         assert!(
