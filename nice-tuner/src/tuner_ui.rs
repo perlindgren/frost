@@ -18,8 +18,8 @@
 //!
 //! The face wears one of two modes (`TunerMode`, switched at the row on the
 //! tube's upper rule, left of the glass — or F2, its shortcut from the days
-//! before the row existed): the chromatic face mapped above, and Chromatic +
-//! — the
+//! before the row existed): the chromatic face mapped above, and Guided —
+//! the
 //! readouts move inside the glass, the frequency on the tube's upper rule and
 //! the cents on its lower, each haloed like the phosphor, and the reference
 //! rides the frequency's line out on the shoulder, the tuning's name one seat
@@ -1773,7 +1773,7 @@ impl Process for TunerUi {
             -column_x,
             TUBE_LINE_UP * fit,
             if mode == TunerMode::Strings {
-                "Chromatic +"
+                "Guided"
             } else {
                 "Chromatic"
             },
@@ -2032,7 +2032,7 @@ enum Dropdown {
     /// count, not a host parameter — no host is asked to track which
     /// strings an instrument wears.
     Tuning,
-    /// Which face the window wears: Chromatic, or Chromatic + with its
+    /// Which face the window wears: Chromatic, or the Guided one with its
     /// dials and tunings. Also this window's own preference — a face is
     /// how the player reads, not a parameter the host should own.
     Mode,
@@ -3126,7 +3126,7 @@ impl TunerUi {
                 .collect(),
             Dropdown::Mode => vec![
                 ("Chromatic".into(), "0".into()),
-                ("Chromatic +".into(), "1".into()),
+                ("Guided".into(), "1".into()),
             ],
         };
         // Raw value of the default row ("" when unknowable: the row
@@ -3554,9 +3554,56 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
+        self.glow_passes(ctx, cx, cy, text, anchor, size, weight, color, z, true);
+    }
+
+    /// The same lit word that refuses to move: the halo breathes under
+    /// [`halo_gain`] exactly as the drifting readouts do, but stands on
+    /// its exact pixels. The dial's centre is an instrument's fact, not
+    /// the tube's glow — a flinch there would be the face's own
+    /// uncertainty about what was struck, and the face has none.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
+    fn glow_tabular_still(
+        &self,
+        ctx: &mut Context,
+        cx: f32,
+        cy: f32,
+        text: &str,
+        anchor: Option<char>,
+        size: f32,
+        weight: f32,
+        color: Color,
+        z: f32,
+    ) {
+        self.glow_passes(ctx, cx, cy, text, anchor, size, weight, color, z, false);
+    }
+
+    /// The three passes behind both lit voices: stepped halo, hot core,
+    /// alphas under `halo_gain`, positions under the frame's jitter
+    /// where `drift` allows it.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
+    fn glow_passes(
+        &self,
+        ctx: &mut Context,
+        cx: f32,
+        cy: f32,
+        text: &str,
+        anchor: Option<char>,
+        size: f32,
+        weight: f32,
+        color: Color,
+        z: f32,
+        drift: bool,
+    ) {
         let gain = halo_gain(self.glow_t);
-        let jx = self.glow_jitter[0] * size * 0.05;
-        let jy = self.glow_jitter[1] * size * 0.05;
+        let (jx, jy) = if drift {
+            (
+                self.glow_jitter[0] * size * 0.05,
+                self.glow_jitter[1] * size * 0.05,
+            )
+        } else {
+            (0.0, 0.0)
+        };
         for (scale, alpha) in TEXT_HALO {
             self.draw_tabular(
                 ctx,
@@ -3693,11 +3740,13 @@ impl TunerUi {
         }
         ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
         // The centre's note: the fact itself, haloed the way the tube's
-        // readouts are, and struck in the face's live colour while a
-        // string answers for it. Half a radius under the hub — the middle
-        // of the lower radius, the dial's own still point well clear of
-        // the ticks' feet and the needle's swing.
-        self.glow_tabular(
+        // readouts are and struck in the face's live colour while a
+        // string answers for it — but standing still. The glow's drift
+        // belongs to the tube; a dial's fact holds its place and merely
+        // breathes. Half a radius under the hub — the middle of the
+        // lower radius, the dial's own still point well clear of the
+        // ticks' feet and the needle's swing.
+        self.glow_tabular_still(
             ctx,
             at[0],
             at[1] - r * 0.5,
@@ -3869,7 +3918,7 @@ impl TunerUi {
             Dropdown::Tuning => self.tuning().name.to_owned(),
             Dropdown::Mode => {
                 if self.tuner_mode() == TunerMode::Strings {
-                    "Chromatic +".into()
+                    "Guided".into()
                 } else {
                     "Chromatic".into()
                 }
