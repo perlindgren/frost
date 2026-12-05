@@ -406,6 +406,11 @@ const COUNT_SILL: f32 = 10.8;
 /// touches neither — the ruler was already laid out to hold them.
 const TUBE_LINE_UP: f32 = WAVE_CY + HALF_WAVE;
 const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
+/// The oscilloscope's upper grid rule, one [`GRID_STEP`] above its
+/// middle line: the frequency prints at this height in the left column
+/// and the guided face's tuning word sits its answer across the spine,
+/// so the two read as one row of the grid.
+const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// The stepped falloff a lit dial word draws behind itself before its
 /// core pass. Text cannot ride frost's bloom — the bloom reads a scene
 /// node's emission, and canvas text has none — so the halo is *stepped*
@@ -435,8 +440,8 @@ fn halo_gain(t: f32) -> f32 {
 /// The columns flanking the ring: their centre line and the two row heights
 /// on either side of the ring's centre (+56.5), and the largest tabular
 /// pitch a column can print and still stop short of ring ink on one side and
-/// the window margin on the other — a pair of nine-slot rows (`832.1 Hz` and
-/// `A4 440 Hz`) reaching ±294 with seventeen units of margin left, twenty-two
+/// the window margin on the other — a pair of eight-slot rows (`832.1 Hz` and
+/// `A4 440Hz`) reaching ±294 with seventeen units of margin left, twenty-two
 /// clear of the ring. [`ROW_REACH`] is that same line at the bottom of the
 /// canvas: with the pair down to one rail — a tuner passes its signal through,
 /// so the second bar only ever echoed the first — the row measures itself
@@ -1829,10 +1834,10 @@ impl Process for TunerUi {
                 self.calm_tabular(
                     ctx,
                     -column_x,
-                    (WAVE_CY + GRID_STEP) * fit,
+                    GRID_RULE_UP * fit,
                     &freq_s,
                     Some('.'),
-                    26.0 * fit,
+                    SHOULDER_TEXT * fit,
                     550.0,
                     FG,
                     0.2,
@@ -1860,15 +1865,16 @@ impl Process for TunerUi {
                 DIM,
                 0.2,
             );
-            // The tuning, one seat under the face's word — this face's
-            // one added option: what the dial expects to hear. Its
-            // click opens the dropdown the face's whole tuning story
-            // hangs from — the dial's strings ARE this row's tuning,
-            // frame by frame.
+            // The tuning, on the grid's upper rule - the frequency's
+            // answer across the spine, one row and one size with it,
+            // under the face's word. This face's one added option:
+            // what the dial expects to hear. Its click opens the
+            // dropdown the face's whole tuning story hangs from - the
+            // dial's strings ARE this row's tuning, frame by frame.
             self.draw_tabular(
                 ctx,
                 column_x,
-                column_top,
+                GRID_RULE_UP * fit,
                 self.tuning().name,
                 None,
                 SHOULDER_TEXT * fit,
@@ -2013,7 +2019,7 @@ impl Process for TunerUi {
             Some(Dropdown::GaugeCurve)
         } else if point_in(mouse, -column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::A4)
-        } else if dials && point_in(mouse, column_x, column_top, 78.0 * fit, 16.0 * fit) {
+        } else if dials && point_in(mouse, column_x, GRID_RULE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Tuning)
         } else if point_in(mouse, column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Mode)
@@ -2464,14 +2470,14 @@ fn frequency_readout(frequency: Option<f64>) -> String {
     format!("{frequency} Hz")
 }
 
-/// The reference column: `A4 440 Hz`. The reference is always three digits —
-/// the parameter runs 415 to 466 Hz — so this cell is nine slots wide at
+/// The reference column: `A4 440Hz`. The reference is always three digits —
+/// the parameter runs 415 to 466 Hz — so this cell is eight slots wide at
 /// every setting and nothing inside it ever changes length. It is drawn on
 /// its own centre rather than pivoted on a glyph: raising the pitch to 442
 /// swaps one digit in its own slot, the label and the unit hold theirs, and
 /// the cell's outer edges land where the frequency column's already land.
 fn a4_readout(a4: f64) -> String {
-    format!("A4 {a4:.0} Hz")
+    format!("A4 {a4:.0}Hz")
 }
 
 /// Where the preset name is printed and how wide it may run: centred on the
@@ -3244,7 +3250,7 @@ impl TunerUi {
                 .collect(),
             Dropdown::A4 => A4_OPTIONS
                 .iter()
-                .map(|v| (format!("{v:.0} Hz"), format!("{v:.0}")))
+                .map(|v| (format!("{v:.0}Hz"), format!("{v:.0}")))
                 .collect(),
             Dropdown::InTune => IN_TUNE_OPTIONS
                 .iter()
@@ -3455,6 +3461,14 @@ impl TunerUi {
         };
         let (items, default) = self.dropdown_rows(dd);
         let selected = self.selected_index(dd);
+        // The A4's header names its setting by reading it: the box is
+        // about one number, and it reads "A4 440Hz" - the same spelling
+        // the shoulder wears. Every other dropdown keeps its title.
+        let head = if dd == Dropdown::A4 {
+            format!("A4 {:.0}Hz", self.shared.a4_ref())
+        } else {
+            setting_name(dd).to_owned()
+        };
         let response = nice_common::dropdown::draw_dropdown(
             ctx,
             &self.font,
@@ -3466,7 +3480,7 @@ impl TunerUi {
             &items,
             selected,
             &default,
-            setting_name(dd),
+            &head,
             self.settings.backend.as_deref() == Some("jack")
                 && matches!(dd, Dropdown::Input | Dropdown::Output | Dropdown::OutputCh),
             &mut self.list_scroll,
@@ -4894,7 +4908,7 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_TOP, COLUMN_X, COUNT_DEGREES, COUNT_SILL, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX,
+        COLUMN_X, COUNT_DEGREES, COUNT_SILL, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX, GRID_RULE_UP,
         LABEL_PX, POINTER_PX, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, WORD_PX,
         clear_tuned, detent_at, halo_gain, string_angle, string_slot, tuning_by_name,
         tuning_strings,
@@ -6217,21 +6231,23 @@ mod tests {
 
     #[test]
     fn the_reference_column_never_stirs_whatever_the_pitch_is_set_to() {
-        // `A4`, three digits, `Hz`: nine slots at every setting the parameter
+        // `A4`, three digits, `Hz`: eight slots at every setting the parameter
         // allows (it runs 415 to 466), so centring the run of slots holds the
         // label and the unit still while the digits swap in place.
         for a4 in [415.0, 440.0, 440.5, 442.0, 466.0] {
-            assert_eq!(a4_readout(a4).chars().count(), 9, "{a4}");
+            assert_eq!(a4_readout(a4).chars().count(), 8, "{a4}");
         }
-        assert_eq!(a4_readout(440.0), "A4 440 Hz");
+        assert_eq!(a4_readout(440.0), "A4 440Hz");
         let offsets = |glyphs: &[(char, f32)]| glyphs.iter().map(|(_, x)| *x).collect::<Vec<_>>();
         let base: Vec<_> = tabular_glyphs(&a4_readout(440.0), 12.0, None).collect();
         let raised: Vec<_> = tabular_glyphs(&a4_readout(432.0), 12.0, None).collect();
         assert_eq!(offsets(&base), offsets(&raised));
-        // Nine slots at pitch 12 reach ±48 either way of the column's centre.
+        // Eight slots at pitch 12 reach ±42 either way of the column's
+        // centre: one slot narrower than the nine-slot frequency cell
+        // it once balanced, and still centred on the spine.
         assert_eq!(
             (base.first().unwrap().1, base.last().unwrap().1),
-            (-48.0, 48.0),
+            (-42.0, 42.0),
             "centred, and no wider than the frequency column beside it"
         );
         // Spaces hold a slot without being drawn.
@@ -6715,12 +6731,13 @@ mod tests {
         );
     }
 
-    /// The rule's words and the guided face's tuning print at one size,
-    /// and the size is pinned by the family's longest member: Bass
-    /// Standard — thirteen tabular slots — must end on its seat's own
-    /// click box and short of the design frame. The longest row stands
-    /// on the worse line, the lower seat nearer the ring; the nine-slot
-    /// name keeps the rule, where the glass recedes.
+    /// The rule's words, the guided face's tuning and the frequency all
+    /// print at one size, and the size is pinned by the family's longest
+    /// member: Bass Standard — thirteen tabular slots — must end on its
+    /// seat's own click box and short of the design frame. The longest
+    /// row stands on the worse line, the tuning's seat on the upper grid
+    /// rule, nearer the ring than the rule itself; the nine-slot name
+    /// keeps the rule, where the glass recedes.
     #[test]
     fn the_widest_row_fits_its_shoulder() {
         let widest = TUNINGS
@@ -6731,7 +6748,7 @@ mod tests {
         assert_eq!(widest, 13, "Bass Standard is the family's longest word");
         let name = "Chromatic".chars().count() as f32;
         assert_eq!(name, 9.0, "the face's name, at nine slots");
-        assert_eq!(a4_readout(440.0).chars().count(), 9);
+        assert_eq!(a4_readout(440.0).chars().count(), 8);
         let half = 0.3 * SHOULDER_TEXT * widest as f32;
         let shorter = 0.3 * SHOULDER_TEXT * name;
         assert!(half <= 78.0, "the ink ends on the seat's own click box");
@@ -6742,10 +6759,10 @@ mod tests {
         // Both lines walk the glass: chrome (ring, collar, stroke)
         // reckoned inside eight units of RING_R, each word's box at its
         // worst point — the bottom edge, nearest the ring's centre.
-        // The longest row stands on the worse line, the lower seat.
+        // The longest row stands on the worse line, the tuning's seat.
         let reach = RING_R + 8.0;
         let hh = 0.36 * SHOULDER_TEXT;
-        let low_chord = (reach * reach - ((COLUMN_TOP - WAVE_CY) - hh).powi(2)).sqrt();
+        let low_chord = (reach * reach - ((GRID_RULE_UP - WAVE_CY) - hh).powi(2)).sqrt();
         assert!(
             COLUMN_X - half >= low_chord + 2.0,
             "the lower seat's longest row clears the nearer glass: {} against {}",
