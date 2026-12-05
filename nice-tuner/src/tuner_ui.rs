@@ -2080,7 +2080,12 @@ impl Process for TunerUi {
                             if cleared == done.len() {
                                 "TUNE-IN  in tune, double-click to restart tuning".to_owned()
                             } else {
-                                format!("TUNE-IN  {} of {} strings cleared", cleared, done.len())
+                                format!(
+                                    "TUNE-IN  {} of {} strings cleared, \
+                                     double-click to restart tuning",
+                                    cleared,
+                                    done.len()
+                                )
                             }
                         }
                     };
