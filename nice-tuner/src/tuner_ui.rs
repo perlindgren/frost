@@ -27,7 +27,7 @@
 //! wear dials: the count dial (4 right, 6 up, 7 mid-left, 8 far left) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! expected names — `E2` to `E4` on the standard six — horseshod from due
-//! south-west to due south-east around the latched note in its centre.
+//! south-west to due south-east around the latched note in its open south.
 //! A double-click on the note dial starts a tune-in session; every name
 //! cleared is one string the instrument answers, and all clear is what
 //! in tune looks like.
@@ -3727,34 +3727,26 @@ impl TunerUi {
         ctx.circle(at[0], at[1], 3.5 * fit, AMBER, 0.22);
     }
 
-    /// Where the fanned names stand: the mid-fan radius — where the
-    /// ticks' feet used to be — on a roomy fan, and two hundredths
-    /// further out when seven or eight names share the horseshoe, to
-    /// keep the dense fan's inner row clear of the centre's reading.
-    fn dial_name_r(count: usize) -> f32 {
-        if count >= 7 { 0.86 } else { 0.84 }
+    /// How the fanned names are spelled: two and a half dozen units on
+    /// the roomy fans, two and a quarter when seven or eight share the
+    /// horseshoe and stand nearer the centre's reading. The struck name
+    /// grows no size — colour and weight carry the indication — because
+    /// every seat must stay clear of the word in the south.
+    fn dial_name_size(count: usize) -> f32 {
+        if count >= 7 { 22.0 } else { 24.0 }
     }
 
-    /// How the fanned names are spelled: two dozen units, and the
-    /// struck one bolder still. The size bump the roomy fans give the
-    /// struck name (20 → 22) is the one thing a dense fan cannot afford
-    /// toward the centre's reading; there the colour and weight carry
-    /// the indication alone.
-    fn dial_name_size(count: usize, active: bool) -> f32 {
-        if count >= 7 {
-            20.0
-        } else if active {
-            22.0
-        } else {
-            20.0
-        }
-    }
+    /// The fanned names' radius: far out toward the ring for
+    /// readability, near enough that the widest three-glyph name and
+    /// the centre's word in the open south never crowd.
+    const DIAL_NAME_R: f32 = 0.86;
 
     /// The note dial: what the instrument just heard, told against the
     /// tuning. The strings fan across the dial's top - the neck laid out
     /// low to high, the lowest string at the left - as the note names
     /// they expect, `E2` to `E4` on the standard six and whatever the
-    /// chosen tuning spells; the centre wears the note the latch caught,
+    /// chosen tuning spells; the horseshoe's open south wears the note
+    /// the latch caught,
     /// `E2` or `E#2` when nobody's string was struck. A session started
     /// by double-click lights every name in the enabled colour; a string
     /// brought in tune goes back dimmer than it was - cleared is spent -
@@ -3783,26 +3775,27 @@ impl TunerUi {
             let done = session.as_deref().is_some_and(|s| s.get(i) == Some(&true));
             let active = slot == Some(i);
             let color = if done {
-                Color { a: 0.30, ..GRID }
+                Color { a: 0.45, ..GRID }
             } else if session.is_some() {
                 AMBER
             } else {
-                Color { a: 0.70, ..DIM }
+                Color { a: 0.95, ..DIM }
             };
-            // The name stands where the tick did — the mid-fan radius,
-            // widened a hair for a dense fan — and wears the tick's
-            // light: spent once cleared, amber through a live session,
-            // chrome at rest. The struck string's name takes the
-            // needle's own ink and the bolder body, so the arc says
-            // which one it is pointing at.
-            let at_word = polar(at, deg, r * Self::dial_name_r(count));
+            // The name stands well out toward the ring — these are the
+            // words you tune to, and dim chrome they were not — and
+            // wears the tick's old light: spent once cleared, amber
+            // through a live session, wire at rest. The struck string's
+            // name takes the needle's own ink and the bolder body; it
+            // grows no size, so every seat stays clear of the word in
+            // the south.
+            let at_word = polar(at, deg, r * Self::DIAL_NAME_R);
             ctx.text(
                 at_word[0],
                 at_word[1],
                 &font,
                 dial.words.get(i).map(String::as_str).unwrap_or(""),
-                Self::dial_name_size(count, active) * fit,
-                if active { 700.0 } else { 550.0 },
+                Self::dial_name_size(count) * fit,
+                if active { 700.0 } else { 600.0 },
                 if active { main } else { color },
                 0.2,
             );
@@ -3817,19 +3810,18 @@ impl TunerUi {
         // readouts are and struck in the face's live colour while a
         // string answers for it — but standing still. The glow's drift
         // belongs to the tube; a dial's fact holds its place and merely
-        // breathes. A third of a radius above the hub: high enough that
-        // the needle's tip always stops under it, low and small enough
-        // that no name on the densest fan crowds its ink — the horseshoe
-        // seats the fan's outermost names at the dial's south-west and
-        // south-east, and this is the seat the tests found clear of both
-        // the names and every needle the dial can point.
+        // breathes. It sits in the horseshoe's open south, sixty-two
+        // hundredths of a radius below the hub: midway between the two
+        // end names, where the fan never reaches, with the hub above it
+        // and every needle stopping short — the one seat the dial's own
+        // clearance test proves free of both names and needles.
         self.glow_tabular_still(
             ctx,
             at[0],
-            at[1] - r * 0.36,
+            at[1] - r * 0.62,
             label,
             None,
-            26.0 * fit,
+            24.0 * fit,
             600.0,
             if slot.is_some() { main } else { FG },
             0.25,
@@ -5107,50 +5099,42 @@ mod tests {
     }
 
     /// The horseshoe's seats and the centre's reading are ink-apart at
-    /// every count and every needle. With the anchors at 225° and −45°
-    /// the names stand clear of the note in the middle: box the centre
-    /// at its seat (a third of a radius above the hub, three glyphs of
-    /// tabular at 26), box every name at the radius and size the dial
-    /// actually draws it at — the struck name's size bump included —
-    /// and box every needle tip. No box pairs overlap at 4, 6, 7 or 8
-    /// strings: the centre reads, the fan names, the needle points, and
-    /// the three never share a pixel.
+    /// every count. The word sits in the horseshoe's open south —
+    /// sixty-two hundredths of a radius below the hub, midway between
+    /// the two end names — and every name box, three glyphs wide
+    /// because sharp-spelled strings exist, is separated from it on at
+    /// least one axis; so is every needle tip that points at a name.
+    /// The centre reads, the fan names, the needle points, and the
+    /// three never share a pixel at 4, 6, 7 or 8 strings.
     #[test]
     fn the_fan_never_walks_over_the_centre_s_reading() {
         // The face's own arithmetic: tabular slots are 0.6 of the size,
-        // FiraCode's caps are 0.72 of it, and the needle is 3 wide.
-        let slot = |s: f64| 0.6 * s / 2.0;
-        let cap = |s: f64| 0.72 * s / 2.0;
+        // FiraCode's caps are 0.72 of it, the needle is 3 wide, and the
+        // word is three glyphs of 24 at its widest.
         let r = f64::from(super::DIAL_R);
-        let centre = [0.0, f64::from(super::DIAL_CY) - 0.36 * r];
-        let word = (slot(26.0) * 3.0, cap(26.0));
+        let word_y = -0.62 * r;
+        let word_hw = 0.6 * 24.0 * 1.5;
+        let word_hh = 0.72 * 24.0 / 2.0;
         for count in [4usize, 6, 7, 8] {
             let count = std::hint::black_box(count);
-            let name_r = f64::from(TunerUi::dial_name_r(count)) * r;
+            let name_r = f64::from(TunerUi::DIAL_NAME_R) * r;
+            let s = f64::from(TunerUi::dial_name_size(count));
+            let name_hw = 0.6 * s * 1.5;
+            let name_hh = 0.72 * s / 2.0;
             for i in 0..count {
                 let th = f64::from(string_angle(i, count)).to_radians();
-                let p = [
-                    name_r * th.cos(),
-                    f64::from(super::DIAL_CY) - name_r * th.sin(),
-                ];
-                let hw = slot(f64::from(TunerUi::dial_name_size(count, true)));
-                let hh = cap(f64::from(TunerUi::dial_name_size(count, true)));
+                // polar(), frost's y up: the names hang around the top
+                // and the word sits south of the hub.
+                let p = [name_r * th.cos(), name_r * th.sin()];
                 assert!(
-                    (p[0] - centre[0]).abs() > word.0 + hw
-                        || (p[1] - centre[1]).abs() > word.1 + hh,
+                    p[0].abs() > word_hw + name_hw || (p[1] - word_y).abs() > word_hh + name_hh,
                     "the {count}-string name {i} at ({}, {}) crowds the centre",
                     p[0],
                     p[1]
                 );
-                // And the needle that points at it stops short of the
-                // centre's ink too: its tip is a disc of its half-width.
-                let tip = [
-                    0.58 * r * th.cos(),
-                    f64::from(super::DIAL_CY) - 0.58 * r * th.sin(),
-                ];
+                let tip = [0.58 * r * th.cos(), 0.58 * r * th.sin()];
                 assert!(
-                    (tip[0] - centre[0]).abs() > word.0 + 1.5
-                        || (tip[1] - centre[1]).abs() > word.1 + 1.5,
+                    tip[0].abs() > word_hw + 1.5 || (tip[1] - word_y).abs() > word_hh + 1.5,
                     "the needle at name {i} of {count} stabs the centre's word"
                 );
             }
