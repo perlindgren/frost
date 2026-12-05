@@ -24,7 +24,7 @@
 //! the cents on its lower, each haloed like the phosphor, and the reference
 //! rides the frequency's line out on the shoulder, the tuning's name one seat
 //! under it. The shoulders
-//! wear dials: the count dial (8 far left, 7, 6 up, 5, 4 right) over
+//! wear dials: the count dial (4 far left, 5, 6 up, 7, 8 right) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! expected names — `E2` to `E4` on the standard six — horseshod from due
 //! south-west to due south-east around the latched note in its open south.
@@ -484,11 +484,12 @@ pub(crate) enum TunerMode {
     Strings,
 }
 
-/// The string counts the dial offers, left to right across its top: 8 at
-/// the far left, 7, 6 up, 5, 4 at the right. Which NOTES those strings
-/// carry is the tuning's business, not the dial's — B4 on a bass row is
-/// E1 to G2, on a guitar row the four lowest of the six.
-const COUNT_DEGREES: [(u8, f32); 5] = [(4, 0.0), (5, 45.0), (6, 90.0), (7, 135.0), (8, 180.0)];
+/// The string counts the dial offers, left to right across its top: 4 at
+/// the far left, ascending to 8 at the right — a number line, low to
+/// high like the note dial's fan. Which NOTES those strings carry is the
+/// tuning's business, not the dial's — four on a bass row is E1 to G2,
+/// on a guitar row the four lowest of the six.
+const COUNT_DEGREES: [(u8, f32); 5] = [(4, 180.0), (5, 135.0), (6, 90.0), (7, 45.0), (8, 0.0)];
 
 /// The dial's remembered instrument: the tuning and count it was built
 /// for — the cache key spelled beside its answer — the expected notes
@@ -3734,7 +3735,7 @@ impl TunerUi {
 
     /// The count dial: what instrument the face is aimed at. Sturdy by
     /// request — a pit, a rim, the five counts spelled as digits on the
-    /// arc the dial turns across (8 far left, 7, 6 up, 5, 4 right), and
+    /// arc the dial turns across (4 far left, 5, 6 up, 7, 8 right), and
     /// a pointer standing on the current one. The digit stands in the
     /// enabled colour with a bolder body; the others wait in chrome.
     fn draw_count_dial(&self, ctx: &mut Context, at: [f32; 2], fit: f32, count: u8) {
@@ -6480,7 +6481,7 @@ mod tests {
 
     // ---- string mode ------------------------------------------------------
 
-    /// The count dial's five detents — 8 far left, 7, 6 up, 5, 4 right —
+    /// The count dial's five detents — 4 far left, 5, 6 up, 7, 8 right —
     /// answer wherever the hand asks, mirror included: a hand reaching
     /// under the centre is aiming at that side. Exact ties fall to the
     /// smaller count.
@@ -6490,24 +6491,24 @@ mod tests {
             let r = deg.to_radians();
             detent_at(r.cos(), r.sin())
         };
-        assert_eq!(detent(0.0), 4);
-        assert_eq!(detent(45.0), 5);
+        assert_eq!(detent(180.0), 4);
+        assert_eq!(detent(135.0), 5);
         assert_eq!(detent(90.0), 6);
-        assert_eq!(detent(135.0), 7);
-        assert_eq!(detent(180.0), 8);
+        assert_eq!(detent(45.0), 7);
+        assert_eq!(detent(0.0), 8);
         assert_eq!(detent(-90.0), 6, "below the centre answers the same side");
-        assert_eq!(detent(-135.0), 7);
-        assert_eq!(detent(22.5), 4, "dead between 4 and 5 falls to the smaller");
-        assert_eq!(detent(67.5), 5, "dead between 5 and 6 falls to the smaller");
+        assert_eq!(detent(-135.0), 5);
+        assert_eq!(detent(22.5), 7, "dead between 7 and 8 falls to the smaller");
+        assert_eq!(detent(67.5), 6, "dead between 6 and 7 falls to the smaller");
         assert_eq!(
             detent(112.5),
-            6,
-            "dead between 6 and 7 falls to the smaller"
+            5,
+            "dead between 5 and 6 falls to the smaller"
         );
         assert_eq!(
             detent(157.5),
-            7,
-            "dead between 7 and 8 falls to the smaller"
+            4,
+            "dead between 4 and 5 falls to the smaller"
         );
     }
 
@@ -6802,13 +6803,13 @@ mod tests {
         assert_eq!(dial_hit(None, count_at, note_at, DIAL_R), None);
         assert_eq!(
             dial_hit(
-                Some([count_at[0] + DIAL_R * 0.9, count_at[1]]),
+                Some([count_at[0] - DIAL_R * 0.9, count_at[1]]),
                 count_at,
                 note_at,
                 DIAL_R
             ),
             Some(Dial::Count(4)),
-            "the count dial's right-hand detent"
+            "the count dial's left-hand detent"
         );
         assert_eq!(
             dial_hit(Some(note_at), count_at, note_at, DIAL_R),
