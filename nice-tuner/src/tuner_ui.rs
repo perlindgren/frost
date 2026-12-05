@@ -1659,29 +1659,34 @@ impl Process for TunerUi {
             // row reads as one pair, what was struck and what it was
             // struck against — well above the dial below it; where the
             // reference truly belongs is still undecided. The note has
-            // left the face for the dial's centre.
-            self.glow_tabular(
-                ctx,
-                0.0,
-                TUBE_LINE_UP * fit,
-                &freq_s,
-                Some('.'),
-                26.0 * fit,
-                550.0,
-                FG,
-                0.25,
-            );
-            self.glow_tabular(
-                ctx,
-                0.0,
-                TUBE_LINE_DOWN * fit,
-                &cents_s,
-                Some('.'),
-                30.0 * fit,
-                600.0,
-                main,
-                0.25,
-            );
+            // left the face for the dial's centre. And with no signal
+            // there is nothing to light: the glass stays bare — pit,
+            // rules, ring, chrome — rather than glowing a confident dash.
+            // The readouts return with the reading, not a frame before.
+            if signal {
+                self.glow_tabular(
+                    ctx,
+                    0.0,
+                    TUBE_LINE_UP * fit,
+                    &freq_s,
+                    Some('.'),
+                    26.0 * fit,
+                    550.0,
+                    FG,
+                    0.25,
+                );
+                self.glow_tabular(
+                    ctx,
+                    0.0,
+                    TUBE_LINE_DOWN * fit,
+                    &cents_s,
+                    Some('.'),
+                    30.0 * fit,
+                    600.0,
+                    main,
+                    0.25,
+                );
+            }
             self.draw_tabular(
                 ctx,
                 column_x,
