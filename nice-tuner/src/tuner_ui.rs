@@ -1836,15 +1836,16 @@ impl Process for TunerUi {
             );
         }
         // The face's own name, on the rule's right shoulder in both
-        // faces, at the one common size and in the same halo the live
-        // words wear — the whole lit family reads as one dress. A click
-        // here switches faces, the same rising-edge flip F2 carries. It
-        // stands in both modes by necessity — a switch you can only
-        // reach from one side of the door is not a switch — and at the
-        // one pixel in both, the reference mirroring it from the rule's
-        // left shoulder; the hand learns one place for each and keeps it
-        // across the flip.
-        self.glow_tabular_still(
+        // faces, at the one common size: a click here switches faces,
+        // the same rising-edge flip F2 carries. It stands in both modes
+        // by necessity — a switch you can only reach from one side of
+        // the door is not a switch — and at the one pixel in both, the
+        // reference mirroring it from the rule's left shoulder; the
+        // hand learns one place for each and keeps it across the flip.
+        // It prints flat, like the reference and the tuning: the glow
+        // is the dress of the live words only — the note, the
+        // frequency, the cents.
+        self.draw_tabular(
             ctx,
             column_x,
             TUBE_LINE_UP * fit,
