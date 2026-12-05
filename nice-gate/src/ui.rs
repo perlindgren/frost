@@ -273,6 +273,16 @@ fn y_of_db(db: f32) -> f32 {
     CRT_BOTTOM + t.clamp(0.0, 1.0) * (CRT_TOP - CRT_BOTTOM)
 }
 
+/// The follower's number as the strip shows it: whole decibels, and
+/// never the trouble called negative zero. The guard is `== 0.0`, which
+/// catches both zeroes and only them — a `max(0.0)` would pass for the
+/// same tidiness and silence every honest negative on its way past.
+fn level_word(level: f32) -> String {
+    let shown = level.round();
+    let shown = if shown == 0.0 { 0.0 } else { shown };
+    format!("{shown:.0}")
+}
+
 /// The door line the pointer asked for: a click at the CRT's top sets the
 /// door at full scale, one at the bottom buries it at the floor.
 fn db_of_y(y: f32) -> f32 {
@@ -1429,8 +1439,7 @@ impl Process for GateUi {
         // trace, so phosphor never comes over it; when it passes a rule
         // caption mid-strip, the legend is MUTED and the readout is not.
         let level_y = y_of_db(level) * fit;
-        let shown = level.round().max(0.0);
-        let level_word = format!("{shown:.0}");
+        let level_word = level_word(level);
         self.number_right(
             ctx,
             (CRT_CX - CRT_HALF - 16.0) * fit,
@@ -1890,6 +1899,20 @@ mod tests {
                 "rule {rule} says {caption}, the ladder says {rung}"
             );
         }
+    }
+
+    #[test]
+    fn the_follower_reads_whole_decibels_never_negative_zero() {
+        // The strip's number is the meter, so it must tell the truth at
+        // every rung: whole decibels on the way down, a bare `0` at full
+        // scale (not `-0`), and never the zero that a careless `max`
+        // hands back for every level under full scale.
+        assert_eq!(level_word(0.0), "0");
+        assert_eq!(level_word(-0.0), "0");
+        assert_eq!(level_word(-0.4), "0");
+        assert_eq!(level_word(-24.3), "-24");
+        assert_eq!(level_word(-51.6), "-52");
+        assert_eq!(level_word(dsp::FLOOR_DB), "-96");
     }
 
     #[test]
