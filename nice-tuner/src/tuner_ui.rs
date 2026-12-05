@@ -27,8 +27,10 @@
 //! the spine. One seat law rules both faces: every word they share —
 //! reference, face's word, frequency, cents, latched note — prints at
 //! one pixel and one size, and what Guided adds is only ever more, so
-//! the flip between faces moves nothing. The two live numbers stand in
-//! the left column, flat and still: the frequency one grid step above
+//! the flip between faces moves nothing. The three facts the detector
+//! finds — frequency, cents and the latched note — wear a faint,
+//! breathing halo and never move; the rest print in quiet ink. They
+//! stand: the frequency one grid step above
 //! the osc's middle, the cents on the dials' foot row; the note answers
 //! across the spine where the note dial wears it at six. Guided's
 //! shoulders wear the dials: the count dial (its digits standing 4 at
@@ -418,15 +420,29 @@ const TUBE_LINE_DOWN: f32 = WAVE_CY - HALF_WAVE;
 const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// The stepped falloff a lit word draws behind itself before its
 /// core pass — the latched note and the column's two live readings,
-/// all three alike. Text cannot ride frost's bloom — the bloom reads a scene
-/// node's emission, and canvas text has none — so the halo is *stepped*
-/// exactly as the phosphor is: the same words wider and dimmer, the hot
-/// core last, three draws for a lit numeral. Air rather than band — the
-/// growth is barely a size, so the halo hugs its numeral instead of
-/// echoing it — and every pass holds a constant alpha on the word's
-/// exact pixels: an instrument's fact neither flickers nor leaves its
-/// place.
-const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
+/// all three alike. Text cannot ride frost's bloom — the bloom reads a
+/// scene node's emission, and canvas text has none — so the halo is
+/// *stepped* exactly as the phosphor is: the same words a little
+/// wider and dimmer behind the hot core, three draws for a lit
+/// numeral. Air rather than band — the widest pass grows a twentieth
+/// of the size, so the halo hugs its numeral instead of echoing it —
+/// and the halo passes breathe under [`halo_gain`]'s faint flicker
+/// while the core and every pixel's place stay dead steady: the light
+/// is never quite still, and a fact never leaves its place.
+const TEXT_HALO: [(f32, f32); 2] = [(1.05, 0.06), (1.02, 0.11)];
+
+/// The lit halo's faint flicker at second `t`: two sines that never
+/// align, a nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±17 % of
+/// nominal — a quarter of what the old CRT dress wore, because this
+/// light is an afterglow, not a discharge. The halo alphas ride it;
+/// the core and the word's pixels never do. Both rates complete
+/// whole cycles in the folded clock's window, so the fold leaves no
+/// jump in the breath.
+fn halo_gain(t: f32) -> f32 {
+    let roll = (t * 2.9).fract() * std::f32::consts::TAU;
+    let buzz = (t * 8.3 + 0.9).fract() * std::f32::consts::TAU;
+    1.0 + 0.10 * roll.sin() + 0.07 * buzz.sin()
+}
 
 /// The columns flanking the ring — the spines every word on either side
 /// of the glass centres on, in both faces — and the largest tabular
@@ -840,6 +856,13 @@ pub struct TunerUi {
     note_dial_click_ms: u64,
     /// Rising-edge memory for F2 - the keyboard shortcut for the mode row.
     f2_held: bool,
+    /// The halo clock in seconds, folded to a thousand so the sines'
+    /// arguments keep their fractions: the lit words' halo breathes
+    /// against this (see [`halo_gain`]), and an unfolded epoch would
+    /// have f32 rounding off the fraction long before a flicker ever
+    /// formed. The core text left this clock behind when the drift
+    /// retired — only the halo still rides it.
+    glow_t: f32,
     // ---- undo: what has been done at this window's controls ----
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin: a reopened editor is a new piece of work, and it starts
@@ -986,6 +1009,7 @@ impl TunerUi {
             dial_words: None,
             note_dial_click_ms: 0,
             f2_held: false,
+            glow_t: 0.0,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
@@ -1327,6 +1351,12 @@ impl Process for TunerUi {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let signal = last_ms != 0 && now_ms.saturating_sub(last_ms) < 500;
+        // The halo clock: folded to a thousand seconds so the sines'
+        // arguments keep their fractions, and both flicker rates (2.9
+        // and 8.3 Hz) complete whole cycles in that window — the fold
+        // leaves no jump in the breath. Only the lit words' halo reads
+        // this; every core pass and every pixel's place is steady.
+        self.glow_t = (now_ms % 1_000_000) as f32 / 1000.0;
 
         // ---- note latch / stability ---------------------------------------
         if let Some(note) = signal.then(|| freq_to_note(freq, a4)) {
@@ -1747,8 +1777,9 @@ impl Process for TunerUi {
         let a4_s = a4_readout(a4);
         if signal {
             // The two live readings wear the note's halo: the same
-            // three steady passes, constant alpha on exact pixels —
-            // the column reads as one family of lit glass, not print.
+            // three passes on exact pixels — the halo breathing
+            // faintly, the core fixed — so the column reads as one
+            // family of lit glass, not print.
             self.glow_tabular_still(
                 ctx,
                 -column_x,
@@ -3683,13 +3714,14 @@ impl TunerUi {
         }
     }
 
-    /// Tabular numerals under a still halo, parked on exact pixels:
-    /// the same words a size wider and dimmer behind the core pass,
-    /// stepped the way the trace's bleed is stepped. Text carries no
-    /// emission for frost's bloom to read, so the halo is drawn, not
-    /// lit — and every pass holds a constant alpha on the word's exact
-    /// pixels. The dial's centre is an instrument's fact, not the
-    /// tube's glow: it neither flickers nor flinches.
+    /// Tabular numerals under a breathing halo, parked on exact
+    /// pixels: the same words a little wider and dimmer behind the
+    /// core pass, stepped the way the trace's bleed is stepped. Text
+    /// carries no emission for frost's bloom to read, so the halo is
+    /// drawn, not lit — and the halo passes breathe faintly under
+    /// [`halo_gain`] while the core holds its alpha and every pass
+    /// holds its pixel. The detected fact neither drifts nor flinches;
+    /// only its light moves, and only a little.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_tabular_still(
         &self,
@@ -3706,10 +3738,10 @@ impl TunerUi {
         self.glow_passes(ctx, cx, cy, text, anchor, size, weight, color, z);
     }
 
-    /// The passes behind the lit dial word: stepped halo, hot core,
-    /// every alpha constant, every pass on the word's exact pixels.
-    /// The glow is print under the numeral now, not light off the
-    /// glass — steady as the fact it spells.
+    /// The passes behind a lit word: stepped halo, hot core, every
+    /// pass on the word's exact pixels. The halo alphas ride
+    /// [`halo_gain`]'s faint flicker; the core's alpha is the colour
+    /// it was given. What breathes is the afterglow, never the fact.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_passes(
         &self,
@@ -3723,6 +3755,7 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
+        let gain = halo_gain(self.glow_t);
         for (scale, alpha) in TEXT_HALO {
             self.draw_tabular(
                 ctx,
@@ -3732,7 +3765,10 @@ impl TunerUi {
                 anchor,
                 size * scale,
                 weight,
-                Color { a: alpha, ..color },
+                Color {
+                    a: alpha * gain,
+                    ..color
+                },
                 z,
             );
         }
@@ -3877,9 +3913,10 @@ impl TunerUi {
     }
 
     /// The latched note: the fact itself, haloed the way the column's
-    /// two live readings are — three steady passes, constant alpha, on
-    /// the letters' exact pixels; a fact neither flickers nor flinches
-    /// about what was struck. Struck in the face's live colour
+    /// two live readings are — three passes on the letters' exact
+    /// pixels, the halo breathing faintly, the core and its place
+    /// fixed; a fact neither drifts nor flinches about what was
+    /// struck. Struck in the face's live colour
     /// while a string answers for it, quiet ink while none does. Both
     /// faces print it from this one call at this one seat — a `WORD_PX`
     /// below the dial's hub — so Guided wears the dial around the word
@@ -4935,7 +4972,8 @@ mod tests {
     use super::{
         COLUMN_X, COUNT_DEGREES, COUNT_SILL, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX, GRID_RULE_UP,
         LABEL_PX, POINTER_PX, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, WORD_PX,
-        clear_tuned, detent_at, string_angle, string_slot, tuning_by_name, tuning_strings,
+        clear_tuned, detent_at, halo_gain, string_angle, string_slot, tuning_by_name,
+        tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -7171,18 +7209,21 @@ mod tests {
         );
     }
 
-    /// The lit text's halo is air. No pass reaches the phosphor's
-    /// middle stroke — a numeral wears a glow, not a coat — and its
-    /// offset is a tenth of a size, hugging the word instead of echoing
-    /// it. And that is all it is: three steady passes of constant
-    /// alpha on exact pixels. The face's text flickered once; the law
-    /// now is that it never does, so the halo's two steps are pinned
-    /// for air alone and the clock that drove the buzz is gone.
+    /// The lit text's halo is air and it breathes, faintly. No pass
+    /// reaches the phosphor's middle stroke — a numeral wears a glow,
+    /// not a coat — and the widest pass grows a twentieth of the size,
+    /// hugging the word instead of echoing it. `halo_gain` wanders
+    /// about one on two rates that never align, but wanders faintly:
+    /// never past a fifth of nominal either way, because this light is
+    /// an afterglow and not a discharge — and it never stands quite
+    /// still, because light off glass never does. The core's alpha and
+    /// every pixel's place are outside this law on purpose: they move
+    /// for nobody.
     #[test]
-    fn the_halo_is_air_and_it_stands_still() {
+    fn the_halo_is_air_and_it_breathes_faintly() {
         for (scale, alpha) in TEXT_HALO {
             assert!(
-                scale > 1.0 && scale < 1.2,
+                scale > 1.0 && scale < 1.10,
                 "a halo pass hugs the word: {scale}"
             );
             assert!(
@@ -7190,6 +7231,27 @@ mod tests {
                 "no text pass reaches the trace's own middle stroke: {alpha}"
             );
         }
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        let mut wobble = 0.0_f32;
+        let mut last = halo_gain(0.0);
+        for step in 1..10_000 {
+            let t = std::hint::black_box(step as f32) * 0.017;
+            let gain = halo_gain(std::hint::black_box(t));
+            wobble += (gain - last).abs();
+            last = gain;
+            low = low.min(gain);
+            high = high.max(gain);
+        }
+        assert!(
+            low > 0.8 && high < 1.2 && high - low > 0.15,
+            "the breath stays faint and still moves: {low}..{high}"
+        );
+        let per_frame = wobble / 9_999.0;
+        assert!(
+            per_frame > 0.005,
+            "the breath is too steady to notice: {per_frame:.4} of nominal per frame"
+        );
     }
 
     /// The dropdown's pick is the tuning's one door: choosing a row
