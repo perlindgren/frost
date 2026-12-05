@@ -6,10 +6,10 @@
 //!
 //! ```text
 //!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   icons right, name on the left spine
-//!        ╭─────────╮
-//!   E2   │  ~wave~ │  +17.0¢    note · freq column left of the ring,
-//!  83.2 Hz ╲(ring)╱ A4 440 Hz   cents · A4 column right, on its centre line
-//!        ╰─────────╯
+//!  A4 440 Hz╭─────────╮Chromatic  the tube's upper rule carries the
+//!        E2 │ ~wave~  │  +17.0¢   reference left and the face's word
+//!  83.2 Hz  ╲ (ring)  ╱           right; note · cents on the shoulders
+//!           ╰─────────╯           and the frequency below, on the spines
 //!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −138.5
 //!     ▂▃▅─────────────────── out  one rail — the listening one, y −191, ruler
 //!                               ending where the `Hz` above ends; the word at
@@ -17,14 +17,16 @@
 //! ```
 //!
 //! The face wears one of two modes (`TunerMode`, switched at the row on the
-//! tube's upper rule — the chromatic face wears the word left of the glass,
-//! the guided face right of it — or F2, its shortcut from the days
+//! tube's upper rule — the word stands right of the glass in both faces —
+//! or F2, its shortcut from the days
 //! before the row existed): the chromatic face mapped above, and Guided -
 //! the
 //! readouts move inside the glass, the frequency on the tube's upper rule and
-//! the cents on its lower, each haloed like the phosphor, and the reference
-//! crosses to the left shoulder, the tuning's name wears the right one
-//! and the face's own word stands a seat under it. The shoulders
+//! the cents on its lower, each haloed like the phosphor. One seat law
+//! rules both faces, one size and one pixel for every control they share:
+//! the reference on the rule's left shoulder, the face's own word on the
+//! right. Guided simply offers more: the tuning's name, one seat under
+//! the word. The shoulders
 //! wear dials: the count dial (4 far left, 5, 6 up, 7, 8 right) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! expected names — `E2` to `E4` on the standard six — horseshod from due
@@ -419,15 +421,15 @@ fn halo_gain(t: f32) -> f32 {
 const COLUMN_X: f32 = 232.0;
 const COLUMN_TOP: f32 = 89.5;
 const COLUMN_BOTTOM: f32 = 19.5;
-/// The guided face's shoulder words — the reference, the tuning and the
-/// face's own name a seat below them — all print at this one size. The
-/// size is pinned by the family's longest member: Bass Standard is
+/// The words on the tube's upper rule — the reference and the face's
+/// name, in both faces — and the guided face's tuning one seat under
+/// the word all print at this one size, at seats common to both faces.
+/// The size is pinned by the family's longest member: Bass Standard is
 /// thirteen tabular slots of 0.6·size, and at 20 that row runs 156
 /// units centred on the right spine — its ink ends on the seat's own
 /// 78-half click box and ten units short of the design frame. The fit
-/// test walks both lines the words stand on: the shoulder, where the
-/// long rows sit with the glass receding, and the lower seat, nearer
-/// the ring but carrying only the short nine-slot name.
+/// test walks both lines: the longest row on the lower seat, near the
+/// ring, and the nine-slot name on the rule where the glass recedes.
 const SHOULDER_TEXT: f32 = 20.0;
 /// The bottom row's reach: the same line the widest tabular row above ends on,
 /// so the row is measured ink-to-ink the way the drum's is and the mute word's
@@ -1698,9 +1700,11 @@ impl Process for TunerUi {
             2.5 * fit,
             0.2,
         );
-        // The ring's shoulders: note over frequency on the left, cents over
-        // the reference on the right — the same facts the stacked rows used
-        // to print, printed beside the wave they describe.
+        // The ring's shoulders: the face's word over the cents on the
+        // right, note and frequency on the left — the same facts the
+        // stacked rows used to print, printed beside the wave they
+        // describe, and the rule above carrying the pair (reference,
+        // word) the two faces share.
         // Nothing latched yet: a plain dash — not the octave-0 placeholder
         // that used to leak out as "–0".
         let label = if self.latch_midi < 0 {
@@ -1749,9 +1753,10 @@ impl Process for TunerUi {
                 main,
                 0.2,
             );
-            // Frequency and reference, the pair the old centred line carried
-            // through one midpoint dot: now each owns its column, the decimal
-            // pinned on the dot and the reference centred on the column it fills.
+            // Frequency keeps its lower column, the decimal pinned on
+            // the old centred line's dot; the reference has climbed to
+            // the rule — the seat the guided face gave it, so the pair
+            // the two faces share stands at one pixel in both.
             self.draw_tabular(
                 ctx,
                 -column_x,
@@ -1765,11 +1770,11 @@ impl Process for TunerUi {
             );
             self.draw_tabular(
                 ctx,
-                column_x,
-                column_bottom,
+                -column_x,
+                TUBE_LINE_UP * fit,
                 &a4_s,
                 None,
-                26.0 * fit,
+                SHOULDER_TEXT * fit,
                 550.0,
                 DIM,
                 0.2,
@@ -1781,13 +1786,12 @@ impl Process for TunerUi {
             // the way the phosphor is — the same words wider and dimmer
             // behind the core, so they read as lit furniture inside the
             // glass rather than labels pasted over it. The trace swings
-            // between the rules and touches neither. The reference rides
-            // the frequency's line too, across the glass on the left
-            // shoulder, and the tuning wears the right one: the line
-            // reads as one — what was struck, the pitch it was struck
-            // against, the notes it was struck expecting — well above
-            // the dials below. The face's own word stands a seat under
-            // the tuning, over the note dial it explains. The note has
+            // between the rules and touches neither. The seats the two
+            // faces share are common now, pixel for pixel: the
+            // reference on the rule's left shoulder, the face's own
+            // word on its right, one size in both. This face simply
+            // offers more — the tuning's name, one seat under the word,
+            // over the note dial the tuning names. The note has
             // left the face for the dial's centre. And with no signal
             // there is nothing to light: the glass stays bare — pit,
             // rules, ring, chrome — rather than glowing a confident dash.
@@ -1827,16 +1831,15 @@ impl Process for TunerUi {
                 DIM,
                 0.2,
             );
-            // The tuning, out on the right shoulder on the reference's
-            // own line across the glass: what the dial expects to hear,
-            // the longest word the face prints given the roomiest line.
-            // Its click opens the dropdown the face's whole tuning story
+            // The tuning, one seat under the face's word — this face's
+            // one added option: what the dial expects to hear. Its
+            // click opens the dropdown the face's whole tuning story
             // hangs from — the dial's strings ARE this row's tuning,
             // frame by frame.
             self.draw_tabular(
                 ctx,
                 column_x,
-                TUBE_LINE_UP * fit,
+                column_top,
                 self.tuning().name,
                 None,
                 SHOULDER_TEXT * fit,
@@ -1862,30 +1865,24 @@ impl Process for TunerUi {
                 main,
             );
         }
-        // The face's own name: a click here switches faces, the same
-        // rising-edge flip F2 carries. It stands in both modes by
-        // necessity — a switch you can only reach from one side of the
-        // door is not a switch. The chromatic face wears it on the left
-        // shoulder, as drawn at the head of this file; the guided face
-        // gives the shoulder lines to the pair the operator reads as one
-        // row — reference left, tuning right — and stands its own word a
-        // seat lower, over the note dial whose names it names.
-        let (name_x, name_y, name_size) = if mode == TunerMode::Strings {
-            (column_x, column_top, SHOULDER_TEXT)
-        } else {
-            (-column_x, TUBE_LINE_UP * fit, 26.0)
-        };
+        // The face's own name, on the rule's right shoulder in both
+        // faces, at the one common size: a click here switches faces,
+        // the same rising-edge flip F2 carries. It stands in both modes
+        // by necessity — a switch you can only reach from one side of
+        // the door is not a switch — and at the one pixel in both, the
+        // reference mirroring it from the rule's left shoulder; the
+        // hand learns one place for each and keeps it across the flip.
         self.draw_tabular(
             ctx,
-            name_x,
-            name_y,
+            column_x,
+            TUBE_LINE_UP * fit,
             if mode == TunerMode::Strings {
                 "Guided"
             } else {
                 "Chromatic"
             },
             None,
-            name_size * fit,
+            SHOULDER_TEXT * fit,
             550.0,
             DIM,
             0.2,
@@ -1981,41 +1978,23 @@ impl Process for TunerUi {
         } else {
             None
         };
-        // The band is the drawn band, the gauge reaches its outermost tick and
-        // the reference answers at whichever shoulder it wears — the guided
-        // face crossed it to the left — all of it scaled by the same fit the
-        // drawing uses.
+        // The band is the drawn band, the gauge reaches its outermost
+        // tick, and the common controls answer at their one seats in
+        // both faces — the reference on the rule's left shoulder, the
+        // face's word on its right — with one added door for the guided
+        // face, the tuning under the word. All of it scaled by the same
+        // fit the drawing uses.
         let wanted = if dial.is_some() {
             None
         } else if point_in(mouse, 0.0, gauge_y, band_half, band_hh) {
             Some(Dropdown::InTune)
         } else if point_in(mouse, 0.0, gauge_y, gauge_half, gauge_hh) {
             Some(Dropdown::GaugeCurve)
-        } else if point_in(
-            mouse,
-            if dials { -column_x } else { column_x },
-            if dials {
-                TUBE_LINE_UP * fit
-            } else {
-                column_bottom
-            },
-            78.0 * fit,
-            16.0 * fit,
-        ) {
+        } else if point_in(mouse, -column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::A4)
-        } else if dials && point_in(mouse, column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
+        } else if dials && point_in(mouse, column_x, column_top, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Tuning)
-        } else if point_in(
-            mouse,
-            if dials { column_x } else { -column_x },
-            if dials {
-                column_top
-            } else {
-                TUBE_LINE_UP * fit
-            },
-            78.0 * fit,
-            16.0 * fit,
-        ) {
+        } else if point_in(mouse, column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Mode)
         } else {
             None
@@ -6663,12 +6642,12 @@ mod tests {
         );
     }
 
-    /// The guided face's shoulder words print at one size, and the size
-    /// is pinned by the family's longest member: Bass Standard —
-    /// thirteen tabular slots — must end on its seat's own click box and
-    /// short of the design frame, and clear the ring's chrome at the
-    /// shoulder it stands on. The shorter words keep the worse line:
-    /// the face's name, nine slots at the seat nearer the ring.
+    /// The rule's words and the guided face's tuning print at one size,
+    /// and the size is pinned by the family's longest member: Bass
+    /// Standard — thirteen tabular slots — must end on its seat's own
+    /// click box and short of the design frame. The longest row stands
+    /// on the worse line, the lower seat nearer the ring; the nine-slot
+    /// name keeps the rule, where the glass recedes.
     #[test]
     fn the_widest_row_fits_its_shoulder() {
         let widest = TUNINGS
@@ -6690,20 +6669,22 @@ mod tests {
         // Both lines walk the glass: chrome (ring, collar, stroke)
         // reckoned inside eight units of RING_R, each word's box at its
         // worst point — the bottom edge, nearest the ring's centre.
+        // The longest row stands on the worse line, the lower seat.
         let reach = RING_R + 8.0;
         let hh = 0.36 * SHOULDER_TEXT;
         let low_chord = (reach * reach - ((COLUMN_TOP - WAVE_CY) - hh).powi(2)).sqrt();
         assert!(
-            COLUMN_X - shorter >= low_chord + 2.0,
-            "the lower seat's name clears the nearer glass: {} against {}",
-            COLUMN_X - shorter,
+            COLUMN_X - half >= low_chord + 2.0,
+            "the lower seat's longest row clears the nearer glass: {} against {}",
+            COLUMN_X - half,
             low_chord,
         );
+        // The rule carries the nine-slot name, where the glass recedes.
         let high_chord = (reach * reach - ((TUBE_LINE_UP - WAVE_CY) - hh).powi(2)).sqrt();
         assert!(
-            COLUMN_X - half >= high_chord + 2.0,
-            "the shoulder's widest row clears the glass: {} against {}",
-            COLUMN_X - half,
+            COLUMN_X - shorter >= high_chord + 2.0,
+            "the rule's name clears the glass with room: {} against {}",
+            COLUMN_X - shorter,
             high_chord,
         );
     }
