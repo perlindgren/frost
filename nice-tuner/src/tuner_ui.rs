@@ -23,8 +23,8 @@
 //! the
 //! readouts move inside the glass, the frequency on the tube's upper rule and
 //! the cents on its lower, each haloed like the phosphor, and the reference
-//! crosses to the left shoulder, the face's own word over the tuning's name
-//! on the right. The shoulders
+//! crosses to the left shoulder, the tuning's name wears the right one
+//! and the face's own word stands a seat under it. The shoulders
 //! wear dials: the count dial (4 far left, 5, 6 up, 7, 8 right) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! expected names — `E2` to `E4` on the standard six — horseshod from due
@@ -419,13 +419,15 @@ fn halo_gain(t: f32) -> f32 {
 const COLUMN_X: f32 = 232.0;
 const COLUMN_TOP: f32 = 89.5;
 const COLUMN_BOTTOM: f32 = 19.5;
-/// The guided face's shoulder words — the face's own name, the reference
-/// and the tuning — all print at this one size. The size is pinned by the
-/// family's longest member: Bass Standard is thirteen tabular slots of
-/// 0.6·size, and at 20 that row runs 156 units centred on the right
-/// spine — its ink ends on the seat's own 78-half click box, ten units
-/// short of the design frame, and some five clear of the ring's chrome
-/// at the line it stands on.
+/// The guided face's shoulder words — the reference, the tuning and the
+/// face's own name a seat below them — all print at this one size. The
+/// size is pinned by the family's longest member: Bass Standard is
+/// thirteen tabular slots of 0.6·size, and at 20 that row runs 156
+/// units centred on the right spine — its ink ends on the seat's own
+/// 78-half click box and ten units short of the design frame. The fit
+/// test walks both lines the words stand on: the shoulder, where the
+/// long rows sit with the glass receding, and the lower seat, nearer
+/// the ring but carrying only the short nine-slot name.
 const SHOULDER_TEXT: f32 = 20.0;
 /// The bottom row's reach: the same line the widest tabular row above ends on,
 /// so the row is measured ink-to-ink the way the drum's is and the mute word's
@@ -1781,12 +1783,11 @@ impl Process for TunerUi {
             // glass rather than labels pasted over it. The trace swings
             // between the rules and touches neither. The reference rides
             // the frequency's line too, across the glass on the left
-            // shoulder — the row reads as one pair, what was struck and
-            // what it was struck against — well above the dial below it.
-            // The left is the roomier shoulder: a fixed nine-slot
-            // reference never grows, while the right column carries the
-            // words that do, the face's name and the tuning under it.
-            // The note has
+            // shoulder, and the tuning wears the right one: the line
+            // reads as one — what was struck, the pitch it was struck
+            // against, the notes it was struck expecting — well above
+            // the dials below. The face's own word stands a seat under
+            // the tuning, over the note dial it explains. The note has
             // left the face for the dial's centre. And with no signal
             // there is nothing to light: the glass stays bare — pit,
             // rules, ring, chrome — rather than glowing a confident dash.
@@ -1826,14 +1827,16 @@ impl Process for TunerUi {
                 DIM,
                 0.2,
             );
-            // The tuning, one seat under the face's own name: what the
-            // dial expects to hear. Its click opens the dropdown the
-            // face's whole tuning story hangs from — the dial's strings
-            // ARE this row's tuning, frame by frame.
+            // The tuning, out on the right shoulder on the reference's
+            // own line across the glass: what the dial expects to hear,
+            // the longest word the face prints given the roomiest line.
+            // Its click opens the dropdown the face's whole tuning story
+            // hangs from — the dial's strings ARE this row's tuning,
+            // frame by frame.
             self.draw_tabular(
                 ctx,
                 column_x,
-                column_top,
+                TUBE_LINE_UP * fit,
                 self.tuning().name,
                 None,
                 SHOULDER_TEXT * fit,
@@ -1859,24 +1862,23 @@ impl Process for TunerUi {
                 main,
             );
         }
-        // The face's own name, on the seat that mirrors the reference: a
-        // click here switches faces, the same rising-edge flip F2 carries.
-        // It stands in both modes by necessity — a switch you can only
-        // reach from one side of the door is not a switch — and it rides
-        // the tube's upper rule so the top row reads as one line across
-        // the glass. The chromatic face wears it on the left, as drawn
-        // at the head of this file; the guided face crosses it to the
-        // right, over the tuning it governs, leaving the fixed reference
-        // the roomier left shoulder.
-        let (name_x, name_size) = if mode == TunerMode::Strings {
-            (column_x, SHOULDER_TEXT)
+        // The face's own name: a click here switches faces, the same
+        // rising-edge flip F2 carries. It stands in both modes by
+        // necessity — a switch you can only reach from one side of the
+        // door is not a switch. The chromatic face wears it on the left
+        // shoulder, as drawn at the head of this file; the guided face
+        // gives the shoulder lines to the pair the operator reads as one
+        // row — reference left, tuning right — and stands its own word a
+        // seat lower, over the note dial whose names it names.
+        let (name_x, name_y, name_size) = if mode == TunerMode::Strings {
+            (column_x, column_top, SHOULDER_TEXT)
         } else {
-            (-column_x, 26.0)
+            (-column_x, TUBE_LINE_UP * fit, 26.0)
         };
         self.draw_tabular(
             ctx,
             name_x,
-            TUBE_LINE_UP * fit,
+            name_y,
             if mode == TunerMode::Strings {
                 "Guided"
             } else {
@@ -2001,12 +2003,16 @@ impl Process for TunerUi {
             16.0 * fit,
         ) {
             Some(Dropdown::A4)
-        } else if dials && point_in(mouse, column_x, column_top, 78.0 * fit, 16.0 * fit) {
+        } else if dials && point_in(mouse, column_x, TUBE_LINE_UP * fit, 78.0 * fit, 16.0 * fit) {
             Some(Dropdown::Tuning)
         } else if point_in(
             mouse,
             if dials { column_x } else { -column_x },
-            TUBE_LINE_UP * fit,
+            if dials {
+                column_top
+            } else {
+                TUBE_LINE_UP * fit
+            },
             78.0 * fit,
             16.0 * fit,
         ) {
@@ -4863,9 +4869,9 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_TOP, COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, SHOULDER_TEXT, TEXT_HALO, TUNINGS,
-        clear_tuned, detent_at, halo_gain, jitter_u, string_angle, string_slot, tuning_by_name,
-        tuning_strings,
+        COLUMN_TOP, COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP,
+        TUNINGS, clear_tuned, detent_at, halo_gain, jitter_u, string_angle, string_slot,
+        tuning_by_name, tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -6659,10 +6665,10 @@ mod tests {
 
     /// The guided face's shoulder words print at one size, and the size
     /// is pinned by the family's longest member: Bass Standard —
-    /// thirteen tabular slots — must end on its seat's own click box,
-    /// short of the design frame, and clear of the ring's chrome at the
-    /// line it stands on. Nothing else on a shoulder is longer: the
-    /// face's name is nine slots, the reference a fixed nine.
+    /// thirteen tabular slots — must end on its seat's own click box and
+    /// short of the design frame, and clear the ring's chrome at the
+    /// shoulder it stands on. The shorter words keep the worse line:
+    /// the face's name, nine slots at the seat nearer the ring.
     #[test]
     fn the_widest_row_fits_its_shoulder() {
         let widest = TUNINGS
@@ -6671,26 +6677,34 @@ mod tests {
             .max()
             .unwrap();
         assert_eq!(widest, 13, "Bass Standard is the family's longest word");
-        assert!("Chromatic".chars().count() <= widest);
+        let name = "Chromatic".chars().count() as f32;
+        assert_eq!(name, 9.0, "the face's name, at nine slots");
         assert_eq!(a4_readout(440.0).chars().count(), 9);
         let half = 0.3 * SHOULDER_TEXT * widest as f32;
+        let shorter = 0.3 * SHOULDER_TEXT * name;
         assert!(half <= 78.0, "the ink ends on the seat's own click box");
         assert!(
             COLUMN_X + half <= DESIGN_W / 2.0 - 8.0,
             "and stops short of the frame"
         );
-        // The row's worst corner: the ring's chord at the word's own
-        // height — the bottom edge, nearest the ring's centre — with
-        // the chrome (ring, collar, stroke) reckoned inside eight units
-        // of RING_R.
+        // Both lines walk the glass: chrome (ring, collar, stroke)
+        // reckoned inside eight units of RING_R, each word's box at its
+        // worst point — the bottom edge, nearest the ring's centre.
         let reach = RING_R + 8.0;
-        let dy = (COLUMN_TOP - WAVE_CY) - 0.36 * SHOULDER_TEXT;
-        let chord = (reach * reach - dy * dy).sqrt();
+        let hh = 0.36 * SHOULDER_TEXT;
+        let low_chord = (reach * reach - ((COLUMN_TOP - WAVE_CY) - hh).powi(2)).sqrt();
         assert!(
-            COLUMN_X - half >= chord + 2.0,
-            "the word clears the glass at its row: {} against {}",
+            COLUMN_X - shorter >= low_chord + 2.0,
+            "the lower seat's name clears the nearer glass: {} against {}",
+            COLUMN_X - shorter,
+            low_chord,
+        );
+        let high_chord = (reach * reach - ((TUBE_LINE_UP - WAVE_CY) - hh).powi(2)).sqrt();
+        assert!(
+            COLUMN_X - half >= high_chord + 2.0,
+            "the shoulder's widest row clears the glass: {} against {}",
             COLUMN_X - half,
-            chord,
+            high_chord,
         );
     }
 
