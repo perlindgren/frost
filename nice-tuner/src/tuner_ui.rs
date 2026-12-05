@@ -6,10 +6,11 @@
 //!
 //! ```text
 //!   (preset)                    ⌂ ⌛ ↶ ↷ ⚙   icons right, name on the left spine
-//!  A4 440 Hz╭─────────╮Chromatic  the tube's upper rule carries the
+//!  A4 440Hz╭─────────╮Chromatic  the tube's upper rule carries the
 //!        E2 │ ~wave~  │  +17.0¢   reference left and the face's word
-//!  83.2 Hz  ╲ (ring)  ╱           right; note · cents on the shoulders
-//!           ╰─────────╯           and the frequency below, on the spines
+//!  82.4Hz   ╲ (ring)  ╱           right; the trace carries the tube
+//!           ╭─○──○─╮              alone; the dial row hangs on the
+//!           ╰6     6╯             lower rule — count left, note right
 //!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −138.5
 //!     ▂▃▅─────────────────── out  one rail — the listening one, y −191, ruler
 //!                               ending where the `Hz` above ends; the word at
@@ -21,19 +22,21 @@
 //! or F2, its shortcut from the days
 //! before the row existed): the chromatic face mapped above, and Guided -
 //! the
-//! readouts move inside the glass, the frequency on the tube's upper rule and
-//! the cents on its lower, each haloed like the phosphor. One seat law
+//! same shoulders and glass, plus one word more: the tuning's name on the
+//! grid's upper rule, the frequency's answer across the spine. One seat law
 //! rules both faces, one size and one pixel for every control they share:
 //! the reference on the rule's left shoulder, the face's own word on the
-//! right. Guided simply offers more: the tuning's name, one seat under
-//! the word. The shoulders
-//! wear dials: the count dial (4 far left, 5, 6 up, 7, 8 right) over
-//! the frequency's spine, the note dial over the reference's, the tuning's
-//! expected names — `E2` to `E4` on the standard six — horseshod from due
-//! south-west to due south-east around the latched note in its open south.
-//! A double-click on the note dial starts a tune-in session; every name
-//! cleared is one string the instrument answers, and all clear is what
-//! in tune looks like.
+//! right, and all four words — reference, word, tuning, frequency — print
+//! at one size. The string faces keep their two live numbers in the left
+//! column, flat and still: the frequency one grid step above the osc's
+//! middle, the cents on the row the note dial's latched word fills. The shoulders
+//! wear dials: the count dial (its digits standing 4 at nine o'clock, 8 at
+//! three, 6 at twelve) over the frequency's spine, the note dial over the
+//! reference's — a clock, its names `E2` to `E4` on the standard six
+//! wearing the ring from eight o'clock to four, the latched note in its
+//! open six. A double-click on the note dial starts a tune-in session;
+//! every name cleared is one string the instrument answers, and all clear
+//! is what in tune looks like.
 
 use crate::TunerSharedState;
 use crate::host_controls::{HostControls, HostParameter};
@@ -417,30 +420,15 @@ const GRID_RULE_UP: f32 = WAVE_CY + GRID_STEP;
 /// exactly as the phosphor is: the same words wider and dimmer, the hot
 /// core last, three draws for a lit numeral. Air rather than band — the
 /// growth is barely a size, so the halo hugs its numeral instead of
-/// echoing it — and every pass breathes under [`halo_gain`]'s flicker
-/// while standing on the word's exact pixels: the light is never steady,
-/// and an instrument's fact never leaves its place.
+/// echoing it — and every pass holds a constant alpha on the word's
+/// exact pixels: an instrument's fact neither flickers nor leaves its
+/// place.
 const TEXT_HALO: [(f32, f32); 2] = [(1.10, 0.06), (1.05, 0.11)];
-
-/// The lit text's flicker at second `t`: two sines that never align, a
-/// nervous 8.3 Hz over a rolling 2.9 Hz, summed to ±40 % of nominal.
-/// A real glow is never steady — and never merely slow about it either,
-/// which the first attempt was: a halo of constant alpha reads as a
-/// smudge printed under the word, and one that breathes only twice a
-/// second reads as a metronome, not a discharge. Both rates complete
-/// whole cycles in the folded clock's window, so the fold leaves no
-/// jump; the halo's alphas ride the gain whole, and the core's a damped
-/// quarter of it — the light wobbles harder than the filament.
-fn halo_gain(t: f32) -> f32 {
-    let roll = (t * 2.9).fract() * std::f32::consts::TAU;
-    let buzz = (t * 8.3 + 0.9).fract() * std::f32::consts::TAU;
-    1.0 + 0.20 * roll.sin() + 0.20 * buzz.sin()
-}
 
 /// The columns flanking the ring: their centre line and the two row heights
 /// on either side of the ring's centre (+56.5), and the largest tabular
 /// pitch a column can print and still stop short of ring ink on one side and
-/// the window margin on the other — a pair of eight-slot rows (`832.1 Hz` and
+/// the window margin on the other — a pair of eight-slot rows (`832.1Hz` and
 /// `A4 440Hz`) reaching ±294 with seventeen units of margin left, twenty-two
 /// clear of the ring. [`ROW_REACH`] is that same line at the bottom of the
 /// canvas: with the pair down to one rail — a tuner passes its signal through,
@@ -849,11 +837,6 @@ pub struct TunerUi {
     note_dial_click_ms: u64,
     /// Rising-edge memory for F2 - the keyboard shortcut for the mode row.
     f2_held: bool,
-    /// The glow clock in seconds, folded to a thousand so the sine's
-    /// argument stays honest: the lit text's halo breathes against this
-    /// (see [`halo_gain`]), and an unfolded epoch would have f32
-    /// rounding off the fraction long before a flicker ever formed.
-    glow_t: f32,
     // ---- undo: what has been done at this window's controls ----
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin: a reopened editor is a new piece of work, and it starts
@@ -1000,7 +983,6 @@ impl TunerUi {
             dial_words: None,
             note_dial_click_ms: 0,
             f2_held: false,
-            glow_t: 0.0,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
@@ -1342,12 +1324,6 @@ impl Process for TunerUi {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let signal = last_ms != 0 && now_ms.saturating_sub(last_ms) < 500;
-        // The glow clock: folded to a thousand seconds so the sines'
-        // arguments keep their fractions, and both flicker rates (2.9 and
-        // 8.3 Hz) complete whole cycles in that window — the fold leaves
-        // no jump in the buzz. This is all the unsteadiness the face keeps
-        // now: a breath in the alpha, never a drift of the pixels.
-        self.glow_t = (now_ms % 1_000_000) as f32 / 1000.0;
 
         // ---- note latch / stability ---------------------------------------
         if let Some(note) = signal.then(|| freq_to_note(freq, a4)) {
@@ -1768,7 +1744,7 @@ impl Process for TunerUi {
                 0.2,
             );
             // No signal, no reading: the confident dash — `—` where the
-            // cents will stand, the hollow `- Hz` where the frequency
+            // cents will stand, the hollow `-Hz` where the frequency
             // will — is retired until the detector has something to
             // say. This is the law the guided face has kept from its
             // first frame: the glass reports, it does not promise. The
@@ -1820,8 +1796,8 @@ impl Process for TunerUi {
             // digit below), the cents on the row the note dial's latched
             // word fills at six - so the face's two live numbers read as
             // one pair of bookends under the dials. They are drawn in
-            // the calm voice: no halo, no drift, only the flicker's
-            // breath in the alpha. What the readouts law is, the seats
+            // one flat pass: no halo, no drift, a constant alpha —
+            // print, not discharge. What the readouts law is, the seats
             // the two faces share still are, pixel for pixel: the
             // reference on the rule's left shoulder, the face's own word
             // on its right, one size in both. This face simply offers
@@ -1831,7 +1807,7 @@ impl Process for TunerUi {
             // ring, chrome - rather than glowing a confident dash. The
             // readouts return with the reading, not a frame before.
             if signal {
-                self.calm_tabular(
+                self.draw_tabular(
                     ctx,
                     -column_x,
                     GRID_RULE_UP * fit,
@@ -1842,7 +1818,7 @@ impl Process for TunerUi {
                     FG,
                     0.2,
                 );
-                self.calm_tabular(
+                self.draw_tabular(
                     ctx,
                     -column_x,
                     (DIAL_CY - LABEL_PX) * fit,
@@ -2462,12 +2438,19 @@ fn tabular_glyphs(
         .filter_map(move |(i, ch)| (ch != ' ').then_some((ch, (i as f32 - anchor) * pitch)))
 }
 
+/// The frequency cell: `82.4Hz`. Six digit slots padded on the left and
+/// the unit hard against them — the reading and its unit are one word.
+/// The idle cell is not the same length as a reading; it is the same
+/// *alignment*: four blanks, then the dash in the tenths slot with the
+/// unit nailed beside it, so centring the seven slots puts every glyph
+/// exactly where a live reading lands the same glyph. The dash reports
+/// what the tube sees — nothing — in the place the number will occupy.
 fn frequency_readout(frequency: Option<f64>) -> String {
     let frequency = frequency.map_or_else(
-        || "     —".to_owned(),
+        || "    —".to_owned(),
         |hz| trim_zeros(&format!("{hz:06.1}")),
     );
-    format!("{frequency} Hz")
+    format!("{frequency}Hz")
 }
 
 /// The reference column: `A4 440Hz`. The reference is always three digits —
@@ -3691,50 +3674,13 @@ impl TunerUi {
         }
     }
 
-    /// The calm readout voice: the lit word with the flicker's breath
-    /// in its alpha and none of the CRT's dress. No halo layers, no
-    /// drift — the pixels never leave their place — yet the numeral
-    /// still rides a damped quarter of [`halo_gain`], exactly as a
-    /// glow's core pass did. Calm is not stone: a readout is still lit
-    /// glass, and lit glass breathes.
-    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
-    fn calm_tabular(
-        &self,
-        ctx: &mut Context,
-        cx: f32,
-        cy: f32,
-        text: &str,
-        anchor: Option<char>,
-        size: f32,
-        weight: f32,
-        color: Color,
-        z: f32,
-    ) {
-        let gain = halo_gain(self.glow_t);
-        self.draw_tabular(
-            ctx,
-            cx,
-            cy,
-            text,
-            anchor,
-            size,
-            weight,
-            Color {
-                a: color.a * (1.0 + (gain - 1.0) * 0.4),
-                ..color
-            },
-            z,
-        );
-    }
-
-    /// Tabular numerals under a breathing halo, parked on exact pixels:
+    /// Tabular numerals under a still halo, parked on exact pixels:
     /// the same words a size wider and dimmer behind the core pass,
     /// stepped the way the trace's bleed is stepped. Text carries no
     /// emission for frost's bloom to read, so the halo is drawn, not
-    /// lit — and it breathes under [`halo_gain`] while the word itself
-    /// refuses to move. The dial's centre is an instrument's fact, not
-    /// the tube's glow — a flinch there would be the face's own
-    /// uncertainty about what was struck, and the face has none.
+    /// lit — and every pass holds a constant alpha on the word's exact
+    /// pixels. The dial's centre is an instrument's fact, not the
+    /// tube's glow: it neither flickers nor flinches.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_tabular_still(
         &self,
@@ -3752,8 +3698,9 @@ impl TunerUi {
     }
 
     /// The passes behind the lit dial word: stepped halo, hot core,
-    /// alphas under `halo_gain`. Every pass stands on the word's exact
-    /// pixels — what breathes is the light, never the place.
+    /// every alpha constant, every pass on the word's exact pixels.
+    /// The glow is print under the numeral now, not light off the
+    /// glass — steady as the fact it spells.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in frost
     fn glow_passes(
         &self,
@@ -3767,7 +3714,6 @@ impl TunerUi {
         color: Color,
         z: f32,
     ) {
-        let gain = halo_gain(self.glow_t);
         for (scale, alpha) in TEXT_HALO {
             self.draw_tabular(
                 ctx,
@@ -3777,27 +3723,11 @@ impl TunerUi {
                 anchor,
                 size * scale,
                 weight,
-                Color {
-                    a: alpha * gain,
-                    ..color
-                },
+                Color { a: alpha, ..color },
                 z,
             );
         }
-        self.draw_tabular(
-            ctx,
-            cx,
-            cy,
-            text,
-            anchor,
-            size,
-            weight,
-            Color {
-                a: color.a * (1.0 + (gain - 1.0) * 0.4),
-                ..color
-            },
-            z,
-        );
+        self.draw_tabular(ctx, cx, cy, text, anchor, size, weight, color, z);
     }
 
     /// The count dial: what instrument the face is aimed at. Sturdy by
@@ -3930,9 +3860,9 @@ impl TunerUi {
         }
         ctx.circle(at[0], at[1], 3.0 * fit, main, 0.22);
         // The latched note: the fact itself, the face's one word still
-        // wearing a halo — its light breathes under the flicker's gain
-        // while the letters hold their exact pixels; a dial's fact
-        // never flinches about what was struck. Struck in the face's
+        // wearing a halo — three steady passes, constant alpha, on the
+        // letters' exact pixels; a dial's fact neither flickers nor
+        // flinches about what was struck. Struck in the face's
         // live colour while a string answers for it. It rides the label
         // ring at the clock's open six —
         // midway between the eight and four o'clock names, the hub
@@ -4910,8 +4840,7 @@ mod tests {
     use super::{
         COLUMN_X, COUNT_DEGREES, COUNT_SILL, DESIGN_W, DIAL_CY, DIAL_REACH, DISC_PX, GRID_RULE_UP,
         LABEL_PX, POINTER_PX, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, WORD_PX,
-        clear_tuned, detent_at, halo_gain, string_angle, string_slot, tuning_by_name,
-        tuning_strings,
+        clear_tuned, detent_at, string_angle, string_slot, tuning_by_name, tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -6197,12 +6126,14 @@ mod tests {
 
     #[test]
     fn the_frequency_column_holds_every_reading_in_the_same_slots() {
-        // Padded to six slots and anchored on the decimal: every reading in
-        // the tuner's range lands its digits, dot and unit in the same
-        // positions, and the idle cell — same length, its dash in the units
-        // column's neighbour — keeps the unit itself nailed to the same
-        // slot. Past 10 000 Hz the digits would grow a slot; the tuner's
-        // 30–2100 Hz range never gets there.
+        // Padded to six slots and anchored on the decimal, the unit hard
+        // against the digits: every reading in the tuner's range lands
+        // its digits, dot and unit in the same positions. The idle cell
+        // is shorter than a reading but not shifted — centring its seven
+        // slots puts its dash in the tenths slot and nails the unit to
+        // the same pair of slots every reading uses. Past 10 000 Hz the
+        // digits would grow a slot; the tuner's 30–2100 Hz range never
+        // gets there.
         let position = |text: &str, ch| {
             tabular_glyphs(text, 12.0, Some('.'))
                 .find(|(glyph, _)| *glyph == ch)
@@ -6216,7 +6147,7 @@ mod tests {
             (1000.0, "1000.0"),
         ] {
             let text = frequency_readout(Some(hz));
-            assert_eq!(text.split(" Hz").next().unwrap().trim(), visible);
+            assert_eq!(text.strip_suffix("Hz").unwrap().trim(), visible);
             assert_eq!(position(&text, '.'), Some(0.0));
             assert_eq!(
                 position(&text, 'H'),
@@ -6227,6 +6158,7 @@ mod tests {
                 position(&frequency_readout(None), 'z')
             );
         }
+        assert_eq!(frequency_readout(Some(82.4)), "  82.4Hz");
     }
 
     #[test]
@@ -7119,15 +7051,15 @@ mod tests {
         );
     }
 
-    /// The lit text's halo is air and it buzzes. No pass reaches the
-    /// phosphor's middle stroke — a numeral wears a glow, not a coat —
-    /// and its offset is a tenth of a size, hugging the word instead of
-    /// echoing it. `halo_gain` wanders about one on two rates that never
-    /// align, and wanders fast: successive 17 ms frames must disagree
-    /// noticeably, because a flicker you can tap a foot to is a
-    /// metronome, not a discharge.
+    /// The lit text's halo is air. No pass reaches the phosphor's
+    /// middle stroke — a numeral wears a glow, not a coat — and its
+    /// offset is a tenth of a size, hugging the word instead of echoing
+    /// it. And that is all it is: three steady passes of constant
+    /// alpha on exact pixels. The face's text flickered once; the law
+    /// now is that it never does, so the halo's two steps are pinned
+    /// for air alone and the clock that drove the buzz is gone.
     #[test]
-    fn the_halo_is_air_and_it_buzzes() {
+    fn the_halo_is_air_and_it_stands_still() {
         for (scale, alpha) in TEXT_HALO {
             assert!(
                 scale > 1.0 && scale < 1.2,
@@ -7138,27 +7070,6 @@ mod tests {
                 "no text pass reaches the trace's own middle stroke: {alpha}"
             );
         }
-        let mut low = f32::MAX;
-        let mut high = f32::MIN;
-        let mut wobble = 0.0_f32;
-        let mut last = halo_gain(0.0);
-        for step in 1..10_000 {
-            let t = std::hint::black_box(step as f32) * 0.017;
-            let gain = halo_gain(std::hint::black_box(t));
-            wobble += (gain - last).abs();
-            last = gain;
-            low = low.min(gain);
-            high = high.max(gain);
-        }
-        assert!(
-            low > 0.5 && high < 1.5 && high - low > 0.2,
-            "the flicker stays air and still moves: {low}..{high}"
-        );
-        let per_frame = wobble / 9_999.0;
-        assert!(
-            per_frame > 0.06,
-            "the buzz is too steady to notice: {per_frame:.3} of nominal per frame"
-        );
     }
 
     /// The dropdown's pick is the tuning's one door: choosing a row
