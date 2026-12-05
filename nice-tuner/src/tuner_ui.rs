@@ -2078,7 +2078,7 @@ impl Process for TunerUi {
                         Some(done) => {
                             let cleared = done.iter().filter(|cleared| **cleared).count();
                             if cleared == done.len() {
-                                "TUNE-IN  in tune".to_owned()
+                                "TUNE-IN  in tune, double-click to restart tuning".to_owned()
                             } else {
                                 format!("TUNE-IN  {} of {} strings cleared", cleared, done.len())
                             }
