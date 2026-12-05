@@ -379,7 +379,11 @@ pub struct GateUi {
     /// tapped. Reset on every press that does not pair, so three taps are
     /// a tap plus a double, never two doubles.
     last_click: Option<(Hover, Instant)>,
-    /// The editable release, in its typing state.
+    /// The editable release, in its typing state. It wears `SignedNumber`:
+    /// a release is one duration, so the keyboard's alphabet has nothing to
+    /// offer here — a digit and a point are everything the commit's parse
+    /// reads. (The parse still shrugs off a trailing `ms`, a courtesy the
+    /// field no longer lets anyone type.)
     release_input: frost::TextInput,
     /// The two preset icons, their lists and the name field — nice-echo's
     /// chrome, bound to this panel's own preset file.
@@ -430,7 +434,7 @@ impl GateUi {
             replay_pointer: ReplayPointer::default(),
             drag: None,
             last_click: None,
-            release_input: frost::TextInput::default(),
+            release_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
             saver: Saver::new("nice-gate-presets.ron"),
             history: History::default(),
             news: None,

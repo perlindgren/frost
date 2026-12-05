@@ -292,6 +292,11 @@ impl Canvas {
                     x0: cable.from.at[0],
                     x1: cable.to.at[0],
                     y: cable.from.at[1],
+                    // The cable's own lanes at its head: where a conversion
+                    // circle rides the cable its two ends differ, and the
+                    // circle's mark — not this number — tells the halves
+                    // apart. Where no circle rides it, this is the wire.
+                    width: Channels::new(cable.from.lanes as u8),
                 })
             })
             .collect()

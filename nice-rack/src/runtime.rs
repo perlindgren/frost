@@ -396,8 +396,10 @@ pub fn junctions(graph: &RackGraph) -> Vec<Junction> {
 
 /// Turn a refused arrangement into the line the rack answers with. The card
 /// that cannot take its wire is named, so a refused drop says which card it
-/// was rather than reporting an anonymous routing failure.
-fn refuse(
+/// was rather than reporting an anonymous routing failure. The drop asks the
+/// same question the apply does, so a card is answered at the drop exactly
+/// when it would be refused by the graph — no sooner, and no later.
+pub(crate) fn refuse(
     built: Result<(RackGraph, BTreeMap<NodeId, Binding>), WidthConflict>,
     cards: &[Card],
 ) -> Result<(RackGraph, BTreeMap<NodeId, Binding>), String> {

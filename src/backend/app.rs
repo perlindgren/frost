@@ -501,11 +501,14 @@ pub(crate) struct Frost<P: Process> {
     /// The physical keys currently held down, updated as keyboard events arrive.
     keys: HashSet<KeyCode>,
     /// The character each held physical key typed as it went down, under
-    /// the user's current keyboard layout — `Context::char_down` reads it.
-    /// Keyed by the physical code, so a release removes exactly what its
-    /// press recorded no matter which modifiers moved in between, and the
-    /// character a shortcut matches never changes while the key is held.
-    typed: HashMap<KeyCode, char>,
+    /// the user's current keyboard layout, oldest press first —
+    /// `Context::char_down` reads it, `Context::chars_held` walks it. Each
+    /// entry names its physical code, so a release removes exactly what
+    /// its press recorded no matter which modifiers moved in between, and
+    /// the character a shortcut matches never changes while the key is
+    /// held. A list, not a map: two keys held at once are two characters,
+    /// and the order they arrived in is the order the hands played them.
+    typed: Vec<(KeyCode, char)>,
     /// The physical code of the most recent key press, so a character the
     /// host reports as its own event (see [`Self::note_key_char`]) can find
     /// the key that typed it. A windowed app never needs the pairing — its
@@ -1027,7 +1030,7 @@ impl<P: Process> Frost<P> {
             expected_fps: None,
             scene,
             keys: HashSet::new(),
-            typed: HashMap::new(),
+            typed: Vec::new(),
             last_pressed: None,
             mouse: None,
             mouse_buttons: HashSet::new(),
@@ -1351,11 +1354,11 @@ impl<P: Process> Frost<P> {
     pub(crate) fn set_key(&mut self, code: KeyCode, down: bool) {
         if down {
             self.keys.insert(code);
-            self.typed.remove(&code);
+            self.typed.retain(|&(c, _)| c != code);
             self.last_pressed = Some(code);
         } else {
             self.keys.remove(&code);
-            self.typed.remove(&code);
+            self.typed.retain(|&(c, _)| c != code);
         }
     }
 
@@ -1366,7 +1369,8 @@ impl<P: Process> Frost<P> {
         if let Some(code) = self.last_pressed
             && self.keys.contains(&code)
         {
-            self.typed.insert(code, ch);
+            self.typed.retain(|&(c, _)| c != code);
+            self.typed.push((code, ch));
         }
     }
 
@@ -1603,7 +1607,7 @@ impl<P: Process> ApplicationHandler for Frost<P> {
                         && let winit::keyboard::Key::Character(text) = &event.logical_key
                         && let Some(ch) = text.chars().next()
                     {
-                        self.typed.insert(code, ch);
+                        self.typed.push((code, ch));
                     }
                 }
                 if self.escape_exits

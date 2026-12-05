@@ -136,7 +136,7 @@ use crate::dropdown::{DropdownLayout, Placement, draw_dropdown, menu_size};
 use crate::fonts::{ICON_PRESET_LOAD, ICON_PRESET_SAVE};
 use crate::history::buttons::Pair;
 use crate::knob::{GREEN, MUTED, PANEL, TEXT};
-use frost::{Color, Context, KeyCode, TextInput};
+use frost::{Color, Context, InputKind, KeyCode, TextInput};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -310,6 +310,10 @@ pub struct Saver {
     /// copy in its persistent parameter and feeds it back through
     /// [`Saver::remember`] every frame; this is where the lists highlight it.
     current: Option<String>,
+    /// The naming field, wearing [`InputKind::Name`]: what is typed here
+    /// becomes a row of `<name>_presets.ron`, so the characters that would
+    /// turn a name into a path stay out and the ones a name is made of — a
+    /// hyphen, a plus, the user's own alphabet — get in.
     input: TextInput,
     scroll: f32,
     dragging: bool,
@@ -344,7 +348,7 @@ impl Saver {
             stage: Stage::Closed,
             picked: 0,
             current: None,
-            input: TextInput::default(),
+            input: TextInput::default().with_kind(InputKind::Name),
             scroll: 0.0,
             dragging: false,
             was_enter: false,
@@ -781,7 +785,7 @@ impl Saver {
     /// saved slot opens its own name with everything selected, so the next
     /// typed character replaces it and the next Enter keeps it.
     fn begin_naming(&mut self, index: usize) {
-        self.input = TextInput::default();
+        self.input = TextInput::default().with_kind(InputKind::Name);
         if let Some(name) = self.collection.name(index) {
             self.input.adopt(name.to_owned());
             for _ in 0..self.input.buffer().chars().count() {

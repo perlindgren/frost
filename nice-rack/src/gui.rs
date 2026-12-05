@@ -7,7 +7,7 @@ use crate::{
     layout::{Side, Target},
     routing::audio::{MASTER_WIRE_KEY, card_wire_key},
     routing::{Channels, NodeId},
-    runtime::{Card, Junction, Runtime, WidthConflict},
+    runtime::{Card, Junction, Runtime},
 };
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_clap_host::{Descriptor, Entry};
@@ -196,7 +196,10 @@ struct RackUi {
     /// The editor's field: frost's `TextInput` logic — buffer, caret,
     /// selection, blink — adopted from the trim's dB text when the edit
     /// opens. The rack draws it itself at the card's corner, mirroring
-    /// frost's own field drawing at the `GAIN_` metrics.
+    /// frost's own field drawing at the `GAIN_` metrics. It wears
+    /// `SignedNumber`: the trim holds a dB number, so the keyboard's
+    /// alphabet has nothing to offer here, and the door leaves exactly what
+    /// the commit's `parse::<f32>` can read.
     gain_input: frost::TextInput,
     size: Option<(u32, u32)>,
     windows: crate::editors::Windows,
@@ -1686,6 +1689,22 @@ struct WireRun {
     x0: f32,
     x1: f32,
     y: f32,
+    /// What the stretch carries where no circle stands on it: the width the
+    /// jack at its head hands out. `None` when the run's builder cannot name
+    /// that jack, which leaves an aim on it promising no width rather than
+    /// guessing one.
+    width: Option<Channels>,
+}
+
+/// The width of the wire that leaves each node: every card's own output, and
+/// the rack's `IN` handing out what its input carries. A run reads its width
+/// out of this, so an aim at the wire can be answered with the width the
+/// wire really has.
+fn hands_out(cards: &[Card], input: Channels) -> std::collections::BTreeMap<NodeId, Channels> {
+    let mut jacks = std::collections::BTreeMap::new();
+    jacks.insert(INPUT_JACK, input);
+    jacks.extend(cards.iter().map(|card| (card.id, card.outputs)));
+    jacks
 }
 
 /// Every adjacent pair of a lane's cards offers one run — the wire that
@@ -1696,7 +1715,16 @@ struct WireRun {
 /// from `IN` to the head card and the one from the tail card to `OUT` are
 /// runs too. A stage that forks has no single head or tail, and there the
 /// rings carry the drop, so those stretches offer no run.
-fn wire_runs(groups: &[Vec<GuiLane>], frame: &Geometry, drag: Option<NodeId>) -> Vec<WireRun> {
+fn wire_runs(
+    groups: &[Vec<GuiLane>],
+    frame: &Geometry,
+    drag: Option<NodeId>,
+    jacks: &std::collections::BTreeMap<NodeId, Channels>,
+) -> Vec<WireRun> {
+    // Every run starts at a card or at the rack's `IN`, and either one is a
+    // jack [`hands_out`] names, so a run without a width is a run nobody can
+    // promise one for: it offers no landing.
+    let width = |from: NodeId| jacks.get(&from).copied();
     let mut runs = Vec::new();
     let slot_of = |id: NodeId| frame.slots.iter().find(|slot| slot.id == id);
     let end = |stage: &Vec<GuiLane>, first: bool| -> Option<NodeId> {
@@ -1721,6 +1749,7 @@ fn wire_runs(groups: &[Vec<GuiLane>], frame: &Geometry, drag: Option<NodeId>) ->
             x0: frame.input.x + CARD_WIDTH / 2.0,
             x1: frame.output.x - CARD_WIDTH / 2.0,
             y: frame.flow,
+            width: width(INPUT_JACK),
         }];
     }
     let head = groups.first().and_then(|stage| end(stage, true));
@@ -1733,6 +1762,7 @@ fn wire_runs(groups: &[Vec<GuiLane>], frame: &Geometry, drag: Option<NodeId>) ->
             x0: frame.input.x + CARD_WIDTH / 2.0,
             x1: to.x - CARD_WIDTH / 2.0,
             y: to.y,
+            width: width(INPUT_JACK),
         });
     }
     for lane in groups.iter().flat_map(|stage| stage.iter()) {
@@ -1750,6 +1780,7 @@ fn wire_runs(groups: &[Vec<GuiLane>], frame: &Geometry, drag: Option<NodeId>) ->
                 x0: a_slot.x + CARD_WIDTH / 2.0,
                 x1: b_slot.x - CARD_WIDTH / 2.0,
                 y: a_slot.y,
+                width: width(a),
             });
         }
     }
@@ -1760,6 +1791,7 @@ fn wire_runs(groups: &[Vec<GuiLane>], frame: &Geometry, drag: Option<NodeId>) ->
             x0: from.x + CARD_WIDTH / 2.0,
             x1: frame.output.x - CARD_WIDTH / 2.0,
             y: from.y,
+            width: width(from.id),
         });
     }
     runs
@@ -1805,7 +1837,7 @@ fn serial_drop_point(target: &Target, slot: &Slot, runs: &[WireRun]) -> [f32; 2]
 /// rack all the rack is offered is a file path, so the aim cannot be coloured
 /// ahead of the drop the way a card's face can be; it is honoured by answering
 /// it instead, and an aim the plugin cannot fill is refused in the rack's own
-/// line of words, which is [`WidthConflict`]'s. The graph decides where a
+/// line of words, which is [`crate::runtime::WidthConflict`]'s. The graph decides where a
 /// conversion may be born, so one half of a populated chain's circle is often
 /// an aim the engine can never satisfy — mid-chain the wire before a card is
 /// what the card ahead of it settled on, and no landing beside that circle
@@ -1815,8 +1847,8 @@ fn serial_drop_point(target: &Target, slot: &Slot, runs: &[WireRun]) -> [f32; 2]
 ///
 /// A run with no circle on it — or with more than one, which the serial
 /// layout never draws but no rule forbids — keeps the single landing it
-/// always had; a vertical circle is a mixer's riser and belongs to no wire
-/// this function may cut.
+/// always had, and carries the width the wire itself has; a vertical circle
+/// is a mixer's riser and belongs to no wire this function may cut.
 fn chain_split(
     target: &Target,
     mouse: Option<[f32; 2]>,
@@ -1845,7 +1877,18 @@ fn chain_split(
             && run.x0 < mark.centre(offsets)[0]
             && mark.centre(offsets)[0] < run.x1
     });
-    let mark = straddling.next()?;
+    let Some(mark) = straddling.next() else {
+        // No circle stands on this wire, so it carries one width from end to
+        // end and there are no halves to choose between: the landing is the
+        // middle of the run, as it always was, and what it promises is what
+        // the wire carries. An aim along a mono lane is therefore answered by
+        // a card that can take mono — not by whatever width the plugin
+        // happens to open with, which is how a door that knows mono came to
+        // be refused for a wire that was offering it.
+        return run
+            .width
+            .map(|width| (width, [(run.x0 + run.x1) / 2.0, run.y]));
+    };
     if straddling.next().is_some() {
         return None;
     }
@@ -2259,7 +2302,7 @@ pub fn run(
         gain_drag: None,
         gain_edit: None,
         gain_click: GainClick::default(),
-        gain_input: frost::TextInput::default(),
+        gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
         size: None,
         windows: Default::default(),
         overlay: None,
@@ -2345,34 +2388,31 @@ impl RackUi {
                 // plugin for first: an aim at a wire hands the card that
                 // wire's width, and a plugin with a bus of that width on its
                 // list puts it on, so a door built for the console pair comes
-                // down to a mono lane wearing mono. What remains refused is
-                // only what the plugin cannot wear at all — and that card is
-                // answered with the refusal the engine already has for a wire
-                // of the wrong width, rather than being put in the rack and
-                // left unhooked: the rack is still empty, and the operator is
-                // told what the rack cannot hand them.
-                if let Some(want) = choosing.want
-                    && want != card.inputs
-                {
-                    self.runtime.message = WidthConflict {
-                        card: card.id,
-                        wire: want,
-                        wants: card.inputs,
-                    }
-                    .message(Some(card.name.as_str()));
-                    return;
-                }
+                // down to a mono lane wearing mono.
                 self.next_id += 2;
-                let mut cards = self.runtime.cards.clone();
                 let id = card.id;
+                let mut cards = self.runtime.cards.clone();
                 cards.push(card);
-                if let Some(target) = choosing.placement {
-                    match crate::runtime::arrange(cards, id, target) {
-                        Ok(cards) => self.edit(cards),
-                        Err(error) => self.runtime.message = error,
-                    }
-                } else {
-                    self.edit(cards);
+                let seated = match choosing.placement {
+                    Some(target) => crate::runtime::arrange(cards, id, target),
+                    None => Ok(cards),
+                };
+                // What the plugin could not put on is then judged by the one
+                // authority on what a wire can be handed to: the graph. Where
+                // the engine can stand a card up with a conversion circle at
+                // its end, it stands the card up; where no wire can be bent to
+                // it, the operator hears the engine's own refusal, in the
+                // engine's own words, and the rack keeps every card it already
+                // had — a drop is never answered with a card sitting in the
+                // rack and nothing to hook to it.
+                let wired = seated.and_then(|cards| {
+                    let route = self.runtime.route();
+                    crate::runtime::refuse(crate::runtime::chain(&cards, route), &cards)
+                        .map(|(_, _)| cards)
+                });
+                match wired {
+                    Ok(cards) => self.edit(cards),
+                    Err(error) => self.runtime.message = error,
                 }
             }
             Err(error) => self.runtime.message = error,
@@ -3589,10 +3629,16 @@ impl Process for RackUi {
                 .as_ref()
                 .map(|c| c.fork_targets(None))
                 .unwrap_or_else(|| fork_marks(&groups, &geometry.slots, geometry.flow, None));
+            // Every run has to be able to say what it carries: a card aimed
+            // at a wire is answered with that wire's width, so the runs are
+            // built with the jacks they hand out — every card's own output,
+            // and the rack's `IN` handing out what its input carries.
+            let route = self.runtime.route();
+            let jacks = hands_out(&self.runtime.cards, route.input);
             let drop_runs = canvas
                 .as_ref()
                 .map(|c| c.run_targets(None))
-                .unwrap_or_else(|| wire_runs(&groups, &geometry, None));
+                .unwrap_or_else(|| wire_runs(&groups, &geometry, None, &jacks));
             let placement = target_at(
                 point.or(mouse),
                 &geometry.slots,
@@ -3606,13 +3652,12 @@ impl Process for RackUi {
                 w,
             );
             let placement = self.canonical_drop(placement, None);
-            // A wire with a conversion standing on it is a landing on each
-            // side of that circle, and its two sides carry different widths,
-            // so the aim carries a promise about width that has to be kept —
-            // on an empty rack's wire or on any wire of a populated chain.
-            // It is read here, off the aim and the circle's seat, because a
-            // plugin's own widths are not readable until its file has been
-            // loaded — which is the next line of this block, and the first
+            // The aim carries a promise about width that has to be kept: the
+            // wire a card is aimed at carries one, whether or not a conversion
+            // circle stands on it and splits it into halves of different
+            // widths. It is read here, off the aim and the circle's seat,
+            // because a plugin's own widths are not readable until its file has
+            // been loaded — which is the next line of this block, and the first
             // moment the promise can be checked against anything.
             let marks = match self.runtime.junctions() {
                 Some(found) => canvas
@@ -3630,6 +3675,14 @@ impl Process for RackUi {
                     &self.mark_offsets,
                 )
                 .map(|(want, _)| want)
+                .or_else(|| {
+                    // The empty rack's lone wire is no run the flow canvas
+                    // offers — a placement hangs off a card, and that stretch
+                    // has none — but it is a wire with a width like any other,
+                    // and its width is what the rack's own input carries.
+                    (target.card == INPUT_JACK || target.card.0 == MASTER_WIRE_KEY)
+                        .then_some(route.input)
+                })
             });
             if !path
                 .extension()
@@ -4858,10 +4911,11 @@ impl Process for RackUi {
                 .as_ref()
                 .map(|c| c.fork_targets(self.drag))
                 .unwrap_or_else(|| fork_marks(&groups, &layout.slots, layout.flow, self.drag));
+            let jacks = hands_out(&self.runtime.cards, self.runtime.route().input);
             let runs = canvas
                 .as_ref()
                 .map(|c| c.run_targets(self.drag))
-                .unwrap_or_else(|| wire_runs(&groups, &layout, self.drag));
+                .unwrap_or_else(|| wire_runs(&groups, &layout, self.drag, &jacks));
             let target = target_at(
                 preview_mouse,
                 &layout.slots,
@@ -5859,7 +5913,7 @@ mod tests {
             flow: 0.0,
             max_vertical: 0.0,
         };
-        let runs = wire_runs(&groups, &frame, None);
+        let runs = wire_runs(&groups, &frame, None, &jacks(Channels::Stereo));
         assert_eq!(runs.len(), 3);
         // The rack's own cards end the chain like any other card, so the
         // wire `IN` feeds and the one reaching `OUT` are runs too, measured
@@ -5929,7 +5983,7 @@ mod tests {
         // A card's own stub is never a landing: dragging the head card
         // takes the wire it fed with it, and the pair's run closes too —
         // but the tail's run into `OUT` is a gap of its own and stays open.
-        let dragging_head = wire_runs(&groups, &frame, Some(NodeId(1)));
+        let dragging_head = wire_runs(&groups, &frame, Some(NodeId(1)), &jacks(Channels::Stereo));
         assert_eq!(dragging_head.len(), 1);
         assert_eq!(
             (dragging_head[0].card, dragging_head[0].to),
@@ -5945,7 +5999,7 @@ mod tests {
         // special case.
         let groups = vec![spanning(&[&[1]])];
         let layout = geometry(&groups, 1040.0, 580.0, 0.0, 0.0);
-        let runs = wire_runs(&groups, &layout, None);
+        let runs = wire_runs(&groups, &layout, None, &jacks(Channels::Stereo));
         assert_eq!(runs.len(), 2);
         let (head, last) = (runs[0], runs[1]);
         let card = layout.slots[0];
@@ -6023,7 +6077,7 @@ mod tests {
         // a parallel around.
         let groups: Vec<Vec<GuiLane>> = Vec::new();
         let layout = geometry(&groups, 1040.0, 580.0, 0.0, 0.0);
-        let runs = wire_runs(&groups, &layout, None);
+        let runs = wire_runs(&groups, &layout, None, &jacks(Channels::Stereo));
         assert_eq!(runs.len(), 1);
         let run = runs[0];
         assert_eq!((run.card, run.to), (INPUT_JACK, NodeId(MASTER_WIRE_KEY)));
@@ -7476,13 +7530,33 @@ mod tests {
         );
     }
 
+    /// The jacks of a test rack: `IN` hands out `input` and no card stands on
+    /// the canvas to hand out anything else. The geometry tests are about
+    /// where a card lands; the width tests say what its wire carries.
+    fn jacks(input: Channels) -> BTreeMap<NodeId, Channels> {
+        hands_out(&[], input)
+    }
+
+    /// The jacks of the two-card test rack, wearing what the conversion seated
+    /// between them says they hand out: `IN` and card 3 pass stereo along, card
+    /// 1 hands out the mono the circle then makes stereo.
+    fn card_jacks() -> BTreeMap<NodeId, Channels> {
+        [
+            (INPUT_JACK, Channels::Stereo),
+            (NodeId(1), Channels::Mono),
+            (NodeId(3), Channels::Stereo),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     /// An empty rack: its one wire, and the one conversion the default route
     /// hands it. Every test here is about where on that wire a card may land,
     /// so the numbers are read off the layout rather than repeated by hand.
     fn empty_rack() -> (Geometry, Vec<WireRun>, Vec<WidthMark>) {
         let groups: Vec<Vec<GuiLane>> = Vec::new();
         let frame = geometry(&groups, 1040.0, 580.0, 0.0, 0.0);
-        let runs = wire_runs(&groups, &frame, None);
+        let runs = wire_runs(&groups, &frame, None, &jacks(Channels::Mono));
         let marks = width_marks(
             &[conversion(9, Channels::Mono, Channels::Stereo, None, None)],
             &groups,
@@ -7564,26 +7638,33 @@ mod tests {
         assert!(left.1[0] < at && right.1[0] > at);
         assert_eq!((left.1[1], right.1[1]), (frame.flow, frame.flow));
     }
+    /// A wire with no circle on it carries one width from end to end, and an
+    /// aim on it is a promise about that width. This rack's `IN` hands out
+    /// mono, so a card aimed at its wire is asked to take mono: that is how a
+    /// door that knows mono comes to wear it, instead of being refused for the
+    /// very wire it was aimed at.
     #[test]
-    fn a_wire_carrying_no_circle_keeps_the_single_landing_it_always_had() {
+    fn a_wire_carrying_no_circle_still_carries_its_own_width() {
         let (frame, runs, marks) = empty_rack();
         let run = runs[0];
         let offsets = BTreeMap::new();
+        assert_eq!(run.width, Some(Channels::Mono), "IN hands out mono");
         // A route whose widths already match hands the rack nothing to draw,
-        // so its wire has no circle and no halves to tell apart: an aim on it
-        // is answered as it was before there were two, and the bar falls back
-        // on the midpoint rule.
+        // so its wire has no circle and no halves to tell apart: the landing
+        // stays the single middle of the run it always was.
         let plain = chain_split(
             &the_racks_wire(),
             Some([run.x0 + 20.0, frame.flow]),
             &runs,
             &[],
             &offsets,
-        );
+        )
+        .expect("a wire with a width to name is an aim with a promise");
+        assert_eq!(plain.0, Channels::Mono, "the width the wire carries");
         assert_eq!(
-            plain.map(|(want, _)| want),
-            None,
-            "no circle, no width to aim for"
+            plain.1,
+            [(run.x0 + run.x1) / 2.0, frame.flow],
+            "the middle of the run, as ever"
         );
         // A pointer that never settled over the rack is no aim, and neither is
         // one aimed at anybody else's wire.
@@ -7643,14 +7724,13 @@ mod tests {
             assert!(its_own_half, "and on its own side of the slid circle");
         }
     }
+    /// The words a refused landing is answered with, which are the engine's
+    /// own: `refuse` puts the card's name into the sentence the graph
+    /// refused for. `wire` is the width the graph could not hand to the card
+    /// and `wants` the width the card carries; swap the two and this says so.
     #[test]
     fn a_refused_landing_is_said_in_the_engines_own_words_about_the_aimed_wire() {
-        // The rack refuses an aim the plugin cannot fill rather than seating it
-        // and letting the engine refuse the graph, and it borrows the engine's
-        // own sentence to do it. The call site fills `wire` with the half of
-        // the wire the operator aimed at and `wants` with the card's input, so
-        // the line reads true of the wire under the pointer: swap the two and
-        // this says so.
+        use crate::runtime::WidthConflict;
         let refused = WidthConflict {
             card: NodeId(9),
             wire: Channels::Stereo,
@@ -7674,7 +7754,7 @@ mod tests {
     /// on the same rule, as any other wire's.
     fn one_card_with_a_widening_tail() -> (Geometry, Vec<WireRun>, Vec<WidthMark>) {
         let (frame, stages) = placed(&[spanning(&[&[1]])]);
-        let runs = wire_runs(&stages, &frame, None);
+        let runs = wire_runs(&stages, &frame, None, &jacks(Channels::Stereo));
         let marks = width_marks(
             &[conversion(
                 9,
@@ -7729,7 +7809,7 @@ mod tests {
         // tail: the head wire splits on the same rule, answering to an aim
         // that lands before the card.
         let (frame, stages) = placed(&[spanning(&[&[1]])]);
-        let runs = wire_runs(&stages, &frame, None);
+        let runs = wire_runs(&stages, &frame, None, &jacks(Channels::Stereo));
         let marks = width_marks(
             &[conversion(
                 9,
@@ -7772,9 +7852,10 @@ mod tests {
         // The circle stands on the wire between card 1 and card 3. The aim
         // may name that wire from either end — after card 1 or before card
         // 3 — and finds the same two halves; the head and tail wires, which
-        // carry no circle, keep the single landing they always had.
+        // carry no circle, keep the single landing they always had and report
+        // the one width each really has.
         let (frame, stages) = placed(&[spanning(&[&[1, 3]])]);
-        let runs = wire_runs(&stages, &frame, None);
+        let runs = wire_runs(&stages, &frame, None, &card_jacks());
         let marks = width_marks(
             &[conversion(
                 9,
@@ -7808,27 +7889,33 @@ mod tests {
                 target.side
             );
         }
+        // The head wire carries no circle, so it carries one width end to end
+        // and an aim on it promises that width: what the rack's `IN` hands out.
         assert_eq!(
             chain_split(
                 &beside(1, Side::Left),
                 Some([frame.input.x + CARD_WIDTH / 2.0 + 2.0, frame.flow]),
                 &runs,
                 &marks,
-                &offsets
-            ),
-            None,
-            "the head wire carries no circle"
+                &offsets,
+            )
+            .map(|(want, _)| want),
+            Some(Channels::Stereo),
+            "the head wire carries what `IN` hands out"
         );
+        // And so does the tail: what the last card hands out is what the wire
+        // into `OUT` offers the card aimed at it.
         assert_eq!(
             chain_split(
                 &beside(3, Side::Right),
                 Some([run.x1 + 20.0, frame.flow]),
                 &runs,
                 &marks,
-                &offsets
-            ),
-            None,
-            "and neither does the tail"
+                &offsets,
+            )
+            .map(|(want, _)| want),
+            Some(Channels::Stereo),
+            "the tail wire carries what card 3 hands out"
         );
     }
 }

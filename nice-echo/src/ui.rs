@@ -778,6 +778,10 @@ pub struct EchoUi {
     type_open: bool,
     division_open: bool,
     emulation_open: Option<Switch>,
+    /// The tapped-tempo field, wearing `SignedNumber`: one number is all
+    /// the control holds, so the door takes digits, a point and a sign —
+    /// exactly what its commit parses — and nothing else the keyboard
+    /// carries.
     tempo_input: frost::TextInput,
     /// The save icon's list and name field; the whole behaviour is the
     /// shared module's (see nice-common's presets docs), and this panel only
@@ -861,7 +865,7 @@ impl EchoUi {
             type_open: false,
             division_open: false,
             emulation_open: None,
-            tempo_input: frost::TextInput::default(),
+            tempo_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
             saver: nice_common::presets::Saver::new("nice-echo-presets.ron"),
             save_hot: false,
             load_hot: false,

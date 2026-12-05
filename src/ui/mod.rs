@@ -67,7 +67,7 @@ use table::TableFrame;
 use table::resolve_cols;
 pub use table::{Align, Col, ColSize};
 use text_input::FieldState;
-pub use text_input::TextInput;
+pub use text_input::{InputKind, TextInput};
 pub use tree::{TreeEvent, TreeLine, TreeOut, TreeSpec, TreeState, TreeStyle};
 
 /// The FNV-1a parameters: a cheap, deterministic byte hash. Determinism

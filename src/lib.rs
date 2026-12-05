@@ -132,7 +132,7 @@
 //! [`Context::expected_fps`] reports. [`run_configured`] takes a [`Config`]
 //! to turn vsync off for uncapped frame rates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 
 use wgpu::Instance;
@@ -243,8 +243,8 @@ pub use diagnostics::{Diagnostics, DiagnosticsFlags};
 
 mod ui;
 pub use ui::{
-    Align, Answer, Col, ColSize, ItemKind, Menu, MenuEvent, MenuItem, TextInput, TreeEvent,
-    TreeLine, TreeOut, TreeSpec, TreeState, TreeStyle, Ui, UiStyle,
+    Align, Answer, Col, ColSize, InputKind, ItemKind, Menu, MenuEvent, MenuItem, TextInput,
+    TreeEvent, TreeLine, TreeOut, TreeSpec, TreeState, TreeStyle, Ui, UiStyle,
 };
 
 mod rng;
@@ -274,8 +274,9 @@ pub struct Context<'c> {
     scene: &'c mut Scene,
     keys: &'c HashSet<KeyCode>,
     /// The character each held key typed as it went down, under the user's
-    /// keyboard layout (see [`Context::char_down`]).
-    typed: &'c HashMap<KeyCode, char>,
+    /// keyboard layout, in the order the keys went down (see
+    /// [`Context::char_down`]).
+    typed: &'c [(KeyCode, char)],
     /// The engine's live stretch filter, mutable so a running app can flip
     /// it (see [`Context::set_blit_filter`]).
     blit_filter: &'c mut SpriteFilter,
@@ -360,13 +361,32 @@ impl Context<'_> {
     /// the press (a macOS Option, which rewrites characters) shows up in
     /// it. Multi-character presses match on their first character.
     pub fn char_down(&self, ch: char) -> bool {
-        !*self.keys_frozen && self.typed.values().any(|&c| c == ch)
+        !*self.keys_frozen && self.typed.iter().any(|&(_, c)| c == ch)
     }
 
     /// [`Context::char_down`], unread by the key freeze (see
     /// [`Context::key_down_raw`]).
     pub fn char_down_raw(&self, ch: char) -> bool {
-        self.typed.values().any(|&c| c == ch)
+        self.typed.iter().any(|&(_, c)| c == ch)
+    }
+
+    /// Every character a held key typed as it went down, under the user's
+    /// keyboard layout, in the order the keys went down — the same
+    /// layout-following truth [`Context::char_down`] answers one character
+    /// at a time with, read whole. A text field that takes whatever the
+    /// keyboard gives it walks this instead of asking after a fixed
+    /// alphabet, so a layout's own characters arrive as plain news. The
+    /// character stays in the list as long as its key is held, so this is
+    /// the level [`Context::char_down`] reports, not a key's one-time edge.
+    /// The key freeze silences it like it silences [`Context::char_down`].
+    pub fn chars_held(&self) -> impl Iterator<Item = char> + '_ {
+        self.chars_held_raw().filter(|_| !*self.keys_frozen)
+    }
+
+    /// [`Context::chars_held`], unread by the key freeze (see
+    /// [`Context::char_down_raw`]).
+    pub fn chars_held_raw(&self) -> impl Iterator<Item = char> + '_ {
+        self.typed.iter().map(|&(_, c)| c)
     }
 
     /// Asks the engine to close the application when this frame is
