@@ -361,6 +361,17 @@ const DIAL_CY: f32 = WAVE_CY - RING_R / 2.0;
 /// The dials' radius: big and sturdy by request, and sized by what is
 /// clear of them — see the guard test's arithmetic on ring and gauge.
 const DIAL_R: f32 = 76.0;
+
+/// The count dial's seat digits: 80 units out from the hub — four
+/// past the rim, so the digits ride the chrome the way the hours ride
+/// a clock face. The operator's call; the click door reaches them too
+/// (see [`COUNT_REACH`]).
+const COUNT_DIGIT_PX: f32 = 80.0;
+/// The count dial's click reach: not its rim but its digit ring — the
+/// taller standing digit's ink ends at 90.8 (80 plus half of 30's
+/// caps) — because the hand aims at the number it reads, and the
+/// number must answer.
+const COUNT_REACH: f32 = 92.0;
 /// The tube's pronounced grid lines, which the string mode hangs its
 /// readouts on: the frequency on the upper, the cents on the lower, with
 /// the trace (±`WAVE_HH` plus its widest halo) between them, touching
@@ -703,21 +714,25 @@ fn polar(at: [f32; 2], deg: f32, rad: f32) -> [f32; 2] {
 }
 
 /// The dial the pointer stands on, when it stands on one: the count's (and
-/// which detent the hand asked for) or the note's.
+/// which detent the hand asked for) or the note's. The count dial answers
+/// out to its digit ring ([`COUNT_REACH`]); the note dial keeps its rim.
 fn dial_hit(
     mouse: Option<[f32; 2]>,
     count_at: [f32; 2],
     note_at: [f32; 2],
-    reach: f32,
+    count_reach: f32,
+    note_reach: f32,
 ) -> Option<Dial> {
-    let on = |at: [f32; 2]| mouse.is_some_and(|m| (m[0] - at[0]).hypot(m[1] - at[1]) <= reach);
-    if on(count_at) {
+    let on = |at: [f32; 2], reach: f32| {
+        mouse.is_some_and(|m| (m[0] - at[0]).hypot(m[1] - at[1]) <= reach)
+    };
+    if on(count_at, count_reach) {
         let m = mouse.unwrap();
         Some(Dial::Count(detent_at(
             m[0] - count_at[0],
             m[1] - count_at[1],
         )))
-    } else if on(note_at) {
+    } else if on(note_at, note_reach) {
         Some(Dial::Tune)
     } else {
         None
@@ -1980,6 +1995,7 @@ impl Process for TunerUi {
                 mouse,
                 [-column_x, dial_cy],
                 [column_x, dial_cy],
+                COUNT_REACH * fit,
                 DIAL_R * fit,
             )
         } else {
@@ -3771,7 +3787,7 @@ impl TunerUi {
             // Bare digits, no ticks: the pointer standing under one of
             // them already says which detent is chosen, and a marker
             // beside a number only repeats the answer twice.
-            let text_at = polar(at, deg, r * Self::COUNT_DIGIT_R);
+            let text_at = polar(at, deg, COUNT_DIGIT_PX * fit);
             ctx.text(
                 text_at[0],
                 text_at[1],
@@ -3809,12 +3825,6 @@ impl TunerUi {
     /// readability, near enough that the widest three-glyph name and
     /// the centre's word in the open south never crowd.
     const DIAL_NAME_R: f32 = 0.86;
-
-    /// The count dial's seat digits: the answer to [`Self::DIAL_NAME_R`]
-    /// on the sibling dial — far out toward the rim — kept just short
-    /// of it, because the standing digit wears the taller body (30 to
-    /// the rest's 22) and its ink must stop inside the ring.
-    const COUNT_DIGIT_R: f32 = 0.82;
 
     /// The south line: where the horseshoe's two end names stand —
     /// [`Self::DIAL_NAME_R`] at forty-five degrees shy of due south, the
@@ -4872,9 +4882,9 @@ impl TunerUi {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLUMN_TOP, COLUMN_X, DESIGN_W, DIAL_CY, DIAL_R, SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP,
-        TUNINGS, clear_tuned, detent_at, halo_gain, jitter_u, string_angle, string_slot,
-        tuning_by_name, tuning_strings,
+        COLUMN_TOP, COLUMN_X, COUNT_DIGIT_PX, COUNT_REACH, DESIGN_W, DIAL_CY, DIAL_R,
+        SHOULDER_TEXT, TEXT_HALO, TUBE_LINE_UP, TUNINGS, clear_tuned, detent_at, halo_gain,
+        jitter_u, string_angle, string_slot, tuning_by_name, tuning_strings,
     };
     use super::{Dropdown, Step, TunerMode, TunerUi, setting_name};
     use super::{
@@ -6890,29 +6900,52 @@ mod tests {
         use super::{Dial, dial_hit};
         let count_at = [-COLUMN_X, DIAL_CY];
         let note_at = [COLUMN_X, DIAL_CY];
-        assert_eq!(dial_hit(None, count_at, note_at, DIAL_R), None);
+        assert_eq!(dial_hit(None, count_at, note_at, COUNT_REACH, DIAL_R), None);
         assert_eq!(
             dial_hit(
-                Some([count_at[0] - DIAL_R * 0.9, count_at[1]]),
+                Some([count_at[0] - COUNT_REACH + 1.0, count_at[1]]),
                 count_at,
                 note_at,
+                COUNT_REACH,
                 DIAL_R
             ),
             Some(Dial::Count(4)),
-            "the count dial's left-hand detent"
+            "the count dial answers out where its digits stand"
         );
         assert_eq!(
-            dial_hit(Some(note_at), count_at, note_at, DIAL_R),
+            dial_hit(
+                Some([count_at[0], count_at[1] + COUNT_DIGIT_PX]),
+                count_at,
+                note_at,
+                COUNT_REACH,
+                DIAL_R
+            ),
+            Some(Dial::Count(6)),
+            "a click on the standing digit answers: the door reaches the numbers"
+        );
+        assert_eq!(
+            dial_hit(Some(note_at), count_at, note_at, COUNT_REACH, DIAL_R),
             Some(Dial::Tune)
         );
         assert_eq!(
-            dial_hit(Some([0.0, DIAL_CY]), count_at, note_at, DIAL_R),
+            dial_hit(
+                Some([note_at[0], note_at[1] + DIAL_R + 1.0]),
+                count_at,
+                note_at,
+                COUNT_REACH,
+                DIAL_R
+            ),
+            None,
+            "the note dial keeps its rim: one unit past it answers nothing"
+        );
+        assert_eq!(
+            dial_hit(Some([0.0, DIAL_CY]), count_at, note_at, COUNT_REACH, DIAL_R),
             None
         );
         let corner = [count_at[0] - DIAL_R + 1.0, count_at[1] + DIAL_R - 1.0];
         assert!(
-            dial_hit(Some(corner), count_at, note_at, DIAL_R).is_none(),
-            "the box corner stands {} units from the hub, beyond the disc",
+            dial_hit(Some(corner), count_at, note_at, COUNT_REACH, DIAL_R).is_none(),
+            "the box corner stands {} units from the hub, beyond even the digits",
             (corner[0] - count_at[0]).hypot(corner[1] - count_at[1]),
         );
     }
