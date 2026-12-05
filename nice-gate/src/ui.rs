@@ -85,18 +85,21 @@ const COG_AIR: f32 = 10.0;
 // The CRT: a box whose top rail is full scale and whose bottom rail is
 // the floor, so the whole face speaks decibels. The ladder is exactly
 // `FLOOR_DB` tall; every rule, label and click converts through
-// `y_of_db`. The face is three columns by law: a left strip carrying
-// the ladder's names and the follower's own number, the glass between,
-// and a right strip for the door's state — and the two strips are ONE
-// width, derived from the same constant, so the glass stands centred
-// between equals. The lever under the glass spans the glass edge to
-// edge.
+// `y_of_db`. The face is three columns: a left strip wide enough for
+// two tenants — the follower's number riding the border, the ladder's
+// names riding the glass — the glass itself, and a right strip shrunk
+// to the word and its numbers at their smaller sizes. Whatever the
+// strips do not spend, the glass earns; the lever under it spans the
+// glass edge to edge.
 const EDGE: f32 = DESIGN_W / 2.0 - MARGIN;
-/// The one width of both strips, and the air each keeps from the glass.
-const STRIP: f32 = 120.0;
+/// The two strips' widths, and the air each keeps from the glass.
+const STRIP_L: f32 = 120.0;
+const STRIP_R: f32 = 84.0;
 const STRIP_AIR: f32 = 14.0;
-const CRT_CX: f32 = 0.0;
-const CRT_HALF: f32 = EDGE - STRIP - STRIP_AIR;
+const CRT_LX: f32 = MARGIN - DESIGN_W / 2.0 + STRIP_L + STRIP_AIR;
+const CRT_RX: f32 = EDGE - STRIP_R - STRIP_AIR;
+const CRT_CX: f32 = (CRT_LX + CRT_RX) / 2.0;
+const CRT_HALF: f32 = (CRT_RX - CRT_LX) / 2.0;
 const CRT_TOP: f32 = 136.0;
 const CRT_BOTTOM: f32 = -92.0;
 /// Decibel grid rules: nine of them, every twelve, each named in the
@@ -109,21 +112,22 @@ const RULE_STEP_DB: f32 = 12.0;
 const RULE_LABELS: [&str; 9] = [
     "0 dB", "-12", "-24", "-36", "-48", "-60", "-72", "-84", "-96 dB",
 ];
-/// The legends stand six inside the content border - the outer edge of
-/// the left strip; the follower's number ends flush against the glass's
-/// air, its three cells and the caption's six sharing one strip without
-/// ever touching. Ten points each.
-const LEGEND_LEFT: f32 = 6.0 - EDGE;
+/// The follower's number stands at the strip's outer edge, six inside
+/// the content border, the ladder's names at the strip's inner edge,
+/// twelve off the glass — the number read leftmost, its names beside
+/// the rails they name, and the two never touching. Ten points each.
+const LEVEL_LEFT: f32 = 6.0 - EDGE;
+const NAMES_RIGHT: f32 = CRT_LX - 12.0;
 /// Trace columns: a max-hold per column, one per design pixel of the
 /// glass, newest on the right where the next sample lands.
-const TRACE_COLUMNS: usize = 408;
+const TRACE_COLUMNS: usize = 444;
 
-/// The door's state, spelled out in the right strip: the word, the
-/// door's own number off the ladder, the gain the door is applying —
-/// and below the glass, in the same strip, RELEASE over its editable
+/// The door's state, spelled out in the shrunk right strip: the word,
+/// the door's own number off the ladder, the gain the door is applying
+/// — and below the glass, in the same strip, RELEASE over its editable
 /// field. Nothing of it rides the phosphor any more; the waveform keeps
 /// the whole glass to itself.
-const STAT_CX: f32 = EDGE - STRIP / 2.0;
+const STAT_CX: f32 = EDGE - STRIP_R / 2.0;
 
 // The release lever: one rail under the glass, spanning the glass from
 // edge to edge. Its editable number stands in the right strip above
@@ -135,7 +139,7 @@ const LEVER_CX: f32 = CRT_CX;
 const LEVER_HALF: f32 = CRT_HALF;
 const RELEASE_LABEL_Y: f32 = -60.0;
 const VALUE_CY: f32 = -84.0;
-const VALUE_HALF: f32 = 44.0;
+const VALUE_HALF: f32 = 40.0;
 
 // The vertical law, checked where it is written. The rail hangs the
 // same twenty-six under the glass that the meters now hang under the
@@ -156,24 +160,24 @@ const _: () = {
         RELEASE_LABEL_Y > VALUE_CY + 13.0 + 3.0,
         "RELEASE sits above its field"
     );
-    // The right strip holds the column's widest ink — `FALLING` at
-    // twenty-four points, seven six-tenths cells — clear of the glass's
+    // The shrunk right strip holds the column's widest ink — `FALLING`
+    // at eighteen points, seven six-tenths cells — clear of the glass's
     // air on one side and the border on the other.
     assert!(
-        STAT_CX - 7.0 * GLYPH_CELL * 24.0 / 2.0 > CRT_CX + CRT_HALF + STRIP_AIR,
+        STAT_CX - 7.0 * GLYPH_CELL * 18.0 / 2.0 > CRT_RX + STRIP_AIR,
         "the state column keeps the glass its air"
     );
     assert!(
-        STAT_CX + 7.0 * GLYPH_CELL * 24.0 / 2.0 < EDGE,
+        STAT_CX + 7.0 * GLYPH_CELL * 18.0 / 2.0 < EDGE,
         "the state column stands inside its strip"
     );
-    // And the left strip's two tenants never touch: the widest name,
-    // `-96 dB` at ten points from the strip's outer edge, ends well
-    // short of where the follower's widest number, `-96`, begins its
-    // run to the glass's air.
+    // And the left strip's two tenants never touch: the follower's
+    // widest number, `-96` and its caret at ten points, ends from the
+    // border well short of where the widest name, `-96 dB`, begins its
+    // run back from the glass.
     assert!(
-        LEGEND_LEFT + 6.0 * GLYPH_CELL * 10.0 < -CRT_HALF - 16.0 - 3.0 * GLYPH_CELL * 10.0,
-        "the legend and the follower share the strip in order"
+        LEVEL_LEFT + 3.0 * GLYPH_CELL * 10.0 + 12.0 < NAMES_RIGHT - 6.0 * GLYPH_CELL * 10.0,
+        "the follower and the legend share the strip in order"
     );
 };
 
@@ -1366,16 +1370,15 @@ impl Process for GateUi {
                 1.0 * fit,
                 0.05,
             );
-            // The names ride the left strip, outside the glass, flush to
-            // its outer edge and centred ON their rule — `ctx.text`
-            // places the centre, so the caption and the divider it names
-            // share one line. A short tick carries the name across the
-            // air; the scale reads from the glass, not from over the
+            // The names ride the strip's inner edge, twelve off the
+            // glass and centred ON their rule — `ctx.text` places the
+            // centre of a line, so caption and divider share one
+            // height. A short tick carries the name the last twelve
+            // units; the scale reads from the glass, not from over the
             // waveform.
-            let cells = caption.chars().count() as f32 * GLYPH_CELL * 10.0;
-            self.glyph_line(
+            self.number_right(
                 ctx,
-                (LEGEND_LEFT + cells / 2.0) * fit,
+                NAMES_RIGHT * fit,
                 y,
                 caption,
                 10.0 * fit,
@@ -1431,36 +1434,36 @@ impl Process for GateUi {
             0.25,
         );
 
-        // The follower's own number, in the legend's strip: no caption
-        // and no unit — the ladder is the unit — the rounded number
-        // ending flush against the glass's air and a caret pointing at
-        // the rung it reads. It rides at the height the follower
-        // actually reads, so the number is the meter. Painted after the
-        // trace, so phosphor never comes over it; when it passes a rule
-        // caption mid-strip, the legend is MUTED and the readout is not.
+        // The follower's own number, at the strip's outer edge: no
+        // caption and no unit — the ladder is the unit — the rounded
+        // number standing leftmost where the eye starts, and a caret
+        // after it pointing the way to its rung. It rides at the height
+        // the follower actually reads, so the number is the meter.
+        // Painted after the trace, so phosphor never comes over it.
         let level_y = y_of_db(level) * fit;
         let level_word = level_word(level);
-        self.number_right(
+        self.number_shift(
             ctx,
-            (CRT_CX - CRT_HALF - 16.0) * fit,
+            LEVEL_LEFT * fit,
             level_y,
             &level_word,
             10.0 * fit,
+            0.0,
             FG,
         );
         ctx.line(
-            (CRT_CX - CRT_HALF - 12.0) * fit,
+            (LEVEL_LEFT + 22.0) * fit,
             level_y + 4.5 * fit,
-            (CRT_CX - CRT_HALF - 4.0) * fit,
+            (LEVEL_LEFT + 30.0) * fit,
             level_y,
             ink,
             1.5 * fit,
             0.45,
         );
         ctx.line(
-            (CRT_CX - CRT_HALF - 4.0) * fit,
+            (LEVEL_LEFT + 30.0) * fit,
             level_y,
-            (CRT_CX - CRT_HALF - 12.0) * fit,
+            (LEVEL_LEFT + 22.0) * fit,
             level_y - 4.5 * fit,
             ink,
             1.5 * fit,
@@ -1484,10 +1487,10 @@ impl Process for GateUi {
             STAT_CX * fit,
             (CRT_TOP - 10.0) * fit,
             "GATE",
-            12.0 * fit,
+            10.0 * fit,
             MUTED,
         );
-        self.glyph_line(ctx, STAT_CX * fit, 96.0 * fit, word, 24.0 * fit, ink);
+        self.glyph_line(ctx, STAT_CX * fit, 96.0 * fit, word, 18.0 * fit, ink);
         let gain_db = if gain <= 0.0 {
             dsp::FLOOR_DB
         } else {
@@ -1500,12 +1503,12 @@ impl Process for GateUi {
             self.glyph_line(
                 ctx,
                 STAT_CX * fit,
-                (y + 20.0) * fit,
+                (y + 18.0) * fit,
                 label,
-                12.0 * fit,
+                10.0 * fit,
                 MUTED,
             );
-            self.number(ctx, STAT_CX * fit, y * fit, &value, 17.0 * fit, FG);
+            self.number(ctx, STAT_CX * fit, y * fit, &value, 14.0 * fit, FG);
         }
 
         // The lever: a rail under the glass spanning the glass itself, a
@@ -1553,7 +1556,7 @@ impl Process for GateUi {
             STAT_CX * fit,
             RELEASE_LABEL_Y * fit,
             "RELEASE",
-            12.0 * fit,
+            10.0 * fit,
             MUTED,
         );
 
@@ -1568,7 +1571,7 @@ impl Process for GateUi {
             if value_hot { PANEL_HOVER } else { PANEL },
             0.12,
         );
-        let value_size = 15.0 * fit;
+        let value_size = 13.0 * fit;
         let advance = GLYPH_CELL * value_size;
         if focused {
             let buffer = self.release_input.buffer().to_string();
