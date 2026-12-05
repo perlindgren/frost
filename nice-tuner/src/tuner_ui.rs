@@ -3764,7 +3764,7 @@ impl TunerUi {
             // Bare digits, no ticks: the pointer standing under one of
             // them already says which detent is chosen, and a marker
             // beside a number only repeats the answer twice.
-            let text_at = polar(at, deg, r * 0.70);
+            let text_at = polar(at, deg, r * Self::COUNT_DIGIT_R);
             ctx.text(
                 text_at[0],
                 text_at[1],
@@ -3802,6 +3802,12 @@ impl TunerUi {
     /// readability, near enough that the widest three-glyph name and
     /// the centre's word in the open south never crowd.
     const DIAL_NAME_R: f32 = 0.86;
+
+    /// The count dial's seat digits: the answer to [`Self::DIAL_NAME_R`]
+    /// on the sibling dial — far out toward the rim — kept just short
+    /// of it, because the standing digit wears the taller body (30 to
+    /// the rest's 22) and its ink must stop inside the ring.
+    const COUNT_DIGIT_R: f32 = 0.82;
 
     /// The south line: where the horseshoe's two end names stand —
     /// [`Self::DIAL_NAME_R`] at forty-five degrees shy of due south, the
