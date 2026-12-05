@@ -14,7 +14,9 @@ pub struct TunerPreferences {
     pub a4_ref: Option<f32>,
     pub in_tune_cents: Option<f32>,
     pub gauge_knee_cents: Option<f32>,
-    /// What the string mode is aimed at: 4, 6, 7 or 8 strings. Absent is
+    /// What the string mode is aimed at: 4, 5, 6, 7 or 8 strings — a
+    /// count only; which notes those strings carry is the tuning's
+    /// answer, bass rows included. Absent is
     /// six — the guitar the dial was drawn for.
     pub strings: Option<u8>,
     /// The dial's tuning by name — "Standard", "Drop D", ... Absent is

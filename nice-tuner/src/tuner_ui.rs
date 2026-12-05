@@ -24,7 +24,7 @@
 //! the cents on its lower, each haloed like the phosphor, and the reference
 //! rides the frequency's line out on the shoulder, the tuning's name one seat
 //! under it. The shoulders
-//! wear dials: the count dial (4 right, 6 up, 7 mid-left, 8 far left) over
+//! wear dials: the count dial (8 far left, 7, 6 up, 5, 4 right) over
 //! the frequency's spine, the note dial over the reference's, the tuning's
 //! expected names — `E2` to `E4` on the standard six — horseshod from due
 //! south-west to due south-east around the latched note in its open south.
@@ -485,8 +485,10 @@ pub(crate) enum TunerMode {
 }
 
 /// The string counts the dial offers, left to right across its top: 8 at
-/// the far left, 7 mid-left, 6 up, 4 at the right.
-const COUNT_DEGREES: [(u8, f32); 4] = [(4, 0.0), (6, 90.0), (7, 135.0), (8, 180.0)];
+/// the far left, 7, 6 up, 5, 4 at the right. Which NOTES those strings
+/// carry is the tuning's business, not the dial's — B4 on a bass row is
+/// E1 to G2, on a guitar row the four lowest of the six.
+const COUNT_DEGREES: [(u8, f32); 5] = [(4, 0.0), (5, 45.0), (6, 90.0), (7, 135.0), (8, 180.0)];
 
 /// The dial's remembered instrument: the tuning and count it was built
 /// for — the cache key spelled beside its answer — the expected notes
@@ -499,12 +501,22 @@ struct DialWords {
 }
 
 /// One named tuning of the dial's family: the six middle strings as MIDI
-/// numbers low string first (C4 = 60), under the name players use. Four,
-/// seven and eight derive from the six (see [`tuning_strings`]), so one
-/// row of six numbers answers every count the dial offers.
+/// numbers low string first (C4 = 60), under the name players use. Every
+/// other shape derives from the six (see [`tuning_strings`]), so one row
+/// of six numbers answers every seat the dial offers — for a bass row,
+/// the six are the six-string bass's own, B0 to C3.
 struct Tuning {
     name: &'static str,
     six: [i16; 6],
+}
+
+impl Tuning {
+    /// The rows named for the bass belong to the bass family: they
+    /// derive their counts the way bass instruments do, not the way
+    /// guitars do.
+    fn bass(&self) -> bool {
+        self.name.starts_with("Bass")
+    }
 }
 
 /// The tunings the dropdown offers: the standard set every hardware
@@ -556,6 +568,18 @@ const TUNINGS: &[Tuning] = &[
         name: "Open C",
         six: [36, 43, 48, 55, 60, 64],
     },
+    // The bass half, appended after the guitar rows that came first: the
+    // six are a six-string bass's own, B0 to C3, and every other count
+    // derives the way the instruments do — the four a bass player stands
+    // on (E1 to G2), five with the low B added, six the six themselves.
+    Tuning {
+        name: "Bass Standard",
+        six: [23, 28, 33, 38, 43, 48],
+    },
+    Tuning {
+        name: "Bass Drop D",
+        six: [23, 26, 33, 38, 43, 48],
+    },
 ];
 
 /// The tuning a name asks for; an absent or unknown name is row 0, the
@@ -568,31 +592,52 @@ fn tuning_by_name(name: Option<&str>) -> &'static Tuning {
         .unwrap_or(&TUNINGS[0])
 }
 
-/// The dial's strings for a tuning at a count: the four lowest for four
-/// strings; the tuning's own six for six; seven and eight keep the
-/// extended-range low strings the factory instruments add — the
-/// seven-string's B and the eight-string's low F# — whatever the six are
-/// strung to. Every row ascends, so the derivation cannot invent a
-/// string lower than the one below it.
+/// The dial's strings for a tuning at a count. The count is the dial's
+/// question, the row the answer's author: a guitar row's four keeps the
+/// four lowest, its five the five lowest, and seven and eight add the
+/// extended-range lows the factory instruments wear — the seven-string's
+/// B and the eight-string's low F#. A bass row derives the way basses do:
+/// the four a four-string bass stands on are the six's middle (E1 to G2),
+/// the five add the low B, seven the low F#, and eight the F# under the
+/// six-string bass's own six. Every row ascends, so no derivation can
+/// invent a string lower than the one below it.
 fn tuning_strings(tuning: &Tuning, count: usize) -> Vec<i16> {
-    match count {
-        4 => tuning.six[..4].to_vec(),
-        7 => [&[35], &tuning.six[..]].concat(),
-        8 => [&[30, 35], &tuning.six[..]].concat(),
-        _ => tuning.six.to_vec(),
+    if tuning.bass() {
+        match count {
+            4 => tuning.six[1..5].to_vec(),
+            5 => tuning.six[..5].to_vec(),
+            7 => [&[18], &tuning.six[..]].concat(),
+            8 => [&[17, 18], &tuning.six[..]].concat(),
+            _ => tuning.six.to_vec(),
+        }
+    } else {
+        match count {
+            4 => tuning.six[..4].to_vec(),
+            5 => tuning.six[..5].to_vec(),
+            7 => [&[35], &tuning.six[..]].concat(),
+            8 => [&[30, 35], &tuning.six[..]].concat(),
+            _ => tuning.six.to_vec(),
+        }
     }
 }
 
-/// The count the dial's detent stands under. The dial turns across its own
-/// top; a pointer under the centre answers as its mirror above it — a hand
-/// reaching under is aiming at a side, not at a detent the dial has not
-/// got. Exact ties fall to the smaller count: a hand dead between 4 and 6
-/// has not committed left.
+/// The count the dial's detent stands under. The dial turns across its
+/// own top; a pointer under the centre answers as its mirror above it — a
+/// hand reaching under is aiming at a side, not at a detent the dial has
+/// not got. Exact ties fall to the smaller count: a hand dead between 4
+/// and 5 has not committed right.
 fn detent_at(dx: f32, dy: f32) -> u8 {
     let deg = dy.atan2(dx).to_degrees().abs();
     COUNT_DEGREES
         .iter()
-        .min_by(|(_, a), (_, b)| (deg - a).abs().total_cmp(&(deg - b).abs()))
+        .min_by(|(n, a), (m, b)| {
+            // Distances in thousandths of a degree: a hand dead on the
+            // line is a tie by law, not by floating-point luck, and a
+            // tie answers the smaller count.
+            let da = ((deg - a).abs() * 1000.0).round() as i64;
+            let db = ((deg - b).abs() * 1000.0).round() as i64;
+            da.cmp(&db).then(n.cmp(m))
+        })
         .map(|(n, _)| *n)
         .unwrap_or(6)
 }
@@ -3688,9 +3733,9 @@ impl TunerUi {
     }
 
     /// The count dial: what instrument the face is aimed at. Sturdy by
-    /// request — a pit, a rim, the four detents spelled as digits on the
-    /// arc the dial turns across (8 far left, 7 mid-left, 6 up, 4 right),
-    /// and a pointer standing on the current one. The digit stands in the
+    /// request — a pit, a rim, the five counts spelled as digits on the
+    /// arc the dial turns across (8 far left, 7, 6 up, 5, 4 right), and
+    /// a pointer standing on the current one. The digit stands in the
     /// enabled colour with a bolder body; the others wait in chrome.
     fn draw_count_dial(&self, ctx: &mut Context, at: [f32; 2], fit: f32, count: u8) {
         let r = DIAL_R * fit;
@@ -4526,11 +4571,12 @@ impl TunerUi {
         }
     }
 
-    /// The instrument the dial stands for: one of its detents, or the
-    /// factory six. Any other stored number is a file from a stranger.
+    /// The instrument the dial stands for: one of its counts — four,
+    /// five, six, seven or eight — or the factory six. Any other stored
+    /// number is a file from a stranger.
     fn string_count(&self) -> usize {
         match self.settings.strings {
-            Some(n @ (4 | 6 | 7 | 8)) => n as usize,
+            Some(n @ (4..=8)) => n as usize,
             _ => DEFAULT_STRINGS as usize,
         }
     }
@@ -4578,12 +4624,13 @@ impl TunerUi {
     /// change walks — write, persist. Not a host parameter (nothing
     /// outside this window is asked to track an instrument), so history
     /// keeps its silence; a session counted for the old string count is
-    /// nobody's session for the new one.
+    /// nobody's session for the new one. The count says how many strings,
+    /// never which notes: the chosen tuning answers that, bass or not.
     fn set_string_count(&mut self, count: u8) {
-        if !matches!(count, 4 | 6 | 7 | 8) || count as usize == self.string_count() {
+        if !matches!(count, 4..=8) || count as usize == self.string_count() {
             return;
         }
-        self.settings.strings = (count != DEFAULT_STRINGS).then_some(count);
+        self.settings.strings = (count as usize != DEFAULT_STRINGS as usize).then_some(count);
         self.tune_session = None;
         self.commit_live_preferences();
     }
@@ -4667,8 +4714,9 @@ impl TunerUi {
                 // onto the preference. A number the dial has no detent for
                 // is some other panel's business entirely, and stays that.
                 let count = value.round() as u8;
-                if matches!(count, 4 | 6 | 7 | 8) && count as usize != self.string_count() {
-                    self.settings.strings = (count != DEFAULT_STRINGS).then_some(count);
+                if matches!(count, 4..=8) && count as usize != self.string_count() {
+                    self.settings.strings =
+                        (count as usize != DEFAULT_STRINGS as usize).then_some(count);
                     // A session counted for the old string count is
                     // nobody's session for the new one.
                     self.tune_session = None;
@@ -5115,7 +5163,7 @@ mod tests {
         let word_y = -0.62 * r;
         let word_hw = 0.6 * 24.0 * 1.5;
         let word_hh = 0.72 * 24.0 / 2.0;
-        for count in [4usize, 6, 7, 8] {
+        for count in [4usize, 5, 6, 7, 8] {
             let count = std::hint::black_box(count);
             let name_r = f64::from(TunerUi::DIAL_NAME_R) * r;
             let s = f64::from(TunerUi::dial_name_size(count));
@@ -5457,9 +5505,11 @@ mod tests {
             "the instrument asks nothing of the host"
         );
         ui.apply_picture(&vec![("strings".to_owned(), 5.0)]);
+        assert_eq!(ui.string_count(), 5, "five is a seat the dial has");
+        ui.apply_picture(&vec![("strings".to_owned(), 3.0)]);
         assert_eq!(
             ui.string_count(),
-            8,
+            5,
             "a count the dial has no detent for stays put"
         );
         // The tuning travels with the picture too — a position on the
@@ -6430,10 +6480,10 @@ mod tests {
 
     // ---- string mode ------------------------------------------------------
 
-    /// The count dial's four detents — 8 far left, 7 mid-left, 6 up, 4
-    /// right — answer wherever the hand asks, mirror included: a hand
-    /// reaching under the centre is aiming at that side. Exact ties fall
-    /// to the smaller count.
+    /// The count dial's five detents — 8 far left, 7, 6 up, 5, 4 right —
+    /// answer wherever the hand asks, mirror included: a hand reaching
+    /// under the centre is aiming at that side. Exact ties fall to the
+    /// smaller count.
     #[test]
     fn the_count_dial_answers_where_the_hand_asks() {
         let detent = |deg: f32| {
@@ -6441,20 +6491,23 @@ mod tests {
             detent_at(r.cos(), r.sin())
         };
         assert_eq!(detent(0.0), 4);
+        assert_eq!(detent(45.0), 5);
         assert_eq!(detent(90.0), 6);
         assert_eq!(detent(135.0), 7);
         assert_eq!(detent(180.0), 8);
         assert_eq!(detent(-90.0), 6, "below the centre answers the same side");
         assert_eq!(detent(-135.0), 7);
-        assert_eq!(
-            detent(45.0),
-            4,
-            "dead between 4 and 6 has not committed left"
-        );
+        assert_eq!(detent(22.5), 4, "dead between 4 and 5 falls to the smaller");
+        assert_eq!(detent(67.5), 5, "dead between 5 and 6 falls to the smaller");
         assert_eq!(
             detent(112.5),
             6,
             "dead between 6 and 7 falls to the smaller"
+        );
+        assert_eq!(
+            detent(157.5),
+            7,
+            "dead between 7 and 8 falls to the smaller"
         );
     }
 
@@ -6493,40 +6546,61 @@ mod tests {
         );
     }
 
-    /// Four, seven and eight derive from whichever six the operator
-    /// chose: four keeps the four lowest, seven adds the seven-string's
-    /// low B, eight the eight-string's low F# — and the law holds for
-    /// every row, so Drop D's seven-string is that row's own six under a
-    /// low B. Every count ascends: a string lower than the one below it
-    /// is a warped neck, not a tuning.
+    /// Every count derives from whichever six the operator chose, and
+    /// the row says how: a guitar row's four keeps the four lowest, its
+    /// five the five lowest, seven adds the seven-string's low B, eight
+    /// the eight-string's low F#. A bass row derives the way basses do —
+    /// four is the four middle (E1 to G2 on the standard bass), five
+    /// adds the low B, seven the low F#, eight a second low string
+    /// under the six's own six. And the law holds for every row, so
+    /// Drop D's seven-string is that row's own six under a low B. Every
+    /// count ascends: a string lower than the one below it is a warped
+    /// neck, not a tuning.
     #[test]
-    fn four_seven_and_eight_derive_from_whichever_six() {
+    fn every_count_derives_from_whichever_six() {
         for row in TUNINGS {
             assert_eq!(tuning_strings(row, 6), row.six.to_vec());
-            assert_eq!(
-                tuning_strings(row, 4),
-                row.six[..4].to_vec(),
-                "four keeps {}/{}'s four lowest",
-                row.name,
-                row.six.len()
-            );
-            let seven = tuning_strings(row, 7);
-            assert_eq!(
-                seven[0],
-                35,
-                "the seven-string's low B, in {}/{}",
-                row.name,
-                row.six.len()
-            );
-            assert_eq!(&seven[1..], &row.six[..]);
-            let eight = tuning_strings(row, 8);
-            assert_eq!(
-                &eight[..2],
-                &[30, 35],
-                "and the eight-string's low F# under it"
-            );
-            assert_eq!(&eight[2..], &row.six[..]);
-            for count in [4usize, 6, 7, 8] {
+            assert_eq!(tuning_strings(row, 5), row.six[..5].to_vec());
+            if row.bass() {
+                assert_eq!(
+                    tuning_strings(row, 4),
+                    row.six[1..5].to_vec(),
+                    "a bass four is {}/{}'s four middle",
+                    row.name,
+                    row.six.len()
+                );
+                let seven = tuning_strings(row, 7);
+                assert_eq!(seven[0], 18, "the bass seven's low F#");
+                assert_eq!(&seven[1..], &row.six[..]);
+                let eight = tuning_strings(row, 8);
+                assert_eq!(&eight[..2], &[17, 18], "and a second low under it");
+                assert_eq!(&eight[2..], &row.six[..]);
+            } else {
+                assert_eq!(
+                    tuning_strings(row, 4),
+                    row.six[..4].to_vec(),
+                    "a guitar four keeps {}/{}'s four lowest",
+                    row.name,
+                    row.six.len()
+                );
+                let seven = tuning_strings(row, 7);
+                assert_eq!(
+                    seven[0],
+                    35,
+                    "the seven-string's low B, in {}/{}",
+                    row.name,
+                    row.six.len()
+                );
+                assert_eq!(&seven[1..], &row.six[..]);
+                let eight = tuning_strings(row, 8);
+                assert_eq!(
+                    &eight[..2],
+                    &[30, 35],
+                    "and the eight-string's low F# under it"
+                );
+                assert_eq!(&eight[2..], &row.six[..]);
+            }
+            for count in [4usize, 5, 6, 7, 8] {
                 let strings = tuning_strings(row, count);
                 assert_eq!(strings.len(), count);
                 assert!(
@@ -6536,6 +6610,16 @@ mod tests {
                 );
             }
         }
+        // And the bass rows are the six-string bass's own: B0 to C3,
+        // and Drop D's low D under the B.
+        assert_eq!(
+            tuning_by_name(Some("Bass Standard")).six,
+            [23, 28, 33, 38, 43, 48]
+        );
+        assert_eq!(
+            tuning_by_name(Some("Bass Drop D")).six,
+            [23, 26, 33, 38, 43, 48]
+        );
     }
 
     /// The dial's expected notes and the names it fans are one cached
@@ -6564,6 +6648,20 @@ mod tests {
             eight.words.iter().map(String::as_str).collect::<Vec<_>>(),
             ["F#1", "B1", "D2", "A2", "D3", "G3", "B3", "E4"],
             "the extended lows keep their names under the dropped sixth"
+        );
+        // The bass rows carry the bass octave under the same counts:
+        // four strings on Bass Standard are E1 to G2, and the six are
+        // the six-string bass's own, B0 to C3.
+        ui.pick(Dropdown::Tuning, 11); // Bass Standard
+        assert_eq!(
+            ui.dial_words(4).words,
+            ["E1", "A1", "D2", "G2"],
+            "the fan reads the bass octave under four"
+        );
+        assert_eq!(
+            ui.dial_words(6).words,
+            ["B0", "E1", "A1", "D2", "G2", "C3"],
+            "and six is the six-string bass's own six"
         );
     }
 
@@ -6594,7 +6692,7 @@ mod tests {
     /// and an odd count stands one name due north.
     #[test]
     fn the_strings_fan_from_south_west_to_south_east() {
-        for count in [4usize, 6, 7, 8] {
+        for count in [4usize, 5, 6, 7, 8] {
             // Const-fold this loop and the anchor angles stop being
             // computed and start being definitions: black_box keeps
             // `string_angle` a live call whose answer the test learns
