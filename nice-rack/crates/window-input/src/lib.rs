@@ -390,8 +390,49 @@ pub fn plugin_child(frame: &impl HasWindowHandle) -> Option<isize> {
     }
 }
 
+/// The plugin's own view inside `frame`: the first subview whose AppKit
+/// class is one of baseview's. Baseview builds each of its views from a
+/// private class named `BaseviewNSView_` and a unique tail — the same
+/// fact this module's Windows arm reads through the window class name —
+/// so a subview carrying it is a view a plugin of this process made, and
+/// a view carrying anything else is the frame's own chrome or a
+/// third-party editor, whose word on its own naming goes unanswered.
+///
+/// A hosted editor on macOS is not a child window but a child view: the
+/// attach adds the plugin's view directly onto the frame's content view,
+/// which is what the window handle names here, so one level of `subviews`
+/// is the whole search.
+#[cfg(target_os = "macos")]
+pub fn plugin_child(frame: &impl HasWindowHandle) -> Option<isize> {
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    let _main = MainThreadMarker::new()?;
+    let borrowed = frame.window_handle().ok()?;
+    let raw_window_handle::RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+        return None;
+    };
+    // SAFETY: as in `cursor` — the borrowed handle denotes a live NSView,
+    // this is the main thread, and the borrow of every answer below ends
+    // with the function; the pointer returned names a view the frame
+    // itself keeps subview of, so it outlives the caller's glance.
+    let parent = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let subviews = parent.subviews();
+    (0..subviews.count()).find_map(|index| {
+        let view = subviews.objectAtIndex(index);
+        // Baseview's generated names are ASCII UUIDs, so the CStr always
+        // reads; one that does not read belongs to no editor either way.
+        let named = view
+            .class()
+            .name()
+            .to_str()
+            .is_ok_and(|name| name.starts_with("BaseviewNSView_"));
+        named.then_some(Retained::as_ptr(&view).cast::<core::ffi::c_void>() as isize)
+    })
+}
+
 /// No child window to name where there is no child window.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn plugin_child(_frame: &impl HasWindowHandle) -> Option<isize> {
     None
 }

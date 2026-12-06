@@ -329,6 +329,7 @@ impl Windows {
                         continue;
                     };
                     if let Some(caption) = nice_common::frame::take_title(child) {
+                        trace_open(&format!("frame wears: {caption}"));
                         window.set_title(&caption);
                     }
                 }
