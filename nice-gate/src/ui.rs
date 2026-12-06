@@ -1514,10 +1514,13 @@ impl Process for GateUi {
         } else {
             "FALLING"
         };
+        // The word's caption, on the column's own rule: eighteen units over
+        // the thing it names, the distance every other caption here —
+        // THRESHOLD, GAIN, RELEASE — keeps from its value.
         self.glyph_line(
             ctx,
             STAT_CX * fit,
-            (CRT_TOP - 10.0) * fit,
+            (96.0 + 18.0) * fit,
             "GATE",
             10.0 * fit,
             MUTED,
