@@ -10,6 +10,11 @@ pub(super) struct Pending {
     pub stopping: Option<JoinHandle<()>>,
     pub io: Option<DeviceStreams>,
     pub idle: Option<Endpoints>,
+    /// A graphed transport's chain slot. Nothing here waits on it the way
+    /// `finished` waits on the worker: the reclaim is bounded by one block
+    /// by construction, and it is how a deferred close hands the chain
+    /// back to a main thread that can destroy the plugins legally.
+    pub graph: Option<GraphHandle>,
 }
 impl Pending {
     pub(super) fn finished(&self) -> bool {
@@ -17,6 +22,12 @@ impl Pending {
             && self.stopping.as_ref().is_none_or(JoinHandle::is_finished)
     }
     fn service(&mut self) {
+        // The reclaim goes first: it is the graphed mode's worker-return,
+        // and the stopped handles it leaves in the ring are what the
+        // session below then collects.
+        if let Some(handle) = &self.graph {
+            drop(handle.reclaim());
+        }
         if let Some(session) = &mut self.session {
             let _ = session.service();
         }
@@ -98,6 +109,7 @@ mod tests {
             worker: None,
             stopping: Some(worker),
             io: None,
+            graph: None,
             idle: Some(Endpoints {
                 input,
                 output,

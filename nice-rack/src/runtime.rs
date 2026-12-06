@@ -7,7 +7,7 @@ use crate::{
 use crossbeam::channel::{Receiver, Sender, bounded};
 use nice_clap_host::{Binding, Entry, LiveAudio, LiveSession, LiveStatus};
 use nice_common::OutputChannels;
-use nice_common::audio_io::{DeviceStreams, Endpoints};
+use nice_common::audio_io::{DeviceStreams, Endpoints, Graph, GraphHandle};
 use nice_common::true_peak::TruePeak;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -890,7 +890,16 @@ struct Action {
     reply: Option<Sender<Result<(), String>>>,
     rollback: bool,
 }
-type OpenResult = Result<Option<(DeviceStreams, Endpoints, Settings)>, String>;
+/// Which transport the device thread brought back: the two rings for a
+/// worker to own, or the slot the rack's own chain gets installed into.
+/// Everything downstream of an open — reuse across a roster edit, the
+/// rollback when building fails, the retirement when the rack closes —
+/// carries this instead of guessing which road the transport took.
+enum Line {
+    Rings(Endpoints),
+    Graph(GraphHandle),
+}
+type OpenResult = Result<Option<(DeviceStreams, Line, Settings)>, String>;
 struct Opening {
     result: Receiver<OpenResult>,
     action: Action,
@@ -989,6 +998,18 @@ pub struct Runtime {
     /// them to the next one and leave the streams — and the driver behind them
     /// — exactly as they are.
     idle: Option<Endpoints>,
+    /// The transport's chain slot, for a graphed transport: the devices own
+    /// the callback, the rack owns this handle, and [`GraphHandle::install`]
+    /// and [`GraphHandle::reclaim`] are how a chain gets onto the driver's
+    /// thread and off it without the driver ever being stopped. `None` says
+    /// these streams are a worker-path pair, and `worker`/`idle` above own
+    /// everything worth owning.
+    graph: Option<GraphHandle>,
+    /// Whether a chain is on that slot. The graphed answer to "a worker
+    /// owns the rings": a roster edit waits for the chain to come down —
+    /// the same request, the same acknowledgement, only the callback gives
+    /// it between blocks instead of a thread between polls.
+    graph_running: bool,
     /// The settings the streams in `io` were opened from, as the resolver
     /// settled them, so a new chain is built at the rate they are running.
     live_settings: Option<Settings>,
@@ -1133,6 +1154,8 @@ impl Runtime {
             stopping: None,
             io: None,
             idle: None,
+            graph: None,
+            graph_running: false,
             live_settings: None,
             action: None,
             opening: None,
@@ -1156,7 +1179,7 @@ impl Runtime {
         runtime
     }
     pub fn audio_running(&self) -> bool {
-        self.io.is_some() && self.worker.is_some()
+        self.io.is_some() && (self.worker.is_some() || self.graph_running)
     }
     /// The route the rack is wired against, which is what the two endpoint
     /// cards are for: while streams run it is the settings they were opened
@@ -1181,19 +1204,22 @@ impl Runtime {
         self.action.is_some() || self.opening.is_some() || self.stopping.is_some() || self.closing
     }
     /// The transport faults since the devices were opened, as
-    /// `(overflows, dropouts, stale)`: input frames the capture callbacks
-    /// threw away because the worker had not drained the ring; output frames
-    /// the device received as silence because the worker's ring ran dry; and
-    /// input frames the worker discarded as too late to be worth hearing.
-    /// Zero while no devices run. The master meter's tooltip wears all three
-    /// beside the graph's overrun count, because an overrun absorbed by the
-    /// ring is jitter and these are the parts that were actually lost.
-    pub(crate) fn transport_faults(&self) -> (u64, u64, u64) {
-        self.io.as_ref().map_or((0, 0, 0), |io| {
+    /// `(overflows, dropouts, stale, gaps)`: input frames the capture
+    /// callbacks threw away because the worker had not drained the ring;
+    /// output frames the device received as silence because the worker's
+    /// ring ran dry; input frames the worker discarded as too late to be
+    /// worth hearing; and — on a graphed transport only — frames played as
+    /// silence because their input never arrived. Zero while no devices
+    /// run. The master meter's tooltip wears them all beside the graph's
+    /// overrun count, because an overrun absorbed by the ring is jitter
+    /// and these are the parts that were actually lost.
+    pub(crate) fn transport_faults(&self) -> (u64, u64, u64, u64) {
+        self.io.as_ref().map_or((0, 0, 0, 0), |io| {
             (
                 io.counters.overflows.load(Ordering::Acquire),
                 io.counters.dropouts.load(Ordering::Acquire),
                 io.counters.stale.load(Ordering::Acquire),
+                io.counters.gaps.load(Ordering::Acquire),
             )
         })
     }
@@ -1274,6 +1300,19 @@ impl Runtime {
         if let Some(session) = &self.session {
             session.request_stop();
         }
+        // The belt for a graphed chain that will never hear the request:
+        // a live callback answers `request_stop` from inside the next
+        // block, but a transport whose callbacks have stopped delivering
+        // has no next block to answer in — and the action gate below will
+        // not build the new chain over a slot it still counts as running.
+        // Same silence the heartbeat watchdog already calls dead.
+        if self.graph_running
+            && self.last_audio.elapsed() > Duration::from_secs(3)
+            && let Some(handle) = &self.graph
+        {
+            drop(handle.reclaim());
+            self.graph_running = false;
+        }
         self.action = Some(action);
     }
     pub fn close(&mut self) {
@@ -1294,6 +1333,7 @@ impl Runtime {
             && self.stopping.is_none()
             && self.opening.is_none()
             && self.io.is_none()
+            && self.graph.is_none()
     }
     /// Take the session off the running chain and hold it for the one on its way.
     ///
@@ -1357,7 +1397,46 @@ impl Runtime {
             self.park();
             if self.action.is_none() && !self.closing && !self.halted {
                 self.recover(
-                    native_error.unwrap_or_else(|| "Plugin requested an audio restart".into()),
+                    native_error
+                        .take()
+                        .unwrap_or_else(|| "Plugin requested an audio restart".into()),
+                    None,
+                );
+            }
+        }
+        // The graphed transport's whole worker-exit story, with the roles
+        // exchanged: the chain said from inside the callback that it is
+        // done (or died there — the `Pull` caught it and says which), and
+        // the reclaim is the join. The callback holds the chain's lock
+        // only while it is running it, so by the time `reclaim` returns,
+        // no driver thread has any claim on these plugin instances, and
+        // they drop here, on the thread that owns them, while the driver
+        // keeps cycling silence for whoever comes next.
+        if self.graph_running && self.graph.as_ref().is_some_and(|handle| handle.finished()) {
+            let panicked = self.graph.as_ref().is_some_and(|handle| handle.panicked());
+            if let Some(handle) = &self.graph {
+                drop(handle.reclaim());
+                self.graph_running = false;
+            }
+            if let Some(session) = &mut self.session {
+                if let Err(error) = session.service() {
+                    native_error = Some(error);
+                }
+                match session.snapshot() {
+                    Ok(states) => self.states.extend(states),
+                    Err(error) => native_error = Some(error),
+                }
+            }
+            self.park();
+            if self.action.is_none() && !self.closing && !self.halted {
+                self.recover(
+                    native_error.take().unwrap_or_else(|| {
+                        if panicked {
+                            "The audio chain panicked inside the device callback".into()
+                        } else {
+                            "Plugin requested an audio restart".into()
+                        }
+                    }),
                     None,
                 );
             }
@@ -1392,15 +1471,32 @@ impl Runtime {
             }
         }
         if self.closing {
+            // A closing rack does not wait for a graphed chain to be idle:
+            // the reclaim itself is the handback — lock-guarded, bounded by
+            // one block — and with a device that may have stopped
+            // delivering, it is the only acknowledgement there will ever
+            // be. The transport keeps cycling silence at nothing until the
+            // streams go, a few lines below.
+            if let Some(handle) = &self.graph {
+                drop(handle.reclaim());
+                self.graph_running = false;
+            }
             if self.worker.is_none() && self.stopping.is_none() {
+                // Collect the handles the reclaim left in the ring before
+                // the session that serves them goes with the rest.
+                if let Some(session) = &mut self.session {
+                    let _ = session.service();
+                }
                 self.persist();
                 self.session = None;
                 self.retired = None;
                 self.action = None;
                 if let Some(io) = self.io.take() {
                     let idle = self.idle.take();
+                    let graph = self.graph.take();
                     self.live_settings = None;
                     std::thread::spawn(move || {
+                        drop(graph);
                         drop(idle);
                         drop(io);
                     });
@@ -1461,6 +1557,11 @@ impl Runtime {
         }
         if self.worker.is_none()
             && self.stopping.is_none()
+            // The graphed chain stands in for the worker at this gate: an
+            // edit lands when nothing is mid-chain, and a running chain is
+            // mid-chain until its stop is acknowledged from inside the
+            // callback — the block above that takes it back.
+            && !self.graph_running
             && self.opening.is_none()
             && let Some(action) = self.action.take()
         {
@@ -1484,28 +1585,55 @@ impl Runtime {
             // the same process has this rack faulting inside the module that was
             // released, at one fixed instruction, for every plugin it can load.
             let reuse = self.io.is_some()
-                && self.idle.is_some()
                 && self.live_settings.is_some()
+                // A worker-path reuse needs the rings back from its last
+                // owner; a graphed one needs the slot to be resting — the
+                // same "nothing is mid-chain" condition, read from the
+                // owner each road has.
+                && (self.idle.is_some() || (self.graph.is_some() && !self.graph_running))
                 && same_devices(&self.applied, &action.settings);
             let (sender, result) = bounded(1);
             if reuse {
-                let opened = self
-                    .io
-                    .take()
-                    .zip(self.idle.take())
-                    .zip(self.live_settings.take())
-                    .map(|((io, idle), resolved)| (io, idle, resolved));
-                let _ = sender.send(Ok(opened));
+                let opened = match (
+                    self.io.take(),
+                    self.idle.take(),
+                    self.graph.take(),
+                    self.live_settings.take(),
+                ) {
+                    (Some(io), Some(rings), None, Some(resolved)) => {
+                        Ok(Some((io, Line::Rings(rings), resolved)))
+                    }
+                    (Some(io), None, Some(handle), Some(resolved)) => {
+                        Ok(Some((io, Line::Graph(handle), resolved)))
+                    }
+                    // Unreachable while `reuse` is the only door: streams
+                    // without an owner to hand back are not reuse, they are
+                    // a hole in this file's bookkeeping, and saying so
+                    // beats re-opening devices that are already open.
+                    _ => Err("Internal audio state was lost".into()),
+                };
+                let _ = sender.send(opened);
                 self.message = "Rebuilding the chain…".into();
             } else {
                 let old = self.io.take();
                 let idle = self.idle.take();
+                // The graphed pair of the same hand-back: take the chain off
+                // the old slot here, on this thread, where dropping plugin
+                // instances is legal. Left to go with the transport, the
+                // last reference to the slot would land in the device-close
+                // thread's hands, and the instances would die there.
+                let graph = self.graph.take();
+                if let Some(handle) = &graph {
+                    drop(handle.reclaim());
+                    self.graph_running = false;
+                }
                 self.live_settings = None;
                 let settings = action.settings.clone();
                 self.message = "Opening audio devices…".into();
                 std::thread::spawn(move || {
                     drop(old);
                     drop(idle);
+                    drop(graph);
                     let result = (|| {
                         let backend = settings.backend.as_deref().unwrap_or("dummy");
                         if backend == "dummy" {
@@ -1517,8 +1645,19 @@ impl Runtime {
                             settings.output_device.as_deref(),
                         );
                         let resolved = snapshot.resolve_settings(&settings)?;
-                        let (io, endpoints) = nice_common::audio_io::open(&resolved)?;
-                        Ok(Some((io, endpoints, resolved)))
+                        // One clock, one block, both directions: the chain
+                        // can ride the driver's callback. Anything else —
+                        // two devices, two rates — and the worker with its
+                        // rings and its resampler is the transport that
+                        // fits the settings the operator chose.
+                        let (io, line) = if nice_common::audio_io::graph_eligible(&resolved) {
+                            let (io, handle) = nice_common::audio_io::open_graphed(&resolved)?;
+                            (io, Line::Graph(handle))
+                        } else {
+                            let (io, endpoints) = nice_common::audio_io::open(&resolved)?;
+                            (io, Line::Rings(endpoints))
+                        };
+                        Ok(Some((io, line, resolved)))
                     })();
                     if let Err(crossbeam::channel::SendError(Ok(Some((io, ..))))) =
                         sender.send(result)
@@ -1553,7 +1692,7 @@ impl Runtime {
         if let Some(result) = result {
             let opening = self.opening.take().unwrap();
             let prepared = result.and_then(|opened| {
-                let Some((io, endpoints, resolved)) = opened else {
+                let Some((io, line, resolved)) = opened else {
                     // Retain inactive instances for controls even with audio off.
                     let route = Route::of(&opening.action.settings);
                     let (graph, bindings) =
@@ -1592,7 +1731,10 @@ impl Runtime {
                     // is about to ask for those devices again.
                     Err(error) => {
                         self.io = Some(io);
-                        self.idle = Some(endpoints);
+                        match line {
+                            Line::Rings(endpoints) => self.idle = Some(endpoints),
+                            Line::Graph(handle) => self.graph = Some(handle),
+                        }
                         self.live_settings = Some(resolved);
                         return Err(error);
                     }
@@ -1607,7 +1749,23 @@ impl Runtime {
                     self.wires.set_paused(card.id, self.paused(card.id.0));
                 }
                 audio.attach_processing_times(self.timings.clone(), rate);
-                self.worker = Some(spawn_dsp(audio, endpoints, self.levels.clone(), route));
+                match line {
+                    Line::Rings(endpoints) => {
+                        self.worker = Some(spawn_dsp(audio, endpoints, self.levels.clone(), route));
+                    }
+                    Line::Graph(handle) => {
+                        // The chain goes onto the driver's own thread by way
+                        // of the slot; the transport has been cycling silence
+                        // since it opened, and takes this block as its next.
+                        handle.install(Box::new(GraphedDsp::new(
+                            audio,
+                            self.levels.clone(),
+                            route,
+                        )));
+                        self.graph_running = true;
+                        self.graph = Some(handle);
+                    }
+                }
                 self.session = Some(session);
                 self.io = Some(io);
                 self.live_settings = Some(resolved);
@@ -1881,10 +2039,19 @@ impl Runtime {
         if let Some(session) = &self.session {
             session.request_stop();
         }
+        // Same handback as `closing`: take the chain off the driver's
+        // thread here, and let the next tick's service collect what it
+        // returns. The session survives this; the streams do not.
+        if let Some(handle) = &self.graph {
+            drop(handle.reclaim());
+            self.graph_running = false;
+        }
         if let Some(io) = self.io.take() {
             let idle = self.idle.take();
+            let graph = self.graph.take();
             self.live_settings = None;
             std::thread::spawn(move || {
+                drop(graph);
                 drop(idle);
                 drop(io);
             });
@@ -1905,7 +2072,9 @@ impl Drop for Runtime {
             stopping: self.stopping.take(),
             io: self.io.take(),
             idle: self.idle.take(),
+            graph: self.graph.take(),
         };
+        self.graph_running = false;
         // Drop cannot keep pumping an event loop. Retain native ownership on
         // this thread and let subsequent UI ticks collect completed workers.
         retirement::defer(pending);
@@ -2027,6 +2196,116 @@ pub fn spawn_dsp(
         levels.output.store(0, Ordering::Relaxed);
         io
     })
+}
+/// The graphed transport's chain: the body of [`spawn_dsp`]'s loop moved
+/// into the device callback itself. The metering is the worker's metering,
+/// the levels are the worker's levels, and the answer to a requested stop
+/// is the same "come down" — only said to the driver between blocks rather
+/// than to a thread between polls, which is the whole of the difference.
+///
+/// This runs on the driver's thread at the driver's priority, which is
+/// what a CLAP `process` already promises of its caller; nothing in here
+/// allocates, waits or wakes. The one lock, taken by the chain slot inside
+/// the transport's [`Pull`](nice_common::audio_io::Pull), is held only
+/// here, and only ever contended by a rack between blocks.
+struct GraphedDsp {
+    audio: LiveAudio,
+    levels: Arc<Levels>,
+    feeds: usize,
+    drains: usize,
+    meter_in: [TruePeak; 2],
+    meter_out: [TruePeak; 2],
+}
+impl GraphedDsp {
+    fn new(audio: LiveAudio, levels: Arc<Levels>, route: Route) -> Self {
+        // The same widths `spawn_dsp` reads from the route: the transport
+        // carries two channels each way whatever the route picks, and the
+        // rack is fed and drained only as wide as the device moves.
+        let feeds = route.input.count().clamp(1, 2);
+        let drains = route.output.count().clamp(1, 2);
+        Self {
+            audio,
+            levels,
+            feeds,
+            drains,
+            meter_in: [TruePeak::new(), TruePeak::new()],
+            meter_out: [TruePeak::new(), TruePeak::new()],
+        }
+    }
+}
+impl Graph for GraphedDsp {
+    fn process(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        out_left: &mut [f32],
+        out_right: &mut [f32],
+    ) -> bool {
+        let count = left.len();
+        let mut energy = 0.0f64;
+        for sample in left {
+            energy += f64::from(*sample).powi(2);
+        }
+        // The one-channel route's mirrored second half, exactly as
+        // `spawn_dsp` reads it: the RMS stays the signal's, not averaged
+        // down against a channel the device never carries.
+        let (in_left, in_right) = if self.feeds == 2 {
+            (left, right)
+        } else {
+            (left, left)
+        };
+        let input_peak = block_peak(&mut self.meter_in, in_left, in_right);
+        let feed = [in_left, in_right];
+        // Scoped reborrow: the group hands the two output slices to the
+        // engine for exactly one call, and the metering below reads them
+        // back as soon as the engine is done with them.
+        let status = {
+            let mut group: [&mut [f32]; 2] = [&mut out_left[..], &mut out_right[..]];
+            self.audio
+                .process(&feed[..self.feeds], &mut [&mut group[..self.drains]], count)
+        };
+        if status == Ok(LiveStatus::Stopped) {
+            // The chain was asked to stop: the transport keeps cycling
+            // silence, and the rack's next tick takes the pieces back.
+            return false;
+        }
+        // A mono rack output hands the same value to both hands of the
+        // frame, so the transports' mono fold — `(l + r) * 0.5` — returns
+        // the graph's left untouched, whichever backend routes it.
+        if self.drains == 1 {
+            out_right[..count].copy_from_slice(&out_left[..count]);
+        }
+        let mut output_energy = 0.0f64;
+        for frame in 0..count {
+            output_energy += f64::from(out_left[frame])
+                .powi(2)
+                .max(f64::from(out_right[frame]).powi(2));
+        }
+        let (out_left_meter, out_right_meter) = if self.drains == 2 {
+            (&out_left[..count], &out_right[..count])
+        } else {
+            (&out_left[..count], &out_left[..count])
+        };
+        let output_peak = block_peak(&mut self.meter_out, out_left_meter, out_right_meter);
+        self.levels
+            .input_peak
+            .store(input_peak.to_bits(), Ordering::Relaxed);
+        self.levels
+            .output_peak
+            .store(output_peak.to_bits(), Ordering::Relaxed);
+        self.levels
+            .updated
+            .store(crate::now_ms(), Ordering::Release);
+        self.levels.input.store(
+            ((energy / count.max(1) as f64).sqrt() as f32).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.levels.output.store(
+            ((output_energy / count.max(1) as f64).sqrt() as f32).to_bits(),
+            Ordering::Relaxed,
+        );
+        true
+    }
 }
 
 #[cfg(test)]
@@ -2544,6 +2823,66 @@ mod tests {
         let _ = worker.join().unwrap();
         assert_eq!(session.service().unwrap(), LiveStatus::Stopped);
         assert!(session.snapshot().unwrap().is_empty());
+    }
+    /// The graphed chain's stop answer, without a transport or a thread:
+    /// the same request the rack makes on an edit reaches a chain that is
+    /// being called — and the caller of `process` learns it, which is what
+    /// the rack's tick reads as the worker-exit equivalent.
+    #[test]
+    fn a_graphed_chain_answers_a_stop_from_inside_the_callback() {
+        let (graph, bindings) = chain(&[], wide()).unwrap();
+        let (mut session, audio) =
+            LiveSession::prepare(&graph, &bindings, 48000.0, BLOCK, &BTreeMap::new()).unwrap();
+        let levels = Arc::new(Levels::default());
+        let mut dsp = GraphedDsp::new(audio, levels.clone(), wide());
+        let in_left = [0.25f32; 64];
+        let in_right = [-0.5f32; 64];
+        let mut out_left = [1.0f32; 64];
+        let mut out_right = [1.0f32; 64];
+        assert!(
+            dsp.process(&in_left, &in_right, &mut out_left, &mut out_right),
+            "a live chain keeps going"
+        );
+        assert!(
+            out_left.iter().all(|sample| *sample == 0.25)
+                && out_right.iter().all(|sample| *sample == -0.5),
+            "the empty rack is a straight wire, and the graphed road carries its frames"
+        );
+        assert_eq!(
+            f32::from_bits(levels.input.load(Ordering::Relaxed)),
+            0.25,
+            "the meter moves on the graphed road exactly as it does on the worker's"
+        );
+        session.request_stop();
+        assert!(
+            !dsp.process(&in_left, &in_right, &mut out_left, &mut out_right),
+            "the stop request answers from inside the callback's return"
+        );
+        drop(dsp);
+        assert_eq!(session.service().unwrap(), LiveStatus::Stopped);
+    }
+    /// A mono rack output on the graphed road gets the same mirrored frame
+    /// the worker used to push: the backends' mono fold, `(l + r) * 0.5`,
+    /// then returns the graph's left channel untouched.
+    #[test]
+    fn a_graphed_chain_mirrors_its_output_for_a_mono_route() {
+        let (graph, bindings) = chain(&[], wide()).unwrap();
+        let (mut session, audio) =
+            LiveSession::prepare(&graph, &bindings, 48000.0, BLOCK, &BTreeMap::new()).unwrap();
+        let mut dsp = GraphedDsp::new(
+            audio,
+            Arc::new(Levels::default()),
+            Route {
+                output: Channels::Mono,
+                ..wide()
+            },
+        );
+        let mut out_left = [1.0f32; 8];
+        let mut out_right = [1.0f32; 8];
+        assert!(dsp.process(&[0.0; 8], &[0.0; 8], &mut out_left, &mut out_right));
+        assert_eq!(out_right, out_left);
+        drop(dsp);
+        let _ = session.service();
     }
     #[test]
     fn dsp_preserves_stereo_and_retires_after_capture_stops() {

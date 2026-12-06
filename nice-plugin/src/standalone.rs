@@ -211,12 +211,16 @@ fn audio_worker<
         }
         let faults = owner.session.as_ref().map(|session| {
             // The panel's one `DROPS` number is the union: a discarded input
-            // frame, a silent output frame, and a skipped stale backlog are
-            // all audible to a player, even though the rack keeps them apart
-            // for diagnosis.
+            // frame, a silent output frame, a skipped stale backlog, and a
+            // gap whose input never arrived are all audible to a player,
+            // even though the rack keeps them apart for diagnosis. (The
+            // pedal's transport is always the worker road, so the last term
+            // rides at zero here — the union is written for the ledger as
+            // a whole, not for one transport.)
             session.io.counters.overflows.load(Ordering::Relaxed)
                 + session.io.counters.dropouts.load(Ordering::Relaxed)
                 + session.io.counters.stale.load(Ordering::Relaxed)
+                + session.io.counters.gaps.load(Ordering::Relaxed)
         });
         if let Some(dropped) = faults {
             on_dropped(dropped);

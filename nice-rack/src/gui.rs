@@ -3468,10 +3468,11 @@ impl Process for RackUi {
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default();
         master.summary = self.runtime.timings.graph_summary();
-        let (overflows, dropouts, stale) = self.runtime.transport_faults();
+        let (overflows, dropouts, stale, gaps) = self.runtime.transport_faults();
         master.overflows = Some(overflows);
         master.dropouts = Some(dropouts);
         master.stale = Some(stale);
+        master.gaps = Some(gaps);
         master.tick(self.runtime.timings.graph_sample(), dt, false);
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();

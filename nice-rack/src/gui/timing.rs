@@ -14,11 +14,13 @@ pub(super) struct TimingMeter {
     pub summary: Option<nice_common::timing::Snapshot>,
     /// Transport faults, for the master meter only: a card measures work,
     /// the master can also say what the transport lost. Input frames
-    /// discarded by a full ring, output frames delivered as silence, and
-    /// input frames the worker skipped as too late to matter.
+    /// discarded by a full ring, output frames delivered as silence,
+    /// input frames the worker skipped as too late to matter, and — on a
+    /// graphed transport — frames whose input never arrived at all.
     pub overflows: Option<u64>,
     pub dropouts: Option<u64>,
     pub stale: Option<u64>,
+    pub gaps: Option<u64>,
 }
 impl TimingMeter {
     pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
@@ -136,6 +138,11 @@ impl TimingMeter {
             }
             if let Some(stale) = self.stale {
                 peak.push_str(&format!(" | stale {stale}"));
+            }
+            // Gaps belong to the graphed transport alone; a worker-path
+            // master keeps a quiet ledger row rather than a permanent zero.
+            if let Some(gaps) = self.gaps.filter(|gaps| *gaps > 0) {
+                peak.push_str(&format!(" | gaps {gaps}"));
             }
             [
                 format!("Audio budget: {:.1}% used", self.value.total() * 100.0),
