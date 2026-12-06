@@ -21,8 +21,10 @@
 //!   procedure — which is where a panel was listening all along.
 //!
 //! Windows keeps these agreements in window properties and thread input
-//! queues; everywhere else every function answers the quiet way, which is
-//! the safe direction for both halves. Both halves of every arrangement
+//! queues; macOS keeps the caption half in associated objects on the
+//! editor's own view, where a window has no text to carry it; everywhere
+//! else every function answers the quiet way, which is the safe direction
+//! for both halves. Both halves of every arrangement
 //! live in this crate because both the host and every plugin already depend
 //! on it — the same reason the undo stack does.
 
@@ -201,20 +203,59 @@ pub fn title_taken(window: isize) -> bool {
     title_mark(window) == Some(TAKEN)
 }
 
-/// No such arrangement off Windows, which is the safe direction for both halves:
-/// nothing is offered, so nothing is taken, so every Nice panel keeps its own
-/// line of news.
-#[cfg(not(windows))]
+/// macOS keeps the same conversation on the editor's own view rather than a
+/// window — a hosted editor there is a child `NSView`, with no window text to
+/// write — so `window` is an `NSView` pointer on this platform, and the marks
+/// are associated objects ([`macos_metal_view`]’s doors). The conversation is
+/// the same in both shapes, because both halves still run on the thread that
+/// owns the view: an editor's draw, and a rack's event loop.
+#[cfg(target_os = "macos")]
+pub fn offer_title(window: isize, caption: &str) -> bool {
+    macos_metal_view::offer_title(window as *mut core::ffi::c_void, caption)
+}
+
+/// See [`offer_title`] for what `window` names on this platform.
+#[cfg(target_os = "macos")]
+pub fn take_title(window: isize) -> Option<String> {
+    macos_metal_view::take_title(window as *mut core::ffi::c_void)
+}
+
+/// See [`offer_title`] for what `window` names on this platform.
+#[cfg(target_os = "macos")]
+pub fn title_taken(window: isize) -> bool {
+    macos_metal_view::title_taken(window as *mut core::ffi::c_void)
+}
+
+/// Where an offer is planted, for a trace: the class chain from the named
+/// view up to the window that holds it. An empty string where there is no
+/// view to walk — Windows names whole windows, which need no address.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn ancestry_debug(window: isize) -> String {
+    macos_metal_view::ancestry_debug(window as *mut core::ffi::c_void)
+}
+
+/// See [`ancestry_debug`].
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn ancestry_debug(_window: isize) -> String {
+    String::new()
+}
+
+/// No such arrangement on platforms without a door for it, which is the safe
+/// direction for both halves: nothing is offered, so nothing is taken, so
+/// every Nice panel keeps its own line of news.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn offer_title(_window: isize, _caption: &str) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn take_title(_window: isize) -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn title_taken(_window: isize) -> bool {
     false
 }

@@ -56,7 +56,7 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// above this one (see [`PluginWindow::sync_title`] and
     /// [`nice_common::frame::offer_title`]). An offer is a window write, so it is made only
     /// when the words change.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     title_offered: std::cell::RefCell<Option<String>>,
     /// Hosted Windows only: whether this window has been marked
     /// [`nice_common::frame::claim_keys`] as the keyboard's home (see
@@ -126,6 +126,28 @@ fn pump_target(window: &WindowContext) -> Option<isize> {
             RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
             _ => None,
         })
+}
+
+/// The window the caption arrangement speaks through, as the integer
+/// [`nice_common::frame`] answers to: the editor's own child window on
+/// Windows (its `HWND`), the editor's own view on macOS (its `NSView` — a
+/// hosted editor there has no window of its own, only a view), and nothing
+/// where the crate has no door.
+#[cfg(windows)]
+fn caption_target(window: &WindowContext) -> Option<isize> {
+    pump_target(window)
+}
+
+/// See the Windows arm for what this answers.
+#[cfg(target_os = "macos")]
+fn caption_target(window: &WindowContext) -> Option<isize> {
+    macos_metal_view::view_handle(window)
+}
+
+/// See the Windows arm for what this answers.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn caption_target(_window: &WindowContext) -> Option<isize> {
+    None
 }
 
 /// Rename the platform window. Each desktop platform has its own door:
@@ -466,7 +488,7 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             #[cfg(windows)]
             retrace_paced,
             title_applied: std::cell::RefCell::new(None),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             title_offered: std::cell::RefCell::new(None),
             #[cfg(windows)]
             keys_claimed: Cell::new(false),
@@ -585,9 +607,11 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
     ///
     /// **A panel hosted in someone else's window** cannot reach that window's
     /// caption: neither CLAP nor VST3 gives a plugin a way to ask, and its own
-    /// window is a child, which has no caption to wear. So it offers the same
-    /// words to the host through [`nice_common::frame::offer_title`] — the child's own
-    /// window text, never drawn, with a mark saying they are a caption — and
+    /// window — or, on macOS, its own view — has no caption to wear. So it
+    /// offers the same words to the host through
+    /// [`nice_common::frame::offer_title`] — the child's own window text on
+    /// Windows, its own associated object on macOS, in neither case ever
+    /// drawn, with a mark saying they are a caption — and
     /// asks back whether they were [`nice_common::frame::title_taken`], which is what tells
     /// the panel to leave its own line of news out of the drawing. A host that
     /// does not know the arrangement leaves that answer false, and the panel
@@ -602,30 +626,62 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
                 Some(suffix) => format!("{} - {}", self.frame.config.title, suffix),
                 None => self.frame.config.title.to_owned(),
             };
-            if set_window_title(&self.window, &text) {
+            let landed = set_window_title(&self.window, &text);
+            if trace_on() {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static STAMPED: AtomicBool = AtomicBool::new(false);
+                if !STAMPED.swap(true, Ordering::Relaxed) {
+                    #[cfg(target_os = "macos")]
+                    let thread = macos_metal_view::is_main_thread();
+                    #[cfg(not(target_os = "macos"))]
+                    let thread = true;
+                    eprintln!(
+                        "[editor] '{}': standalone rename to {text:?}, landed {landed}, main thread {thread}",
+                        self.frame.config.title
+                    );
+                }
+            }
+            if landed {
                 *self.title_applied.borrow_mut() = suffix;
             }
             return;
         }
-        // Hosted. An offer is a write to a window, so it is made only when the
-        // words changed; the answer is a property read, cheap enough to ask every
+        // Hosted. An offer is a write to a window (or, on macOS, to a view),
+        // so it is made only when the words changed; the answer is a property
+        // read, cheap enough to ask every
         // frame, and it is asked even of a panel with nothing to offer: nothing
         // offered means nothing taken, and the panel keeps its line.
-        #[cfg(windows)]
-        if let Some(hwnd) = pump_target(&self.window) {
+        if let Some(target) = caption_target(&self.window) {
             let want = suffix.map(|suffix| format!("{} - {}", self.frame.config.title, suffix));
             if want != *self.title_offered.borrow() {
+                if trace_on() && want.is_some() {
+                    let planted = nice_common::frame::ancestry_debug(target);
+                    eprintln!(
+                        "[editor] '{}': hosted offer {want:?} to target {target:#x}{}",
+                        self.frame.config.title,
+                        if planted.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", planted {planted}")
+                        }
+                    );
+                }
                 match &want {
                     Some(want) => {
-                        if nice_common::frame::offer_title(hwnd, want) {
+                        if nice_common::frame::offer_title(target, want) {
                             *self.title_offered.borrow_mut() = want.clone().into();
+                        } else if trace_on() {
+                            eprintln!(
+                                "[editor] '{}': hosted offer declined (no view, or not the main thread)",
+                                self.frame.config.title
+                            );
                         }
                     }
                     None => *self.title_offered.borrow_mut() = None,
                 }
             }
             self.state
-                .host_took_title(want.is_some() && nice_common::frame::title_taken(hwnd));
+                .host_took_title(want.is_some() && nice_common::frame::title_taken(target));
         }
     }
 
@@ -965,6 +1021,9 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
         // address, and a box's contents do not move when anything else
         // does — the `RefCell`, the `FrameDriver`, the window handler
         // itself may be relocated freely without disturbing it.
+        // (Only Windows mutates it here, to arm that pump; elsewhere the
+        // box is filled and moved whole.)
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut engine = Box::new(Engine {
             instance,
             embedded,

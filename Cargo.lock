@@ -2024,6 +2024,7 @@ dependencies = [
  "crossbeam",
  "frost",
  "jack",
+ "macos-metal-view",
  "ron",
  "rtrb 0.4.1",
  "serde",

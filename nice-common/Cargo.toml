@@ -49,6 +49,9 @@ jack = { version = "0.13.5", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-audio-device = { path = "../nice-tuner/crates/core-audio-device", optional = true }
+# The caption half of `frame` speaks through AppKit, and this is the
+# project's one door onto AppKit — the same view a plugin renders into.
+macos-metal-view = { path = "crates/macos-metal-view" }
 
 [target.'cfg(windows)'.dependencies]
 # The frame arrangements (`frame`) read and write window properties, thread
