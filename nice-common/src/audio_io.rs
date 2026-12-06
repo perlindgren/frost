@@ -940,7 +940,11 @@ pub fn open_graphed<P: Preferences>(
 /// ways, at one rate and one block — the pairs a settings page keeps
 /// matched when the names agree ([`crate::settings::buffers_must_match`]),
 /// stated here as the transport's own precondition rather than the page's
-/// habit.
+/// habit. The rule is deliberately one that never infers: differently
+/// named entries over one hardware clock — a laptop's mic and speakers —
+/// stay on the worker road. Widening it from the macOS HAL's own clock-
+/// domain knowledge is analysed, unimplemented, in
+/// `docs/macos-single-clock-pairing.md`.
 pub fn graph_eligible<P: Preferences>(settings: &Settings<P>) -> bool {
     match settings.backend.as_deref() {
         Some("jack") => cfg!(target_os = "linux"),
