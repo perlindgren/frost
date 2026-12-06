@@ -29,11 +29,66 @@ mod jack_io;
 pub struct Counters {
     pub input: AtomicU64,
     pub output: AtomicU64,
-    pub dropped: AtomicU64,
+    /// Input frames discarded by a capture callback: the rack's worker had
+    /// not drained the ring, so what arrived was thrown away. The rack was
+    /// not listening.
+    pub overflows: AtomicU64,
+    /// Output frames the device received as silence because the worker's
+    /// ring ran dry after audio had flowed. The listener heard nothing.
+    pub dropouts: AtomicU64,
+    /// Input frames the application's own worker discarded as too old to be
+    /// worth hearing — the freshness policy of [`Endpoints::trim_stale`].
+    /// A faithful replay of a backlog and a skip have the same listener at
+    /// the same clock; this counts the skips the policy chose on purpose.
+    pub stale: AtomicU64,
 }
 pub struct Endpoints {
     pub input: rtrb::Consumer<[f32; 2]>,
     pub output: rtrb::Producer<StereoFrame>,
+    /// The same ledger the device callbacks report to, shared so the
+    /// worker's deliberate discards land beside the transport's accidents.
+    pub counters: Arc<Counters>,
+    /// Backlog beyond which the next [`Self::trim_stale`] fires. These are
+    /// live instruments, not players: the settings page's input latency is
+    /// a declared ceiling on the application's queueing, and audio the
+    /// application queues past it (plus a callback or two of arrival slack)
+    /// has already missed its purpose — it is dropped audio that happens to
+    /// still be readable, and the faithful thing is to say so rather than
+    /// replay it minutes later at inflated latency.
+    pub stale_limit: usize,
+    /// How much backlog a trim keeps: the freshest frames of what arrived,
+    /// enough for the worker's next block and nothing more, so the listener
+    /// returns to the present tense in one callback instead of minutes.
+    pub stale_keep: usize,
+}
+impl Endpoints {
+    /// The freshness policy of a live chain: when the input backlog has
+    /// grown past [`Self::stale_limit`] — a stalled worker, a provider that
+    /// buffered and replayed — discard the stale head down to
+    /// [`Self::stale_keep`] and count what went. A stutter now beats
+    /// minutes of faithful audio that arrived too late to matter; the
+    /// alternative is bleeding the surplus through the graph and out the
+    /// monitor at its correction clamp, which for a 200 ms stall is a two
+    /// minute exile in inflated latency. Returns the frames discarded; the
+    /// worker calls this once per lap, where it is one `slots` read on the
+    /// quiet path.
+    pub fn trim_stale(&mut self) -> u64 {
+        let backlog = self.input.slots();
+        if backlog <= self.stale_limit {
+            return 0;
+        }
+        let mut dropped = 0;
+        for _ in 0..backlog - self.stale_keep {
+            if self.input.pop().is_err() {
+                break;
+            }
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.counters.stale.fetch_add(dropped, Ordering::Relaxed);
+        }
+        dropped
+    }
 }
 /// Owner of whatever carries the two rings. The variants differ only in who
 /// runs the callbacks; both sides of the transport and the application DSP
@@ -90,7 +145,7 @@ impl DeviceStreams {
                     if failure.invalidated {
                         return Some(failure.message);
                     }
-                    self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.counters.dropouts.fetch_add(1, Ordering::Relaxed);
                 }
                 self.errors.try_recv().ok()
             }
@@ -210,7 +265,7 @@ where
                 for frame in data.chunks_exact(channels) {
                     let sample = <f32 as cpal::FromSample<T>>::from_sample_(frame[selected]);
                     if queue.push([sample, sample]).is_err() {
-                        counter.dropped.fetch_add(1, Ordering::Relaxed);
+                        counter.overflows.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 counter.input.fetch_add(1, Ordering::Release);
@@ -249,6 +304,9 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
                         }
                     }
                 }
+                counter
+                    .dropouts
+                    .fetch_add(monitor.take_starved(), Ordering::Relaxed);
                 counter.output.fetch_add(1, Ordering::Release);
             },
             errors(errors_sender, "Output", name),
@@ -265,6 +323,14 @@ pub(super) struct Rings {
     pub input: rtrb::Consumer<[f32; 2]>,
     pub output: rtrb::Producer<StereoFrame>,
     pub monitor: Monitor<StereoFrame>,
+    /// Backlog beyond which the worker skips input rather than replay it:
+    /// the monitor's standing cushion plus two device callbacks of slack,
+    /// so ordinary arrival jitter never trips it but anything a live player
+    /// would feel as lag does.
+    pub stale_limit: usize,
+    /// How much of a skipped backlog survives: the freshest cushion, which
+    /// is exactly the latency the settings page declared acceptable.
+    pub stale_keep: usize,
 }
 pub(super) fn rings(
     input_rate: f64,
@@ -298,6 +364,8 @@ pub(super) fn rings(
         input,
         output,
         monitor,
+        stale_limit: target + 2 * tolerance,
+        stale_keep: target,
     })
 }
 /// The device ends of the two rings, filled from the driver's own thread.
@@ -328,7 +396,7 @@ impl crate::asio_io::Pump for Driver {
         for frame in interleaved.chunks_exact(self.inputs) {
             let sample = frame[self.selected];
             if self.capture.push([sample, sample]).is_err() {
-                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                self.counters.overflows.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.counters.input.fetch_add(1, Ordering::Release);
@@ -351,6 +419,9 @@ impl crate::asio_io::Pump for Driver {
                 }
             }
         }
+        self.counters
+            .dropouts
+            .fetch_add(self.monitor.take_starved(), Ordering::Relaxed);
         self.counters.output.fetch_add(1, Ordering::Release);
     }
 }
@@ -411,6 +482,8 @@ fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
         input: input_queue,
         output: output_queue,
         monitor,
+        stale_limit,
+        stale_keep,
     } = rings(
         wanted.input_rate as f64,
         wanted.output_rate as f64,
@@ -449,6 +522,9 @@ fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
         Endpoints {
             input: input_queue,
             output: output_queue,
+            counters: counters.clone(),
+            stale_limit,
+            stale_keep,
         },
     ))
 }
@@ -537,6 +613,8 @@ fn open_cpal<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
         input: input_queue,
         output: output_queue,
         monitor,
+        stale_limit,
+        stale_keep,
     } = rings(
         input_config.sample_rate as f64,
         output_config.sample_rate as f64,
@@ -613,11 +691,58 @@ fn open_cpal<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
                 _output: output_stream,
             },
             errors: receiver,
-            counters: counter,
+            counters: counter.clone(),
         },
         Endpoints {
             input: input_queue,
             output: output_queue,
+            counters: counter,
+            stale_limit,
+            stale_keep,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn endpoints(limit: usize, keep: usize) -> (Endpoints, rtrb::Producer<[f32; 2]>) {
+        let (mut capture, input) = rtrb::RingBuffer::new(8192);
+        for frame in 0..500 {
+            capture.push([frame as f32, 0.0]).unwrap();
+        }
+        (
+            Endpoints {
+                input,
+                output: rtrb::RingBuffer::new(8192).0,
+                counters: Arc::new(Counters::default()),
+                stale_limit: limit,
+                stale_keep: keep,
+            },
+            capture,
+        )
+    }
+    #[test]
+    fn a_backlog_past_the_limit_keeps_only_the_freshest_frames() {
+        let (mut io, mut capture) = endpoints(100, 10);
+        // The ring holds 500 frames, the newest of which ends at 499.
+        assert_eq!(io.trim_stale(), 490);
+        assert_eq!(io.input.slots(), 10);
+        assert_eq!(io.counters.stale.load(Ordering::Relaxed), 490);
+        // The kept frames are the freshest: the replay jumps to the present.
+        for expected in 490..500 {
+            assert_eq!(io.input.pop().unwrap()[0], expected as f32);
+        }
+        // A quiet ring earns no discards, and the second take is empty.
+        capture.push([500.0, 0.0]).unwrap();
+        assert_eq!(io.trim_stale(), 0);
+        assert_eq!(io.counters.stale.load(Ordering::Relaxed), 490);
+    }
+    #[test]
+    fn a_backlog_inside_the_deadband_is_played_in_full() {
+        let (mut io, _) = endpoints(500, 10);
+        // Exactly at the limit is inside the policy's trust: nothing goes.
+        assert_eq!(io.trim_stale(), 0);
+        assert_eq!(io.input.slots(), 500);
+    }
 }

@@ -98,7 +98,13 @@ mod tests {
             worker: None,
             stopping: Some(worker),
             io: None,
-            idle: Some(Endpoints { input, output }),
+            idle: Some(Endpoints {
+                input,
+                output,
+                counters: Default::default(),
+                stale_limit: usize::MAX,
+                stale_keep: 0,
+            }),
         };
         assert!(!pending.finished());
         defer(pending);

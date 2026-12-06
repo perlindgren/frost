@@ -12,6 +12,13 @@ pub(super) struct TimingMeter {
     paused: bool,
     host_overhead: f64,
     pub summary: Option<nice_common::timing::Snapshot>,
+    /// Transport faults, for the master meter only: a card measures work,
+    /// the master can also say what the transport lost. Input frames
+    /// discarded by a full ring, output frames delivered as silence, and
+    /// input frames the worker skipped as too late to matter.
+    pub overflows: Option<u64>,
+    pub dropouts: Option<u64>,
+    pub stale: Option<u64>,
 }
 impl TimingMeter {
     pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
@@ -109,6 +116,27 @@ impl TimingMeter {
                 },
             ]
         } else if self.live {
+            let mut peak = self.summary.map_or_else(
+                || "100% = one audio block's deadline".into(),
+                |s| {
+                    format!(
+                        "Peak {:.1}% | max {:.0} us | over {}/{}",
+                        s.maximum_budget * 100.0,
+                        s.maximum_ns as f64 / 1000.0,
+                        s.overruns,
+                        s.calls
+                    )
+                },
+            );
+            if let Some(overflows) = self.overflows {
+                peak.push_str(&format!(" | overflowed {overflows}"));
+            }
+            if let Some(dropouts) = self.dropouts {
+                peak.push_str(&format!(" | dropouts {dropouts}"));
+            }
+            if let Some(stale) = self.stale {
+                peak.push_str(&format!(" | stale {stale}"));
+            }
             [
                 format!("Audio budget: {:.1}% used", self.value.total() * 100.0),
                 format!(
@@ -116,18 +144,7 @@ impl TimingMeter {
                     self.value.incoming * 100.0,
                     self.value.added * 100.0
                 ),
-                self.summary.map_or_else(
-                    || "100% = one audio block's deadline".into(),
-                    |s| {
-                        format!(
-                            "Peak {:.1}% | max {:.0} us | over {}/{}",
-                            s.maximum_budget * 100.0,
-                            s.maximum_ns as f64 / 1000.0,
-                            s.overruns,
-                            s.calls
-                        )
-                    },
-                ),
+                peak,
             ]
         } else {
             [

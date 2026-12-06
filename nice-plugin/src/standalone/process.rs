@@ -80,6 +80,9 @@ pub fn process_once<P: Plugin<BackgroundTask = ()>, const CAPACITY: usize>(
     io: &mut Endpoints,
     max_frames: usize,
 ) -> usize {
+    // The same freshness policy the rack's worker runs: a backlog past the
+    // limit is skipped, not faithfully replayed late.
+    io.trim_stale();
     let count = io.input.slots().min(max_frames);
     if count == 0 {
         return 0;

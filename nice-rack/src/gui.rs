@@ -3433,8 +3433,30 @@ impl Process for RackUi {
             }
             self.timing_meters.entry(card.id).or_default().summary =
                 self.runtime.timings.summary(card.id);
+            let sample = self.runtime.timings.sample(card.id);
+            if std::env::var_os("NICE_EDITOR_TRACE").is_some()
+                && sample.is_some_and(|t| t.total() >= 1.0)
+            {
+                // One line a second while overruns land, naming where the
+                // block's wall time sat: `before` is every card ahead in the
+                // chain, `card` is this one's own span. A stall upstream
+                // shows big before on every card; the culprit shows big card.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST: AtomicU64 = AtomicU64::new(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if LAST.swap(now, Ordering::Relaxed) + 1000 <= now {
+                    let t = sample.unwrap();
+                    eprintln!(
+                        "[timing] overrun: card {:?} (id {}) before {:.2} + card {:.2}",
+                        card.name, card.id.0, t.incoming, t.added
+                    );
+                }
+            }
             self.timing_meters.entry(card.id).or_default().tick(
-                self.runtime.timings.sample(card.id),
+                sample,
                 dt,
                 self.runtime.paused(card.id.0),
             );
@@ -3446,6 +3468,10 @@ impl Process for RackUi {
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default();
         master.summary = self.runtime.timings.graph_summary();
+        let (overflows, dropouts, stale) = self.runtime.transport_faults();
+        master.overflows = Some(overflows);
+        master.dropouts = Some(dropouts);
+        master.stale = Some(stale);
         master.tick(self.runtime.timings.graph_sample(), dt, false);
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();

@@ -209,11 +209,16 @@ fn audio_worker<
             Err(crossbeam::channel::RecvTimeoutError::Disconnected) => break,
             Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
         }
-        let dropped = owner
-            .session
-            .as_ref()
-            .map(|session| session.io.counters.dropped.load(Ordering::Relaxed));
-        if let Some(dropped) = dropped {
+        let faults = owner.session.as_ref().map(|session| {
+            // The panel's one `DROPS` number is the union: a discarded input
+            // frame, a silent output frame, and a skipped stale backlog are
+            // all audible to a player, even though the rack keeps them apart
+            // for diagnosis.
+            session.io.counters.overflows.load(Ordering::Relaxed)
+                + session.io.counters.dropouts.load(Ordering::Relaxed)
+                + session.io.counters.stale.load(Ordering::Relaxed)
+        });
+        if let Some(dropped) = faults {
             on_dropped(dropped);
         }
         let died = owner

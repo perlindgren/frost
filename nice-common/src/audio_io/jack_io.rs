@@ -33,7 +33,7 @@ impl jack::ProcessHandler for Handler {
     fn process(&mut self, _: &Client, scope: &ProcessScope) -> Control {
         for &sample in self.input.as_slice(scope) {
             if self.capture.push([sample, sample]).is_err() {
-                self.counter.dropped.fetch_add(1, Ordering::Relaxed);
+                self.counter.overflows.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.counter.input.fetch_add(1, Ordering::Release);
@@ -57,6 +57,9 @@ impl jack::ProcessHandler for Handler {
                 }
             }
         }
+        self.counter
+            .dropouts
+            .fetch_add(self.monitor.take_starved(), Ordering::Relaxed);
         self.counter.output.fetch_add(1, Ordering::Release);
         self.last_tick
             .store(self.started.elapsed().as_millis() as u64, Ordering::Release);
@@ -185,6 +188,8 @@ pub(super) fn open<P: Preferences>(
         input,
         output,
         monitor,
+        stale_limit,
+        stale_keep,
     } = rings(
         rate as f64,
         rate as f64,
@@ -246,9 +251,15 @@ pub(super) fn open<P: Preferences>(
                 destinations,
             })),
             errors,
-            counters: counter,
+            counters: counter.clone(),
         },
-        Endpoints { input, output },
+        Endpoints {
+            input,
+            output,
+            counters: counter,
+            stale_limit,
+            stale_keep,
+        },
     ))
 }
 
@@ -378,7 +389,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let (io, Endpoints { mut input, output }) = super::super::open(&resolved).unwrap();
+        let (
+            io,
+            Endpoints {
+                mut input, output, ..
+            },
+        ) = super::super::open(&resolved).unwrap();
         assert!(
             crate::devices::snapshot("jack", None, None)
                 .inputs
@@ -440,7 +456,7 @@ mod tests {
                 ..resolved.clone()
             })
             .unwrap();
-        let (io, Endpoints { input, output }) = super::super::open(&single).unwrap();
+        let (io, Endpoints { input, output, .. }) = super::super::open(&single).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let feeder = feed(output, Arc::clone(&stop));
         let deadline = Instant::now() + Duration::from_secs(5);

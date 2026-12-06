@@ -1180,6 +1180,23 @@ impl Runtime {
     pub fn busy(&self) -> bool {
         self.action.is_some() || self.opening.is_some() || self.stopping.is_some() || self.closing
     }
+    /// The transport faults since the devices were opened, as
+    /// `(overflows, dropouts, stale)`: input frames the capture callbacks
+    /// threw away because the worker had not drained the ring; output frames
+    /// the device received as silence because the worker's ring ran dry; and
+    /// input frames the worker discarded as too late to be worth hearing.
+    /// Zero while no devices run. The master meter's tooltip wears all three
+    /// beside the graph's overrun count, because an overrun absorbed by the
+    /// ring is jitter and these are the parts that were actually lost.
+    pub(crate) fn transport_faults(&self) -> (u64, u64, u64) {
+        self.io.as_ref().map_or((0, 0, 0), |io| {
+            (
+                io.counters.overflows.load(Ordering::Acquire),
+                io.counters.dropouts.load(Ordering::Acquire),
+                io.counters.stale.load(Ordering::Acquire),
+            )
+        })
+    }
     /// Stand in for a rack whose chain came up. `Runtime::new` starts with the
     /// action that would bring the chain up, and [`Runtime::busy`] reads that as
     /// a chain still on its way — the one state in which the rack will not build
@@ -1930,6 +1947,11 @@ pub fn spawn_dsp(
         let mut meter_in = [TruePeak::new(), TruePeak::new()];
         let mut meter_out = [TruePeak::new(), TruePeak::new()];
         loop {
+            // A stalled worker or a replaying provider leaves a backlog no
+            // one should faithfully replay: discard the stale head so the
+            // listener returns to the present in one lap, counted `stale`
+            // rather than suffered as minutes of inflated latency.
+            io.trim_stale();
             let count = io.input.slots().min(BLOCK);
             let mut energy = 0.0f64;
             for frame in 0..count {
@@ -2017,7 +2039,18 @@ mod tests {
     ) {
         let (capture, input) = rtrb::RingBuffer::new(64);
         let (output, consumer) = rtrb::RingBuffer::new(64);
-        (Endpoints { input, output }, capture, consumer)
+        (
+            Endpoints {
+                input,
+                output,
+                counters: Default::default(),
+                // A test queue this small earns no freshness policy at all.
+                stale_limit: usize::MAX,
+                stale_keep: 0,
+            },
+            capture,
+            consumer,
+        )
     }
     #[test]
     fn dropping_a_runtime_does_not_wait_for_a_stalled_dsp_worker() {
