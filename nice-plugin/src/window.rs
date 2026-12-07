@@ -46,17 +46,32 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// makes one per retrace.
     #[cfg(windows)]
     retrace_paced: bool,
+    /// Linux only: this window's own beat, kept alive for the window's
+    /// life — see [`PollClock`]. Nothing reads it; its Drop is the use,
+    /// stopping the thread when the window goes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[allow(dead_code)]
+    poll_clock: Option<PollClock>,
+    /// Linux only: frames painted, and the count the beat had seen at its
+    /// last visit — the pair answers, each beat, whether the platform's
+    /// present clock turned since the beat before
+    /// (see [`PluginWindow::poll`]).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    paints: std::cell::Cell<u64>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    poll_mark: std::cell::Cell<u64>,
     /// The title suffix last stamped onto this window, so the per-frame
     /// glance at `WindowState::title_suffix` only reaches the platform when
     /// the name actually changed — and only names that landed are recorded,
     /// so a failed rename asks again next frame (see
     /// [`PluginWindow::sync_title`]).
     title_applied: std::cell::RefCell<Option<String>>,
-    /// Hosted Windows only: the caption last offered to whoever built the window
-    /// above this one (see [`PluginWindow::sync_title`] and
+    /// Hosted Windows and macOS only: the caption last offered to whoever
+    /// built the window above this one (see [`PluginWindow::sync_title`] and
     /// [`nice_common::frame::offer_title`]). An offer is a window write, so it is made only
-    /// when the words change.
-    #[cfg(any(windows, target_os = "macos"))]
+    /// when the words change. The field is not gated because its only reader,
+    /// [`PluginWindow::sync_title`], is not either: elsewhere
+    /// [`caption_target`] answers `None` and the field simply stays `None`.
     title_offered: std::cell::RefCell<Option<String>>,
     /// Hosted Windows only: whether this window has been marked
     /// [`nice_common::frame::claim_keys`] as the keyboard's home (see
@@ -438,6 +453,62 @@ impl Drop for FrameClock {
     }
 }
 
+/// Linux only: the panel's own beat, posted as a poll because that is the
+/// one door into this window that opens without the platform's leave.
+///
+/// baseview gates its X11 draws on the server's Present completion: `draw`
+/// runs once a `PresentCompleteNotify` answers for the window, and the next
+/// is asked for only after that answer lands. Under XWayland the answer is
+/// a compositor commit, a commit is caused by damage, and damage is caused
+/// by drawing — so the first request (for any presentation at all) is
+/// granted, the one after it waits for a commit only frames could cause,
+/// and the gate closes on itself. The panel then paints when the pointer
+/// happens to drag a completion along, which is the tuner needle sitting
+/// still between gestures. A native X server turns this clock honestly,
+/// and the beat stands down unseen (see [`PluginWindow::poll`]).
+///
+/// A redraw request cannot carry this beat — that is the gated path — but
+/// a poll request wakes the loop, and baseview answers polls on the
+/// window's own thread, which is where drawing belongs and is the same
+/// thread `draw` would run on. Posts coalesce into one answer per loop
+/// pass, so the beat cannot charge a slow frame twice.
+///
+/// Stopping is a flag, never a join, as with [`FrameClock`]: the drop runs
+/// on the window's GUI thread, and a post that races the window's
+/// destruction wakes a loop that is already on its way out.
+#[cfg(all(unix, not(target_os = "macos")))]
+struct PollClock {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl PollClock {
+    fn start(window: &WindowContext) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let waker = window.waker();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        std::thread::Builder::new()
+            .name("nice-editor-poll".to_owned())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    waker.request_poll();
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            })
+            .ok()?;
+        Some(Self { stopped })
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl Drop for PollClock {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
 impl<U: frost::Process + 'static> PluginWindow<U> {
     pub fn new(
         window: WindowContext,
@@ -473,6 +544,11 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         };
         #[cfg(windows)]
         let retrace_paced = frame_clock.is_some();
+        // X11 keeps no host clock for a hosted panel and no honest
+        // platform one under XWayland, so the panel beats for itself —
+        // standalone included, whose window is the same gated loop.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let poll_clock = PollClock::start(&window);
         let this = Self {
             window,
             frame,
@@ -487,8 +563,13 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             frame_clock,
             #[cfg(windows)]
             retrace_paced,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            poll_clock,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            paints: Cell::new(0),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            poll_mark: Cell::new(0),
             title_applied: std::cell::RefCell::new(None),
-            #[cfg(any(windows, target_os = "macos"))]
             title_offered: std::cell::RefCell::new(None),
             #[cfg(windows)]
             keys_claimed: Cell::new(false),
@@ -734,6 +815,8 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         #[cfg(windows)]
         self.sync_keys();
         self.frame.tick()?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.paints.set(self.paints.get() + 1);
         if let Some(size) = self.state.take_resize_request() {
             #[cfg(target_os = "macos")]
             let maximized = macos_metal_view::window_layout(&self.window.platform_handle())
@@ -763,6 +846,27 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
             self.window.request_redraw();
         }
         Ok(())
+    }
+
+    /// The beat's answer, on the window's own thread: a frame, but only
+    /// while the platform's present clock stays silent. A native X server
+    /// delivers the completions baseview gates `draw` on; this then sees a
+    /// paint since the last beat and stands down, leaving the honest clock
+    /// the only painter. A failed frame is the engine's own recovery story
+    /// — surface loss is answered by the next `tick` — so it goes
+    /// unreported here, as it does in `pump_guest`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn poll(&self) {
+        let paints = self.paints.get();
+        let fresh = paints != self.poll_mark.replace(paints);
+        if fresh {
+            return;
+        }
+        if self.draw().is_ok() {
+            // Our own frame, not the platform's: it must not buy the next
+            // beat a stand-down.
+            self.poll_mark.set(paints + 1);
+        }
     }
 
     fn on_event(&self, event: baseview::Event) -> EventStatus {
