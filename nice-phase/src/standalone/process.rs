@@ -46,6 +46,10 @@ mod tests {
         let mut io = Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         };
         for _ in 0..4 {
             capture.push([0.5, 0.5]).unwrap();
@@ -83,6 +87,10 @@ mod tests {
         let mut io = Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         };
         let mut buffer = plugin_buffer::PlanarBuffer::<{ BLOCK }>::new(1, BLOCK);
         let mut context = Context::new(44_100.0);

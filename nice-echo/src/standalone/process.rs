@@ -50,6 +50,10 @@ mod tests {
         let mut io = Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         };
         // The same ramp on both device lanes: the host folds the captured
         // frame down to the box's one input, so an anti-phase pair here
@@ -105,6 +109,10 @@ mod tests {
         let mut io = Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         };
         let mut buffer = plugin_buffer::PlanarBuffer::<{ BLOCK }>::new(1, BLOCK);
         let mut context = Context::new(44_100.0);

@@ -42,6 +42,10 @@ fn transport(left: f32, right: f32, frames: usize) -> (Endpoints, rtrb::Consumer
         Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         },
         drain,
     )

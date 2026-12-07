@@ -49,6 +49,10 @@ mod tests {
         let mut io = Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         };
         // The same ramp on both channels. In the machine's single-input modes the
         // two jacks are summed, so an anti-phase pair would cancel to silence
@@ -95,6 +99,10 @@ mod tests {
         let mut io = Endpoints {
             input,
             output: playback,
+            counters: Default::default(),
+            // A test queue this small earns no freshness policy at all.
+            stale_limit: usize::MAX,
+            stale_keep: 0,
         };
         let mut buffer = plugin_buffer::PlanarBuffer::<{ 2 * BLOCK }>::new(2, BLOCK);
         let mut context = Context::new(44_100.0);
