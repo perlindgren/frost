@@ -742,8 +742,15 @@ impl crate::asio_io::Pump for Driver {
             // one is waiting in the ring when the other asks for it. The
             // whole journey of the worker path's rings, measured in
             // nanoseconds, and the deadline is the driver's own.
+            //
+            // `chunks_mut`, not `chunks_exact_mut`, and this is the difference
+            // between a chain and a silence: a driver's block is one callback
+            // — every buffer size the settings name is shorter than a span —
+            // and an exact split answers a block shorter than its span with
+            // no chunks at all. cpal's callback splits the same way for the
+            // same reason.
             Body::Graphed(pull) => {
-                for block in interleaved.chunks_exact_mut(self.outputs * PULL_SPAN) {
+                for block in interleaved.chunks_mut(self.outputs * PULL_SPAN) {
                     let frames = block.len() / self.outputs;
                     pull.process(frames);
                     let (out_left, out_right) = pull.output();
@@ -1306,6 +1313,73 @@ mod tests {
         assert_eq!(io.output().0, [290.0, 291.0, 292.0, 293.0]);
         assert_eq!(counters.stale.load(Ordering::Relaxed), 290);
         assert_eq!(*heard.lock().unwrap(), vec![290.0, 291.0, 292.0, 293.0]);
+    }
+    /// The driver's hand, not the test's: an ASIO `bufferSwitch` hands the
+    /// pump its own block — `outputs × frames`, and every buffer size the
+    /// settings can name is shorter than one [`PULL_SPAN`] — so the span
+    /// split must keep the remainder the way cpal's `chunks_mut` does. A
+    /// `chunks_exact_mut` there answers a 512-frame block with zero chunks:
+    /// the chain never runs, the state's pre-zeroed scratch goes out as
+    /// silence, and every counter still smiles. Through the [`Pump`] the
+    /// driver actually calls, capture leg first, the whole `bufferSwitch`
+    /// in order: the block must run, and be routed at the route's stride.
+    #[cfg(all(windows, feature = "asio-host"))]
+    #[test]
+    fn a_driver_block_shorter_than_a_span_still_runs_the_chain() {
+        use crate::asio_io::Pump as _;
+        const FRAMES: usize = 512;
+        let (capture, input) = rtrb::RingBuffer::new(2 * FRAMES);
+        let counters = Arc::new(Counters::default());
+        let (slot, finished, panicked, handle) = GraphHandle::new();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: false,
+            heard: heard.clone(),
+        }));
+        // The pump one of the settings' own opens would build: the device
+        // carries one input lane and the stereo pair out.
+        let mut driver = Driver {
+            capture,
+            body: Body::Graphed(Box::new(Pull::new(
+                input,
+                slot,
+                finished,
+                panicked,
+                counters.clone(),
+                usize::MAX,
+                0,
+            ))),
+            route: OutputChannels::Stereo([1, 2]),
+            counters: counters.clone(),
+            selected: 0,
+            inputs: 1,
+            outputs: 2,
+        };
+        let block: Vec<f32> = (0..FRAMES).map(|frame| frame as f32).collect();
+        driver.input(&block);
+        let mut out = vec![0.0; FRAMES * 2];
+        driver.output(&mut out);
+        let listened = heard.lock().unwrap();
+        assert_eq!(
+            listened.len(),
+            FRAMES,
+            "a block shorter than a span must still reach the chain"
+        );
+        assert!(
+            listened.iter().copied().eq((0..FRAMES).map(|f| f as f32)),
+            "the capture leg of the same switch arrives whole and in order"
+        );
+        drop(listened);
+        for frame in 0..FRAMES {
+            assert_eq!(out[frame * 2], frame as f32, "left at the route's stride");
+            assert_eq!(
+                out[frame * 2 + 1],
+                frame as f32 + 1.0,
+                "right, offset by the chain, at the route's stride"
+            );
+        }
+        assert_eq!(counters.output.load(Ordering::Relaxed), 1);
     }
     #[test]
     fn an_empty_slot_and_a_taken_one_both_play_silence() {
