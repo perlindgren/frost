@@ -1203,6 +1203,12 @@ impl Runtime {
     pub fn busy(&self) -> bool {
         self.action.is_some() || self.opening.is_some() || self.stopping.is_some() || self.closing
     }
+    /// Which road the open transport runs: `Some(true)` with the chain
+    /// inside the device's own callback, `Some(false)` on the worker, and
+    /// `None` when no transport is open to have a road.
+    pub(crate) fn graphed(&self) -> Option<bool> {
+        self.io.as_ref().map(|_| self.graph.is_some())
+    }
     /// The transport faults since the devices were opened, as
     /// `(overflows, dropouts, stale, gaps)`: input frames the capture
     /// callbacks threw away because the worker had not drained the ring;

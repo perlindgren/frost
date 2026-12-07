@@ -21,6 +21,10 @@ pub(super) struct TimingMeter {
     pub dropouts: Option<u64>,
     pub stale: Option<u64>,
     pub gaps: Option<u64>,
+    /// Which road the open transport runs its chain on, for the master
+    /// meter's first tooltip line: in the device's callback, on the
+    /// worker, or — with no transport open — not at all.
+    pub graphed: Option<bool>,
 }
 impl TimingMeter {
     pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
@@ -145,7 +149,18 @@ impl TimingMeter {
                 peak.push_str(&format!(" | gaps {gaps}"));
             }
             [
-                format!("Audio budget: {:.1}% used", self.value.total() * 100.0),
+                format!(
+                    "Audio budget: {:.1}% used{}",
+                    self.value.total() * 100.0,
+                    match self.graphed {
+                        // Which road the open transport runs the chain on:
+                        // the answer to "am I testing what I think I'm
+                        // testing?", in the one place the ledger lives.
+                        Some(true) => "  ·  in the callback",
+                        Some(false) => "  ·  on the worker",
+                        None => "",
+                    }
+                ),
                 format!(
                     "Before {:.1}%  + card {:.1}%",
                     self.value.incoming * 100.0,

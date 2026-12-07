@@ -3473,6 +3473,7 @@ impl Process for RackUi {
         master.dropouts = Some(dropouts);
         master.stale = Some(stale);
         master.gaps = Some(gaps);
+        master.graphed = self.runtime.graphed();
         master.tick(self.runtime.timings.graph_sample(), dt, false);
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();
