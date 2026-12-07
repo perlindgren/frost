@@ -33,12 +33,13 @@ The main layers are:
 | layer | crate | role |
 |---|---|---|
 | host protocol + audio | [nice-plug 0.4.2](https://codeberg.org/RustAudio/nice-plug) | CLAP/VST3, params, DSP↔UI plumbing |
-| window embedding | [baseview `=0.3.3`](https://github.com/RustAudio/baseview) | child view inside the DAW window, host-driven events & frame timer |
+| window embedding | [baseview `=0.4.2`](https://github.com/RustAudio/baseview) | child view inside the DAW window, native input, coalesced redraws and frame scheduling |
 | rendering | `frost` (the workspace root package) | scene graph + wgpu 30 2D renderer, driven as a guest through `frost::embedded::Embedded` |
 | DSP | `crates/pitch` | allocation-free YIN pitch detection + note mapping |
 
 See [docs/VIABILITY.md](docs/VIABILITY.md) for why the GUI stack looks like this
-(winit cannot embed into a host; baseview is nice-plug's sanctioned BYO-GUI path),
+(Baseview is the plugin-window adapter used here; Winit integration would need
+its own host-compatible event-loop arrangement),
 and [docs/SCENE.md](docs/SCENE.md) for the UI design. VIABILITY.md was written
 when the answer was "fork the engine"; the engine grew the embedded path
 instead, so read that document as the reasoning that got here, not the plan.
@@ -54,7 +55,7 @@ exposes only the safe operations this example needs:
 | [`core-audio-device`](crates/core-audio-device/src/lib.rs) | Read-only device names, preferred channel pairs and buffer frame counts | Native CoreAudio calls, output sizes and CFString ownership |
 | [`window-position`](crates/window-position/src/lib.rs) | Restore, center and read a borrowed Windows window's position | Win32 placement calls; enabled by its `unsafe` feature |
 | [`plugin-buffer`](crates/plugin-buffer/src/lib.rs) | Scoped access to preallocated planar audio buffers | nice-plug's unsafe buffer-slice setup, storage lifetimes and disjoint channels |
-| [`macos-frame-sync`](crates/macos-frame-sync/src/lib.rs) | Main-thread display-synchronized editor callbacks | AppKit callback registration, ownership, cancellation and panic containment |
+| [`macos-frame-sync`](crates/macos-frame-sync/src/lib.rs) | Historical display-link helper, retained for examples/tests; no longer used by these editors | AppKit callback registration, ownership, cancellation and panic containment |
 
 The buffer wrapper uses fixed-capacity `heapless` sample storage, boxed once
 during setup to keep its address stable. The call to the plugin's `process`
@@ -78,7 +79,7 @@ implementations. This is the pattern the example is intended to demonstrate.
 
 ```
 src/lib.rs        plugin: TunerPlugin (params, process), TunerEditor (baseview spawn)
-src/gui.rs        baseview WindowHandler driving `frost::embedded::Embedded` (surface, inputs)
+src/editor.rs     plugin view factory for the shared `nice-plugin` editor bridge
 src/tuner_ui.rs   frost scene: gauge, needle, note readout, input meter (`Process` impl)
 assets/fonts     Fluent System Icons Regular, upstream glyph map and MIT notice
 src/main.rs       standalone target (`--features standalone`)
@@ -128,22 +129,18 @@ part of nice-tuner.
 
 ### Editor frame scheduling
 
-On macOS 14 and newer, standalone and DAW-hosted editors submit frames from
-AppKit's view-bound display callbacks through our `macos-frame-sync` wrapper.
-The cadence follows the display containing the editor. A fixed 60 Hz display
-provides a 60 Hz scheduling source; missed deadlines and OS scheduling can still
-reduce the observed FPS. No precise FPS guarantee is implied.
+Standalone and DAW-hosted editors use Baseview 0.4.2's redraw scheduling.
+A successful `draw()` requests the next animation frame for meters and the
+waveform; input and parameter/state notifications request redraws through the
+public window waker. Baseview coalesces requests. Nice Rack no longer posts
+Baseview's old private timer ID from a helper thread on Windows.
 
-The display callback runs on the main UI thread and pauses when the view is
-hidden or off-screen. Baseview continues to own the window and input events;
-its internal 15 ms timer remains installed but performs no rendering in this
-mode. The renderer keeps non-VSync presentation to avoid deliberately waiting
-for a refresh in a DAW's UI callback.
-
-On older macOS versions, or if display callback setup fails, the editor falls
-back to baseview's existing frame timer. Other platforms retain their original
-scheduling. Startup logs state which scheduler was selected. The `diag` feature
-measures actual editor frame intervals with either scheduler.
+On macOS, Baseview owns the display link; our former `macos-frame-sync` callback
+is no longer installed. This path requires macOS 14 or newer. Availability is
+checked before creating an editor, and release downloads declare that minimum.
+The renderer still requests non-VSync presentation, which does not guarantee
+that GPU acquisition or submission cannot wait. Rendering stays on the thread
+required by the window backend; this is not a renderer-thread migration.
 
 The optional `unsafe` feature is forwarded to our `window-position` wrapper; combining
 `--features standalone,unsafe` enables native Windows centering and saved-position
@@ -418,11 +415,30 @@ Windows); the bundling step clears `RUSTFLAGS`, explained in the script and in
   vendored copy of the engine whose whole point was that winit had been deleted;
   that copy is gone, and the rule is now where it belongs: on our own code.
 
+## Undo and redo
+
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows to the left of the settings
+cog do the same two things for a pointer, and an arrow is dim when there is
+nothing that way to take.
+
+Every step here is one act already whole — one row of the A4 reference, the
+in-tune window or the gauge curve, or one press of the word at the meter's end —
+so nothing folds: undoing twice takes back the last two choices, not
+the whole run of them. A walk writes the older value through the same door a
+click used, so it reaches the meter, the settings file and the host exactly as
+a click would.
+
+What the record holds is those four controls and nothing else: not which device
+the app is listening to, not the window's size, not what the settings page holds
+in draft. It lives in this window's memory only, so a new window starts with
+nothing to undo.
+
 ## Settings panel (standalone)
 
 The standalone app's tuner screen has a settings cogwheel (top-right) opening a
 panel for **backend, sample rate, buffer size, input/output devices and
-channel — and the A4/gate params** — device dropdowns are enumerated live (ASIO
+channel — and the A4 reference** — device dropdowns are enumerated live (ASIO
 appears in Windows builds made with `--features standalone`, which brings ASIO
 with it). The ASIO rows are the
 registry's driver names, which loads nothing at all; channels, sample rate and
@@ -476,9 +492,10 @@ rather than once per row. Opening the stream asks that one driver again, through
   application ignores audio flags on its command line. Monitoring adds 5 ms of
   buffering unless the settings file specifies otherwise.
 - **Inside a DAW**, the cogwheel opens settings with editable A4 reference,
-  input gate, in-tune window, and gauge curve. Changes take effect immediately
+  in-tune window, gauge curve and output mute. Changes take effect immediately
   through host parameters, support automation, and are saved with the DAW project.
-  `DONE` or `BACK` closes the panel; `RESET` restores these four host parameters.
+  `DONE` or `BACK` closes the panel; `RESET` writes the built-in value of the
+  first three back through the host and leaves the mute where you left it.
   No standalone settings file is read or written. Host-controlled audio fields
   show the active input/output bus counts, sample rate, and block size, and are
   disabled. Before the first audio callback, the block field shows the host's
@@ -491,7 +508,7 @@ The standalone binary links the *same* lib as the CLAP/VST3 artifacts — same
 `TunerPlugin`, same editor/window code, same param objects, same RT
 discipline. What differs is the environment around it. In a plugin, the settings
 page changes parameters through nice-plug's host parameter API. In standalone,
-the A4/gate pickers write the very same shared atomics
+the A4 picker writes the very same shared atomic
 that `process()` mirrors from params in host mode (`process()` skips the
 mirror in standalone so your picks survive). Main-view picks take effect and save immediately in standalone mode.
 The audio panel’s `APPLY` tracks only audio changes.
@@ -501,13 +518,14 @@ The audio panel’s `APPLY` tracks only audio changes.
 | DSP, editor, GUI, RT path | identical code | identical code |
 | Device / backend / sample rate | own process, cpal | host's device & rate |
 | Param controls | settings panel, saved to RON | settings panel & host automation, saved by DAW |
-| UI pump | display callbacks on macOS 14+, otherwise baseview timer | same scheduler on the host UI thread |
+| UI pump | Baseview 0.4 coalesced redraws; macOS 14+ display link | same adapter, host-compatible window thread |
 | Editor lifecycle | closing the window ends the app | close/reopen freely, audio unaffected |
 
 The last two rows are environment properties only a real host can prove.
 One-time verification checklist in Reaper (load the CLAP from `target/bundled`):
 
-- [ ] A4 Reference + Gate appear in the host's param list; automation works.
+- [ ] A4 reference, in-tune window, gauge curve and mute appear in the host's
+      param list; automation works.
 - [ ] Close the plugin window while audio runs: no glitch; reopen: meter and
       needle resume (ring park/restore works).
 - [ ] Change the project sample rate (44.1 ↔ 96k): the detector rebuilds and
@@ -550,7 +568,7 @@ One-time verification checklist in Reaper (load the CLAP from `target/bundled`):
 - [x] M2 pitch detector (`crates/pitch`) — 17/17 tests green
 - [x] M3 frost embedded engine (`frost::embedded::Embedded`) — 313 fork tests green,
       winit event loop grep-gated out
-- [x] M4 baseview→frost adapter (`src/gui.rs`) + tuner scene (`src/tuner_ui.rs`)
+- [x] M4 baseview→frost adapter (now shared in `nice-plugin`) + tuner scene (`src/tuner_ui.rs`)
 - [x] M5 DSP→GUI wiring (analysis gated on editor open; shared atomics, zero RT allocs)
 - [x] M6 `scripts/check.sh` all gates green, incl. `Nice Tuner.clap`/`.vst3` bundling
 - [x] Standalone settings panel: backend/device/buffer dropdowns, RON in CWD,
@@ -586,12 +604,33 @@ The repository's own hooks run on every push and cover the plugin too:
 bare `cargo test` in this workspace means the engine and its games and would
 pass without ever compiling this crate.
 
-### Output meter and mute
+### The meter and the mute
 
-The main view shows input and output meters side by side. Click the output meter
-or its label to switch Mute on/off. Input analysis continues while muted. The
-output meter measures the signal after muting; its peak hold decays normally.
-Mute defaults off and takes effect immediately. Standalone stores `muted` in
+The main view shows one meter: the signal the box listens to. A tuner passes its
+input through untouched, so a second bar could only ever have echoed the first,
+and the row the pair used to share now belongs to the one rail. The word at that
+rail's right end is the mute switch — `out` while the output answers, `muted` in
+the amber of the silence it makes — and clicking it switches Mute on and off.
+Input analysis continues while muted; the engine still measures the output, for
+whoever chases the numbers in a log, the face just paints no second bar. Mute
+defaults off and takes effect immediately. Standalone stores `muted` in
 its RON preferences; CLAP/VST3 expose the automatable boolean parameter `mute`,
 saved through the host's plugin state. Mute is separate from host bypass: bypass
 normally passes the input through, while mute writes silence to every output.
+
+The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
+Plugin-specific view construction lives in `src/editor.rs`; standalone
+activation follows the shared activate/reset sequence.
+
+## Inspiration and non-affiliation
+
+These are independent frost projects, not products sponsored, approved or
+endorsed by the manufacturers or authors of referenced equipment. Third-party
+names identify sources and inspiration only; trademarks belong to their
+respective owners. An "inspired by" description does not claim an exact circuit,
+measured sonic match, or trademark clearance. See the shared
+[inspiration and reference notes](../docs/plugin-inspiration.md).
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

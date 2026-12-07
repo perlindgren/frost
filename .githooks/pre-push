@@ -296,16 +296,6 @@ cargo test -p nice-pi-face || fail 'cargo test -p nice-pi-face'
 printf 'pre-push: running `cargo test -p nice-echo`...\n'
 cargo test -p nice-echo || fail 'cargo test -p nice-echo'
 
-# The Echoplex, named like every plugin before it. Its suite is the tape
-# path itself — the delay taper and the wow welded to it, the feedback
-# crossover that stays finite, the front end that softens only what is
-# pushed through it, the dry that any knob leaves alone — plus the
-# host-facing parameter list, the settings round trip, and
-# `tests/no_alloc.rs` carrying no `cfg` so it runs here on Windows too,
-# where the editor's wgpu graph also compiles. None of it opens a device.
-printf 'pre-push: running `cargo test -p nice-ecomplex`...\n'
-cargo test -p nice-ecomplex || fail 'cargo test -p nice-ecomplex'
-
 # The Clone, named like every plugin before it. Its suite is the circuit
 # itself — the diode solution held to Kirchhoff at small and extreme drive, the
 # input buffer and feedback amplifier kept inside their supply headroom, the
@@ -315,8 +305,33 @@ cargo test -p nice-ecomplex || fail 'cargo test -p nice-ecomplex'
 # settings round trip, and `tests/no_alloc.rs` carrying no `cfg` so it runs
 # here on Windows too, where the editor's wgpu graph also compiles. None of it
 # opens a device.
-printf 'pre-push: running `cargo test -p nice-clone -p nice-dist`...\n'
-cargo test -p nice-clone -p nice-dist || fail 'cargo test -p nice-clone -p nice-dist'
+printf 'pre-push: running `cargo test -p nice-dist`...\n'
+cargo test -p nice-dist || fail 'cargo test -p nice-dist'
+
+# The graphic equaliser, named like every plugin before it. Its suite is the
+# response and the picture, both measured rather than asserted from the code:
+# the ladder held to an octave grid, every band at its own label and at its
+# neighbours, the lowest section shown to be a hill and the top one a shelf,
+# stability at every rate the settings offer, two lanes that never borrow each
+# other's memory — and on the analyser's side a full-scale sine reading 0 dB at
+# its own bin for every window length, a column reporting the loudest bin in it,
+# the two taps kept apart, and `off` counting no transforms at all. Plus the
+# host-facing parameter list, the settings round trip, the editor's geometry, and
+# `tests/no_alloc.rs` carrying no `cfg` so it runs here on Windows too, where the
+# editor's wgpu graph also compiles. None of it opens a device or a window.
+printf 'pre-push: running `cargo test -p nice-eq`...\n'
+cargo test -p nice-eq || fail 'cargo test -p nice-eq'
+
+# The gate, named like every plugin above it. Its suite measures the door
+# rather than trusting it: the fall timed against its own window at three
+# sample rates, the comparator at zero release, the reopen that is not a
+# second ramp, a 41 Hz note held open through its own troughs, and one
+# linked gain across two lanes — plus the parameter list, the wave ring's
+# read-back order, the editor's geometry, the settings round trip, and
+# `tests/no_alloc.rs` carrying no `cfg` so it runs here on Windows too.
+# None of it opens a device or a window.
+printf 'pre-push: running `cargo test -p nice-gate`...\n'
+cargo test -p nice-gate || fail 'cargo test -p nice-gate'
 
 # The rack, its host adapter and the two crates under it, named like every
 # plugin before it. Nothing above reaches them: `cargo test` follows
@@ -329,7 +344,7 @@ cargo test -p nice-clone -p nice-dist || fail 'cargo test -p nice-clone -p nice-
 # opening this machine's real audio devices and one wanting a live X server
 # besides; one behind `NICE_RACK_TEST_CLAP_WIDE` and `NICE_RACK_TEST_CLAP_NARROW`
 # together, the pair naming a stereo and a narrow export; one behind
-# `NICE_CLONE_TEST_CLAP`; two wanting only an X server; three printing cost
+# `NICE_DIST_TEST_CLAP`; two wanting only an X server; three printing cost
 # tables — and a few fewer on Windows, where the X-server-gated ones do not
 # exist. A hook that grabs your speakers is a hook you start skipping, so the
 # export build stays out of a push. Every one of them that needs no X server

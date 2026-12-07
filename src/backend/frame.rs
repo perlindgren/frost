@@ -58,7 +58,14 @@ pub(crate) enum Draw {
     },
     Circle {
         center: [f32; 2],
+        /// The outer radius, in pixels: the geometric edge the anti-alias
+        /// band rides and the scissor box is cut around.
         radius: f32,
+        /// The inner radius, in pixels. `0.0` draws the filled disc; a
+        /// larger value paints the ring's band between the two radii — set
+        /// by [`Canvas::ring`](crate::Canvas::ring), the only producer of
+        /// nonzero, and discarded by the shader if it exceeds `radius`.
+        inner: f32,
         color: Color,
         z: f32,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
@@ -634,8 +641,15 @@ pub(crate) fn polyline_uniform_data(points: &[[f32; 2]], color: Color, width: f3
 /// the `CircleUniforms` Wgsl struct: `center` @ 0, `color` @ 16 (a
 /// vec4<f32> is 16-byte aligned in uniform space, leaving an 8-byte gap),
 /// `radius` @ 32 (the next member is aligned to its own alignment, so the
-/// f32 follows the vec4 without a gap); the struct size rounds up to 48.
-pub(crate) fn circle_uniform_data(center: [f32; 2], color: Color, radius: f32) -> Vec<u8> {
+/// f32 follows the vec4 without a gap), `inner` @ 36 (a second f32, taking
+/// what was padding); the struct size rounds up to 48, unchanged by the new
+/// member. `inner` is the ring's hole radius, 0 for a disc.
+pub(crate) fn circle_uniform_data(
+    center: [f32; 2],
+    color: Color,
+    radius: f32,
+    inner: f32,
+) -> Vec<u8> {
     let mut data = vec![0u8; CIRCLE_UNIFORM_BYTES as usize];
     write_f32_at(&mut data, 0, center[0]);
     write_f32_at(&mut data, 4, center[1]);
@@ -644,6 +658,7 @@ pub(crate) fn circle_uniform_data(center: [f32; 2], color: Color, radius: f32) -
     write_f32_at(&mut data, 24, color.b);
     write_f32_at(&mut data, 28, color.a);
     write_f32_at(&mut data, 32, radius);
+    write_f32_at(&mut data, 36, inner);
     data
 }
 
@@ -784,9 +799,10 @@ pub(crate) fn uniform_bytes(draw: &Draw) -> Option<Vec<u8>> {
         Draw::Circle {
             center,
             radius,
+            inner,
             color,
             ..
-        } => Some(circle_uniform_data(*center, *color, *radius)),
+        } => Some(circle_uniform_data(*center, *color, *radius, *inner)),
         Draw::Rectangle {
             center,
             extent,

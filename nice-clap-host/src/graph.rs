@@ -33,7 +33,8 @@ struct Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Some(editor) = self.editor.take() {
+        if let Some(mut editor) = self.editor.take() {
+            editor.stop_frame_pump();
             let handle = self.instance.plugin_handle();
             if let Some(gui) = handle.get_extension::<PluginGui>() {
                 gui.destroy(&handle);
@@ -44,6 +45,9 @@ impl Drop for Owner {
 }
 impl Owner {
     fn service(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            editor.service();
+        }
         pump(&mut self.instance, &self.signals);
         if !self.instance.is_active()
             && self.signals.0.process.swap(false, Ordering::AcqRel)
@@ -491,7 +495,19 @@ impl Entry {
                 .load(&handle, &mut bytes)
                 .map_err(|error| error.to_string())?;
         }
-        main_buses(&mut instance, inputs, outputs).map_err(ToString::to_string)?;
+        // The graph wires this instance between these widths. A plugin
+        // whose default bus does not carry them is asked to take the
+        // bus the graph is built around — its own port-config list is
+        // what offers the narrower or wider shape, and the selection
+        // belongs to the deactivated instance, which a freshly built one
+        // is until the line below this one. Then the same question the
+        // refusal above asked hears the plugin's newer answer.
+        if let Err(reason) = main_buses(&mut instance, inputs, outputs) {
+            if !adopt_width(&mut instance, inputs as u32, Some(outputs as u32)) {
+                return Err(reason.to_string());
+            }
+            main_buses(&mut instance, inputs, outputs).map_err(ToString::to_string)?;
+        }
         // State operations stay outside the worker. Live reconfiguration may
         // restore a snapshot before port validation and activation.
         let _ = save_state(&mut instance)?;

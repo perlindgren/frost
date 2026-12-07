@@ -236,13 +236,18 @@ impl<P: Process> Embedded<P> {
         // (there is no loop, and no key of frost's should close the
         // host's window). `vsync: false` is not a preference here — a
         // guest's present mode is forced anyway — it is the honest value
-        // for a frame whose next frame arrives whenever the host wakes.
+        // for a frame whose next frame arrives whenever the host wakes. The
+        // depth that follows it is inert for the same reason: a guest has no
+        // window of its own, so `Frost::chain_latency` leaves the chain at
+        // the surface's default — the two frames in flight the host's own
+        // present mode expects.
         let mut frost = Frost::new(
             instance.clone(),
             adapter,
             device.clone(),
             queue.clone(),
             false,
+            2,
             None,
             None,
             false,
@@ -268,13 +273,18 @@ impl<P: Process> Embedded<P> {
     }
 
     /// The surface changed shape: the host reports its new physical size
-    /// and scale. Exactly the way a live window resize arrives — the
-    /// size is noted and honoured once it stops moving for a tenth of a
-    /// second, so a dragged plugin panel rebuilds one swap chain at the
-    /// end of the drag rather than one per frame of it; the old surface
-    /// stretches meanwhile. A scale-factor change is the exception,
-    /// applied at once, because a density move is one event rather than
-    /// a flight.
+    /// and scale. Off macOS the layout and the swap chain both take the
+    /// size at once — a DAW dragging a plugin panel sends the same storm
+    /// of events a border drag does, and a chain that trails the panel
+    /// shows the host's compositor scaling an old picture beside the new
+    /// frames, which is the flicker; the rebuild itself costs ~6 ms and
+    /// the driver demands it at `acquire` anyway (see the long comment on
+    /// the windowed case, next to `RESIZE_SETTLE_MS`). Only the aspect
+    /// correction waits for the host's pause, because it answers a size
+    /// by moving the panel the host is holding. A scale-factor change
+    /// applies at once: a density move is one event rather than a flight.
+    /// On macOS everything lands the beat it arrives on, as Metal always
+    /// has.
     pub fn resize(&mut self, physical: (u32, u32), scale_factor: f64) {
         let scale_changed = (scale_factor - self.scale_factor).abs() > f64::EPSILON;
         self.physical = physical;
@@ -454,4 +464,57 @@ impl<P: Process> Embedded<P> {
     pub fn clear_exit(&mut self) {
         self.frost.clear_exit();
     }
+}
+
+// ==================== the size pump ====================
+
+pub use crate::backend::size_pump::Pump as SizePump;
+
+/// Arm the size pump on a native window (a `HWND`, as an integer), so
+/// that a border drag of that window draws each new size before the
+/// compositor shows it — the fix for the stretched-frame lag a Windows
+/// drag otherwise carries (see the [`crate::embedded`] tour's resize
+/// notes; the mechanics are in `frost`'s size-pump module).
+///
+/// For a windowed frost app this is automatic; the call exists for the
+/// guest whose window baseview (or any other owner) created — a
+/// standalone plugin on Windows has a border, and its engine is an
+/// `Embedded` the windowed path never sees. `pump` is called from inside
+/// the window's own messages, on the window's UI thread, with the client
+/// size the drag is about to apply: the contract is to resize, draw and
+/// present at that size before returning. With [`Embedded`]: report the
+/// size with [`Embedded::resize`], then run [`Embedded::frame`] — that
+/// order presents the frame the rectangle is about to need.
+///
+/// A window with no border of its own — a plugin GUI inside a host's
+/// panel — never runs a sizing loop, and is armed the same way: every
+/// resize proposal it is sent comes from the host laying it out, at a
+/// drag's rate, and gets the same drawn answer.
+///
+/// Returns false (and arms nothing) where there is no pump to install:
+/// every platform but Windows, and handles that are not live windows.
+/// Idempotent per handle: re-arming replaces the pump without stacking a
+/// second one, and the window's destroy message unarms it, so a forgotten
+/// [`detach_size_pump`] costs nothing after the window dies.
+pub fn attach_size_pump(window: isize, pump: SizePump, context: *mut std::ffi::c_void) -> bool {
+    crate::backend::size_pump::attach(Some(window), pump, context)
+}
+
+/// Disarm the pump on a window; disarming one never armed is nothing.
+/// See [`attach_size_pump`] for why the handle is a bare integer and
+/// [`SizePump`] for what gets called.
+pub fn detach_size_pump(window: isize) {
+    crate::backend::size_pump::detach(window);
+}
+
+/// Whether the system's sizing loop currently holds this window — its
+/// border or title bar is being dragged right now. True only between
+/// the loop's enter and exit messages, and only on Windows, where such
+/// a loop exists; a window no pump has seen answers false. A host uses
+/// this to tell a drag's proposals from an ordinary resize: the loop
+/// never rests mid-drag, so a size event that finds it held is one step
+/// of the drag, and re-asserting a correction over that step would
+/// rubber-band the window the user is moving.
+pub fn is_sizing(window: isize) -> bool {
+    crate::backend::size_pump::is_sizing(window)
 }

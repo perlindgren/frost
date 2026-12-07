@@ -1,6 +1,183 @@
 # Nice Echo
 
-A model of the **Roland RE-201 Space Echo** as a CLAP/VST3 plugin: a tape
+The top-row **Type** dropdown selects **Tape** (RE-201-inspired three-head
+tape delay with spring reverb) or **Drum** (Echorec-inspired four-head magnetic
+drum). Both use the same mono CLAP/VST3 plugin and standalone application.
+These are independent approximations, with no manufacturer affiliation.
+
+Tape retains all existing parameter IDs and defaults. The new `echo_type`
+parameter is 0 for Tape (including older sessions) and 1 for Drum. Standalone
+saves it as `echo_type` in `nice-echo-settings.ron`. Switching type clears the
+previous tail without allocating; mode changes within a type keep the tail.
+Nice Ecomplex and the separate Nice Clone plugin are retired. Their saved plugin
+instances are not automatically migrated; Clone remains a Nice Dist model.
+
+## Drum model
+
+The reference is the Echorec T7E. The [Effectrode technical article](https://www.effectrode.com/knowledge-base/binson-echorec-schematic/)
+identifies the valve input/record path, cathode-follower output, head-switch
+combinations, and level-indicator circuitry. It is a linked reference only:
+no article text, diagrams, scans or artwork are included in this repository or
+its releases. The code and explanatory text here are independently written.
+The model is schematic-informed, not a calibrated circuit simulation.
+The [Binson Echorec manual (PDF, hosted by Effectrode)](https://www.effectrode.com/wp-content/uploads/2018/08/binson_echorec_manual.pdf)
+is an additional operating/control reference; the PDF is linked, not bundled.
+
+The Drum main row follows the original control order, left to right:
+**Input Control**, **Length of Swell**, **Volume**, the tube **Level** indicator,
+**Bass/Treble**, a three-position **Echo / Rep / Swell** dial, and the
+twelve-position **Selector Switch**. Continuous controls are dials rather than
+slider rows; double-click a dial to bring it back to the middle of its range, as
+one undo step — the tempo field included, where the middle of 20 to 400 BPM would
+be 210, so a double click there goes to the machine's own **100 BPM** instead.
+The function dial uses three detents; the head selector uses twelve.
+Drag or wheel either rotary to select its position; a drag is one undo step.
+Double-click a rotary to send it home: the Selector Switch to **position 4**, the
+fourth head alone for a single delay tap, and the Echo / Rep / Swell dial to
+**Repeat**. The column switches keep their own rule — a click there means the
+next position, so a double click there is two of those.
+The load list's last row is **Default**, and it is a way back rather than a
+preset: the drum machine starts from **position 4** (one head, one tap) and the
+**Full** tube model, with **8×** oversampling and **Modern** style, and the tape
+machine starts as it was built. Only the machine being looked at is reset, so the
+other one's controls keep their numbers instead of moving out of sight, and the
+panel says what the reset chose: `Nice Echo - Default - INPUT TUBE Full,
+SELECTOR SWITCH 4`.
+Echo disables repeat feedback, Repeat enables it, and Swell blends selected
+heads with all-head diffusion.
+
+What the machine just did - an undo step, a saved, loaded or merely selected
+preset, an audio device that refused - is said once, wherever the player can
+read it. The standalone owns its window, so those words ride its title after
+the kept preset's name (`Nice Echo - Drum Classic 2 - Saved preset Drum Classic
+2`). A hosted panel has no title of its own to wear, so it offers the same words
+to the host; a rack of ours wears them on the frame above the editor and the
+panel says nothing more. Any other host has no use for the offer, and then the
+panel draws the words itself, amber at the right-hand end of the band between the
+kept preset's name and the controls under it. It is shrunk to fit rather than cut
+short, and it is cleared by leaving the settings page.
+
+The digital emulation choices **Input Tube**, **Oversampling** and **Style** are compact
+dropdowns on the top row. Their values still use the same host parameters,
+standalone settings and undo path as before.
+There is no spring reverb or spring-volume control in Drum.
+**Modern** (the default, including older saved projects) keeps the editable tap
+lane, BPM and rhythm controls. **Classic** hides those controls and fixes the
+four nominal tap times at **75, 150, 225 and 300 ms**, with unity tap gains.
+The head selector, tube stages, tone and swell controls remain available.
+Modern timing/gain settings are retained when switching to Classic and restored
+when switching back; Style itself is a saved, automatable, undoable parameter.
+
+The Modern timeline below Switch extends the fixed-speed vintage reference. Its
+default **100 BPM / 1/8** gives a 300 ms last tap: the four heads initially read
+at **75, 150, 225 and 300 ms**. Rhythm values are fractions of a 4/4 bar, with
+straight, dotted (`.`) and triplet (`t`) variants from 1/1 through 1/16.
+
+Drag a tap vertically to set its gain (±6 dB), horizontally to move its timing.
+Tap four instead stretches the complete timeline by changing tempo; the other
+heads retain their relative positions. Fixed ticks mark the nominal 25%, 50% and 75% positions. Double-click
+resets a tap to 0 dB and its nominal position; tap four restores **300 ms**
+by resetting tempo to **100 BPM** and rhythm to **1/8** as one undo step.
+The other heads retain their relative timing positions. The lane writes its own
+numbers — each head's number, its milliseconds and its gain — one and a half
+times the size of the captions around it, so they read across a rack; its zero
+reads **0 ms** on the milliseconds row.
+Clicking a fader (or its number) toggles its head; right-click also toggles.
+Dragging does not toggle. Positive gain is green, negative gain amber, and
+0 dB is neutral; disabled heads are dim. The tempo field accepts a typed BPM or
+mouse-wheel adjustment; the adjacent dropdown selects the rhythm. Both sit on the top row, immediately to the right of Style. The time
+lane spans from the center of Input Control to the center of Selector Switch. Edits use
+host parameters in plugins and are persisted immediately in standalone, with
+one undo step for a complete two-dimensional drag.
+
+The original three channel buttons enable the shared effect for the corresponding
+physical input/output socket pairs; an unselected channel passes dry (manual,
+operating instructions 5 and 13). They are separate from playback-head selection.
+Our mono plugin models one such effect path rather than three hardware I/O pairs.
+
+The faders replace the separate head-enable buttons.
+The rotary pointer follows any matching switch position. An unmatched mask
+shows **Custom**, with neither pointer nor lit detent; all-off shows **Off**.
+In Swell mode the extra diffuse component still includes all heads independently
+of Switch. The four-bit mask is the sole stored head selection, so the faders,
+host automation, undo and restored state agree.
+
+Drum uses its own saved parameters: `drum_input`, `drum_swell`, `drum_volume`,
+`drum_tone`, `drum_tempo`, `drum_division`, `drum_gain_1` through
+`drum_gain_4`, `drum_position_1` through `drum_position_3`,
+`drum_selector` (Echo 0 / Repeat 1 / Swell 2), and
+`drum_heads` (bits 0–3 enable heads 1–4), and `drum_oversampling`
+(standalone factors 1/2/4/8, with 8x default). Tape parameters keep their existing IDs;
+switching type does not overwrite the other model's control positions. Standalone
+stores the tap arrays as `drum_tap_gain_db` and `drum_tap_positions`.
+
+The input and cathode-follower output stages now use reduced-order ECC83
+load-line models, with physical RC coupling and explicit voltage calibration.
+The record stage remains a valve-style approximation; magnetic saturation is
+not implemented. Input grid-leak bias and coupling-capacitor charging use a published measured
+grid-current law. The chosen representative tube predicts about -0.359 V at
+the input grid and 67.8 V at its plate; it is not calibrated to a particular
+original unit. The output DC annotation conflicts with the drawn circuit. See the [amplifier model, assumptions,
+measurements and plot commands](docs/drum-amplifiers.md).
+
+**Input Tube** selects three stages (also available to automation and saved as
+`drum_input_model` in standalone settings):
+
+- **Simple (0):** earlier zero-grid-bias plate law and linear input coupling.
+- **Grid-leak (1, default):** the same plate law with measured grid current,
+  calculated bias and dynamic input-capacitor charging.
+- **Full (2):** measured RSD-1 plate and grid characteristics together, plus
+  the same dynamic coupling. This is a characteristic model, not a complete
+  parasitic/full-unit simulation.
+
+All retain normalized small-signal gain for comparison. Changes crossfade
+input paths without clearing the echo tail or changing latency. The output
+and record stages are shared and unaffected by this selector.
+
+**Oversampling** offers Off, 2x, 4x and 8x using the same FIR resampler as Nice
+Dist. Drum's complete processing loop runs at the elevated rate; allocation-free
+factor changes fade and clear the old tail. Both Tape and Drum report a fixed
+32-host-sample latency, including Off, to keep host compensation stable.
+Internal samples may exceed ±1; use output headroom before the final device.
+
+The green **Level** eye monitors the input mixer (new input plus feedback),
+before the record amplifier, its filtering, wet Volume and final dry/wet sum.
+This matches the reference mixer-to-T3/3B detector connection. It uses an 8 ms
+attack and 250 ms release. Its glow and fan closure saturate monotonically as
+level rises. This is an original drawing inspired by an EM81 indicator, not
+copied artwork. Its calibration is a display choice; it is not a dBFS meter or
+a measured reproduction of a particular unit's detector/trimmer setting.
+Input/output dBFS meters sit near the bottom in both models, with a scaled
+margin below their labels. Modern and Tape preserve a 620:264 aspect ratio;
+Classic uses 620:192, preserving control sizes while removing the tap lane.
+Changing style requests a height change at the same width through Baseview's
+host resize callback (or directly for standalone). The host controls the final
+outer window size. Classic's meters retain the bottom margin and sit below the
+dials with the clearance Modern leaves below its taps. The standalone audio
+settings page temporarily expands to the normal height.
+Default width is 900. Standalone restores saved widths and adjusts height to
+match the current style. Minimum width is 620; the main
+view scales with height as well as width so a short window remains usable.
+Controls, text, toolbar icons and their hit areas grow proportionally beyond
+the default size, preserving the minimum layout's proportions.
+On macOS, maximized/full-screen windows keep the rectangle supplied by the OS,
+in both standalone and hosted editors. Controls and toolbar share a scale based
+on the limiting dimension; additional space spreads the rows rather than
+forcing the window wider. Style changes leave maximized bounds intact. Restoring
+a normal window restores its aspect constraint. Normal standalone resizing is
+also bounded by the screen's available content area. The native state queries
+live in our safe macOS wrapper; no dependency source is changed.
+Hosted resize negotiation applies the aspect constraint once, without choosing
+an axis from the asynchronously resized child window. Repeated requests return
+the same size, including after screen-bound clamping.
+Control geometry and meter-label measurements are cached until the window size
+or model/style changes; parameter readouts and meters remain live.
+Hosts such as Nice Rack restore their own editor sizes: resize a previously
+saved tall editor once after reloading the plugin; the host remembers it.
+
+## Tape model
+
+An independent tape delay inspired by the **Roland RE-201 Space Echo** as a CLAP/VST3 plugin: a tape
 loop with one record head and three playback heads, a spring reverb tank
 riding beside it, and the machine's twelve-position mode selector that
 decides which heads and whether the spring reach the output. Wow and
@@ -96,6 +273,17 @@ Nine parameters, exactly as the host sees them:
 | Bass | float 0–1 | centred = passthrough | The other. |
 | Echo Switch | stepped, 0–1, "Normal"/"Echo" | | ECHO is the 100 %-echo position (A-7). |
 | Output Level | stepped, 0–2, "H"/"M"/"L" | 0 / −8 / −20 dB | The service manual's output jacks. |
+
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows just left of the settings
+cog do the same two things for a pointer, and an arrow is dim when there is
+nothing that way to take. One act is one step: a drag across a knob, however far
+it went, a run of wheel notches on one knob, and a turn of the Mode knob across
+its detents are each a single step back to where that control was before you
+touched it, while every click on Echo Switch or Output Level is a step of its
+own — those two have positions and no travel to fold. The record holds these
+nine values and nothing else, and it lives in memory only: a standalone launch
+still seeds from the settings file, but it starts with nothing to undo.
 
 ### Where the controls sit on a fresh instance
 
@@ -253,3 +441,24 @@ the wear cycle and its spans, the driven record corner. No test can
 check an assumption against a document that does not state it; those
 belong to `TODO.md`, and they are what an afternoon with a tape machine and
 a bench would retire.
+
+The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
+Plugin-specific view construction lives in `src/editor.rs`; standalone
+activation follows the shared activate/reset sequence.
+
+The displayed product name is **Nice Echo**. The `nice-echo` package, plugin
+IDs, settings filename and legacy `Nice Echo` bundle filename remain stable
+so existing projects and rack paths still resolve.
+
+## Inspiration and non-affiliation
+
+These are independent frost projects, not products sponsored, approved or
+endorsed by the manufacturers or authors of referenced equipment. Third-party
+names identify sources and inspiration only; trademarks belong to their
+respective owners. An "inspired by" description does not claim an exact circuit,
+measured sonic match, or trademark clearance. See the shared
+[inspiration and reference notes](../docs/plugin-inspiration.md).
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

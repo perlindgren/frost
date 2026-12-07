@@ -14,17 +14,21 @@ harness = false
 raw-window-handle = "0.6"
 rtrb = "0.4"
 nice-rack-engine = { path = "../nice-rack-engine" }
+# The pacing claim this adapter reads before forcing a paint, and the retrace
+# clock it paces those paints by: the mark speaks through `nice_common::frame`
+# now, the wait still through `retrace`.
+nice-common = { path = "../nice-common" }
+retrace = { path = "../nice-tuner/crates/retrace" }
 clack-host = "=0.2.0"
-clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "state", "latency", "gui", "params", "raw-window-handle_06"] }
+clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "audio-ports-config", "state", "latency", "gui", "params", "raw-window-handle_06"] }
 
 [target.'cfg(windows)'.dependencies]
-# Reading a plugin's window style and asking Windows to show that window, and
-# posting to it to keep its frame clock running; see `ensure_editor_child_shown`
-# and `start_editor_frame_pump` in src/controls.rs. Version
-# and features match the one `nice-tuner/crates/window-position` already uses, so
-# this adds no new crate to the lock.
+# Public Win32 show/paint operations for embedded editor children. No private
+# toolkit messages are used. Versions stay aligned with window-position.
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

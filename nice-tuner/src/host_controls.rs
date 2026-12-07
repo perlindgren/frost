@@ -6,7 +6,6 @@ use std::{rc::Rc, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HostParameter {
     A4,
-    Gate,
     InTune,
     GaugeCurve,
     Mute,
@@ -36,7 +35,6 @@ impl HostControls {
                 }
                 let parameter = match parameter {
                     HostParameter::A4 => &owned.a4_ref,
-                    HostParameter::Gate => &owned.gate_db,
                     HostParameter::InTune => &owned.in_tune_cents,
                     HostParameter::GaugeCurve => &owned.gauge_knee_cents,
                     HostParameter::Mute => unreachable!(),

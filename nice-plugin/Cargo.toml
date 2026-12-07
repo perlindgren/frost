@@ -1,0 +1,58 @@
+[package]
+name = "nice-plugin"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Project-owned nice-plug/baseview/Frost editor and standalone adapters"
+
+[features]
+default = []
+standalone = ["nice-common/audio-io", "nice-common/asio-host", "dep:plugin-buffer", "dep:crossbeam"]
+unsafe = ["dep:window-position", "window-position/unsafe"]
+# Compiles the size pump's `NICE_TRACE` diagnostics (see `src/window.rs`).
+# Off by default: the pump answers messages inside a sizing loop, where a
+# file write — or even the formatting and environment read that feed one —
+# is a stall nobody asked for.
+trace = []
+
+[dependencies]
+plugin-buffer = { path = "../nice-tuner/crates/plugin-buffer", optional = true }
+crossbeam = { version = "0.8", optional = true }
+nice-common = { path = "../nice-common", features = ["widgets"] }
+frost = { path = ".." }
+baseview = { version = "=0.4.2", features = ["tracing"] }
+nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "assert_process_allocs"] }
+wgpu = "30"
+pollster = "0.4"
+keyboard-types = "0.8.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+macos-metal-view = { path = "../nice-common/crates/macos-metal-view" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The standalone window's title is renamed through X11: baseview fixes the
+# title at creation and never speaks of it again. Same `x11rb` release
+# baseview's own linux backend uses, so one protocol stack — and pure Rust,
+# so the crate's `unsafe_code` denial stays intact.
+x11rb = "0.13"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+window-position = { path = "../nice-tuner/crates/window-position", optional = true }
+# The editor's own retrace clock; the claim mark that keeps the rack's paint
+# helper from forcing a second paint over it now speaks through
+# `nice_common::frame`.
+retrace = { path = "../nice-tuner/crates/retrace" }
+# The standalone window's title is renamed through the platform API:
+# baseview fixes the title at creation and never speaks of it again. The
+# same locked `windows` release as the `frame` arrangements', so one set of
+# bindings.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The handle type read off `baseview::PlatformHandle::window_handle` to
+# name this window to frost's size pump, which takes an HWND integer
+# (see `frost::embedded::attach_size_pump`).
+raw-window-handle = "0.6"

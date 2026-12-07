@@ -26,6 +26,7 @@ fn native_rack_edits_and_device_independent_shutdown() {
             entry.clone(),
             "com.nice-tuner.nice-tuner".into(),
             "Nice Tuner".into(),
+            None,
         )
         .unwrap()
     };
@@ -103,7 +104,13 @@ fn native_rack_edits_and_device_independent_shutdown() {
     }
     let worker = spawn_dsp(
         audio,
-        nice_common::audio_io::Endpoints { input, output },
+        nice_common::audio_io::Endpoints {
+            input,
+            output,
+            counters: Default::default(),
+            stale_limit: usize::MAX,
+            stale_keep: 0,
+        },
         Arc::default(),
         route,
     );

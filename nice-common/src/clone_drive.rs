@@ -1,5 +1,5 @@
-//! Component-based Centaur signal circuit. Component designators follow Martin
-//! Chittum's corrected April 2009 trace (linked in nice-clone/README.md).
+//! Independent component-based signal circuit inspired by the Klon Centaur. Component designators follow Martin
+//! Chittum's corrected April 2009 trace (linked in nice-dist/docs/clone-circuit.md).
 //!
 //! Capacitors use trapezoidal companion models. The two clean feed-forward
 //! paths and diode loading are solved as connected networks, not a dry/wet

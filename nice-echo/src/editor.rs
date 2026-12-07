@@ -1,220 +1,131 @@
-//! Editor plumbing: the nice-plug `Editor` trait and the baseview window
-//! factory. Standalone hosting arrives with the standalone feature; the window
-//! is the same either way, which is the whole point of this file — the editor
-//! a host embeds and the window the standalone opens are built by one
-//! `spawn_window`, as in nice-wah and nice-nam.
-use crate::*;
-use baseview::{HandlerError, WindowContext, WindowSettings};
-use nice_plug::context::gui::GuiContext;
-use nice_plug::editor::dpi::NativeSize;
-use nice_plug::editor::{EditorHandle, HostMethods, SpawnedEditor};
-use std::error::Error;
+//! Plugin-specific view construction; native editor behavior lives in nice-plugin.
+use crate::{EchoParams, EchoSharedState, MIN_SIZE};
+use std::sync::{Arc, atomic::Ordering};
 
-pub struct EchoEditor {
-    pub(crate) params: Arc<EchoParams>,
-    pub(crate) shared: Arc<EchoSharedState>,
+pub type EchoEditor = nice_plugin::Editor<crate::ui::EchoUi>;
+
+pub(crate) fn create(params: Arc<EchoParams>, shared: Arc<EchoSharedState>) -> EchoEditor {
+    let compact = if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+        shared.echo_type.load() == 1 && shared.drum_style.load() == 0
+    } else {
+        params.echo_type.value() == 1 && params.drum_style.value() == 0
+    };
+    shared.editor_compact.store(compact, Ordering::Relaxed);
+    shared.editor_maximized.store(false, Ordering::Relaxed);
+    shared.logical_size.store(crate::editor_size(
+        shared.logical_size.load().width,
+        compact,
+    ));
+    nice_plugin::Editor::new(
+        shared.clone(),
+        nice_plugin::WindowConfig {
+            title: "Nice Echo",
+            min_size: nice_plug::editor::dpi::LogicalSize::new(
+                MIN_SIZE.width,
+                crate::CLASSIC_MIN_HEIGHT,
+            ),
+            resize_hint: crate::editor_hint(compact),
+        },
+        move |context, chords| {
+            let mut ui = crate::ui::EchoUi::new(Arc::clone(&shared), nice_plugin::font());
+            ui.set_params(Arc::clone(&params));
+            ui.set_chords(chords);
+            if let Some(context) = context {
+                ui.set_gui_context(context);
+            }
+            (crate::ui::static_scene(), ui)
+        },
+    )
 }
 
-impl EchoEditor {
-    pub(crate) fn spawn_window(
-        &self,
-        parent: Option<ParentWindowHandle>,
-        wait_for_parent: bool,
-        fallback_scale_factor: Option<f64>,
-        host: Option<HostMethods>,
-        gui_context: Option<GuiContext>,
-    ) -> Result<SpawnedEditor<EchoEditorHandle>, Box<dyn Error>> {
-        let params = Arc::clone(&self.params);
-        let shared = Arc::clone(&self.shared);
-
-        let redraw_requested = Arc::new(AtomicBool::new(true));
-        let redraw_requested_2 = Arc::clone(&redraw_requested);
-
-        // The host is a re-implementation of baseview's `HostCallbacks` /
-        // `HostMainThreadCaller` to keep `baseview` out of nice-plug-core.
-        // Adapt it to baseview's traits (the same adapter nice-wah runs).
-        let host = {
-            struct HostCallbackAdapter {
-                host: Box<dyn nice_plug::editor::HostCallbacks>,
-            }
-            impl baseview::host::HostCallbacks for HostCallbackAdapter {
-                fn request_resize(
-                    &mut self,
-                    new_size: baseview::WindowSize,
-                ) -> Result<(), HandlerError> {
-                    self.host
-                        .request_resize(new_size.physical.into(), new_size.scale_factor)
-                        .map_err(HandlerError::from_boxed)
-                }
-
-                fn destroyed(&mut self) {
-                    self.host.destroyed();
-                }
-            }
-            struct HostMainThreadCallerAdapter {
-                host: Box<dyn nice_plug::editor::HostMainThreadCaller>,
-            }
-            impl baseview::host::HostMainThreadCaller for HostMainThreadCallerAdapter {
-                fn call_main_thread(&mut self) {
-                    self.host.call_main_thread();
-                }
-            }
-            host.map(|host| {
-                baseview::host::Host::new()
-                    .with_callbacks(HostCallbackAdapter {
-                        host: host.callbacks,
-                    })
-                    .with_main_thread(HostMainThreadCallerAdapter {
-                        host: host.main_thread_caller,
-                    })
-            })
-        };
-
-        let window = baseview::Window::create_with_host(
-            WindowSettings::new()
-                .with_title("Nice Echo")
-                .with_size(self.shared.logical_size())
-                .with_min_size::<LogicalSize<f32>>(Some(MIN_SIZE))
-                .with_resizable(RESIZE_HINT.can_resize)
-                .with_parent(parent.as_ref())
-                .with_wait_for_parent(wait_for_parent)
-                .with_fallback_scale_factor(fallback_scale_factor),
-            move |window: WindowContext| -> Result<gui::EchoWindow, HandlerError> {
-                gui::EchoWindow::new(window, params, shared, redraw_requested_2, gui_context)
-            },
-            host,
-        )?;
-
-        self.shared.open.store(true, Ordering::Release);
-
-        Ok(SpawnedEditor {
-            handle: EchoEditorHandle {
-                shared: Arc::clone(&self.shared),
-                redraw_requested,
-            },
-            window,
-        })
+impl nice_plugin::WindowState for EchoSharedState {
+    fn logical_size(&self) -> nice_plug::editor::dpi::LogicalSize<f32> {
+        EchoSharedState::logical_size(self)
     }
-}
-
-impl Editor for EchoEditor {
-    type Handle = EchoEditorHandle;
-
-    fn spawn(
-        &self,
-        parent: Option<ParentWindowHandle>,
-        wait_for_parent: bool,
-        fallback_scale_factor: Option<f64>,
-        gui_context: GuiContext,
-        host: Option<HostMethods>,
-    ) -> Result<SpawnedEditor<Self::Handle>, Box<dyn Error>> {
-        self.spawn_window(
-            parent,
-            wait_for_parent,
-            fallback_scale_factor,
-            host,
-            Some(gui_context),
-        )
+    fn scale_factor(&self) -> f64 {
+        EchoSharedState::scale_factor(self)
+    }
+    fn resize_hint(&self) -> Option<nice_plug::editor::ResizeHint> {
+        let mut hint = crate::editor_hint(self.editor_compact.load(Ordering::Relaxed));
+        // Native maximize owns the outer rectangle. Normal windows remain
+        // aspect-locked; maximized content adapts to the limiting dimension.
+        hint.preserve_aspect_ratio = !self.editor_maximized.load(Ordering::Relaxed);
+        Some(hint)
+    }
+    fn maximized_changed(&self, maximized: bool) {
+        self.editor_maximized.store(maximized, Ordering::Relaxed);
     }
 
-    fn size(&self) -> NativeSize<u32> {
-        NativeSize::from_size(
-            self.shared.logical_size().into(),
-            self.shared.scale_factor(),
-        )
-    }
-
-    fn resize_hint(&self) -> ResizeHint {
-        RESIZE_HINT
-    }
-}
-
-/// A handle to a spawned instance of our editor.
-pub struct EchoEditorHandle {
-    pub(crate) shared: Arc<EchoSharedState>,
-    redraw_requested: Arc<AtomicBool>,
-}
-
-impl EditorHandle for EchoEditorHandle {
-    type Window = baseview::Window;
-    type Error = baseview::Error;
-
-    fn run_until_closed(window: Self::Window) -> Result<(), Self::Error> {
-        window.run_until_closed()
-    }
-
-    fn set_parent(
-        &self,
-        parent: ParentWindowHandle,
-        window: &Self::Window,
-    ) -> Result<(), Self::Error> {
-        window.set_parent(&parent)
-    }
-
-    fn show(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        let res = window.show();
-
-        // baseview quirk: `WindowEvent::Focused` does not always fire after
-        // `show()` — force a redraw manually, as the other editors in the
-        // family do.
-        self.redraw_requested.store(true, Ordering::Relaxed);
-
-        res
-    }
-
-    fn hide(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        window.hide()
-    }
-
-    fn host_main_thread_callback(&self, window: &Self::Window) {
-        window.host_main_thread_callback();
-    }
-
-    fn set_size(
-        &self,
-        new_size: NativeSize<u32>,
-        window: &Self::Window,
-    ) -> Result<(), Self::Error> {
-        window.resize(new_size)
-    }
-
-    fn set_fallback_scale_factor(
-        &self,
-        scale_factor: f64,
-        window: &Self::Window,
-    ) -> Result<(), Self::Error> {
-        window.suggest_fallback_scale_factor(scale_factor)
-    }
-
-    /// Return the closest supported size.
-    fn adjust_size(
-        &self,
-        new_size: NativeSize<u32>,
-        window: &Self::Window,
-    ) -> Option<NativeSize<u32>> {
-        let current_size = window.size();
-        Some(RESIZE_HINT.adjust_size(
-            new_size,
-            NativeSize::from_logical_or_physical(current_size.logical, current_size.physical),
-            current_size.scale_factor,
+    fn minimum_size(&self) -> Option<nice_plug::editor::dpi::LogicalSize<f32>> {
+        Some(crate::editor_minimum(
+            self.editor_compact.load(Ordering::Relaxed),
         ))
     }
-
-    fn state_changed(&self) {
-        self.redraw_requested.store(true, Ordering::Relaxed);
+    fn take_resize_request(&self) -> Option<nice_plug::editor::dpi::LogicalSize<f32>> {
+        self.editor_resize.swap(None)
     }
-
-    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
-        self.redraw_requested.store(true, Ordering::Relaxed);
+    fn resized(&self, size: nice_plugin::WindowSize) {
+        self.logical_size.store(size.logical.cast());
+        self.scale_factor.store(size.scale_factor);
     }
-
-    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
-        self.redraw_requested.store(true, Ordering::Relaxed);
+    fn set_open(&self, value: bool) {
+        self.open.store(value, Ordering::Release);
+    }
+    fn standalone(&self) -> bool {
+        cfg!(feature = "standalone") && crate::STANDALONE_MODE.load(Ordering::Relaxed)
+    }
+    fn allow_placement(&self) -> bool {
+        cfg!(all(windows, feature = "standalone", feature = "unsafe"))
+    }
+    #[cfg(feature = "standalone")]
+    fn position(&self) -> Option<(i32, i32)> {
+        *self.window_pos.lock().unwrap()
+    }
+    #[cfg(feature = "standalone")]
+    fn pending_position(&self) -> Option<(i32, i32)> {
+        *self.pending_geom.lock().unwrap()
+    }
+    #[cfg(feature = "standalone")]
+    fn set_position(&self, value: (i32, i32)) {
+        *self.window_pos.lock().unwrap() = Some(value);
+    }
+    #[cfg(feature = "standalone")]
+    fn save_geometry(&self, geometry: nice_common::WindowGeom) -> Result<(), String> {
+        crate::settings::Settings::save_window(geometry)
+    }
+    /// The caption's tail the view stated last: asked by `nice-plugin` of this
+    /// window, owned or hosted, and turned into `Nice Echo - <tail>` there.
+    fn title_suffix(&self) -> Option<String> {
+        self.window_title.lock().unwrap().clone()
+    }
+    /// The rack's answer to that offer, kept so the panel knows whether to say
+    /// the same words inside its own drawing (see `EchoUi`'s news line).
+    fn host_took_title(&self, taken: bool) {
+        self.title_taken.store(taken, Ordering::Relaxed);
     }
 }
 
-impl Drop for EchoEditorHandle {
-    fn drop(&mut self) {
-        self.shared.open.store(false, Ordering::Release);
+#[cfg(test)]
+mod tests {
+    use nice_plugin::WindowState;
+    #[test]
+    fn hosted_resize_hints_fit_maximized_bounds_then_restore_windowed_aspect() {
+        let plugin = crate::EchoPlugin::default();
+        let shared = &plugin.shared;
+        for compact in [false, true] {
+            shared
+                .editor_compact
+                .store(compact, super::Ordering::Relaxed);
+            shared.maximized_changed(true);
+            let hint = shared.resize_hint().unwrap();
+            assert!(!hint.preserve_aspect_ratio);
+            let requested = nice_plug::editor::dpi::NativeSize::<u32>::new(1440, 850);
+            assert_eq!(hint.adjust_size(requested, requested, 1.0), requested);
+            shared.maximized_changed(false);
+            let hint = shared.resize_hint().unwrap();
+            assert!(hint.preserve_aspect_ratio);
+            assert_eq!(hint.aspect_ratio_width, 620);
+            assert_eq!(hint.aspect_ratio_height, if compact { 192 } else { 288 });
+        }
     }
 }

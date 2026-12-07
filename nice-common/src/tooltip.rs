@@ -23,15 +23,7 @@ pub fn draw(ctx: &mut Context, font: &std::sync::Arc<[u8]>, text: &str, fit: f32
     ctx.rectangle(cx, cy, half_w, half_h, MENU_BG, 0.6);
     ctx.text(cx, cy, font, text, size, 550.0, FG, 0.61);
 }
-const MENU_BG: Color = Color {
-    r: 13.0 / 255.0,
-    g: 10.0 / 255.0,
-    b: 22.0 / 255.0,
-    a: 1.0,
-};
-const FG: Color = Color {
-    r: 230.0 / 255.0,
-    g: 230.0 / 255.0,
-    b: 234.0 / 255.0,
-    a: 1.0,
-};
+// A tooltip is the floating layer itself: near-black ground, the house ink,
+// both straight from the palette.
+const MENU_BG: Color = crate::style::FLOAT;
+const FG: Color = crate::style::TEXT;

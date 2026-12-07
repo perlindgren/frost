@@ -2,26 +2,21 @@
 name = "frost"
 version = "0.1.0"
 edition = "2024"
-# The engine is dual licensed, and so is everything engine-side — the shader
-# shelf and the tools inherit it from `[workspace.package]` below rather than
-# restating it, because four hand-typed copies of a licence are four chances to
-# forget one. The games opt out by naming nothing: `antifrost` and `immortal`
-# are their own terms, each saying so with the absence of a `license` key in a
-# manifest of its own. `docs/licensing.md` is the table of who carries what,
-# because a `license` field is a claim about one package's files and nothing
-# else.
+# Engine-side packages inherit the MIT OR Apache-2.0 metadata below.
+# The games have separate notices: antifrost/LICENCE.txt and immortal/LICENCE.txt.
+# Cargo metadata does not establish ownership or override component licences.
 license.workspace = true
 # What a published `frost` would contain: the engine, its shaders, and the
 # three files its own `include_bytes!` reaches for. Stated rather than
 # defaulted because the default is "everything git tracks" — measured at 372
-# files, among them every sprite, sound and scene under `assets/`, most of
-# which are a game's art and are not ours to license.
+# files, including sprites, sounds and scenes whose provenance and permissions
+# require separate review.
 #
 # Naming the font does not ship it: `include_bytes!` targets ride along past
 # this list whether named or not. Naming `OFL.txt` does. Nothing in any source
 # file mentions that text, so an `include` list without it would drop the one
-# file that makes redistributing Fira Code lawful — silently, with nothing
-# failing anywhere to say so. `assets/fonts/README.txt` is named for the same
+# required licence text. Its presence is one condition of redistribution,
+# not proof that every distribution requirement has been met. `assets/fonts/README.txt` is named for the same
 # reason: it is the provenance, and provenance is referenced by nobody.
 include = [
   "/src",
@@ -55,7 +50,7 @@ include = [
 # As a member it declares nothing, which is how a package says all rights
 # reserved; `publish = false` keeps it out of any tarball.
 [workspace]
-members = ["antifrost", "frost_shaders", "immortal", "nice-tuner", "nice-nam", "nice-nam/crates/audio-float", "nice-common", "nice-common/crates/macos-metal-view", "nice-rack", "nice-wah", "nice-phase", "nice-clone", "nice-dist", "nice-pi-face", "nice-echo", "nice-ecomplex", "nice-rack-engine", "nice-clap-host", "nice-rack/crates/standalone", "nice-rack/crates/window-input", "nice-tuner/crates/pitch", "nice-tuner/crates/core-audio-device", "nice-tuner/crates/window-position", "nice-tuner/crates/macos-frame-sync", "nice-tuner/crates/plugin-buffer", "nice-tuner/xtask", "tools/sprite_util", "tools/noisefloor"]
+members = ["antifrost", "frost_shaders", "immortal", "nice-tuner", "nice-nam", "nice-nam/crates/audio-float", "nice-common", "nice-plugin", "nice-common/crates/macos-metal-view", "nice-rack", "nice-wah", "nice-phase", "nice-dist", "nice-pi-face", "nice-echo", "nice-eq", "nice-gate", "nice-rack-engine", "nice-clap-host", "nice-rack/crates/standalone", "nice-rack/crates/window-input", "nice-tuner/crates/pitch", "nice-tuner/crates/core-audio-device", "nice-tuner/crates/retrace", "nice-tuner/crates/window-position", "nice-tuner/crates/macos-frame-sync", "nice-tuner/crates/plugin-buffer", "nice-tuner/xtask", "tools/sprite_util", "tools/noisefloor"]
 # The plugin is a member and not a default member, which is a deliberate split.
 # `members` is what `cargo fmt --all` and the lock resolution cover, so the
 # plugin's sources are formatted and versioned with the engine; `default-members`
@@ -69,11 +64,9 @@ default-members = [".", "antifrost", "frost_shaders", "immortal", "tools/sprite_
 # resolver cannot drift from the packages' editions.
 resolver = "3"
 
-# The engine's own terms, written once. Engine-side packages ask for this with
-# `license.workspace = true`; a package that does not ask declares nothing, and
-# declaring nothing means all rights reserved. Inheriting is therefore opt-in,
-# which is the only reason the default is safe to state: a new game added to
-# `members` is not accidentally licensed by a decision it never made.
+# Engine-side packages opt into this Cargo metadata with `license.workspace = true`.
+# Omission leaves the metadata unspecified; actual permissions depend on the
+# applicable notices, valid grants and law, not on workspace membership.
 [workspace.package]
 license = "MIT OR Apache-2.0"
 
@@ -125,6 +118,18 @@ wayland-client = { version = "0.31", features = ["system"] }
 # `HasWindowHandle` impls; needed by name to reach the `wl_display` and
 # `wl_surface` pointers the drop module binds its device against. Already
 # in the graph — winit 0.30.13 re-exports its impls from this very crate.
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# The size pump (src/backend/size_pump.rs) answers the border-drag loop's
+# own messages — it subclasses the window procedure, reads `WINDOWPOS`,
+# and asks the window its own client rectangle. Those are the window
+# manager's declarations and nothing else; the same binding crate and
+# version the workspace's other window-level code already names.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The handle type behind `winit::window::Window`'s `HasWindowHandle` impl,
+# named to read the HWND off it for the size pump — the same arrangement
+# the Linux block above documents for the Wayland drop module.
 raw-window-handle = "0.6"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -470,9 +475,5 @@ opt-level = 3
 # The oversampled circuit runs on the audio thread even in a development
 # standalone. Keep its fixed-size matrix arithmetic optimized while retaining
 # debug information; do not change the other workspace members' build profile.
-[profile.dev.package.nice-clone]
-opt-level = 2
-
-# Keep circuit-model debug builds usable, as for nice-clone; retain debuginfo.
 [profile.dev.package.nice-dist]
 opt-level = 2

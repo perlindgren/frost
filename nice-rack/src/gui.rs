@@ -1,16 +1,19 @@
 mod flow_canvas;
+mod host_profile;
+mod thread_cpu;
 mod timing;
 use crate::{
     Settings,
     layout::{Side, Target},
-    routing::NodeId,
     routing::audio::{MASTER_WIRE_KEY, card_wire_key},
+    routing::{Channels, NodeId},
     runtime::{Card, Junction, Runtime},
 };
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_clap_host::{Descriptor, Entry};
 use nice_common::{
     meter::PeakMeter,
+    style,
     ui::{AudioPanel, Event, PageScope},
 };
 use std::{
@@ -21,11 +24,20 @@ use std::{
 use timing::TimingMeter;
 
 type Loader = Box<dyn FnMut(&Path) -> Result<Entry, String>>;
+/// A CLAP that has been picked up and is waiting to be placed: the entry it
+/// came from, the descriptors it holds, where the operator aimed, and — when
+/// the aim was one half of the empty rack's wire — the width that half's end
+/// of the wire actually carries.
 struct Choosing {
     entry: Entry,
     path: PathBuf,
     descriptors: Vec<Descriptor>,
     placement: Option<Target>,
+    /// What the aimed-at wire would hand the card, once the card is known.
+    /// Only a wire with a conversion circle on it offers a choice of side to
+    /// land on, so this is `Some` only beside such a circle — on an empty
+    /// rack's wire or on any wire of a populated chain, by [`chain_split`].
+    want: Option<Channels>,
 }
 struct Dropped {
     path: PathBuf,
@@ -118,7 +130,15 @@ struct DropCache {
     targets: crate::layout::DropTargets,
 }
 struct RackUi {
+    ui_load: thread_cpu::UiLoad,
+    ui_window: Option<winit::window::WindowId>,
+    ui_monitor: Option<winit::monitor::MonitorHandle>,
+    ui_occluded: bool,
     drop_cache: Option<DropCache>,
+    /// The rack's share of its own timing, appended to the file
+    /// `FROST_PROFILE` names: the editor windows live in the idle hook, which
+    /// is outside the frame frost times.
+    host_profile: Option<host_profile::HostProfile>,
     runtime: Runtime,
     loader: Loader,
     font: Arc<[u8]>,
@@ -176,7 +196,10 @@ struct RackUi {
     /// The editor's field: frost's `TextInput` logic — buffer, caret,
     /// selection, blink — adopted from the trim's dB text when the edit
     /// opens. The rack draws it itself at the card's corner, mirroring
-    /// frost's own field drawing at the `GAIN_` metrics.
+    /// frost's own field drawing at the `GAIN_` metrics. It wears
+    /// `SignedNumber`: the trim holds a dB number, so the keyboard's
+    /// alphabet has nothing to offer here, and the door leaves exactly what
+    /// the commit's `parse::<f32>` can read.
     gain_input: frost::TextInput,
     size: Option<(u32, u32)>,
     windows: crate::editors::Windows,
@@ -194,14 +217,31 @@ struct RackUi {
     /// the node the compiled graph gave it. Purely a viewing preference: the
     /// graph is built without it.
     mark_offsets: std::collections::BTreeMap<NodeId, f32>,
-}
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
+    /// Everything the operator has done that Ctrl-Z can take back, and
+    /// Ctrl-Shift-Z put back. See [`crate::history`] for what a step is and for
+    /// the two rules that make the stack worth trusting.
+    ///
+    /// The stack is written by the setters themselves, not by the places that
+    /// call them, because a step recorded at the call site is a step someone
+    /// forgets to record: the same trim is written by a drag, by a click, by a
+    /// typed number, and by the history itself, and only the setter knows that
+    /// all four of those just happened.
+    history: crate::history::History<crate::history::RackStep>,
+    /// Whether what is being applied right now came out of the history rather
+    /// than out of the operator's hand. Recording is switched off while this is
+    /// set, which is the whole of what keeps an undo from recording itself and
+    /// then undoing the undo.
+    replaying: bool,
+    /// The Ctrl-Z chord as it stands right now, tracked off the raw event
+    /// stream. The rules of it live in `nice_common::chord`, shared with every
+    /// plugin panel; see `note_history_key` for why the rack keeps its own
+    /// reader instead of asking frost once a frame.
+    history_chord: nice_common::chord::Chord,
+    /// A step the operator asked for and the rack has not run yet — by the
+    /// chord or by the button beside it. Both routes only ask; the frame runs
+    /// it, because a step moves audio and only a frame may stop it.
+    history_pending: nice_common::chord::Chords,
+    replay_pointer: nice_common::chord::ReplayPointer,
 }
 /// What a *level* is drawn in: the bar of an expanded track, the `main` both
 /// master meters are drawn with — and so, through the shared widget's
@@ -210,7 +250,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 /// rectangle, because a minimised meter colours itself with it (see
 /// [`stub_color`]) and the two colours have to stay one colour: a stub that
 /// brightens is saying what its own bar would say if it were drawn.
-const LEVEL: Color = nice_common::knob::GREEN;
+const LEVEL: Color = style::GREEN;
 fn hit(mouse: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     mouse.is_some_and(|p| (p[0] - x).abs() <= w && (p[1] - y).abs() <= h)
 }
@@ -258,9 +298,9 @@ const MARK_AIR: f32 = 1.0;
 /// cover both boxes and leave the operator no way to break the wire the circle
 /// sits on.
 const MARK_HIT: f32 = MARK_RADIUS + MARK_AIR;
-/// What a circle is drawn in when the pointer is on it — the same lift the
-/// cards and stubs get, from the same family of greys.
-const MARK_HOVER: Color = rgb(163, 169, 182);
+/// What a circle is drawn in when the pointer is on it — `WIRE` one lift,
+/// the wire's way of asking for the click.
+const MARK_HOVER: Color = style::WIRE_HOVER;
 /// Radius of the mixer's ring, which the canvas draws wherever several
 /// branches are joined into one wire.
 const MIXER_RING: f32 = 8.5;
@@ -695,7 +735,7 @@ fn watch_wires(
         }
     }
 }
-fn short(text: &str, count: usize) -> String {
+pub(crate) fn short(text: &str, count: usize) -> String {
     if text.chars().count() <= count {
         text.into()
     } else {
@@ -1347,9 +1387,11 @@ enum MeterPos {
 ///   go as well, and so does the rack's output meter;
 /// * a branch **beside** this one in the same stage keeps its report: the two
 ///   are parallel and that clip never travelled through it;
-/// * the rack's input meter is upstream of everything, so it acknowledges the
-///   whole rack;
-/// * the output is last, and it has two faces — the OUT jack's meter on the
+/// * the capture entering the rack is metered twice over — the panel meter
+///   above the canvas and the `IN` jack's meter standing on it, one signal with
+///   two faces — so acknowledging either clears both, and both stand before
+///   every card, so either clears the rack end to end;
+/// * the output is last, and it has two faces too — the OUT jack's meter on the
 ///   canvas and the panel meter above — reading the one summed signal, so
 ///   acknowledging either clears both, and neither owes anything further.
 fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
@@ -1357,7 +1399,13 @@ fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
     let mut first_downstream = 0;
     let mut rest_of_branch: &[NodeId] = &[];
     match from {
-        MeterPos::MasterIn => {}
+        // Both input arms leave `first_downstream` at zero and the branch
+        // empty, which is what makes the loops below walk the whole rack. The
+        // `IN` jack cannot be left to the lookup after this match: `stages`
+        // holds cards, and the jack is not one, so it would find no stage,
+        // conclude nothing follows, and clear only itself.
+        MeterPos::MasterIn => out.push(MeterPos::Wire(INPUT_JACK.0, true)),
+        MeterPos::Wire(id, true) if id == INPUT_JACK.0 => out.push(MeterPos::MasterIn),
         MeterPos::MasterOut => {
             out.push(MeterPos::Wire(MASTER_WIRE_KEY, false));
             return out;
@@ -1641,23 +1689,89 @@ struct WireRun {
     x0: f32,
     x1: f32,
     y: f32,
+    /// What the stretch carries where no circle stands on it: the width the
+    /// jack at its head hands out. `None` when the run's builder cannot name
+    /// that jack, which leaves an aim on it promising no width rather than
+    /// guessing one.
+    width: Option<Channels>,
+}
+
+/// The width of the wire that leaves each node: every card's own output, and
+/// the rack's `IN` handing out what its input carries. A run reads its width
+/// out of this, so an aim at the wire can be answered with the width the
+/// wire really has.
+fn hands_out(cards: &[Card], input: Channels) -> std::collections::BTreeMap<NodeId, Channels> {
+    let mut jacks = std::collections::BTreeMap::new();
+    jacks.insert(INPUT_JACK, input);
+    jacks.extend(cards.iter().map(|card| (card.id, card.outputs)));
+    jacks
 }
 
 /// Every adjacent pair of a lane's cards offers one run — the wire that
 /// leaves the first card's edge and reaches the next. Pairs that include
 /// the dragged card are skipped: its own stub is not a landing.
-fn wire_runs(groups: &[Vec<GuiLane>], slots: &[Slot], drag: Option<NodeId>) -> Vec<WireRun> {
+///
+/// The `IN` and `OUT` cards end the chain like any other card, so the wire
+/// from `IN` to the head card and the one from the tail card to `OUT` are
+/// runs too. A stage that forks has no single head or tail, and there the
+/// rings carry the drop, so those stretches offer no run.
+fn wire_runs(
+    groups: &[Vec<GuiLane>],
+    frame: &Geometry,
+    drag: Option<NodeId>,
+    jacks: &std::collections::BTreeMap<NodeId, Channels>,
+) -> Vec<WireRun> {
+    // Every run starts at a card or at the rack's `IN`, and either one is a
+    // jack [`hands_out`] names, so a run without a width is a run nobody can
+    // promise one for: it offers no landing.
+    let width = |from: NodeId| jacks.get(&from).copied();
     let mut runs = Vec::new();
+    let slot_of = |id: NodeId| frame.slots.iter().find(|slot| slot.id == id);
+    let end = |stage: &Vec<GuiLane>, first: bool| -> Option<NodeId> {
+        if stage.len() != 1 {
+            return None;
+        }
+        let lane = stage.first()?;
+        if first {
+            lane.ids.first().copied()
+        } else {
+            lane.ids.last().copied()
+        }
+    };
+    if groups.is_empty() {
+        // An empty rack draws the one wire that joins its two ends, and that
+        // wire is a gap like any other: it is where a rack's first plugin
+        // lands. It hangs on the `OUT` card's lead, because that is the end
+        // the chain grows from.
+        return vec![WireRun {
+            card: INPUT_JACK,
+            to: NodeId(MASTER_WIRE_KEY),
+            x0: frame.input.x + CARD_WIDTH / 2.0,
+            x1: frame.output.x - CARD_WIDTH / 2.0,
+            y: frame.flow,
+            width: width(INPUT_JACK),
+        }];
+    }
+    let head = groups.first().and_then(|stage| end(stage, true));
+    let tail = groups.last().and_then(|stage| end(stage, false));
+
+    if let Some(to) = head.filter(|id| Some(*id) != drag).and_then(slot_of) {
+        runs.push(WireRun {
+            card: INPUT_JACK,
+            to: to.id,
+            x0: frame.input.x + CARD_WIDTH / 2.0,
+            x1: to.x - CARD_WIDTH / 2.0,
+            y: to.y,
+            width: width(INPUT_JACK),
+        });
+    }
     for lane in groups.iter().flat_map(|stage| stage.iter()) {
         for pair in lane.ids.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if Some(a) == drag || Some(b) == drag {
                 continue;
             }
-            let (Some(a_slot), Some(b_slot)) = (
-                slots.iter().find(|slot| slot.id == a),
-                slots.iter().find(|slot| slot.id == b),
-            ) else {
+            let (Some(a_slot), Some(b_slot)) = (slot_of(a), slot_of(b)) else {
                 continue;
             };
             runs.push(WireRun {
@@ -1666,8 +1780,19 @@ fn wire_runs(groups: &[Vec<GuiLane>], slots: &[Slot], drag: Option<NodeId>) -> V
                 x0: a_slot.x + CARD_WIDTH / 2.0,
                 x1: b_slot.x - CARD_WIDTH / 2.0,
                 y: a_slot.y,
+                width: width(a),
             });
         }
+    }
+    if let Some(from) = tail.filter(|id| Some(*id) != drag).and_then(slot_of) {
+        runs.push(WireRun {
+            card: from.id,
+            to: NodeId(MASTER_WIRE_KEY),
+            x0: from.x + CARD_WIDTH / 2.0,
+            x1: frame.output.x - CARD_WIDTH / 2.0,
+            y: from.y,
+            width: width(from.id),
+        });
     }
     runs
 }
@@ -1689,6 +1814,98 @@ fn serial_drop_point(target: &Target, slot: &Slot, runs: &[WireRun]) -> [f32; 2]
             slot.y,
         ]
     }
+}
+/// A wire carrying a conversion is two landings, not one — whichever wire
+/// it is.
+///
+/// Wherever the graph needs a width change it draws a circle, and the circle
+/// cuts its wire in two: left of it the wire carries what the conversion
+/// takes in, right of it what it hands out. A card landing on one side or
+/// the other is handed that side of the wire, which is why the circle has to
+/// be aimed at rather than flown over — a card that takes the wider side
+/// pushes the conversion after it, a card that takes the narrower side pulls
+/// it before. This holds for every wire the rack draws: the one from the
+/// `IN` jack to the head card, the ones between neighbours, the one from
+/// the tail card to the `OUT` jack, and the single wire of an empty rack.
+/// None of them carries a rule of its own; a head wire is split exactly as
+/// a tail wire is, by the one circle standing on it.
+///
+/// So the pointer's side of the circle decides which of the two the pick was
+/// aimed at, and the width that side hands over comes back with it, to be held
+/// against the plugin once the plugin is known. A plugin's own widths are only
+/// readable off a live instance, and while the pointer is still flying over the
+/// rack all the rack is offered is a file path, so the aim cannot be coloured
+/// ahead of the drop the way a card's face can be; it is honoured by answering
+/// it instead, and an aim the plugin cannot fill is refused in the rack's own
+/// line of words, which is [`crate::runtime::WidthConflict`]'s. The graph decides where a
+/// conversion may be born, so one half of a populated chain's circle is often
+/// an aim the engine can never satisfy — mid-chain the wire before a card is
+/// what the card ahead of it settled on, and no landing beside that circle
+/// moves it. That half keeps its bar and its label all the same, and answers
+/// with the refusal, because the wire really does carry that width and the
+/// operator really did aim at it.
+///
+/// A run with no circle on it — or with more than one, which the serial
+/// layout never draws but no rule forbids — keeps the single landing it
+/// always had, and carries the width the wire itself has; a vertical circle
+/// is a mixer's riser and belongs to no wire this function may cut.
+fn chain_split(
+    target: &Target,
+    mouse: Option<[f32; 2]>,
+    runs: &[WireRun],
+    marks: &[WidthMark],
+    offsets: &std::collections::BTreeMap<NodeId, f32>,
+) -> Option<(Channels, [f32; 2])> {
+    let [x, _] = mouse?;
+    // The wire the target lands beside, found exactly the way
+    // [`serial_drop_point`] finds its wire: a card landing on a serial slot
+    // runs along the wire that ends at it (`Before`) or starts at it
+    // (`After`). The empty rack's wire answers to the same lookup, since its
+    // run ends at the master wire the target names.
+    let run = runs.iter().find(|run| match target.side {
+        Side::Right => run.card == target.card,
+        Side::Left => run.to == target.card,
+        _ => false,
+    })?;
+    // The one conversion standing on that wire, where the operator parked
+    // it: seated at the wire's height, its centre between the run's ends. A
+    // wire with no circle on it, or more than one, is the single landing it
+    // always was.
+    let mut straddling = marks.iter().filter(|mark| {
+        !mark.vertical
+            && (mark.cross - run.y).abs() < 1.0
+            && run.x0 < mark.centre(offsets)[0]
+            && mark.centre(offsets)[0] < run.x1
+    });
+    let Some(mark) = straddling.next() else {
+        // No circle stands on this wire, so it carries one width from end to
+        // end and there are no halves to choose between: the landing is the
+        // middle of the run, as it always was, and what it promises is what
+        // the wire carries. An aim along a mono lane is therefore answered by
+        // a card that can take mono — not by whatever width the plugin
+        // happens to open with, which is how a door that knows mono came to
+        // be refused for a wire that was offering it.
+        return run
+            .width
+            .map(|width| (width, [(run.x0 + run.x1) / 2.0, run.y]));
+    };
+    if straddling.next().is_some() {
+        return None;
+    }
+    let (before, after) = (
+        Channels::new(mark.inputs as u8)?,
+        Channels::new(mark.outputs as u8)?,
+    );
+    // A circle is only ever seated clear of both ends of the wire it rides —
+    // its seat stops at the stub boxes, and its click area stops short of
+    // that — so each half has wire of its own left to aim at and to stand a
+    // bar in, however far its circle has been dragged.
+    let at = mark.centre(offsets)[0];
+    Some(if x < at {
+        (before, [(run.x0 + at) / 2.0, run.y])
+    } else {
+        (after, [(at + run.x1) / 2.0, run.y])
+    })
 }
 fn parallel_drop_point(
     target: &Target,
@@ -1882,6 +2099,10 @@ fn target_at(
     if let Some(run) = zones.runs.iter().find(|run| {
         run.x0 <= x && x <= run.x1 && (y - run.y).abs() > 14.0 && (y - run.y).abs() <= 50.0
     }) {
+        // The empty rack has one lane and no card to bracket a parallel
+        // around, so a card held by its shoulder wants the same thing a card
+        // held level with it does: to join the chain.
+        let rack_only = run.card == INPUT_JACK && run.to.0 == MASTER_WIRE_KEY;
         return Some(Target {
             scope: None,
             card: if run.card == INPUT_JACK {
@@ -1889,7 +2110,13 @@ fn target_at(
             } else {
                 run.card
             },
-            side: if y > run.y { Side::Above } else { Side::Below },
+            side: if rack_only {
+                Side::Left
+            } else if y > run.y {
+                Side::Above
+            } else {
+                Side::Below
+            },
         });
     }
     let slot = slots
@@ -1974,7 +2201,23 @@ pub fn run(
             entry,
             saved.class.clone(),
             saved.name.clone(),
+            saved.width.and_then(Channels::new),
         )?;
+        // A card saved at one width and coming back at another — the plugin
+        // behind it no longer offering the bus the rack put it on — stops the
+        // restore in words. The chain's wires were cut for the width that
+        // card carried; rebuilding the rack around whatever the plugin
+        // prefers now would be rewiring, and a silent one.
+        if let Some(width) = saved.width
+            && card.inputs.count() != width as usize
+        {
+            return Err(format!(
+                "Could not restore '{}': {} no longer carries {width} channels on its main input",
+                saved.path.display(),
+                card.name,
+            )
+            .into());
+        }
         card.stage = saved.stage;
         card.branch = saved.branch;
         card.span = saved.span;
@@ -2028,7 +2271,12 @@ pub fn run(
         Arc::from(include_bytes!("../../assets/fonts/FiraCode-VariableFont_wght.ttf").as_slice());
     let icons = nice_common::fonts::icon_font();
     let ui = RackUi {
+        ui_load: Default::default(),
+        ui_window: None,
+        ui_monitor: None,
+        ui_occluded: false,
         drop_cache: None,
+        host_profile: host_profile::HostProfile::from_env(),
         runtime,
         loader: Box::new(loader),
         font,
@@ -2054,7 +2302,7 @@ pub fn run(
         gain_drag: None,
         gain_edit: None,
         gain_click: GainClick::default(),
-        gain_input: frost::TextInput::default(),
+        gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
         size: None,
         windows: Default::default(),
         overlay: None,
@@ -2063,10 +2311,15 @@ pub fn run(
         moved: false,
         mark_drag: None,
         mark_offsets: Default::default(),
+        history: Default::default(),
+        replaying: false,
+        history_chord: Default::default(),
+        history_pending: Default::default(),
+        replay_pointer: Default::default(),
     };
     let scene = Scene::new(SceneNode {
         shape: Some(Shape::Background {
-            color: rgb(23, 18, 38),
+            color: style::BACKDROP,
         }),
         ..Default::default()
     });
@@ -2074,6 +2327,14 @@ pub fn run(
         scene,
         ui,
         frost::Config {
+            // The default depth, after trying `frame_latency: 1` for
+            // presentation latency: with vsync on, a depth-1 chain waits on
+            // the display inside `present` every frame — and during a border
+            // drag that wait happens inside the drag pump's own message
+            // handling, on the thread the pump needs to move the window. The
+            // extra buffer trades one frame of mouse-to-photon latency for a
+            // UI thread free to keep up with the drag.
+            frame_latency: 2,
             window_size: Some(size),
             escape_exits: false,
             close_exits: false,
@@ -2086,6 +2347,12 @@ impl RackUi {
     /// pointer movement and scrolling reuse the cached target identities.
     fn canonical_drop(&mut self, target: Option<Target>, moving: Option<NodeId>) -> Option<Target> {
         let target = target?;
+        // A rack end is not a card, so there is no roster to judge it
+        // against: the empty rack's wire has exactly one answer and it is the
+        // one already aimed at.
+        if target.card == INPUT_JACK || target.card.0 == MASTER_WIRE_KEY {
+            return Some(target);
+        }
         let root = crate::runtime::flow(&self.runtime.cards).ok()?;
         let moving = moving.map(|id| id.0);
         if self
@@ -2114,21 +2381,43 @@ impl RackUi {
             choosing.entry,
             descriptor.id.clone(),
             descriptor.name.clone(),
+            choosing.want,
         ) {
             Ok(card) => {
+                // Everything the rack can promise at the drop, it asks the
+                // plugin for first: an aim at a wire hands the card that
+                // wire's width, and a plugin with a bus of that width on its
+                // list puts it on, so a door built for the console pair comes
+                // down to a mono lane wearing mono.
                 self.next_id += 2;
-                let mut cards = self.runtime.cards.clone();
                 let id = card.id;
+                let mut cards = self.runtime.cards.clone();
                 cards.push(card);
-                if let Some(target) = choosing.placement {
-                    match crate::runtime::arrange(cards, id, target) {
-                        Ok(cards) => self.runtime.edit(cards),
-                        Err(error) => self.runtime.message = error,
-                    }
-                } else {
-                    self.runtime.edit(cards);
+                let seated = match choosing.placement {
+                    Some(target) => crate::runtime::arrange(cards, id, target),
+                    None => Ok(cards),
+                };
+                match seated {
+                    Ok(cards) => self.seat(cards),
+                    Err(error) => self.runtime.message = error,
                 }
             }
+            Err(error) => self.runtime.message = error,
+        }
+    }
+    /// Puts an arrangement in the rack once the graph has agreed to run it.
+    /// A drop and a drag both come through here, because a card moved inside
+    /// the rack is a card arriving on a new wire like any other: the engine is
+    /// asked what it can wire, and it is the engine that answers. Where it can
+    /// hand the cards their wires it does; where it cannot, the operator hears
+    /// its own sentence with the offending card's name in it and the rack keeps
+    /// the arrangement it already had — a refused gesture never leaves a card
+    /// sitting in the rack with nothing to hook to it.
+    fn seat(&mut self, cards: Vec<Card>) {
+        let route = self.runtime.route();
+        let wired = crate::runtime::refuse(crate::runtime::chain(&cards, route), &cards);
+        match wired {
+            Ok(_) => self.edit(cards),
             Err(error) => self.runtime.message = error,
         }
     }
@@ -2142,6 +2431,11 @@ impl RackUi {
     /// conversion is the one the tick loop uses, so the two paths can never
     /// drift apart.
     fn set_trim(&mut self, id: u64, side: bool, gain_db: f32) {
+        // Read first, then write: a step is the pair, and the value being
+        // replaced is the half that no longer exists by the time the write is
+        // done. A trim the rack never held for this wire starts at unity,
+        // which is what the meter is born at and what the saved rack says.
+        let from = self.runtime.trim(id, side).unwrap_or_default();
         if let Some(wire) = self.wire_meters.get_mut(&(id, side)) {
             wire.gain_db = gain_db;
         }
@@ -2149,6 +2443,14 @@ impl RackUi {
         if let Some(key) = wire_slot_key(id, side) {
             self.runtime.wires.set_gain(key, 10f32.powf(gain_db / 20.0));
         }
+        let step = crate::history::RackStep::Trim {
+            name: self.owner_name(id),
+            id,
+            side,
+            from,
+            to: gain_db,
+        };
+        self.record(step);
     }
     /// Open or close one wire, written to the same three places a trim is
     /// written to: the rack's meter, which draws the amber stub and the gap in
@@ -2163,6 +2465,7 @@ impl RackUi {
     /// reads as alive, which is the whole difference between a wire that is
     /// unplugged and an amplifier that is turned down.
     fn set_open_circuit(&mut self, id: u64, side: bool, open: bool) {
+        let from = self.runtime.open_circuit(id, side);
         if let Some(wire) = self.wire_meters.get_mut(&(id, side)) {
             wire.open_circuit = open;
         }
@@ -2170,6 +2473,258 @@ impl RackUi {
         if let Some(key) = wire_slot_key(id, side) {
             self.runtime.wires.set_open(key, open);
         }
+        let step = crate::history::RackStep::Circuit {
+            name: self.owner_name(id),
+            id,
+            side,
+            from,
+            to: open,
+        };
+        self.record(step);
+    }
+    /// Say that the operator just did something that Ctrl-Z can take back.
+    ///
+    /// Every writer ends here rather than at its own call site, for the reason
+    /// on the `history` field: the same trim is written by a drag, by a click,
+    /// by a typed number and by the history itself, and only the setter knows
+    /// that all four just happened. The one thing this never does is write
+    /// while the history is being applied — an undo that records itself is an
+    /// undo that can undo itself, and the rack would spend the keystroke
+    /// putting its own undo back.
+    fn record(&mut self, step: crate::history::RackStep) {
+        if self.replaying {
+            return;
+        }
+        self.history.record_control(step, self.gain_drag.is_some());
+    }
+    /// Who owns one wire, in the words the status line uses. The two runs that
+    /// hang on a jack rather than a card are named for the jack, because there
+    /// is no card to point at; a card that has left the rack still has an entry
+    /// in the trim and switch maps, and its wire's step keeps the name of
+    /// whatever the rack can still see, so the line the history shows is never
+    /// empty even when it has to be vague.
+    fn owner_name(&self, id: u64) -> String {
+        if id == MASTER_WIRE_KEY {
+            return "Output".into();
+        }
+        if id == INPUT_JACK.0 {
+            return "Input".into();
+        }
+        self.runtime
+            .cards
+            .iter()
+            .find(|card| card.id.0 == id)
+            .map(|card| short(&card.name, 20))
+            .unwrap_or_else(|| "card".into())
+    }
+    /// The roster door, with the history standing in it.
+    ///
+    /// `Runtime::edit` is the only way the rack's card list changes, and it
+    /// answers yes or no: it refuses while the audio engine is still busy with
+    /// the last edit, and it refuses a roster that does not fit the jacks. Only
+    /// a yes is worth a step, since a step the rack refused would put something
+    /// in the history that never happened — and the operator would meet it on
+    /// the first Ctrl-Z, which is exactly when a history has to be true.
+    fn edit(&mut self, cards: Vec<Card>) {
+        let before = self.runtime.cards.clone();
+        if !self.runtime.edit(cards.clone()) {
+            return;
+        }
+        let step = crate::history::RackStep::Roster {
+            before,
+            after: cards,
+        };
+        self.record(step);
+    }
+    /// Run one step one way. Every value is written through the same setter the
+    /// operator's own gesture used, for two reasons: a setter is the only place
+    /// that knows all of a value's owners — the meter that draws it, the rack's
+    /// record, the engine's slot table — and an undo that wrote only one of
+    /// them would leave the rack drawing something the audio is not doing.
+    ///
+    /// Returns whether the rack took the step. Only a roster step can refuse;
+    /// a trim or a switch always lands.
+    fn replay(
+        &mut self,
+        step: &crate::history::RackStep,
+        direction: crate::history::Direction,
+    ) -> bool {
+        use crate::history::Direction;
+        // Recording is off for the whole of this: see `record`.
+        let was = std::mem::replace(&mut self.replaying, true);
+        let taken = match step {
+            crate::history::RackStep::Roster { before, after } => self.runtime.edit(
+                match direction {
+                    Direction::Undo => before,
+                    Direction::Redo => after,
+                }
+                .clone(),
+            ),
+            crate::history::RackStep::Trim {
+                id, side, from, to, ..
+            } => {
+                self.set_trim(
+                    *id,
+                    *side,
+                    match direction {
+                        Direction::Undo => *from,
+                        Direction::Redo => *to,
+                    },
+                );
+                true
+            }
+            crate::history::RackStep::Circuit {
+                id, side, from, to, ..
+            } => {
+                self.set_open_circuit(
+                    *id,
+                    *side,
+                    match direction {
+                        Direction::Undo => *from,
+                        Direction::Redo => *to,
+                    },
+                );
+                true
+            }
+            crate::history::RackStep::Bypass { id, from, to, .. } => {
+                self.set_bypass(
+                    *id,
+                    match direction {
+                        Direction::Undo => *from,
+                        Direction::Redo => *to,
+                    },
+                );
+                true
+            }
+            crate::history::RackStep::Pause { id, from, to, .. } => {
+                self.set_pause(
+                    *id,
+                    match direction {
+                        Direction::Undo => *from,
+                        Direction::Redo => *to,
+                    },
+                );
+                true
+            }
+        };
+        self.replaying = was;
+        taken
+    }
+    /// What one frost key code means to the shared chord machine.
+    ///
+    /// The rules of the chord — which press counts, that a key the window
+    /// manager is repeating for a hand still holding it is not a second step,
+    /// that shift turns the chord round — live in `nice_common::chord`, which
+    /// every panel in this family reads the same way. What cannot be shared is
+    /// the alphabet: the rack hears keys as winit codes and a plugin panel as
+    /// keyboard-types codes, and those are two different enums even though both
+    /// spell the keys the same. So each side writes its own few lines of
+    /// translation, and this is the rack's.
+    ///
+    /// It is a function on its own because it wants testing without a window,
+    /// and because it is the only place in the rack that knows a Mac command key
+    /// answers for control. The rack never reads the event's modifier state:
+    /// winit 0.30 does not report it on a key event at all, so the presses
+    /// themselves are what arms the chord and `Mods::NONE` says so.
+    fn chord_key(code: frost::KeyCode) -> nice_common::chord::ChordKey {
+        use frost::KeyCode::{
+            ControlLeft, ControlRight, KeyZ, ShiftLeft, ShiftRight, SuperLeft, SuperRight,
+        };
+        use nice_common::chord::ChordKey;
+        match code {
+            KeyZ => ChordKey::Z,
+            ControlLeft | ControlRight | SuperLeft | SuperRight => ChordKey::Control,
+            ShiftLeft | ShiftRight => ChordKey::Shift,
+            _ => ChordKey::Other,
+        }
+    }
+    /// Ctrl-Z takes the last thing back, Ctrl-Shift-Z puts it back. On macOS
+    /// the command key answers for control, since that is where the operator's
+    /// thumb already is and what every other Mac application says. The chord
+    /// itself belongs to `nice_common::chord`, the same reader every plugin
+    /// panel uses; this function only says what the rack's keys mean, and where
+    /// the answer goes.
+    ///
+    /// The chord is read off the key events rather than off
+    /// `Context::key_down`, because frost keeps the *level* of a key — put
+    /// down on press, taken away on release — and a frame only samples it. A
+    /// quick tap can have both its press and its release fall between two
+    /// frames, and the frame that would have acted then asks and finds
+    /// nothing held: the keystroke is gone, and nothing was ever late or
+    /// busy about it. An event cannot be missed that way. The event is still
+    /// handed back untouched, so every other key reader in the rack sees
+    /// exactly the frost state it saw before.
+    fn note_history_key(&mut self, key: &winit::event::KeyEvent) {
+        let winit::keyboard::PhysicalKey::Code(code) = key.physical_key else {
+            return;
+        };
+        let direction = self.history_chord.key(
+            Self::chord_key(code),
+            key.state == winit::event::ElementState::Pressed,
+            key.repeat,
+            nice_common::chord::Mods::NONE,
+        );
+        if let Some(direction) = direction {
+            self.history_pending.note(direction);
+        }
+    }
+    /// Run a step the operator asked for, by chord or by the button beside
+    /// the settings cog.
+    ///
+    /// Left alone while the operator is doing something that owns the keyboard
+    /// or the pointer: typing a number into a trim — where Ctrl-Z is the
+    /// ordinary undo of a text field and must stay that way — the settings
+    /// page, the plugin picker, and a card mid-drag, which is itself a roster
+    /// edit in progress and would undo the wrong thing.
+    fn apply_history(&mut self, direction: crate::history::Direction) {
+        if self.gain_input.focused()
+            || self.settings_page
+            || self.choosing.is_some()
+            || self.drag.is_some()
+            || self.mark_drag.is_some()
+        {
+            return;
+        }
+        self.gain_drag = None;
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
+        use crate::history::{Command, Direction};
+        let empty = match direction {
+            Direction::Undo => !self.history.can_undo(),
+            Direction::Redo => !self.history.can_redo(),
+        };
+        if empty {
+            // The rack says so instead of saying nothing, because the operator
+            // pressed a key and is entitled to know whether it was heard.
+            self.runtime.message = match direction {
+                Direction::Undo => "Nothing left to undo".into(),
+                Direction::Redo => "Nothing to redo".into(),
+            };
+            return;
+        }
+        if self.runtime.busy() {
+            // The engine is still stopping, rebuilding or starting from the
+            // last edit, and `Runtime::edit` would drop this one on the floor.
+            // Saying so beats looking as though the keystroke was lost.
+            self.runtime.message = "The rack is still settling — try that again".into();
+            return;
+        }
+        let step = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        };
+        let Some(step) = step else {
+            return;
+        };
+        let step = step.clone();
+        let label = step.label();
+        if !self.replay(&step, direction) {
+            // The rack said no and said why; the step stays where it was,
+            // because nothing moved.
+            return;
+        }
+        self.history.commit(direction);
+        self.runtime.message = format!("{} — {label}", direction.word());
     }
     /// Whether the switch on one wire stands open. The meter is asked rather
     /// than the record, because the meter is what the gap and the amber stub are
@@ -2183,8 +2738,17 @@ impl RackUi {
                 .is_some_and(|wire| wire.open_circuit)
     }
     fn toggle_pause(&mut self, id: u64) {
-        self.gain_click = GainClick::default();
         let paused = !self.runtime.paused(id);
+        self.set_pause(id, paused);
+    }
+    /// Pause or resume one card, and write the change to the history. The
+    /// toggle is the operator's gesture and this is the act, which is what
+    /// lets an undo arrive at the same place a click does: pausing the card
+    /// that is already paused is not a thing that happened, and both paths
+    /// know that here rather than in two places.
+    fn set_pause(&mut self, id: u64, paused: bool) {
+        self.gain_click = GainClick::default();
+        let was = self.runtime.paused(id);
         self.runtime.set_paused(id, paused);
         if self.gain_drag.is_some_and(|(card, _, _)| card == id) {
             self.gain_drag = None;
@@ -2209,10 +2773,23 @@ impl RackUi {
             "Plugin resumed"
         }
         .into();
+        let step = crate::history::RackStep::Pause {
+            name: self.owner_name(id),
+            id,
+            from: was,
+            to: paused,
+        };
+        self.record(step);
     }
     fn toggle_bypass(&mut self, id: u64) {
-        self.gain_click = GainClick::default();
         let bypassed = !self.runtime.bypassed(id);
+        self.set_bypass(id, bypassed);
+    }
+    /// Bypass or restore one card, and write the change to the history. See
+    /// `set_pause` for why the toggle and the act are two functions.
+    fn set_bypass(&mut self, id: u64, bypassed: bool) {
+        self.gain_click = GainClick::default();
+        let was = self.runtime.bypassed(id);
         self.runtime.set_bypassed(id, bypassed);
         if bypassed {
             for side in [false, true] {
@@ -2234,6 +2811,13 @@ impl RackUi {
             "Card enabled"
         }
         .into();
+        let step = crate::history::RackStep::Bypass {
+            name: self.owner_name(id),
+            id,
+            from: was,
+            to: bypassed,
+        };
+        self.record(step);
     }
     /// A right-click on cable outside the meter flips one wire and updates the rack's
     /// message line. Every way of pointing at a wire ends here — the long
@@ -2434,7 +3018,7 @@ impl RackUi {
                     gy,
                     GAIN_HALF_W,
                     GAIN_HALF_H,
-                    rgb(24, 20, 38),
+                    style::BACKDROP,
                     if editing { 0.35 } else { 0.3 },
                 );
             }
@@ -2455,7 +3039,7 @@ impl RackUi {
                     if clip {
                         nice_common::knob::RED
                     } else {
-                        rgb(226, 232, 240)
+                        style::TEXT
                     },
                     0.3,
                 );
@@ -2476,7 +3060,7 @@ impl RackUi {
                 let bottom = gy - GAIN_HALF_H;
                 let right = gx + GAIN_HALF_W;
                 let top = gy + GAIN_HALF_H;
-                let accent = rgb(103, 237, 175);
+                let accent = style::GREEN;
                 let committed = self.gain_input.process_keys(ctx, dt);
                 self.gain_input
                     .process_mouse(mouse, down, [left, bottom, right, top]);
@@ -2514,7 +3098,7 @@ impl RackUi {
                         visible,
                         GAIN_TEXT,
                         500.0,
-                        rgb(226, 232, 240),
+                        style::TEXT,
                         0.35,
                     );
                 }
@@ -2606,14 +3190,14 @@ impl RackUi {
             56.0,
             if clip {
                 if hovered {
-                    rgb(97, 35, 45)
+                    style::CLIP_TRACK_HOVER
                 } else {
-                    rgb(78, 28, 36)
+                    style::CLIP_TRACK
                 }
             } else if hovered {
-                rgb(45, 38, 64)
+                style::PLOT_HOVER
             } else {
-                rgb(30, 25, 45)
+                style::PLOT
             },
             0.3,
         );
@@ -2643,11 +3227,7 @@ impl RackUi {
                 track[1] - 56.0 + 14.0 * step as f32,
                 bg_half,
                 0.5,
-                if clip {
-                    rgb(188, 62, 56)
-                } else {
-                    rgb(107, 114, 128)
-                },
+                if clip { style::TICK_CLIP } else { style::WIRE },
                 0.3,
             );
         }
@@ -2665,7 +3245,7 @@ impl RackUi {
                 if lane_clip {
                     nice_common::knob::RED
                 } else {
-                    rgb(148, 163, 184)
+                    style::PEAK_HOLD
                 },
                 0.3,
             );
@@ -2676,7 +3256,7 @@ impl RackUi {
                 gain_line_y(gain_db, track[1]),
                 4.5,
                 0.5,
-                rgb(255, 255, 255),
+                style::TRIM_LINE,
                 0.3,
             );
         }
@@ -2687,9 +3267,19 @@ impl Process for RackUi {
         false
     }
     fn native_about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        self.ui_load.poll();
+        let t_service = host_profile::millis();
         self.windows.service(event_loop, &mut self.runtime);
+        let t_capture = host_profile::millis();
         self.windows.capture(&mut self.runtime);
+        let t_tick = host_profile::millis();
         self.runtime.tick();
+        let t_end = host_profile::millis();
+        if let Some(profile) = self.host_profile.as_mut() {
+            profile.note(host_profile::SERVICE, t_capture - t_service, t_end);
+            profile.note(host_profile::CAPTURE, t_tick - t_capture, t_end);
+            profile.note(host_profile::TICK, t_end - t_tick, t_end);
+        }
         if self.runtime.closing && self.runtime.stopped() {
             event_loop.exit();
         }
@@ -2700,13 +3290,40 @@ impl Process for RackUi {
         id: winit::window::WindowId,
         event: &winit::event::WindowEvent,
     ) -> bool {
-        if self.windows.event(id, event, &mut self.runtime) {
+        if self.ui_window == Some(id)
+            && let winit::event::WindowEvent::Occluded(occluded) = event
+        {
+            self.ui_occluded = *occluded;
+            self.ui_load.rendering(!*occluded);
+        }
+        let t_event = host_profile::millis();
+        let handled = self.windows.event(id, event, &mut self.runtime);
+        if let Some(profile) = self.host_profile.as_mut() {
+            profile.note(
+                host_profile::EVENT,
+                host_profile::millis() - t_event,
+                host_profile::millis(),
+            );
+        }
+        if handled {
             return true;
+        }
+        // The rack's own shortcuts, read here rather than in the frame: see
+        // `note_history_key`. Everything is handed back — this never returns
+        // true — so frost still tracks every key exactly as it did.
+        if let winit::event::WindowEvent::KeyboardInput { event: key, .. } = event {
+            self.note_history_key(key);
         }
         if matches!(event, winit::event::WindowEvent::CloseRequested) {
             // Shutdown must also complete while hidden, without a draw frame.
             self.runtime.close();
             return true;
+        }
+        if matches!(event, winit::event::WindowEvent::Focused(false)) {
+            // A window that goes away does not say which keys it was holding.
+            // Forgetting them is what keeps a Ctrl pressed before an
+            // alt-tab from turning the next lone Z into an undo.
+            self.history_chord.forget();
         }
         false
     }
@@ -2715,6 +3332,14 @@ impl Process for RackUi {
         self.external_drag = path.is_some();
     }
     fn file_dropped(&mut self, path: PathBuf) {
+        // A landed file ends the drag as far as this application is concerned,
+        // so end the hover here too instead of waiting for the compositor's
+        // `leave`. The target region is drawn from `external_drag` alone, so a
+        // drag session that stopped talking mid-flight would otherwise leave a
+        // bar following the real cursor until the next drag replaced it. The
+        // landing point is unaffected: an uncaptured drop keeps querying the
+        // live cursor wherever this flag stands.
+        self.external_drag = false;
         if self.drops.len() < 16 {
             self.drops.push_back(Dropped {
                 path,
@@ -2726,7 +3351,48 @@ impl Process for RackUi {
         }
     }
     fn process(&mut self, ctx: &mut Context, dt: f32) {
+        self.ui_load.poll();
+        if let Some(window) = ctx.window() {
+            self.ui_window = Some(window.id());
+            if self.ui_load.refresh_due(std::time::Instant::now()) {
+                let monitor = window.current_monitor();
+                if monitor != self.ui_monitor {
+                    self.ui_load.reset_frames();
+                    self.ui_monitor = monitor.clone();
+                }
+                let refresh = match window.fullscreen() {
+                    Some(winit::window::Fullscreen::Exclusive(mode)) => {
+                        Some(mode.refresh_rate_millihertz())
+                    }
+                    _ => monitor.and_then(|monitor| monitor.refresh_rate_millihertz()),
+                };
+                self.ui_load.set_refresh_rate(refresh);
+            }
+            self.ui_load.rendering(
+                !self.ui_occluded
+                    && window.is_minimized() != Some(true)
+                    && window.is_visible() != Some(false),
+            );
+        }
+        self.ui_load.frame(std::time::Instant::now());
         self.windows.probe_shell(ctx.window());
+        // Ctrl-Z and Ctrl-Shift-Z, or a click on the buttons beside the cog,
+        // before anything else reads the keyboard, so a frame spent undoing is
+        // not also a frame spent dragging or editing a number the undo has
+        // just taken back. The key is only noted on the event stream; the step
+        // itself runs here, where audio may be stopped.
+        if self.settings_page
+            || self.choosing.is_some()
+            || self.gain_input.focused()
+            || self.drag.is_some()
+            || self.mark_drag.is_some()
+        {
+            self.history_pending.clear();
+        } else if !self.runtime.busy()
+            && let Some(direction) = self.history_pending.take()
+        {
+            self.apply_history(direction);
+        }
         // Every wire the rack carries gets its meter here, before anything is
         // drawn, so a clip shows up on a stub nobody has ever clicked. A wire
         // whose card came out of the settings file is born at the trim the rack
@@ -2765,29 +3431,66 @@ impl Process for RackUi {
                     }
                 }
             }
+            self.timing_meters.entry(card.id).or_default().summary =
+                self.runtime.timings.summary(card.id);
+            let sample = self.runtime.timings.sample(card.id);
+            if std::env::var_os("NICE_EDITOR_TRACE").is_some()
+                && sample.is_some_and(|t| t.total() >= 1.0)
+            {
+                // One line a second while overruns land, naming where the
+                // block's wall time sat: `before` is every card ahead in the
+                // chain, `card` is this one's own span. A stall upstream
+                // shows big before on every card; the culprit shows big card.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST: AtomicU64 = AtomicU64::new(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if LAST.swap(now, Ordering::Relaxed) + 1000 <= now {
+                    let t = sample.unwrap();
+                    eprintln!(
+                        "[timing] overrun: card {:?} (id {}) before {:.2} + card {:.2}",
+                        card.name, card.id.0, t.incoming, t.added
+                    );
+                }
+            }
             self.timing_meters.entry(card.id).or_default().tick(
-                self.runtime.timings.sample(card.id),
+                sample,
                 dt,
                 self.runtime.paused(card.id.0),
             );
         }
-        // The `OUT` card meters the whole rack. Every card's reading is
-        // wall-clock spent since the block began, so the busiest card is
-        // the last one the audio passed through, and its total is the
-        // rack's whole DSP cost — the utilization the DAC runs at.
-        let busiest = self
-            .runtime
-            .cards
-            .iter()
-            .filter_map(|card| self.runtime.timings.sample(card.id))
-            .max_by(|left, right| left.total().total_cmp(&right.total()));
-        self.timing_meters
+        // Measure the complete graph through final mixing/output copies, rather
+        // than estimating it from the last plugin's cumulative timestamp.
+        let master = self
+            .timing_meters
             .entry(NodeId(MASTER_WIRE_KEY))
-            .or_default()
-            .tick(busiest, dt, false);
+            .or_default();
+        master.summary = self.runtime.timings.graph_summary();
+        let (overflows, dropouts, stale, gaps) = self.runtime.transport_faults();
+        master.overflows = Some(overflows);
+        master.dropouts = Some(dropouts);
+        master.stale = Some(stale);
+        master.gaps = Some(gaps);
+        master.graphed = self.runtime.graphed();
+        master.tick(self.runtime.timings.graph_sample(), dt, false);
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();
-        let native_mouse = ctx.window().and_then(rack_window_input::cursor).or(mouse);
+        // A file drag in from the shell produces no cursor events on X11 — the
+        // window server confines the pointer to the drag icon the source draws
+        // — so the drop position comes from the live OS cursor instead. The
+        // query costs a round trip to that server, so it only runs on a frame
+        // that needs it: one with a drag in flight, or one carrying a drop
+        // whose landing point has not been taken yet. Both users are here —
+        // the loop below and `preview_mouse` further down.
+        let native_mouse = if self.external_drag || self.drops.iter().any(|drop| !drop.captured) {
+            ctx.window()
+                .and_then(|window| rack_window_input::cursor(window, window.scale_factor() as f32))
+                .or(mouse)
+        } else {
+            mouse
+        };
         for drop in &mut self.drops {
             if !drop.captured {
                 drop.point = native_mouse;
@@ -2817,9 +3520,14 @@ impl Process for RackUi {
                 self.runtime.message = error;
             }
         }
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let press = down && !self.pressed;
         let released = !down && self.pressed;
+        if press || released {
+            self.history.break_gesture();
+        }
         self.pressed = down;
         let overlay_clicked = press;
         // While the dB editor stands, a press belongs to it alone: the
@@ -2952,10 +3660,16 @@ impl Process for RackUi {
                 .as_ref()
                 .map(|c| c.fork_targets(None))
                 .unwrap_or_else(|| fork_marks(&groups, &geometry.slots, geometry.flow, None));
+            // Every run has to be able to say what it carries: a card aimed
+            // at a wire is answered with that wire's width, so the runs are
+            // built with the jacks they hand out — every card's own output,
+            // and the rack's `IN` handing out what its input carries.
+            let route = self.runtime.route();
+            let jacks = hands_out(&self.runtime.cards, route.input);
             let drop_runs = canvas
                 .as_ref()
                 .map(|c| c.run_targets(None))
-                .unwrap_or_else(|| wire_runs(&groups, &geometry.slots, None));
+                .unwrap_or_else(|| wire_runs(&groups, &geometry, None, &jacks));
             let placement = target_at(
                 point.or(mouse),
                 &geometry.slots,
@@ -2969,6 +3683,38 @@ impl Process for RackUi {
                 w,
             );
             let placement = self.canonical_drop(placement, None);
+            // The aim carries a promise about width that has to be kept: the
+            // wire a card is aimed at carries one, whether or not a conversion
+            // circle stands on it and splits it into halves of different
+            // widths. It is read here, off the aim and the circle's seat,
+            // because a plugin's own widths are not readable until its file has
+            // been loaded — which is the next line of this block, and the first
+            // moment the promise can be checked against anything.
+            let marks = match self.runtime.junctions() {
+                Some(found) => canvas
+                    .as_ref()
+                    .map(|c| c.marks(&found))
+                    .unwrap_or_else(|| width_marks(&found, &groups, &geometry)),
+                None => Vec::new(),
+            };
+            let want = placement.and_then(|target| {
+                chain_split(
+                    &target,
+                    point.or(mouse),
+                    &drop_runs,
+                    &marks,
+                    &self.mark_offsets,
+                )
+                .map(|(want, _)| want)
+                .or_else(|| {
+                    // The empty rack's lone wire is no run the flow canvas
+                    // offers — a placement hangs off a card, and that stretch
+                    // has none — but it is a wire with a width like any other,
+                    // and its width is what the rack's own input carries.
+                    (target.card == INPUT_JACK || target.card.0 == MASTER_WIRE_KEY)
+                        .then_some(route.input)
+                })
+            });
             if !path
                 .extension()
                 .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("clap"))
@@ -2983,6 +3729,7 @@ impl Process for RackUi {
                                 path,
                                 descriptors,
                                 placement,
+                                want,
                             },
                             0,
                         ),
@@ -2995,6 +3742,7 @@ impl Process for RackUi {
                                 path,
                                 descriptors,
                                 placement,
+                                want,
                             })
                         }
                         Err(error) => self.runtime.message = error,
@@ -3010,24 +3758,93 @@ impl Process for RackUi {
             "NICE RACK",
             28.0,
             650.0,
-            rgb(235, 230, 241),
+            style::TEXT,
             0.2,
         );
         let gx = w / 2.0 - 30.0;
         let gy = h / 2.0 - 32.0;
+        // Undo and redo, to the left of the cog and on its line, so the three
+        // read as one group of window tools — and clickable, because a chord
+        // is not available to everyone and not every rack sits under hands
+        // that know it. The pair is the one every panel in this family draws
+        // and answers the same way: dim while its own half of the stack is
+        // empty, since a button that would only say "nothing to undo" is a
+        // message, not a button.
+        let arrows =
+            nice_common::history::buttons::Pair::toolbar([gx - 84.0, gy], Default::default());
+        // Thread CPU includes editor callbacks outside this rack's render
+        // callback, while its OS clock excludes idle/presentation sleeping.
+        let load_label = self.ui_load.label();
+        let title_end =
+            -w / 2.0 + 110.0 + ctx.text_width(&self.font, "NICE RACK", 28.0, 650.0) / 2.0;
+        let tools_left = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
+        let available = (tools_left - title_end - 24.0).max(0.0);
+        let label_width = ctx.text_width(&self.font, load_label, 14.0, 600.0).max(1.0);
+        let label_scale = (available / label_width).min(1.0);
+        let load_x = (title_end + tools_left) / 2.0;
+        if available > 0.0 {
+            ctx.text(
+                load_x,
+                gy,
+                &self.font,
+                load_label,
+                14.0 * label_scale,
+                600.0,
+                style::LIVE,
+                0.25,
+            );
+            if self.choosing.is_none()
+                && self.overlay.is_none()
+                && hit(mouse, load_x, gy, label_width * label_scale / 2.0, 12.0)
+            {
+                let lines = [
+                    "UI CPU: this thread, including editor callbacks; 100% = one core.",
+                    "0.5 s average; excludes sleeping, GPU and other threads.",
+                    "Late@Hz: estimated missed Rack frames at the reported display rate.",
+                    "Resets on display/rate changes; includes scheduling delays, not xruns.",
+                ];
+                let half = (w / 2.0 - 12.0).min(245.0);
+                let widest = lines
+                    .iter()
+                    .map(|line| ctx.text_width(&self.font, line, 11.0, 550.0))
+                    .fold(1.0_f32, f32::max);
+                let tip_size = 11.0 * ((2.0 * half - 12.0) / widest).min(1.0);
+                ctx.rectangle(0.0, gy - 55.0, half, 36.0, style::BACKDROP, 0.9);
+                for (row, line) in lines.iter().enumerate() {
+                    ctx.text(
+                        0.0,
+                        gy - 31.0 - row as f32 * 16.0,
+                        &self.font,
+                        *line,
+                        tip_size,
+                        550.0,
+                        style::TEXT,
+                        0.91,
+                    );
+                }
+            }
+        }
+        nice_common::presets::draw_pending(ctx, &self.icons, &arrows);
+        arrows.draw(ctx, &self.icons, &self.history, mouse);
+        if clicked
+            && self.choosing.is_none()
+            && let Some(at) = mouse
+            && let Some(direction) = arrows.press(&self.history, at)
+        {
+            // Asked for, not done: the step runs at the top of the next frame,
+            // through the same door the chord uses, where the rack is allowed
+            // to stop the audio it has to rebuild.
+            self.history_pending.note(direction);
+        }
         let cog = hit(mouse, gx, gy, 18.0, 18.0);
         ctx.text(
             gx,
             gy,
             &self.icons,
-            "\u{f6aa}",
-            28.0,
+            nice_common::fonts::ICON_SETTINGS,
+            nice_common::fonts::TOOLBAR_ICON_SIZE,
             400.0,
-            if cog {
-                rgb(232, 163, 61)
-            } else {
-                rgb(180, 174, 193)
-            },
+            if cog { style::AMBER } else { style::LIVE },
             0.2,
         );
         if clicked && cog && self.choosing.is_none() {
@@ -3298,9 +4115,9 @@ impl Process for RackUi {
                 CARD_WIDTH / 2.0,
                 56.0,
                 if in_hover {
-                    rgb(58, 51, 79)
+                    style::CARD_HOVER
                 } else {
-                    rgb(42, 36, 61)
+                    style::CARD
                 },
                 0.2,
             );
@@ -3311,7 +4128,7 @@ impl Process for RackUi {
                 "IN",
                 18.0,
                 650.0,
-                rgb(103, 237, 175),
+                style::GREEN,
                 0.2,
             );
             ctx.text(
@@ -3325,7 +4142,7 @@ impl Process for RackUi {
                 ),
                 12.0,
                 500.0,
-                rgb(150, 145, 164),
+                style::MUTED,
                 0.21,
             );
         }
@@ -3353,10 +4170,10 @@ impl Process for RackUi {
             "Card top/bottom: split    Above/below a wire: parallel    Left/right: chain",
             14.0,
             500.0,
-            rgb(150, 145, 164),
+            style::MUTED,
             0.2,
         );
-        let wire = rgb(107, 114, 128);
+        let wire = style::WIRE;
         // One gate for the whole rack, read once a frame: every stub box on
         // every wire is measured against the same number.
         let gate = self.runtime.meter_gate();
@@ -3795,7 +4612,7 @@ impl Process for RackUi {
                 wire
             };
             ctx.circle(x, y, MARK_RADIUS, color, 0.15);
-            ctx.circle(x, y, MARK_RADIUS - 2.0, rgb(23, 18, 38), 0.16);
+            ctx.circle(x, y, MARK_RADIUS - 2.0, style::BACKDROP, 0.16);
             // The pins start just inside the ring and run past it, onto the
             // wire they count, so a pin and the lane it belongs to meet.
             for (pins, ahead) in [(mark.inputs, -mark.forward), (mark.outputs, mark.forward)] {
@@ -3843,9 +4660,9 @@ impl Process for RackUi {
                 CARD_WIDTH / 2.0,
                 56.0,
                 if out_hover {
-                    rgb(58, 51, 79)
+                    style::CARD_HOVER
                 } else {
-                    rgb(42, 36, 61)
+                    style::CARD
                 },
                 0.2,
             );
@@ -3856,7 +4673,7 @@ impl Process for RackUi {
                 "OUT",
                 18.0,
                 650.0,
-                rgb(103, 237, 175),
+                style::GREEN,
                 0.2,
             );
             ctx.text(
@@ -3882,7 +4699,7 @@ impl Process for RackUi {
                 },
                 12.0,
                 500.0,
-                rgb(150, 145, 164),
+                style::MUTED,
                 0.21,
             );
             // The rack's whole audio budget, drawn exactly like a card's
@@ -3980,13 +4797,13 @@ impl Process for RackUi {
                 CARD_WIDTH / 2.0,
                 56.0,
                 if paused {
-                    rgb(26, 24, 33)
+                    style::CARD_PAUSED
                 } else if self.drag == Some(card.id) {
-                    rgb(75, 62, 100)
+                    style::CARD_DRAG
                 } else if hover {
-                    rgb(58, 51, 79)
+                    style::CARD_HOVER
                 } else {
-                    rgb(42, 36, 61)
+                    style::CARD
                 },
                 0.2,
             );
@@ -4000,7 +4817,7 @@ impl Process for RackUi {
                 if paused {
                     nice_common::knob::MUTED
                 } else {
-                    rgb(235, 230, 241)
+                    style::TEXT
                 },
                 0.21,
             );
@@ -4015,7 +4832,7 @@ impl Process for RackUi {
                 },
                 12.0,
                 500.0,
-                rgb(150, 145, 164),
+                style::MUTED,
                 0.21,
             );
             let timing_hover = hit(mouse, x, y - 54.0, CARD_WIDTH / 2.0, 5.0);
@@ -4041,7 +4858,7 @@ impl Process for RackUi {
                 "×",
                 18.0,
                 600.0,
-                rgb(220, 160, 160),
+                style::DELETE_INK,
                 0.22,
             );
             if !self.runtime.busy() && self.choosing.is_none() && !readout_press {
@@ -4074,7 +4891,7 @@ impl Process for RackUi {
                 "Drop a CLAP file here",
                 23.0,
                 550.0,
-                rgb(160, 154, 175),
+                style::CAPTION,
                 0.2,
             );
         }
@@ -4086,7 +4903,7 @@ impl Process for RackUi {
                 .filter(|card| card.id != id)
                 .cloned()
                 .collect();
-            self.runtime.edit(cards);
+            self.edit(cards);
             self.drag = None;
         }
         // Cancellation wins over a release delivered in the same frame.
@@ -4125,10 +4942,11 @@ impl Process for RackUi {
                 .as_ref()
                 .map(|c| c.fork_targets(self.drag))
                 .unwrap_or_else(|| fork_marks(&groups, &layout.slots, layout.flow, self.drag));
+            let jacks = hands_out(&self.runtime.cards, self.runtime.route().input);
             let runs = canvas
                 .as_ref()
                 .map(|c| c.run_targets(self.drag))
-                .unwrap_or_else(|| wire_runs(&groups, &layout.slots, self.drag));
+                .unwrap_or_else(|| wire_runs(&groups, &layout, self.drag, &jacks));
             let target = target_at(
                 preview_mouse,
                 &layout.slots,
@@ -4143,12 +4961,33 @@ impl Process for RackUi {
             );
             let target = self.canonical_drop(target, self.drag);
             if let Some(target) = target {
+                // A drop can be aimed at a rack end as well as at a card,
+                // and the ends stand outside `slots`: that is where the
+                // first plugin of an empty rack lands.
                 let slot = layout
                     .slots
                     .iter()
                     .find(|slot| slot.id == target.card)
-                    .unwrap();
+                    .unwrap_or(if target.card == INPUT_JACK {
+                        &layout.input
+                    } else {
+                        &layout.output
+                    });
                 let parallel = matches!(target.side, Side::Above | Side::Below);
+                // A serial landing beside a conversion circle belongs to one
+                // *side* of it, and the two sides hand over wires of
+                // different widths — on an empty rack's wire or on any wire
+                // of a populated chain: the bar stands in the half that was
+                // aimed at, and the width it promises is said out loud, since
+                // it is the one thing the pick will be held to. Every other
+                // serial landing is the middle of its run.
+                let aimed = match target.side {
+                    Side::Left | Side::Right => {
+                        chain_split(&target, preview_mouse, &runs, &marks, &self.mark_offsets)
+                    }
+                    _ => None,
+                };
+                let want = aimed.map(|(want, _)| format!("Chain, {want} in"));
                 // Mirrors `place`: a ring drop belongs to the whole fork,
                 // so its tick spans every lane; any other drop belongs to
                 // the hovered lane, at the position it was aimed at.
@@ -4160,12 +4999,14 @@ impl Process for RackUi {
                                 && mark.side == target.side
                         }) {
                             let [x, y] = fork_drop_point(mark);
-                            ctx.rectangle(x, y, 2.0, 70.0, rgb(103, 237, 175), 0.5);
+                            ctx.rectangle(x, y, 2.0, 70.0, style::GREEN, 0.5);
                         }
                     }
                     Side::Left | Side::Right => {
-                        let [x, y] = serial_drop_point(&target, slot, &runs);
-                        ctx.rectangle(x, y, 2.0, 70.0, rgb(103, 237, 175), 0.5);
+                        let [x, y] = aimed
+                            .map(|(_, at)| at)
+                            .unwrap_or_else(|| serial_drop_point(&target, slot, &runs));
+                        ctx.rectangle(x, y, 2.0, 70.0, style::GREEN, 0.5);
                     }
                     Side::Above | Side::Below => {
                         let [x, y] = parallel_drop_point(
@@ -4174,7 +5015,7 @@ impl Process for RackUi {
                             &layout.slots,
                             self.drop_cache.as_ref().map(|cache| &cache.targets),
                         );
-                        ctx.rectangle(x, y, 130.0, 2.0, rgb(103, 237, 175), 0.5);
+                        ctx.rectangle(x, y, 130.0, 2.0, style::GREEN, 0.5);
                     }
                 }
                 if let Some([x, y]) = preview_mouse {
@@ -4187,17 +5028,31 @@ impl Process for RackUi {
                             Side::Join => "After the merge",
                             Side::Above | Side::Below => "Split around the card",
                             _ if parallel => "Parallel branch",
-                            _ => "Chain",
+                            _ => want.as_deref().unwrap_or("Chain"),
                         },
                         15.0,
                         550.0,
-                        rgb(103, 237, 175),
+                        style::GREEN,
                         0.6,
                     );
                 }
                 if released && let Some(id) = self.drag {
-                    match crate::runtime::arrange(self.runtime.cards.clone(), id, target) {
-                        Ok(cards) => self.runtime.edit(cards),
+                    // A card the rack already owns is asked the very question a
+                    // visiting one is asked: the aim above named the wire this
+                    // drop lands on and what that wire carries, so the card is
+                    // put on that width before the engine is asked to wire it.
+                    // A door that knows both buses walks out of a mono lane and
+                    // onto the stereo pair and wears the pair; one that knows
+                    // only the bus it came with stays where it stands, answered
+                    // by the engine's own refusal rather than by a rule of thumb.
+                    let mut cards = self.runtime.cards.clone();
+                    if let Some((width, _)) = aimed
+                        && let Some(moving) = cards.iter_mut().find(|card| card.id == id)
+                    {
+                        moving.take_width(width);
+                    }
+                    match crate::runtime::arrange(cards, id, target) {
+                        Ok(cards) => self.seat(cards),
                         Err(error) => self.runtime.message = error,
                     }
                     self.drag = None;
@@ -4423,7 +5278,7 @@ impl Process for RackUi {
                 label,
                 13.0,
                 550.0,
-                rgb(180, 174, 193),
+                style::LIVE,
                 0.2,
             );
         }
@@ -4437,7 +5292,7 @@ impl Process for RackUi {
                 chunk.iter().collect::<String>(),
                 14.0,
                 500.0,
-                rgb(232, 163, 61),
+                style::AMBER,
                 0.2,
             );
         }
@@ -4487,7 +5342,7 @@ impl RackUi {
             h / 2.0,
             Color {
                 a: 0.94,
-                ..rgb(22, 18, 32)
+                ..style::BACKDROP
             },
             0.7,
         );
@@ -4505,7 +5360,7 @@ impl RackUi {
             format!("{} — controls", short(name, 36)),
             22.0,
             650.0,
-            rgb(235, 230, 241),
+            style::TEXT,
             0.8,
         );
         ctx.text(
@@ -4515,7 +5370,7 @@ impl RackUi {
             "×",
             24.0,
             600.0,
-            rgb(235, 230, 241),
+            style::TEXT,
             0.8,
         );
         if ctx.key_down(frost::KeyCode::Escape)
@@ -4550,7 +5405,7 @@ impl RackUi {
                 "No exposed parameters",
                 20.0,
                 500.0,
-                rgb(170, 164, 185),
+                style::CAPTION,
                 0.8,
             );
         }
@@ -4570,7 +5425,7 @@ impl RackUi {
                 short(&label, 22),
                 15.0,
                 550.0,
-                rgb(220, 215, 232),
+                style::TEXT,
                 0.8,
             );
             let normalized = if param.max > param.min {
@@ -4578,15 +5433,15 @@ impl RackUi {
             } else {
                 0.0
             };
-            ctx.rectangle(x, y - 10.0, half, 3.0, rgb(65, 57, 82), 0.8);
+            ctx.rectangle(x, y - 10.0, half, 3.0, style::PANEL, 0.8);
             ctx.circle(
                 x - half + 2.0 * half * normalized,
                 y - 10.0,
                 6.0,
                 if param.readonly {
-                    rgb(120, 115, 130)
+                    style::DISABLED
                 } else {
-                    rgb(103, 237, 175)
+                    style::GREEN
                 },
                 0.81,
             );
@@ -4597,7 +5452,7 @@ impl RackUi {
                 short(&param.text, 42),
                 14.0,
                 500.0,
-                rgb(220, 215, 232),
+                style::TEXT,
                 0.81,
             );
             if down
@@ -4623,7 +5478,7 @@ impl RackUi {
             short(&self.runtime.message, 85),
             14.0,
             500.0,
-            rgb(232, 163, 61),
+            style::AMBER,
             0.8,
         );
     }
@@ -4644,7 +5499,7 @@ fn draw_details(ctx: &mut Context, font: &Arc<[u8]>, card: &Card) {
     let half = (w / 2.0 - 16.0).min(330.0);
     let x = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
     let y = (my + 75.0).clamp(-h / 2.0 + 70.0, h / 2.0 - 70.0);
-    ctx.rectangle(x, y, half, 65.0, rgb(13, 10, 22), 0.9);
+    ctx.rectangle(x, y, half, 65.0, style::FLOAT, 0.9);
     for (i, row) in rows.iter().enumerate() {
         ctx.text(
             x,
@@ -4653,7 +5508,7 @@ fn draw_details(ctx: &mut Context, font: &Arc<[u8]>, card: &Card) {
             short(row, (half / 4.6) as usize),
             14.0,
             550.0,
-            rgb(230, 230, 234),
+            style::TEXT,
             0.91,
         );
     }
@@ -4676,6 +5531,74 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn a_tapped_control_z_is_read_once_and_shift_turns_it_into_redo() {
+        use crate::history::Direction;
+        use frost::KeyCode::{ControlLeft, ControlRight, Escape, KeyZ, ShiftLeft, ShiftRight};
+        use nice_common::chord::{Chord, Mods};
+        // What the rack owns is the mapping from its own key codes onto the
+        // chord; the rules the mapping is fed to — which press counts, that a
+        // repeat is not a second step, that shift turns the chord round — are
+        // tested where they live, in `nice_common::chord`.
+        let mut chord = Chord::default();
+        let mut ask =
+            |code, down, repeat| chord.key(RackUi::chord_key(code), down, repeat, Mods::NONE);
+        // Z on its own is a letter the rack has no use for, and so is any key
+        // the mapping does not know.
+        assert_eq!(ask(Escape, true, false), None);
+        assert_eq!(ask(KeyZ, true, false), None);
+        let _ = ask(KeyZ, false, false);
+        // The chord: either control, and either shift, and the release says
+        // nothing.
+        let _ = ask(ControlLeft, true, false);
+        assert_eq!(ask(KeyZ, true, false), Some(Direction::Undo));
+        assert_eq!(ask(KeyZ, false, false), None);
+        let _ = ask(ControlLeft, false, false);
+        let _ = ask(ControlRight, true, false);
+        let _ = ask(ShiftRight, true, false);
+        assert_eq!(ask(KeyZ, true, false), Some(Direction::Redo));
+        let _ = ask(KeyZ, false, false);
+        let _ = ask(ShiftRight, false, false);
+        let _ = ask(ShiftLeft, true, false);
+        let _ = ask(ControlRight, false, false);
+        let _ = ask(ControlLeft, true, false);
+        assert_eq!(ask(KeyZ, true, false), Some(Direction::Redo));
+        // Held keys repeat: one press is one step, however long it is held,
+        // and the key has to come up before the next press is a press.
+        assert_eq!(ask(KeyZ, true, true), None);
+        assert_eq!(ask(KeyZ, true, true), None);
+        let _ = ask(KeyZ, false, false);
+        // Letting go of shift leaves plain undo, and letting go of control
+        // takes the chord away again.
+        let _ = ask(ShiftLeft, false, false);
+        assert_eq!(ask(KeyZ, true, false), Some(Direction::Undo));
+        let _ = ask(KeyZ, false, false);
+        let _ = ask(ControlLeft, false, false);
+        assert_eq!(ask(KeyZ, true, false), None);
+    }
+
+    #[test]
+    fn the_command_key_answers_for_control() {
+        use frost::KeyCode::{KeyZ, SuperLeft, SuperRight};
+        use nice_common::chord::{Chord, Mods};
+        let mut chord = Chord::default();
+        let mut ask =
+            |code, down, repeat| chord.key(RackUi::chord_key(code), down, repeat, Mods::NONE);
+        let _ = ask(SuperLeft, true, false);
+        assert_eq!(
+            ask(KeyZ, true, false),
+            Some(crate::history::Direction::Undo),
+            "the Mac command key arms the chord, because that is where the thumb is"
+        );
+        let _ = ask(SuperLeft, false, false);
+        let _ = ask(KeyZ, false, false);
+        let _ = ask(SuperRight, true, false);
+        assert_eq!(
+            ask(KeyZ, true, false),
+            Some(crate::history::Direction::Undo)
+        );
+    }
+
     #[test]
     fn a_ring_drop_names_the_whole_fork_and_a_lane_drop_its_lane() {
         let stages = vec![
@@ -5018,11 +5941,39 @@ mod tests {
                 y: 0.0,
             },
         ];
-        let runs = wire_runs(&groups, &slots, None);
-        assert_eq!(runs.len(), 1);
+        let frame = Geometry {
+            slots: slots.to_vec(),
+            input: Slot {
+                id: INPUT_JACK,
+                x: -248.0,
+                y: 0.0,
+            },
+            output: Slot {
+                id: NodeId(MASTER_WIRE_KEY),
+                x: 496.0,
+                y: 0.0,
+            },
+            top: 200.0,
+            bottom: -150.0,
+            flow: 0.0,
+            max_vertical: 0.0,
+        };
+        let runs = wire_runs(&groups, &frame, None, &jacks(Channels::Stereo));
+        assert_eq!(runs.len(), 3);
+        // The rack's own cards end the chain like any other card, so the
+        // wire `IN` feeds and the one reaching `OUT` are runs too, measured
+        // from the same card edges as the gap between the pair.
         assert_eq!(
-            (runs[0].card, runs[0].x0, runs[0].x1, runs[0].y),
+            (runs[0].card, runs[0].to, runs[0].x0, runs[0].x1),
+            (INPUT_JACK, NodeId(1), -155.0, -93.0)
+        );
+        assert_eq!(
+            (runs[1].card, runs[1].x0, runs[1].x1, runs[1].y),
             (NodeId(1), 93.0, 155.0, 0.0)
+        );
+        assert_eq!(
+            (runs[2].card, runs[2].to, runs[2].x0, runs[2].x1),
+            (NodeId(2), NodeId(MASTER_WIRE_KEY), 341.0, 403.0)
         );
         let pick = |point: [f32; 2]| {
             target_at(
@@ -5065,8 +6016,7 @@ mod tests {
             })
         );
         // Inside a column but past the run's shoulder, the card's own
-        // gap answer rules: above the card is its fork, and a card's own
-        // stub is never a landing: dragging one of the pair leaves no run.
+        // gap answer rules: above the card is its fork.
         assert_eq!(
             pick([40.0, 70.0]),
             Some(Target {
@@ -5075,7 +6025,143 @@ mod tests {
                 side: Side::Above
             })
         );
-        assert!(wire_runs(&groups, &slots, Some(NodeId(1))).is_empty());
+        // A card's own stub is never a landing: dragging the head card
+        // takes the wire it fed with it, and the pair's run closes too —
+        // but the tail's run into `OUT` is a gap of its own and stays open.
+        let dragging_head = wire_runs(&groups, &frame, Some(NodeId(1)), &jacks(Channels::Stereo));
+        assert_eq!(dragging_head.len(), 1);
+        assert_eq!(
+            (dragging_head[0].card, dragging_head[0].to),
+            (NodeId(2), NodeId(MASTER_WIRE_KEY))
+        );
+    }
+    #[test]
+    fn the_gap_before_the_racks_own_out_card_is_a_gap_like_any_other() {
+        // The chain's last wire runs into the rack's own `OUT` card. Its
+        // bar belongs at that gap's own midpoint, exactly like the bar
+        // between two cards, and the hover that opens it is the same one
+        // that opens any other serial gap — the end of the chain is not a
+        // special case.
+        let groups = vec![spanning(&[&[1]])];
+        let layout = geometry(&groups, 1040.0, 580.0, 0.0, 0.0);
+        let runs = wire_runs(&groups, &layout, None, &jacks(Channels::Stereo));
+        assert_eq!(runs.len(), 2);
+        let (head, last) = (runs[0], runs[1]);
+        let card = layout.slots[0];
+        assert_eq!((head.card, head.to), (INPUT_JACK, card.id));
+        assert_eq!((last.card, last.to), (card.id, NodeId(MASTER_WIRE_KEY)));
+        let slot = layout.slots.iter().find(|slot| slot.id == card.id).unwrap();
+        let point = serial_drop_point(
+            &Target {
+                scope: None,
+                card: card.id,
+                side: Side::Right,
+            },
+            slot,
+            &runs,
+        );
+        assert_eq!(point, [(last.x0 + last.x1) / 2.0, card.y]);
+        // The bar stands in the open wire, clear of both cards.
+        assert!(point[0] > slot.x + CARD_WIDTH / 2.0);
+        assert!(point[0] < layout.output.x - CARD_WIDTH / 2.0);
+        let zones = DropZones {
+            joins: &[],
+            runs: &runs,
+        };
+        assert_eq!(
+            target_at(
+                Some(point),
+                &layout.slots,
+                None,
+                &zones,
+                layout.top,
+                layout.bottom,
+                1040.0,
+            ),
+            Some(Target {
+                scope: None,
+                card: card.id,
+                side: Side::Right
+            })
+        );
+        // And its mirror at the head of the chain: the wire from `IN` seats
+        // a card to the left of the one it reaches.
+        let point = serial_drop_point(
+            &Target {
+                scope: None,
+                card: card.id,
+                side: Side::Left,
+            },
+            slot,
+            &runs,
+        );
+        assert_eq!(point, [(head.x0 + head.x1) / 2.0, card.y]);
+        assert_eq!(
+            target_at(
+                Some(point),
+                &layout.slots,
+                None,
+                &zones,
+                layout.top,
+                layout.bottom,
+                1040.0,
+            ),
+            Some(Target {
+                scope: None,
+                card: card.id,
+                side: Side::Left
+            })
+        );
+    }
+    #[test]
+    fn an_empty_racks_one_wire_is_a_gap_like_any_other() {
+        // With nothing on it the rack still draws the single wire that joins
+        // `IN` to `OUT`, and that wire is where a rack's first plugin lands:
+        // it offers one run, its bar stands at the wire's own midpoint, and
+        // the pick answers with the chain — an empty rack has no lane to open
+        // a parallel around.
+        let groups: Vec<Vec<GuiLane>> = Vec::new();
+        let layout = geometry(&groups, 1040.0, 580.0, 0.0, 0.0);
+        let runs = wire_runs(&groups, &layout, None, &jacks(Channels::Stereo));
+        assert_eq!(runs.len(), 1);
+        let run = runs[0];
+        assert_eq!((run.card, run.to), (INPUT_JACK, NodeId(MASTER_WIRE_KEY)));
+        assert_eq!(run.x0, layout.input.x + CARD_WIDTH / 2.0);
+        assert_eq!(run.x1, layout.output.x - CARD_WIDTH / 2.0);
+        assert_eq!(run.y, layout.flow);
+        let target = Target {
+            scope: None,
+            card: NodeId(MASTER_WIRE_KEY),
+            side: Side::Left,
+        };
+        let point = serial_drop_point(&target, &layout.output, &runs);
+        // The same rule as every other gap: the bar stands midway along the
+        // open wire, not beside the card it is aimed at.
+        assert_eq!(point, [(run.x0 + run.x1) / 2.0, layout.flow]);
+        assert_eq!(point[0], (layout.input.x + layout.output.x) / 2.0);
+        assert!(point[0] > layout.input.x + CARD_WIDTH / 2.0);
+        assert!(point[0] < layout.output.x - CARD_WIDTH / 2.0);
+        let zones = DropZones {
+            joins: &[],
+            runs: &runs,
+        };
+        let pick = |point: [f32; 2]| {
+            target_at(
+                Some(point),
+                &layout.slots,
+                None,
+                &zones,
+                layout.top,
+                layout.bottom,
+                1040.0,
+            )
+        };
+        assert_eq!(pick(point), Some(target));
+        // Anywhere along the wire, level with it, the chain answer stands.
+        assert_eq!(pick([run.x0 + 8.0, run.y]), Some(target));
+        // And so it stands by the shoulder, which elsewhere opens a parallel.
+        assert_eq!(pick([point[0], run.y + 26.0]), Some(target));
+        assert_eq!(pick([point[0], run.y - 26.0]), Some(target));
     }
     #[test]
     fn parallel_cards_are_stacked_and_stages_remain_left_to_right() {
@@ -5406,8 +6492,14 @@ mod tests {
         let inwards = covers(MeterPos::MasterIn);
         assert_eq!(
             inwards.len(),
-            11,
-            "itself, every wire, the output jack's meter, and the output"
+            12,
+            "itself, the `IN` jack's own meter, every wire, the output jack's \
+             meter, and the output"
+        );
+        assert!(
+            inwards.contains(&MeterPos::Wire(INPUT_JACK.0, true)),
+            "the capture is metered twice over, and a clip acknowledged on the \
+             panel face must not stay red on the canvas face"
         );
         for id in [1, 3, 5, 7] {
             assert!(inwards.contains(&MeterPos::Wire(id, false)));
@@ -5423,10 +6515,44 @@ mod tests {
         );
     }
     #[test]
+    fn the_input_jack_meter_answers_for_the_rack_it_feeds() {
+        // The same reading as the panel meter above, standing on the canvas
+        // where the operator is looking. Clicking it used to clear itself and
+        // the output only, because the `IN` jack is not one of the cards the
+        // chain is read from, so the rack stayed red stage after stage with a
+        // clip the operator had just acknowledged.
+        let inwards = covers(MeterPos::Wire(INPUT_JACK.0, true));
+        assert_eq!(
+            inwards,
+            vec![
+                MeterPos::Wire(INPUT_JACK.0, true),
+                MeterPos::MasterIn,
+                MeterPos::Wire(1, false),
+                MeterPos::Wire(1, true),
+                MeterPos::Wire(3, false),
+                MeterPos::Wire(3, true),
+                MeterPos::Wire(5, false),
+                MeterPos::Wire(5, true),
+                MeterPos::Wire(7, false),
+                MeterPos::Wire(7, true),
+                MeterPos::Wire(MASTER_WIRE_KEY, false),
+                MeterPos::MasterOut,
+            ],
+            "everything the capture reaches answers for it, in signal order"
+        );
+        // And the other direction of the same rule: a clip made inside a card
+        // never went upstream, so the jack keeps its report.
+        assert!(
+            !covers(MeterPos::Wire(3, true)).contains(&MeterPos::Wire(INPUT_JACK.0, true)),
+            "the `IN` jack is before card 3, so it never carried that clip"
+        );
+    }
+    #[test]
     fn no_meter_is_answered_for_twice() {
         for from in [
             MeterPos::MasterIn,
             MeterPos::MasterOut,
+            MeterPos::Wire(INPUT_JACK.0, true),
             MeterPos::Wire(1, false),
             MeterPos::Wire(3, true),
             MeterPos::Wire(7, false),
@@ -5675,7 +6801,7 @@ mod tests {
     #[test]
     fn a_minimised_meter_colours_itself_against_the_gate() {
         use std::collections::BTreeMap;
-        let wire = rgb(107, 114, 128);
+        let wire = style::WIRE;
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
         watch_wires(&mut meters, [5], |_, _| None, |_| None, |_, _| false, 0);
         // Nothing has been played through the rack: a meter that never heard a
@@ -5791,7 +6917,7 @@ mod tests {
     #[test]
     fn a_wire_left_open_wears_amber_and_a_clip_outranks_it() {
         use std::collections::BTreeMap;
-        let wire = rgb(107, 114, 128);
+        let wire = style::WIRE;
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
         watch_wires(&mut meters, [5], |_, _| None, |_| None, |_, side| !side, 0);
         // Grey is what a wire that is passing nothing has always looked like, so
@@ -6446,6 +7572,395 @@ mod tests {
             width_runs(0.0, 400.0, 1, 30.0, &[narrow, wide], &BTreeMap::new()),
             vec![(0.0, 150.0, 1), (150.0, 260.0, 2), (260.0, 400.0, 1)],
             "the cuts follow the circles left to right, whatever order the marks came in"
+        );
+    }
+
+    /// The jacks of a test rack: `IN` hands out `input` and no card stands on
+    /// the canvas to hand out anything else. The geometry tests are about
+    /// where a card lands; the width tests say what its wire carries.
+    fn jacks(input: Channels) -> BTreeMap<NodeId, Channels> {
+        hands_out(&[], input)
+    }
+
+    /// The jacks of the two-card test rack, wearing what the conversion seated
+    /// between them says they hand out: `IN` and card 3 pass stereo along, card
+    /// 1 hands out the mono the circle then makes stereo.
+    fn card_jacks() -> BTreeMap<NodeId, Channels> {
+        [
+            (INPUT_JACK, Channels::Stereo),
+            (NodeId(1), Channels::Mono),
+            (NodeId(3), Channels::Stereo),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// An empty rack: its one wire, and the one conversion the default route
+    /// hands it. Every test here is about where on that wire a card may land,
+    /// so the numbers are read off the layout rather than repeated by hand.
+    fn empty_rack() -> (Geometry, Vec<WireRun>, Vec<WidthMark>) {
+        let groups: Vec<Vec<GuiLane>> = Vec::new();
+        let frame = geometry(&groups, 1040.0, 580.0, 0.0, 0.0);
+        let runs = wire_runs(&groups, &frame, None, &jacks(Channels::Mono));
+        let marks = width_marks(
+            &[conversion(9, Channels::Mono, Channels::Stereo, None, None)],
+            &groups,
+            &frame,
+        );
+        (frame, runs, marks)
+    }
+    /// What an aim level with the empty rack's wire answers as: the rack's
+    /// own wire, read as `target_at` reads it — landing before the master
+    /// wire it ends at.
+    fn the_racks_wire() -> Target {
+        Target {
+            scope: None,
+            card: NodeId(MASTER_WIRE_KEY),
+            side: Side::Left,
+        }
+    }
+    /// An aim level with a wire, landing on the serial slot beside a card —
+    /// exactly what hovering the wire, or that card's face on that side,
+    /// answers as.
+    fn beside(card: u64, side: Side) -> Target {
+        Target {
+            scope: None,
+            card: NodeId(card),
+            side,
+        }
+    }
+    #[test]
+    fn the_left_half_of_an_empty_wire_wants_what_the_wire_carries() {
+        let (frame, runs, marks) = empty_rack();
+        let run = runs[0];
+        let offsets = BTreeMap::new();
+        let at = marks[0].centre(&offsets)[0];
+        let aimed = chain_split(
+            &the_racks_wire(),
+            Some([run.x0 + 20.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("the half before the circle is a landing of its own");
+        // Left of the circle is upstream of the conversion: the card seated
+        // there has to take what `IN` hands out, which is what the wire itself
+        // carries into the circle.
+        assert_eq!(aimed.0, Channels::Mono);
+        assert!(
+            aimed.1[0] > run.x0 && aimed.1[0] < at,
+            "inside its own half"
+        );
+        assert_eq!(aimed.1[1], frame.flow, "level with the wire, as ever");
+    }
+    #[test]
+    fn the_two_halves_of_an_empty_wire_are_two_landings_apart() {
+        let (frame, runs, marks) = empty_rack();
+        let run = runs[0];
+        let offsets = BTreeMap::new();
+        let at = marks[0].centre(&offsets)[0];
+        let left = chain_split(
+            &the_racks_wire(),
+            Some([run.x0 + 20.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("the half before the circle");
+        let right = chain_split(
+            &the_racks_wire(),
+            Some([run.x1 - 20.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("the half beyond it");
+        // Right of the circle is downstream, where the wire carries what the
+        // conversion made: an aim either side asks for a different card, and
+        // says so by standing its bar on that side.
+        assert_eq!((left.0, right.0), (Channels::Mono, Channels::Stereo));
+        assert_ne!(left.1, right.1, "two aims, two bars");
+        assert!(left.1[0] < at && right.1[0] > at);
+        assert_eq!((left.1[1], right.1[1]), (frame.flow, frame.flow));
+    }
+    /// A wire with no circle on it carries one width from end to end, and an
+    /// aim on it is a promise about that width. This rack's `IN` hands out
+    /// mono, so a card aimed at its wire is asked to take mono: that is how a
+    /// door that knows mono comes to wear it, instead of being refused for the
+    /// very wire it was aimed at.
+    #[test]
+    fn a_wire_carrying_no_circle_still_carries_its_own_width() {
+        let (frame, runs, marks) = empty_rack();
+        let run = runs[0];
+        let offsets = BTreeMap::new();
+        assert_eq!(run.width, Some(Channels::Mono), "IN hands out mono");
+        // A route whose widths already match hands the rack nothing to draw,
+        // so its wire has no circle and no halves to tell apart: the landing
+        // stays the single middle of the run it always was.
+        let plain = chain_split(
+            &the_racks_wire(),
+            Some([run.x0 + 20.0, frame.flow]),
+            &runs,
+            &[],
+            &offsets,
+        )
+        .expect("a wire with a width to name is an aim with a promise");
+        assert_eq!(plain.0, Channels::Mono, "the width the wire carries");
+        assert_eq!(
+            plain.1,
+            [(run.x0 + run.x1) / 2.0, frame.flow],
+            "the middle of the run, as ever"
+        );
+        // A pointer that never settled over the rack is no aim, and neither is
+        // one aimed at anybody else's wire.
+        assert_eq!(
+            chain_split(&the_racks_wire(), None, &runs, &marks, &offsets),
+            None
+        );
+        let elsewhere = Target {
+            scope: None,
+            card: NodeId(1),
+            side: Side::Left,
+        };
+        assert_eq!(
+            chain_split(
+                &elsewhere,
+                Some([run.x0 + 20.0, frame.flow]),
+                &runs,
+                &marks,
+                &offsets
+            ),
+            None
+        );
+    }
+    #[test]
+    fn a_circle_dragged_along_its_wire_takes_its_two_halves_with_it() {
+        let (frame, runs, marks) = empty_rack();
+        let run = runs[0];
+        let mut offsets = BTreeMap::new();
+        offsets.insert(marks[0].id, 60.0);
+        let at = marks[0].centre(&offsets)[0];
+        assert!(
+            at > marks[0].centre(&BTreeMap::new())[0],
+            "the nudge slid the circle along its wire"
+        );
+        for (from, want) in [
+            (run.x0 + 4.0, Channels::Mono),
+            (run.x1 - 4.0, Channels::Stereo),
+        ] {
+            let aimed = chain_split(
+                &the_racks_wire(),
+                Some([from, frame.flow]),
+                &runs,
+                &marks,
+                &offsets,
+            )
+            .expect("a slid circle leaves both halves of the wire room to aim at");
+            assert_eq!(aimed.0, want);
+            assert!(
+                aimed.1[0] > run.x0 && aimed.1[0] < run.x1,
+                "still on the wire"
+            );
+            let its_own_half = if want == Channels::Mono {
+                aimed.1[0] < at
+            } else {
+                aimed.1[0] > at
+            };
+            assert!(its_own_half, "and on its own side of the slid circle");
+        }
+    }
+    /// The words a refused landing is answered with, which are the engine's
+    /// own: `refuse` puts the card's name into the sentence the graph
+    /// refused for. `wire` is the width the graph could not hand to the card
+    /// and `wants` the width the card carries; swap the two and this says so.
+    #[test]
+    fn a_refused_landing_is_said_in_the_engines_own_words_about_the_aimed_wire() {
+        use crate::runtime::WidthConflict;
+        let refused = WidthConflict {
+            card: NodeId(9),
+            wire: Channels::Stereo,
+            wants: Channels::Mono,
+        };
+        assert_eq!(
+            refused.message(Some("Reverb")),
+            "Reverb needs a mono input — the wire feeding it is stereo"
+        );
+        // A card whose name never arrived still gets a line nobody has to guess
+        // the subject of.
+        assert_eq!(
+            refused.message(None).replace("This card", "Reverb"),
+            refused.message(Some("Reverb"))
+        );
+    }
+
+    /// One card on a rack whose route asks for more than `IN` carries: the
+    /// graph gives birth to its conversion where the card's output meets the
+    /// stereo `OUT`, so the circle stands on the tail wire — the same split,
+    /// on the same rule, as any other wire's.
+    fn one_card_with_a_widening_tail() -> (Geometry, Vec<WireRun>, Vec<WidthMark>) {
+        let (frame, stages) = placed(&[spanning(&[&[1]])]);
+        let runs = wire_runs(&stages, &frame, None, &jacks(Channels::Stereo));
+        let marks = width_marks(
+            &[conversion(
+                9,
+                Channels::Mono,
+                Channels::Stereo,
+                Some(1),
+                None,
+            )],
+            &stages,
+            &frame,
+        );
+        (frame, runs, marks)
+    }
+    #[test]
+    fn the_tail_wire_of_a_populated_chain_splits_like_any_other_wire() {
+        let (frame, runs, marks) = one_card_with_a_widening_tail();
+        let offsets = BTreeMap::new();
+        let run = *runs
+            .iter()
+            .find(|run| run.card == NodeId(1))
+            .expect("the wire from the card out to the master");
+        let at = marks[0].centre(&offsets)[0];
+        assert!(
+            run.x0 < at && at < run.x1,
+            "the circle stands on that wire, between its ends"
+        );
+        // The head wire and the tail wire are both in play now; the aim names
+        // the tail one by its side of the card, and only the circle standing
+        // on that wire cuts it.
+        let left = chain_split(
+            &beside(1, Side::Right),
+            Some([run.x0 + 2.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("between the card and its conversion is a landing");
+        let right = chain_split(
+            &beside(1, Side::Right),
+            Some([run.x1 - 2.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("between the conversion and the `OUT` is a landing");
+        assert_eq!((left.0, right.0), (Channels::Mono, Channels::Stereo));
+        assert!(left.1[0] < at && right.1[0] > at, "each bar in its half");
+    }
+    #[test]
+    fn the_head_wire_of_a_populated_chain_splits_like_any_other_wire() {
+        // The mirror image, with the circle born at the head instead of the
+        // tail: the head wire splits on the same rule, answering to an aim
+        // that lands before the card.
+        let (frame, stages) = placed(&[spanning(&[&[1]])]);
+        let runs = wire_runs(&stages, &frame, None, &jacks(Channels::Stereo));
+        let marks = width_marks(
+            &[conversion(
+                9,
+                Channels::Mono,
+                Channels::Stereo,
+                None,
+                Some(1),
+            )],
+            &stages,
+            &frame,
+        );
+        let offsets = BTreeMap::new();
+        let run = *runs
+            .iter()
+            .find(|run| run.card == INPUT_JACK)
+            .expect("the wire from the `IN` jack to the card");
+        let at = marks[0].centre(&offsets)[0];
+        assert!(run.x0 < at && at < run.x1);
+        let left = chain_split(
+            &beside(1, Side::Left),
+            Some([run.x0 + 2.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("the half the `IN` jack feeds");
+        let right = chain_split(
+            &beside(1, Side::Left),
+            Some([run.x1 - 2.0, frame.flow]),
+            &runs,
+            &marks,
+            &offsets,
+        )
+        .expect("the half the conversion hands to the card");
+        assert_eq!((left.0, right.0), (Channels::Mono, Channels::Stereo));
+        assert!(left.1[0] < at && right.1[0] > at);
+    }
+    #[test]
+    fn a_wire_between_two_cards_splits_and_its_neighbours_do_not() {
+        // The circle stands on the wire between card 1 and card 3. The aim
+        // may name that wire from either end — after card 1 or before card
+        // 3 — and finds the same two halves; the head and tail wires, which
+        // carry no circle, keep the single landing they always had and report
+        // the one width each really has.
+        let (frame, stages) = placed(&[spanning(&[&[1, 3]])]);
+        let runs = wire_runs(&stages, &frame, None, &card_jacks());
+        let marks = width_marks(
+            &[conversion(
+                9,
+                Channels::Mono,
+                Channels::Stereo,
+                Some(1),
+                Some(3),
+            )],
+            &stages,
+            &frame,
+        );
+        let offsets = BTreeMap::new();
+        let run = *runs
+            .iter()
+            .find(|run| run.card == NodeId(1) && run.to == NodeId(3))
+            .expect("the wire between the two cards");
+        let at = marks[0].centre(&offsets)[0];
+        assert!(run.x0 < at && at < run.x1, "seated between the cards");
+        for target in [beside(1, Side::Right), beside(3, Side::Left)] {
+            let aimed = chain_split(
+                &target,
+                Some([run.x0 + 2.0, frame.flow]),
+                &runs,
+                &marks,
+                &offsets,
+            );
+            assert_eq!(
+                aimed.map(|(want, _)| want),
+                Some(Channels::Mono),
+                "the wire before the circle, aimed from {:?}",
+                target.side
+            );
+        }
+        // The head wire carries no circle, so it carries one width end to end
+        // and an aim on it promises that width: what the rack's `IN` hands out.
+        assert_eq!(
+            chain_split(
+                &beside(1, Side::Left),
+                Some([frame.input.x + CARD_WIDTH / 2.0 + 2.0, frame.flow]),
+                &runs,
+                &marks,
+                &offsets,
+            )
+            .map(|(want, _)| want),
+            Some(Channels::Stereo),
+            "the head wire carries what `IN` hands out"
+        );
+        // And so does the tail: what the last card hands out is what the wire
+        // into `OUT` offers the card aimed at it.
+        assert_eq!(
+            chain_split(
+                &beside(3, Side::Right),
+                Some([run.x1 + 20.0, frame.flow]),
+                &runs,
+                &marks,
+                &offsets,
+            )
+            .map(|(want, _)| want),
+            Some(Channels::Stereo),
+            "the tail wire carries what card 3 hands out"
         );
     }
 }

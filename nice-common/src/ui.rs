@@ -21,9 +21,13 @@ pub enum Field {
     OutputBuffer,
     Rate,
     OutputRate,
+    /// The route's alignment slack: the one declared budget that feeds the
+    /// monitor's cushion, the input freshness limit, and the dropout
+    /// re-prime depth. If a user accepts 10 ms, the pipeline may queue 10 ms.
+    Latency,
     Extra(usize),
 }
-const AUDIO_ROWS: [(&str, Field); 11] = [
+const AUDIO_ROWS: [(&str, Field); 12] = [
     ("Backend", Field::Backend),
     ("Input device", Field::Input),
     ("Input channel", Field::InputCh),
@@ -35,6 +39,7 @@ const AUDIO_ROWS: [(&str, Field); 11] = [
     ("Output buffer size", Field::OutputBuffer),
     ("Input sample rate", Field::Rate),
     ("Output sample rate", Field::OutputRate),
+    ("Input latency", Field::Latency),
 ];
 /// Which half of a device's settings one page shows.
 ///
@@ -63,7 +68,12 @@ impl PageScope {
             Self::All => true,
             Self::Input => matches!(
                 field,
-                Field::Backend | Field::Input | Field::InputCh | Field::InputBuffer | Field::Rate
+                Field::Backend
+                    | Field::Input
+                    | Field::InputCh
+                    | Field::InputBuffer
+                    | Field::Rate
+                    | Field::Latency
             ),
             Self::Output => matches!(
                 field,
@@ -484,6 +494,9 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
                 })
                 .map(rate),
             Field::OutputRate => self.snapshot.default_output_rate.map(rate),
+            // The application's own default, not the driver's: the row still
+            // earns its "default" marker so an unset draft says so plainly.
+            Field::Latency => Some(crate::settings::OUR_INPUT_LATENCY_DEFAULT.to_string()),
             Field::InputBuffer | Field::OutputBuffer => {
                 self.buffer_default(field).map(|v| v.to_string())
             }
@@ -508,6 +521,16 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
         if matches!(field, Field::Rate | Field::OutputRate) {
             let raw = self.default_raw(field);
             return (!raw.is_empty()).then(|| format!("{raw} Hz"));
+        }
+        if field == Field::Latency {
+            // Seconds are how it is stored; milliseconds are how it is said.
+            let raw = self.default_raw(field);
+            return (!raw.is_empty()).then(|| {
+                format!(
+                    "{} ms",
+                    (raw.parse::<f32>().unwrap_or(0.0) * 1e3).round() as u32
+                )
+            });
         }
         let raw = self.default_raw(field);
         (!raw.is_empty()).then_some(raw)
@@ -564,6 +587,14 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             .collect(),
             Field::SecondDevice => self.second_device_rows(),
             Field::SecondOutput => self.second_output_rows(),
+            // The route's declared slack, in whole milliseconds: a number a
+            // driver cannot report and an application should still be asked
+            // about, because everything that skips, re-primes, or queues is
+            // sized from it.
+            Field::Latency => [0.002f32, 0.005, 0.010, 0.020, 0.050]
+                .into_iter()
+                .map(|v| (format!("{} ms", (v * 1e3).round() as u32), v.to_string()))
+                .collect(),
             Field::Extra(i) => self.extras[i].options.clone(),
         };
         // The default row keeps its natural place in the snapshot order: a
@@ -609,6 +640,7 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             Field::OutputRate => self.draft.output_sample_rate.map(rate),
             Field::InputBuffer => self.draft.period_size.map(|v| v.to_string()),
             Field::OutputBuffer => self.draft.output_period_size.map(|v| v.to_string()),
+            Field::Latency => self.draft.input_latency.map(|v| v.to_string()),
             Field::Extra(i) => self.extras[i].current.clone(),
         }
         .unwrap_or_else(|| self.default_raw(field))
@@ -764,6 +796,7 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             Field::OutputBuffer => {
                 self.draft.output_period_size = value.and_then(|v| v.parse().ok())
             }
+            Field::Latency => self.draft.input_latency = value.and_then(|v| v.parse().ok()),
             Field::Extra(i) => {
                 self.open_dropdown = None;
                 self.list_scroll = 0.0;
@@ -1233,21 +1266,17 @@ fn clip(text: &str, max: usize) -> String {
         text.into()
     }
 }
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-const FG: Color = rgb(235, 230, 241);
-const DIM: Color = rgb(170, 164, 183);
-const GREEN: Color = rgb(103, 237, 175);
-const AMBER: Color = rgb(250, 190, 115);
-const TRACK: Color = rgb(65, 57, 82);
-const HOVER: Color = rgb(83, 73, 106);
-const MENU_BG: Color = rgb(45, 39, 59);
+// The settings page draws with palette roles now (`style`); these names stay
+// as the file heard them, bound to what they are. `MENU_BG` moves to `FLOAT`:
+// the popup ground this page guessed at a page-tint, and every dropdown the
+// operator actually opens was already the near-black the floating layer uses.
+const FG: Color = crate::style::TEXT;
+const DIM: Color = crate::style::CAPTION;
+const GREEN: Color = crate::style::GREEN;
+const AMBER: Color = crate::style::AMBER;
+const TRACK: Color = crate::style::PANEL;
+const HOVER: Color = crate::style::PANEL_HOVER;
+const MENU_BG: Color = crate::style::FLOAT;
 
 fn clip_port(s: &str, n: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -1314,6 +1343,32 @@ mod tests {
         assert_eq!(p.rows(Field::InputCh).0[0].0, "—");
         p.snapshot.input_channels = None;
         assert_eq!(p.rows(Field::InputCh).0.len(), 1);
+    }
+    #[test]
+    fn latency_offers_whole_milliseconds_and_stores_seconds() {
+        let mut p = panel();
+        let (rows, default) = p.rows(Field::Latency);
+        assert_eq!(default, "0.005");
+        // The app default rides its natural place mid-list, labelled as the
+        // default it is; the rest keep the offered order.
+        assert_eq!(
+            rows,
+            vec![
+                ("2 ms".into(), "0.002".into()),
+                ("5 ms".into(), "0.005".into()),
+                ("10 ms".into(), "0.01".into()),
+                ("20 ms".into(), "0.02".into()),
+                ("50 ms".into(), "0.05".into()),
+            ]
+        );
+        // Accepting ten milliseconds lets the pipeline queue ten.
+        p.pick(Field::Latency, 2);
+        assert_eq!(p.draft.input_latency, Some(0.01));
+        assert_eq!(p.selected_index(Field::Latency), 2);
+        // Following the default row stores nothing, and means the default.
+        p.pick(Field::Latency, 1);
+        assert_eq!(p.draft.input_latency, None);
+        assert_eq!(p.selected_index(Field::Latency), 1);
     }
     #[test]
     fn an_in_list_default_does_not_jump_to_the_top_of_the_dropdown() {
@@ -1561,7 +1616,7 @@ mod tests {
         let mut p = panel();
         assert!(!names(&p).contains(&"Second output".to_string()));
         assert!(!names(&p).contains(&"Second device".to_string()));
-        assert_eq!(names(&p).len(), 9);
+        assert_eq!(names(&p).len(), 10);
         p.draft.backend = Some("asio".into());
         assert_eq!(
             names(&p),
@@ -1577,6 +1632,7 @@ mod tests {
                 "Output buffer size",
                 "Input sample rate",
                 "Output sample rate",
+                "Input latency",
             ]
         );
         // The driver is named before the channel that rides on it, and the pair
@@ -1694,7 +1750,8 @@ mod tests {
                 Field::Input,
                 Field::InputCh,
                 Field::InputBuffer,
-                Field::Rate
+                Field::Rate,
+                Field::Latency
             ]
         );
         // The rewrite names JACK's ports, and it has to follow the rows here
@@ -1706,11 +1763,12 @@ mod tests {
                 "Input source",
                 "Input channel",
                 "Input buffer size",
-                "Input sample rate"
+                "Input sample rate",
+                "Input latency"
             ]
         );
         // The application's own row is not about either card.
-        assert_eq!(audio, 5, "every row on a card page is an audio row");
+        assert_eq!(audio, 6, "every row on a card page is an audio row");
         p.scope = PageScope::Output;
         let (rows, audio) = p.page_rows();
         assert_eq!(
@@ -1745,13 +1803,13 @@ mod tests {
             current: None,
         });
         let (rows, audio) = p.page_rows();
-        // Nine, not eleven: the two copy rows are ASIO's own and a Core Audio
+        // Ten, not twelve: the two copy rows are ASIO's own and a Core Audio
         // page has no second driver to hand channels out to.
-        assert_eq!((audio, rows.len()), (9, 10));
+        assert_eq!((audio, rows.len()), (10, 11));
         assert_eq!(rows[audio], ("Meter gate (dB)".into(), Field::Extra(0)));
         p.draft.backend = Some("asio".into());
         let (rows, audio) = p.page_rows();
-        assert_eq!((audio, rows.len()), (11, 12));
+        assert_eq!((audio, rows.len()), (12, 13));
         // A scoped page drops them too: they belong to the whole device. The
         // ASIO copy rows stay, since they route the playback side.
         p.scope = PageScope::Output;

@@ -20,11 +20,11 @@ name = "Nice Pi-Fase"
 [nice-echo]
 name = "Nice Echo"
 
-[nice-ecomplex]
-name = "Nice Ecomplex"
-
-[nice-clone]
-name = "Nice Clone"
-
 [nice-dist]
 name = "Nice Dist"
+
+[nice-eq]
+name = "Nice Eq"
+
+[nice-gate]
+name = "Nice Gate"

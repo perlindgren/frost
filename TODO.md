@@ -470,29 +470,168 @@ table rather than an edit spread across every panel in the workspace.
   could not drift apart. That works for one colour and one crate; it is not a
   theme, and the next such colour will be argued again.
 
-**What already stands.** Colour is already a parameter in exactly one place, and
-it is the shape the rest wants: `PeakMeter::draw` takes `main` and its
-`MeterColors` (`nice-common/src/meter.rs:177`) puts it in the bar slot, so a
-meter's level colour is supplied rather than known — the rack passes `LEVEL`,
-which is `nice_common::knob::GREEN`. `nice-common/src/knob.rs:34-47` is a public
-palette, seven names shared by the whole knob family, and it is the only place a
-colour has been promoted out of the file that uses it. The immediate-mode
+**The census landed (December 2026).** The roles exist: `nice_common::style` is a
+`Palette` of nineteen fields, the dark skin is one const value of it, and the
+nineteen names are published as consts bound to that skin so today's call sites
+— which live in `const` contexts — compile unchanged while the seam stays open.
+`knob`'s seven names (`nice-common/src/knob.rs`) forward through it, and the
+sweep went crate by crate: nice-common's four private tables resolved to the
+majority value (the settings page's popup ground moved to the near-black every
+real dropdown already used; the dropdown's and tuner's second-generation green,
+amber and off-white retired to the house pair), the tuner's whole hex palette
+became role bindings, nice-nam's eighteen unnamed literals got names and lost
+their runtime `rgb`, and the rack rebound every one of its sixty — dropping two
+of its three ambers into one voice on the way. The twelve numbers the census
+first left as one crate's own art were then each asked one question — *would
+this change under a light skin?* — and eleven answered yes: a paused plate, a
+dragged card, a plot's floor and hairlines, a wire one lift for the pointer,
+even the grey of an absent undo arrow. They are roles now too (`CARD_PAUSED`,
+`CARD_DRAG`, `PLOT`, `PLOT_HOVER`, `GRID`, `WIRE_HOVER`, `TICK_CLIP`,
+`PEAK_HOLD`, `TRIM_LINE`, `CLIP_TRACK_HOVER`, `DELETE_INK`, `EMPTY`), each
+still drawn by exactly one crate but skinned with every other colour — a
+single-crate owner was never a reason to opt out of the theme. Eleven
+copy-pasted helpers are one: the echo keeps its `rgb` for the magic-eye tube's
+face, the workspace's single colour that declines every skin because it
+pictures a physical thing, commented so where it lives. The table tests what
+words cannot: the inks rank down to absence, the surfaces climb, the states sit
+where they must (a hovered wire lifts toward `LIVE` but never out-shines it, a
+dragged plate flies above every resting one and below the face the pointer
+answers to, the trim line out-shines every ink on its track), the signals are
+three glances
+apart, and the one deliberate tie (`BORE` and `CARD` pitch as one number in the
+dark skin) is pinned so the skin that separates them must say so in the diff.
+`LEVEL` stays as the rack's name for the level slot, now spelled
+`nice_common::style::GREEN`; the colour a stub brightens to and the bar it
+stands for cannot drift, which was the point of naming it. The immediate-mode
 discipline does the rest of the work: a skin is data read once per frame, so
 nothing cached has to be invalidated when the table changes.
 
-**What to build.** First the roles, before any second theme: one struct of names
-a widget can ask for — surface, bore, ink, dim, level, warning, clip, menu —
-living beside `knob`'s constants, with those constants re-exported through it so
-existing callers keep compiling. Then the boring census, one crate at a time:
-every literal becomes a role, and the four private tables inside nice-common are
-resolved as they are found, keeping whichever value the screen actually shows and
-saying so in the commit. Then a theme is a second value of that struct, chosen in
-the settings panel that already hosts the rack preferences and persisted by the
-`Settings<P>` that already carries them. The test writes itself once the table
-exists: build two themes whose roles are all distinct numbers and assert that a
-widget asked for the role it used, which no amount of per-file `rgb` can be made
-to answer. Nothing here needs a dependency — a palette is a struct of `Color`,
-and `Color` is already one of ours.
+**What to build.** A theme is now a second value of `Palette` — but a live one,
+not a second const: the settings panel that already hosts the rack preferences
+picks it, `Settings<P>` persists it, and the drawing code reads the chosen value
+where it today reads the consts (the consts' definition site is the one seam the
+census deliberately left standing). The test writes itself once two skins exist:
+build two themes whose roles are all distinct numbers and assert that a widget
+asked for the role it used, which no amount of per-file `rgb` can be made to
+answer. An accessible skin and a host-chrome skin are then tables, not sweeps.
+Nothing here needs a dependency — a palette is a struct of `Color`, and `Color`
+is already one of ours.
+
+## Panel plumbing the plugins still copy (the survey after the meter feed)
+
+**The possibility.** A December 2026 survey compared `nice-echo` against the six sibling
+panels (wah, phase, dist, pi-face, eq, nam) file by file to find what should exist once.
+The largest finding — the meter plumbing, five shared-state fields, the publish block at
+the end of every `process()`, and the live/dB/tick block in every `ui.rs`, seven copies
+of the same ~45 lines — has since landed as `nice_common::meter::feed` (`MeterCells`,
+its `publish`/`tick`/`live`, the 250 ms window) plus `timing::now_ms` replacing the eight
+private `now_ms` copies. What follows is the rest of that survey, kept with its evidence
+so the next pass starts from measurements rather than from a fresh read of seven panels.
+
+**Why it matters, and what the meter round proved.** The pure-move route works and is
+cheap when the copies are byte-identical: one extraction, per-crate deletion of
+`meter_updated`/`METER_LIVE_MS`/`now_ms`, and the existing net — `block_stats` unit
+tests, each crate's `tests/no_alloc.rs` running the real `process()`, and the standalone
+pump tests asserting `input_peak` and `buffer_frames` — caught nothing because nothing
+changed. The move also bought coverage the duplicated code never had: the live/dB
+conversion is now unit-tested in nice-common, where before it was only reachable by
+running a plugin's audio thread. The feature-gating answer generalised too: plugins
+enable nice-common's `widgets` in hosted and standalone builds alike, so `widgets` now
+carries `crossbeam` alongside `frost` and a shared home exists for anything an audio
+thread and a panel touch.
+
+**Candidate 1 — the settings page (to nice-common's `ui` feature, beside `AudioPanel`).**
+Six copies of one ~40-line `draw_settings_page` (open/keep the shared panel, note the
+last message, feed `live_frames` and window geometry, `panel.process(...)` behind the
+control-channel door, close on `Back | Applied`) and one identical `process()` preamble
+(`control::take_error()` → reset `applied`/`panel` → STANDALONE_MODE+settings-page
+dispatch with `chords.clear()` → params guard): pi-face `src/ui.rs:762` + `899`,
+phase `683` + `~931`, wah `647` + `729`, eq `1143` + `~1208`, dist `513` + `~600`,
+echo `1896` + `2366`. Five copies are byte-identical except comments; echo diverges only
+in carrying `status: Option<String>` where the others keep `message: String` — a
+deliberate evolution documented at echo `ui.rs:918-932`, and the superset the wrapper
+should adopt (its hosted/standalone caption logic stays in echo). The wrapper wants the
+plugin's two inputs as parameters: `available: bool` and a `fn(Settings<P>) -> …`
+request builder; every other input it touches (`buffer_frames`, `logical_size()`,
+`window_pos`) is an identical field on every `*SharedState`. nice-common's `ui.rs`
+already unit-tests the panel this wrapper drives (the apply-preservation and
+failed-apply tests around its `App`); the wrapper itself deserves one test in the same
+style. **Leave the tuner's page alone** — its device-apply flow is intentionally richer.
+
+**Candidate 2 — the row strip (to nice-common's `widgets`, beside `knob`).** The
+tape-style control strip — a `Row { label, readout, x, y, half, fill, positions, active,
+hit }` built from the `Dial::ALL`/`Switch::ALL` slot tables (fill from
+`range().normalize(value)`, one lit segment per switch position), sorted top-down and
+left-right, drawn label-left/readout-right over a BORE bar — exists twice, ~120 lines
+each, byte-identical including comments and sort tie-breaks: echo `ui.rs:704` + `1382` +
+`3176` and pi-face `ui.rs:405` + `708` + `1160`. Echo's builder adds a drum/knob branch
+*around* an otherwise identical body (its filter is `is_drum()`/`visible(drum)`; pi-face
+needs none), and echo caches geometry by mutating `row.fill` in place (`1489-1548`)
+where pi-face rebuilds each frame — the extraction takes rows by iterator and leaves
+caching, like the filter, the plugin's business. This is the best-tested UI code on
+either side, under the same test names in both panels (`every_control_has_a_caption_a_tip_and_a_place`,
+`no_two_controls_share_a_slot`, `the_view_reaches_every_parameter_the_host_sees`,
+`the_layout_stays_inside_the_window_at_every_size` — echo ~`4392-4561`, pi-face
+~`1361-1452`); none of them touches pixels, so the extracted `draw` wants one smoke test.
+
+**Candidate 3 — the window plumbing (to nice-plugin, not nice-common).** The seven
+`impl nice_plugin::WindowState for *SharedState` blocks are byte-identical modulo the
+type name for wah/dist/eq (`src/editor.rs:27-63` in each) and near-identical elsewhere,
+above an identical field set (`logical_size`, `scale_factor`, `open`, `window_pos`,
+`pending_geom`, `buffer_frames`, `dropped`) and two identical 3-line accessors; the
+`main.rs` files are identical except the crate name (40 lines × 7); `standalone/control.rs`
+is 25 lines × 6 identical except doc sentences; and each crate's test-only
+`standalone/process.rs` opens with byte-identical `activate`/`pump_once` harness helpers.
+The cheap shape is delegation — a core struct with default method bodies, or small
+declarative macros for `main.rs` and the control endpoints — with `save_geometry` staying
+a plugin hook (it calls each crate's `Settings::save_window`) and echo's compact
+pre-creation sizing staying in echo. One deliberate trap: the `STANDALONE_MODE` static
+exists in all eight plugin crates (echo, wah, phase, dist, pi-face, eq, nam, tuner).
+Per-crate is *probably* redundant — each hosted dylib statically links its own copy of
+nice-plugin — but "probably" is not a link-topology answer: collapsing it must be
+verified per binary, or the macro-parameterises the static and nothing else moves.
+Guards are thin here (echo's `editor.rs:111-130` hosted-resize test is the only one),
+which is the argument for delegation over the struct-with-overrides rewrite.
+
+**Cheap items, worth one small pass.** `format_hz` is identical in wah
+(`ui.rs:158`), phase (`184`) and eq (`394`), under identical tests named
+`hz_speaks_like_a_player` (wah `1391`, phase `1742`) — move it with its test.
+`step_position` is identical in echo (`ui.rs:1372`) and eq (`1074`); pi-face's
+`next_position` (`699`) is the +1-only variant, worth folding only if it agrees.
+`clip`/`clip_port`/`point_in` exist three times inside and beside nice-common
+(`ui.rs:1223-1263`, `dropdown/selector.rs:307-330`, `nice-tuner/src/tuner_ui.rs:1195-1223`)
+— an internal dedup, trivial. Echo's test-only `estimate_text_width` (`ui.rs:2020`,
+"FiraCode is 0.6 em") belongs beside the `fonts` module so the other panels' layout
+tests stop assuming the constant privately. The palette and `rgb` consolidation is
+already owned by the **GUI themes** section above — its census (`rgb(` 144 times, four
+conflicting private tables inside nice-common) is the one to cite there, not repeat.
+
+**Deliberately not to extract** (the survey's honesty list, so the next pass does not
+re-litigate it): the `apply_history`/`cancel_drag`/`record` skeleton (~50 lines × 6)
+shares control flow but the per-`Step` match arms are each plugin's vocabulary and the
+status-saving rules genuinely diverge — fifteen shared lines do not pay for a behaviour
+change, and the fold/commit semantics already live once in `nice_common::history`. The
+per-crate `impl Command for Step` looks derivable until you notice *which kinds fold*
+differs on purpose (echo folds rotary switches, pi-face and eq fold only continuous
+controls). Pointer bookkeeping (hover/grab/armed/release, ~25-40 lines × 6) is
+near-identical at the edges but typed to each panel's own `Hover`/`Hit` enums; a rewrite
+to share fifteen lines is the wrong trade, at best a future macro. The undo-corner
+placement differs by design and the widget beneath it (`history::buttons::Pair`) is
+already shared. And nice-echo's picture-preset stack (`capture_picture`/`apply_picture`)
+has exactly one copy: define the trait when the second plugin asks for it, not now.
+
+**The pumps hand out whatever block landed, and that stays.** Both drains —
+the rack's DSP owner (`runtime.rs`, `io.input.slots().min(BLOCK)`) and
+nice-plugin's standalone `pump_once` (`slots().min(max_frames)`) — call the
+graph once per wake with everything that accumulated, so a late wake arrives
+as one 128-frame call instead of two of 64. It is legal (CLAP declares
+1..=max and this family's plugins were taught by a panic to size from
+`frames_count`), it never drops, and the *average* call stays exactly the
+configured period. Chunking the drain to a fixed beat was considered when
+the tuner's page printed the variance, and declined: nothing in the house
+needs a steady block today. If an oversampler or a latency promise ever
+does, chunk both pumps in the same pass that unites them — they are two
+copies of one loop.
 
 ## A switch for the card, beside the switch for the cable
 

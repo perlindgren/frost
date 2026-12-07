@@ -6,6 +6,13 @@ license.workspace = true
 publish = false
 description = "Foundation for a frost CLAP/VST3 rack host"
 
+[features]
+default = []
+# Compiles the drag pump's `NICE_TRACE` diagnostics (see `src/editors.rs`).
+# Off by default: the hot one (`fill_ahead`) answers messages inside a
+# sizing loop, where even the formatting of an unasked-for line is a stall.
+trace = []
+
 [dependencies]
 winit = "0.30.13"
 rack-window-input = { path = "crates/window-input" }
@@ -22,6 +29,15 @@ crossbeam = "0.8"
 # only names the dependency the shim actually uses.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11-dl = "2.21.0"
+
+# The editor frames clamp their border drags to the plugin's aspect ratio
+# with this crate's `WM_SIZING` lock (see `src/editors.rs`); the `unsafe`
+# feature permits unsafe code inside that wrapper. This crate keeps its
+# crate-wide `deny(unsafe_code)`, with one expected exception: the drag
+# pump's callback is an `unsafe fn` because frost's `SizePump` type is
+# (see `fill_ahead` in `src/editors.rs`).
+[target.'cfg(windows)'.dependencies]
+window-position = { path = "../nice-tuner/crates/window-position", features = ["unsafe"] }
 
 [dev-dependencies]
 rtrb = "0.4"

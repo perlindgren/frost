@@ -1,10 +1,78 @@
 //! Reusable immediate-mode dropdown selector, independent of audio settings.
-use super::DropdownLayout;
+use super::{DropdownLayout, menu_size};
 use frost::{Color, Context};
 
 pub enum Placement {
     Row([f32; 2], [f32; 2]),
     Centred([f32; 2]),
+}
+
+/// Half the height of every field, times `fit`.
+pub const FIELD_HALF_HEIGHT: f32 = 12.0;
+/// The caret's reach, per side of its centre, times `fit`.
+pub const FIELD_CARET: f32 = 3.0;
+/// From the caret's centre to the box's edge, times `fit`.
+const FIELD_CARET_EDGE: f32 = 9.0;
+/// From the widest ink a field can show to the box's edge, times `fit`: the
+/// caret's [`FIELD_CARET_EDGE`] plus [`FIELD_CARET`] plus a gap between the
+/// value and the caret, and the same ink margin on the side the caret is not.
+const FIELD_PAD: f32 = 15.0;
+
+/// The half-width of a field that holds every string in `strings` — usually a
+/// dropdown's options, each with the size it is drawn at (already
+/// `fit`-scaled). A field is never narrower than what it can be asked to
+/// show, and never so wide that the caret wanders away from the value.
+/// Measurement arrives as a function from a string and a size to a width:
+/// the real face while drawing, a monospace estimate in a test with no
+/// window — one walk, whichever way the widths are known.
+pub fn field_half_width(
+    measure: &mut dyn FnMut(&str, f32) -> f32,
+    strings: &[(&str, f32)],
+    fit: f32,
+) -> f32 {
+    let widest = strings
+        .iter()
+        .map(|(text, size)| measure(text, *size))
+        .fold(0.0f32, f32::max);
+    (widest / 2.0 + FIELD_PAD * fit).max((FIELD_CARET_EDGE + FIELD_CARET) * fit)
+}
+
+/// Draw one closed field: the family's face, its value centred, and the caret
+/// at the edge — the same caret every field shows, because it is drawn here
+/// once. The caption above the box stays the caller's, being the only text on
+/// a header that says what the box *is*; the value inside it belongs here.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_field(
+    ctx: &mut Context,
+    font: &std::sync::Arc<[u8]>,
+    at: [f32; 2],
+    half: [f32; 2],
+    fit: f32,
+    z: f32,
+    value: String,
+    size: f32,
+) {
+    ctx.rectangle(at[0], at[1], half[0], half[1], FIELD_FACE, z);
+    ctx.text(at[0], at[1], font, value, size, 700.0, FIELD_TEXT, z + 0.1);
+    let caret = at[0] + half[0] - FIELD_CARET_EDGE * fit;
+    ctx.line(
+        caret - FIELD_CARET * fit,
+        at[1] + 2.0 * fit,
+        caret,
+        at[1] - 2.0 * fit,
+        FIELD_MUTED,
+        fit,
+        z + 0.1,
+    );
+    ctx.line(
+        caret,
+        at[1] - 2.0 * fit,
+        caret + FIELD_CARET * fit,
+        at[1] + 2.0 * fit,
+        FIELD_MUTED,
+        fit,
+        z + 0.1,
+    );
 }
 
 #[derive(Default)]
@@ -41,7 +109,7 @@ pub fn draw_dropdown(
     // taller and every item shifts down by it.
     let header = matches!(place, Placement::Centred(_));
     let extra = header as usize;
-    let layout = match place {
+    let mut layout = match place {
         Placement::Row(at, half) => DropdownLayout::new(window, at, half, fit, items.len() + extra),
         Placement::Centred(half) => DropdownLayout::centred(window, half, fit, items.len() + extra),
     };
@@ -63,6 +131,23 @@ pub fn draw_dropdown(
         *dragging = false;
     }
     let scrollable = max_scroll > 0.0;
+    // The menu speaks larger than the closed field that opened it, so the list
+    // grows to the widest row it carries rather than clipping what it could
+    // say: a caller hands over its field, and the popup answers for its own
+    // text. `fit_to` does the growing, the window's ceiling on width, and the
+    // slide back inside an edge — and anything drawn flush with the popup
+    // measures its own strings the same way, so it lands on the box drawn.
+    let menu_size = menu_size(&layout, fit);
+    let widest = items
+        .iter()
+        .map(|(label, _)| ctx.text_width(font, label, menu_size, 700.0))
+        .fold(0.0f32, f32::max);
+    layout.fit_to(
+        window,
+        fit,
+        widest,
+        if scrollable { 10.0 * fit } else { 0.0 },
+    );
     let thumb_half = if scrollable {
         (layout.track_half[1] * visible_items as f32 / items.len() as f32)
             .max(6.0 * fit)
@@ -122,7 +207,6 @@ pub fn draw_dropdown(
             z - 0.04,
         );
     }
-    let menu_size = (18.7 * fit).min(layout.item_half[1] * (18.7 / 13.0));
     let char_width = ctx.text_width(font, "0", menu_size, 700.0).max(fit);
     let max_chars = ((2.0 * layout.item_half[0] - 4.0 * fit) / char_width)
         .floor()
@@ -243,21 +327,23 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
-const AMBER: Color = rgb(0xe8, 0xa3, 0x3d);
-const GREEN: Color = rgb(0x4a, 0xde, 0x80);
-const DIM: Color = rgb(0x6b, 0x72, 0x80);
-const TRACK: Color = rgb(0x2a, 0x24, 0x3d);
+// The dropdown drew a generation of its own under the house names; each line
+// below says which palette role it turns out to have been doing. The two
+// re-tinted signals and the second off-white retire to the house values —
+// the rulings, with their witnesses, are recorded in `style`.
+/// The closed field's face, value and caret — the panel, text and muted tones
+/// every plugin's header draws, kept here so a field looks the same wherever
+/// one opens.
+const FIELD_FACE: Color = crate::style::PANEL;
+const FIELD_TEXT: Color = crate::style::TEXT;
+const FIELD_MUTED: Color = crate::style::MUTED;
+
+const AMBER: Color = crate::style::AMBER;
+const GREEN: Color = crate::style::GREEN;
+const DIM: Color = crate::style::WIRE;
+const TRACK: Color = crate::style::BORE;
 /// Dropdown well: distinctly darker than the page so the open list reads as
 /// a cut-in surface; a near-page tint was invisible against the background.
-const MENU_BG: Color = rgb(0x0d, 0x0a, 0x16);
-const HOVER: Color = rgb(0x3a, 0x33, 0x4f);
-const FG: Color = rgb(0xe6, 0xe6, 0xea);
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
+const MENU_BG: Color = crate::style::FLOAT;
+const HOVER: Color = crate::style::CARD_HOVER;
+const FG: Color = crate::style::TEXT;

@@ -117,8 +117,9 @@ jobs:
       phase: ${{ steps.decide.outputs.phase || 'true' }}
       pi_face: ${{ steps.decide.outputs.pi_face || 'true' }}
       echo: ${{ steps.decide.outputs.echo || 'true' }}
-      ecomplex: ${{ steps.decide.outputs.ecomplex || 'true' }}
       clone: ${{ steps.decide.outputs.clone || 'true' }}
+      eq: ${{ steps.decide.outputs.eq || 'true' }}
+      gate: ${{ steps.decide.outputs.gate || 'true' }}
       rack: ${{ steps.decide.outputs.rack || 'true' }}
       engine: ${{ steps.decide.outputs.engine || 'true' }}
       graph: ${{ steps.decide.outputs.graph || 'true' }}
@@ -353,29 +354,14 @@ jobs:
       - name: Clippy, zero warnings, the standalone Space Echo
         run: cargo clippy -p nice-echo --features standalone --all-targets -- -D warnings
 
-      # The Echoplex, named like every plugin above it for the same reason.
-      # No RUSTFLAGS: the tape path is plain Rust, and nothing in its graph
-      # refuses the default baseline.
-      - name: Clippy, zero warnings, the Echoplex
-        run: cargo clippy -p nice-ecomplex --all-targets -- -D warnings
-
-      # Its standalone half beside theirs: the binary, the audio owner and
-      # the settings file live behind `standalone`, and a step that never
-      # turns the feature on would lint a source tree with the application
-      # missing from it. ASIO is not fetched here — `azo`, the transport the
-      # `asio-host` feature switches on, is a `cfg(windows)` dependency of
-      # nice-common, invisible to this runner's graph.
-      - name: Clippy, zero warnings, the standalone Echoplex
-        run: cargo clippy -p nice-ecomplex --features standalone --all-targets -- -D warnings
-
       # The Clone, named like every plugin above it for the same reason: a
       # member `cargo clippy` with no `-p` would never compile it, and
       # membership is not coverage. No RUSTFLAGS, unlike the model plugin's
       # step — the Centaur's filter is plain Rust over component models, with
       # no SIMD engine under it, so nothing in its graph refuses the default
       # baseline.
-      - name: Clippy, zero warnings, the Clone
-        run: cargo clippy -p nice-clone -p nice-dist --all-targets -- -D warnings
+      - name: Clippy, zero warnings, Nice Dist
+        run: cargo clippy -p nice-dist --all-targets -- -D warnings
 
       # Its standalone half beside theirs: the binary, the audio owner and
       # the settings file live behind `standalone`, and a step that never
@@ -383,8 +369,34 @@ jobs:
       # missing from it. ASIO is not fetched here — `azo`, the transport the
       # `asio-host` feature switches on, is a `cfg(windows)` dependency of
       # nice-common, invisible to this runner's graph.
-      - name: Clippy, zero warnings, the standalone Clone
-        run: cargo clippy -p nice-clone -p nice-dist --features standalone --all-targets -- -D warnings
+      - name: Clippy, zero warnings, standalone Nice Dist
+        run: cargo clippy -p nice-dist --features standalone --all-targets -- -D warnings
+
+      # The graphic equaliser, named like every plugin above it for the same
+      # reason. No RUSTFLAGS: its new dependency is `realfft` over `rustfft`,
+      # which is plain Rust with a runtime-chosen plan, so unlike the model
+      # plugin's engine nothing in its graph refuses the default baseline.
+      - name: Clippy, zero warnings, the equaliser
+        run: cargo clippy -p nice-eq --all-targets -- -D warnings
+
+      # Its standalone half beside theirs, for the reason written out above:
+      # the binary, the audio owner and the settings file live behind
+      # `standalone`. ASIO is not fetched here either.
+      - name: Clippy, zero warnings, the standalone equaliser
+        run: cargo clippy -p nice-eq --features standalone --all-targets -- -D warnings
+
+      # The gate, named like every plugin above it for the same reason: a
+      # member `cargo clippy` with no `-p` would never compile it, and
+      # membership is not coverage. No RUSTFLAGS — a one-pole follower and
+      # a decibel ramp are plain Rust, with no SIMD engine under them.
+      - name: Clippy, zero warnings, the gate
+        run: cargo clippy -p nice-gate --all-targets -- -D warnings
+
+      # Its standalone half beside theirs: the binary, the audio owner and
+      # the settings file live behind `standalone`. ASIO is not fetched
+      # here either.
+      - name: Clippy, zero warnings, the standalone gate
+        run: cargo clippy -p nice-gate --features standalone --all-targets -- -D warnings
 
       # The rack and its four crates, named for the reason this file has now
       # written out eight times: `nice-rack`,
@@ -595,19 +607,6 @@ jobs:
           cargo test --no-fail-fast -p nice-echo
           cargo test --no-fail-fast -p nice-echo --features standalone
 
-      # The Echoplex, named like every plugin before it. Its suite is the
-      # tape path — the delay-range taper and the wow coupled to it, the
-      # feedback crossover that stays finite, the tube front end's soft clip,
-      # the dry that survives any knob — plus the host-facing parameter list,
-      # the settings round trip, and `tests/no_alloc.rs` as the audio thread's
-      # witness. None of it opens a device, so the standalone half runs here
-      # too.
-      - name: Tests, the Echoplex
-        if: needs.plan.outputs.ecomplex == 'true'
-        run: |
-          cargo test --no-fail-fast -p nice-ecomplex
-          cargo test --no-fail-fast -p nice-ecomplex --features standalone
-
       # The Clone, named like every plugin before it. Its suite is the
       # circuit — Kirchhoff held across the diode solution, the input buffer
       # and the feedback amplifier kept inside their supply headroom, the
@@ -617,11 +616,45 @@ jobs:
       # parameter list, the settings round trip, and `tests/no_alloc.rs` as
       # the audio thread's witness. None of it opens a device, so the
       # standalone half runs here too.
-      - name: Tests, the Clone
+      - name: Tests, Nice Dist
         if: needs.plan.outputs.clone == 'true'
         run: |
-          cargo test --no-fail-fast -p nice-clone -p nice-dist
-          cargo test --no-fail-fast -p nice-clone -p nice-dist --features standalone
+          cargo test --no-fail-fast -p nice-dist
+          cargo test --no-fail-fast -p nice-dist --features standalone
+
+      # The graphic equaliser. Its suite is the response — the ladder held to
+      # an octave grid, each band measured at its own label and at its
+      # neighbours, the lowest section proven a hill and the top section a
+      # shelf, stability at every rate the settings offer, the trim as the last
+      # word, two lanes that never borrow each other's memory — plus the
+      # analyser, which is measured rather than trusted: a full-scale sine
+      # reads 0 dB at its own bin for every window length, a column reports the
+      # loudest bin in it, the two taps are kept apart, and `off` counts no
+      # transforms at all. The host-facing parameter list, the settings round
+      # trip, the editor's geometry, and `tests/no_alloc.rs` as the audio
+      # thread's witness round it out. One test is an ignored printed report.
+      # None of it opens a device or a window, so the standalone half runs here
+      # too.
+      - name: Tests, the equaliser
+        if: needs.plan.outputs.eq == 'true'
+        run: |
+          cargo test --no-fail-fast -p nice-eq
+          cargo test --no-fail-fast -p nice-eq --features standalone
+
+      # The gate. Its suite is the door — the ramp measured against the
+      # clock it promises at three sample rates, the comparator at zero,
+      # the reopen that is not a second ramp, the bass note that must not
+      # buzz in its own troughs, and the stereo link holding one gain on
+      # two lanes — plus the host-facing parameter list, the wave ring's
+      # read-back order, the editor's geometry, the settings round trip,
+      # the standalone pump, and `tests/no_alloc.rs` as the audio thread's
+      # witness. None of it opens a device or a window, so the standalone
+      # half runs here too.
+      - name: Tests, the gate
+        if: needs.plan.outputs.gate == 'true'
+        run: |
+          cargo test --no-fail-fast -p nice-gate
+          cargo test --no-fail-fast -p nice-gate --features standalone
 
       # The rack's suites. `cargo test` does not run ignored tests unless asked,
       # so what runs here is the routing graph and its cycle rules, the live
@@ -635,7 +668,7 @@ jobs:
       # name real audio devices as well and one wants a live X server on top. One
       # refuses only with `NICE_RACK_TEST_CLAP_WIDE` naming a stereo-in,
       # stereo-out export and `NICE_RACK_TEST_CLAP_NARROW` a single-input one.
-      # One names `NICE_CLONE_TEST_CLAP`, two want only a live X server, and
+      # One names `NICE_DIST_TEST_CLAP`, two want only a live X server, and
       # three print cost tables rather than asserting. The same opt-ins stand
       # aside in the Windows twin below, for the same reasons; the X-server-gated
       # ones are Linux-only, so the Windows totals run a little lower.
@@ -850,15 +883,15 @@ jobs:
       - name: Clippy, zero warnings, the shared crate with every feature
         run: cargo clippy -p nice-common --all-features --all-targets -- -D warnings
 
-      # The six plugins that take their audio from `nice_common::audio_io`,
-      # plain and standalone. They share two commands here rather than the
-      # twelve above because the reason for naming them — membership is not
-      # coverage — is one reason, not six, and one cargo invocation says it
+      # The eight crates that take their audio from `nice_common::audio_io`,
+      # plain and standalone. They share two commands here rather than one step
+      # per crate, because the reason for naming them — membership is not
+      # coverage — is one reason, not eight, and one cargo invocation says it
       # once.
       - name: Clippy, zero warnings, the plugins that use the shared audio
         run: |
-          cargo clippy -p nice-wah -p nice-phase -p nice-clone -p nice-dist -p nice-pi-face -p nice-echo -p nice-ecomplex --all-targets -- -D warnings
-          cargo clippy -p nice-wah -p nice-phase -p nice-clone -p nice-dist -p nice-pi-face -p nice-echo -p nice-ecomplex --features standalone --all-targets -- -D warnings
+          cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq -p nice-gate --all-targets -- -D warnings
+          cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq -p nice-gate --features standalone --all-targets -- -D warnings
 
       # The rack and its four crates, on the machine whose audio they now use.
       # Same reason as every named step in this job — `members` without
@@ -938,13 +971,18 @@ jobs:
         if: needs.plan.outputs.echo == 'true'
         run: cargo test --no-fail-fast -p nice-echo --features standalone
 
-      - name: Tests, the Echoplex, standalone
-        if: needs.plan.outputs.ecomplex == 'true'
-        run: cargo test --no-fail-fast -p nice-ecomplex --features standalone
 
-      - name: Tests, the Clone, standalone
+      - name: Tests, Nice Dist, standalone
         if: needs.plan.outputs.clone == 'true'
-        run: cargo test --no-fail-fast -p nice-clone -p nice-dist --features standalone
+        run: cargo test --no-fail-fast -p nice-dist --features standalone
+
+      - name: Tests, the equaliser, standalone
+        if: needs.plan.outputs.eq == 'true'
+        run: cargo test --no-fail-fast -p nice-eq --features standalone
+
+      - name: Tests, the gate, standalone
+        if: needs.plan.outputs.gate == 'true'
+        run: cargo test --no-fail-fast -p nice-gate --features standalone
 
       # The rack, on the platform its binary ships on. This step passes no
       # `--ignored` either, so the opt-ins listed on the Linux twin above stand
@@ -954,8 +992,8 @@ jobs:
       # the rack's only tests that would open this platform's driver, which is
       # exactly the pair a runner with no hardware could not settle either way —
       # plus the refusal witness that wants `NICE_RACK_TEST_CLAP_WIDE` and
-      # `NICE_RACK_TEST_CLAP_NARROW` together, the Clone test naming
-      # `NICE_CLONE_TEST_CLAP`, and the cost tables. The X-server-gated tests are
+      # `NICE_RACK_TEST_CLAP_NARROW` together, Nice Dist test naming
+      # `NICE_DIST_TEST_CLAP`, and the cost tables. The X-server-gated tests are
       # Linux-only and never appear on this platform. What does run here is the
       # routing graph, the live graph's block boundary, the drop zones, the
       # instance-state round trip, and the controller's stop, retry and rollback

@@ -1,5 +1,11 @@
-//! Plugin-independent stereo transport. Device callbacks own no plugin handles.
-//! DSP runs separately, so shutdown does not depend on another device callback.
+//! Plugin-independent stereo transport, on two roads. The worker road:
+//! device callbacks own no plugin handles, DSP runs on an application
+//! thread, and shutdown never depends on another device callback. The
+//! graphed road ([`open_graphed`]): the chain runs inside the callback
+//! itself, on the driver's thread, for the settings where one clock
+//! provably carries both directions — and even there the ledger, the
+//! freshness policy and the recovery story are this module's, shared by
+//! both roads word for word.
 use crate::{
     OutputChannels, Preferences, Settings,
     resample::{Monitor, StereoFrame},
@@ -18,8 +24,8 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfigRang
 use crossbeam::channel::Sender;
 use crossbeam::channel::{Receiver, bounded};
 use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[cfg(target_os = "linux")]
@@ -29,11 +35,317 @@ mod jack_io;
 pub struct Counters {
     pub input: AtomicU64,
     pub output: AtomicU64,
-    pub dropped: AtomicU64,
+    /// Input frames discarded by a capture callback: the rack's worker had
+    /// not drained the ring, so what arrived was thrown away. The rack was
+    /// not listening.
+    pub overflows: AtomicU64,
+    /// Output frames the device received as silence because the worker's
+    /// ring ran dry after audio had flowed. The listener heard nothing.
+    pub dropouts: AtomicU64,
+    /// Input frames the application's own worker discarded as too old to be
+    /// worth hearing — the freshness policy of [`Endpoints::trim_stale`].
+    /// A faithful replay of a backlog and a skip have the same listener at
+    /// the same clock; this counts the skips the policy chose on purpose.
+    pub stale: AtomicU64,
+    /// Output frames the graphed transport played as silence because their
+    /// input had not arrived by the block that owed them. [`Self::dropouts`]
+    /// is the worker path's word for a listener left with nothing; this is
+    /// the same misfortune arriving from the input side, one clock short.
+    pub gaps: AtomicU64,
+}
+/// A chain the transport runs itself. A worker-path rack processes on a
+/// thread of its own and meets the device through rings; a graphed rack
+/// hands this trait to [`open_graphed`] and its chain runs inside the
+/// device's own callback, on the driver's thread, at the driver's priority.
+/// One clock carries both directions, so the promise is simple: the frames
+/// handed in are the frames due out, same count, same block.
+///
+/// The callback that calls this is the hardest thread in the building —
+/// on Windows it is the ASIO driver's, on macOS CoreAudio's IO thread, on
+/// JACK's a server RT thread — so the rules are the ones a DAW hands a
+/// plugin's `process`: no allocation, no locks that can wait, no syscalls
+/// with unbounded time. A panic is caught at this boundary and answered
+/// like a plugin that died: silence out, the chain comes down, and
+/// [`GraphHandle::panicked`] says so.
+pub trait Graph: Send {
+    /// Process `left`/`right` — always the same length — into
+    /// `out_left`/`out_right`, which arrive zeroed. Returning `false` says
+    /// the chain has finished: the transport keeps carrying silence, and
+    /// [`GraphHandle::finished`] reads true until the owner takes the chain
+    /// back.
+    fn process(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        out_left: &mut [f32],
+        out_right: &mut [f32],
+    ) -> bool;
+}
+/// The one-way door between an owner that builds chains and a graphed
+/// transport that runs one. Installing is how a chain gets on the devices;
+/// reclaiming is how it comes off — at any moment, from any thread, because
+/// the callback holds the same lock only while it is inside the chain, so a
+/// reclaim either waits out one block or finds the slot already resting.
+/// That is what lets a graphed rack retire its plugins on its own thread
+/// while the driver keeps cycling, with no worker to join and no ring to
+/// hand back.
+/// The chain's resting place: shared by every callback that runs it and
+/// by the owner that installs and reclaims it, so a handover is a lock,
+/// bounded by one block from either side.
+type GraphSlot = Arc<Mutex<Option<Box<dyn Graph>>>>;
+/// A flag the callback raises and the owner reads between blocks.
+type Flag = Arc<AtomicBool>;
+pub struct GraphHandle {
+    slot: GraphSlot,
+    finished: Flag,
+    panicked: Flag,
+}
+impl GraphHandle {
+    /// The pair a graphed open needs: the handle stays with the owner, the
+    /// rest travels into the transport's callbacks.
+    fn new() -> (GraphSlot, Flag, Flag, Self) {
+        let slot = Arc::new(Mutex::new(None));
+        let finished = Arc::new(AtomicBool::new(false));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let handle = Self {
+            slot: slot.clone(),
+            finished: finished.clone(),
+            panicked: panicked.clone(),
+        };
+        (slot, finished, panicked, handle)
+    }
+    /// Put a chain on the transport — including over an empty slot, which is
+    /// how a freshly opened transport waits: silence out, until a chain
+    /// arrives. Clearing the stop flags is deliberate: a handle that carried
+    /// a finished chain opens the door to the next one.
+    pub fn install(&self, graph: Box<dyn Graph>) {
+        // The poisoned slot is read through, not refused, for the same
+        // reason `reclaim` reads it through: the owner is entitled to put
+        // a new chain where an old one died.
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(graph);
+        self.finished.store(false, Ordering::Release);
+        self.panicked.store(false, Ordering::Release);
+    }
+    /// Take the chain back, or `None` if none is running. The dropped chain
+    /// lands on the caller's thread, which is the point: native plugin
+    /// handles are retired where the rack can see them.
+    pub fn reclaim(&self) -> Option<Box<dyn Graph>> {
+        match self.slot.lock() {
+            Ok(mut slot) => slot.take(),
+            // A poisoned slot means a chain unwound inside the callback;
+            // `Pull` has already said so on `panicked`. The chain in there,
+            // if any, is whatever survived — the owner gets it, or its husk,
+            // and gets to decide nothing about a panic it can see coming.
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+    /// The chain asked to come down — it answered a stop with
+    /// [`Graph::process`]'s `false`. The transport has been carrying silence
+    /// since; the owner has not yet come for the pieces.
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+    /// A chain unwound inside the callback. Silence is out, the chain is
+    /// finished, and the rack says which word — panic or stop — when it
+    /// tells the operator the chain came down.
+    pub fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+    }
+}
+/// The graphed transport's other half of the callback: what the worker loop
+/// does for its thread, this does inside the driver's own — drain the
+/// capture, keep the freshness policy, run the chain, hold the result for
+/// the backend to route. It lives in the output callback (for ASIO and JACK,
+/// the same call as the input; for cpal, the sibling callback on the same
+/// device thread), because that is where the block size and the deadline
+/// are known.
+///
+/// The capture ring stays: the input legs of all three backends already
+/// feed it, and for a same-clock device it is a handoff of one block, not
+/// an elastic store. `stale_limit`/`stale_keep` are the same policy the
+/// worker reads from `Endpoints`: a chain that misses block after block
+/// should skip to the present, not ride the drift. Shortfalls count
+/// [`Counters::gaps`]: the block was owed audio and got silence, whether
+/// the chain was slow or the capture was late is a detail of one clock.
+pub(super) struct Pull {
+    input: rtrb::Consumer<[f32; 2]>,
+    slot: GraphSlot,
+    finished: Flag,
+    panicked: Flag,
+    counters: Arc<Counters>,
+    stale_limit: usize,
+    stale_keep: usize,
+    in_left: Vec<f32>,
+    in_right: Vec<f32>,
+    out_left: Vec<f32>,
+    out_right: Vec<f32>,
+    frames: usize,
+}
+/// The scratch each backend asks for is its own callback's block, but a
+/// server may raise one above this — JACK's is its block size, cpal's the
+/// device's nominal frame count — so the drain loops in spans this wide.
+const PULL_SPAN: usize = 4096;
+impl Pull {
+    fn new(
+        input: rtrb::Consumer<[f32; 2]>,
+        slot: GraphSlot,
+        finished: Flag,
+        panicked: Flag,
+        counters: Arc<Counters>,
+        stale_limit: usize,
+        stale_keep: usize,
+    ) -> Self {
+        Self {
+            input,
+            slot,
+            finished,
+            panicked,
+            counters,
+            stale_limit,
+            stale_keep,
+            in_left: vec![0.0; PULL_SPAN],
+            in_right: vec![0.0; PULL_SPAN],
+            out_left: vec![0.0; PULL_SPAN],
+            out_right: vec![0.0; PULL_SPAN],
+            frames: 0,
+        }
+    }
+    /// The last span's worth of chain output, exactly [`Self::frames`] long,
+    /// for the backend to route to its device.
+    fn output(&self) -> (&[f32], &[f32]) {
+        (
+            &self.out_left[..self.frames],
+            &self.out_right[..self.frames],
+        )
+    }
+    /// One callback's worth, in spans: freshness, drain, run. Every path
+    /// through this — a missing graph, a finished graph, a chain that
+    /// panicked — still writes the whole span out, as silence; a callback
+    /// that wrote nothing would play a device's garbage.
+    fn process(&mut self, frames: usize) {
+        let frames = frames.min(PULL_SPAN);
+        self.frames = frames;
+        self.out_left[..frames].fill(0.0);
+        self.out_right[..frames].fill(0.0);
+        // The freshness policy of `Endpoints::trim_stale`, one `slots` read
+        // on the quiet path: a backlog the chain cannot eat in a block is a
+        // replay nobody asked for.
+        let backlog = self.input.slots();
+        if backlog > self.stale_limit {
+            let mut dropped = 0;
+            for _ in 0..backlog - self.stale_keep {
+                if self.input.pop().is_err() {
+                    break;
+                }
+                dropped += 1;
+            }
+            if dropped > 0 {
+                self.counters.stale.fetch_add(dropped, Ordering::Relaxed);
+            }
+        }
+        let mut arrived = 0;
+        for slot in 0..frames {
+            match self.input.pop() {
+                Ok([left, right]) => {
+                    self.in_left[slot] = left;
+                    self.in_right[slot] = right;
+                    arrived += 1;
+                }
+                Err(_) => {
+                    self.in_left[slot] = 0.0;
+                    self.in_right[slot] = 0.0;
+                }
+            }
+        }
+        if arrived < frames {
+            self.counters
+                .gaps
+                .fetch_add((frames - arrived) as u64, Ordering::Relaxed);
+        }
+        if self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        // Poison is read through, as everywhere else on this slot: an
+        // install after a death must actually run.
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(graph) = slot.as_mut() else {
+            return;
+        };
+        // The driver's thread is not where a panic gets to travel: across an
+        // ASIO `bufferSwitch` it is UB, and on every backend it is a dead
+        // audio service. Caught like a plugin that died mid-block.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.process(
+                &self.in_left[..frames],
+                &self.in_right[..frames],
+                &mut self.out_left[..frames],
+                &mut self.out_right[..frames],
+            )
+        }));
+        match ran {
+            Ok(true) => {}
+            Ok(false) => self.finished.store(true, Ordering::Release),
+            Err(_) => {
+                self.panicked.store(true, Ordering::Release);
+                self.finished.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 pub struct Endpoints {
     pub input: rtrb::Consumer<[f32; 2]>,
     pub output: rtrb::Producer<StereoFrame>,
+    /// The same ledger the device callbacks report to, shared so the
+    /// worker's deliberate discards land beside the transport's accidents.
+    pub counters: Arc<Counters>,
+    /// Backlog beyond which the next [`Self::trim_stale`] fires. These are
+    /// live instruments, not players: the settings page's input latency is
+    /// a declared ceiling on the application's queueing, and audio the
+    /// application queues past it (plus a callback or two of arrival slack)
+    /// has already missed its purpose — it is dropped audio that happens to
+    /// still be readable, and the faithful thing is to say so rather than
+    /// replay it minutes later at inflated latency.
+    pub stale_limit: usize,
+    /// How much backlog a trim keeps: the freshest frames of what arrived,
+    /// enough for the worker's next block and nothing more, so the listener
+    /// returns to the present tense in one callback instead of minutes.
+    pub stale_keep: usize,
+}
+impl Endpoints {
+    /// The freshness policy of a live chain: when the input backlog has
+    /// grown past [`Self::stale_limit`] — a stalled worker, a provider that
+    /// buffered and replayed — discard the stale head down to
+    /// [`Self::stale_keep`] and count what went. A stutter now beats
+    /// minutes of faithful audio that arrived too late to matter; the
+    /// alternative is bleeding the surplus through the graph and out the
+    /// monitor at its correction clamp, which for a 200 ms stall is a two
+    /// minute exile in inflated latency. Returns the frames discarded; the
+    /// worker calls this once per lap, where it is one `slots` read on the
+    /// quiet path.
+    pub fn trim_stale(&mut self) -> u64 {
+        let backlog = self.input.slots();
+        if backlog <= self.stale_limit {
+            return 0;
+        }
+        let mut dropped = 0;
+        for _ in 0..backlog - self.stale_keep {
+            if self.input.pop().is_err() {
+                break;
+            }
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.counters.stale.fetch_add(dropped, Ordering::Relaxed);
+        }
+        dropped
+    }
 }
 /// Owner of whatever carries the two rings. The variants differ only in who
 /// runs the callbacks; both sides of the transport and the application DSP
@@ -90,7 +402,7 @@ impl DeviceStreams {
                     if failure.invalidated {
                         return Some(failure.message);
                     }
-                    self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.counters.dropouts.fetch_add(1, Ordering::Relaxed);
                 }
                 self.errors.try_recv().ok()
             }
@@ -210,7 +522,7 @@ where
                 for frame in data.chunks_exact(channels) {
                     let sample = <f32 as cpal::FromSample<T>>::from_sample_(frame[selected]);
                     if queue.push([sample, sample]).is_err() {
-                        counter.dropped.fetch_add(1, Ordering::Relaxed);
+                        counter.overflows.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 counter.input.fetch_add(1, Ordering::Release);
@@ -224,7 +536,7 @@ where
 fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
     device: &Device,
     config: &StreamConfig,
-    mut monitor: Monitor<StereoFrame>,
+    mut body: Body,
     route: OutputChannels,
     counter: Arc<Counters>,
     errors_sender: Sender<String>,
@@ -236,16 +548,47 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
             *config,
             move |data: &mut [T], _| {
                 data.fill(T::EQUILIBRIUM);
-                monitor.begin_block();
-                for frame in data.chunks_exact_mut(channels) {
-                    let [l, r] = monitor.next_sample().0;
-                    match route {
-                        OutputChannels::Mono(channel) => {
-                            frame[channel as usize - 1] = T::from_sample_((l + r) * 0.5)
+                match &mut body {
+                    Body::Monitor(monitor) => {
+                        monitor.begin_block();
+                        for frame in data.chunks_exact_mut(channels) {
+                            let [l, r] = monitor.next_sample().0;
+                            match route {
+                                OutputChannels::Mono(channel) => {
+                                    frame[channel as usize - 1] = T::from_sample_((l + r) * 0.5)
+                                }
+                                OutputChannels::Stereo([a, b]) => {
+                                    frame[a as usize - 1] = T::from_sample_(l);
+                                    frame[b as usize - 1] = T::from_sample_(r);
+                                }
+                            }
                         }
-                        OutputChannels::Stereo([a, b]) => {
-                            frame[a as usize - 1] = T::from_sample_(l);
-                            frame[b as usize - 1] = T::from_sample_(r);
+                        counter
+                            .dropouts
+                            .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                    }
+                    // The graphed chain runs on this thread, at this
+                    // callback's deadline, in spans the scratch can hold —
+                    // a cpal block is the device's nominal size, which the
+                    // settings cap well under one span, and the loop is the
+                    // belt for a host that ignores the cap.
+                    Body::Graphed(pull) => {
+                        for block in data.chunks_mut(channels * PULL_SPAN) {
+                            let frames = block.len() / channels;
+                            pull.process(frames);
+                            let (out_left, out_right) = pull.output();
+                            for (index, frame) in block.chunks_exact_mut(channels).enumerate() {
+                                let [l, r] = [out_left[index], out_right[index]];
+                                match route {
+                                    OutputChannels::Mono(channel) => {
+                                        frame[channel as usize - 1] = T::from_sample_((l + r) * 0.5)
+                                    }
+                                    OutputChannels::Stereo([a, b]) => {
+                                        frame[a as usize - 1] = T::from_sample_(l);
+                                        frame[b as usize - 1] = T::from_sample_(r);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -256,15 +599,48 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
         )
         .map_err(|error| error.to_string())
 }
+/// Which loop a backend's output callback carries: the worker path's
+/// resampling drain of the output ring, or a graphed chain's block run.
+/// One enum rather than two callbacks per backend, so the route, the
+/// sample-format conversions and the counters stay written once — the
+/// difference between the two lives here, where it is read.
+enum Body {
+    // The monitor's reconstruction buffers are the bulk of this enum; the
+    // pull is boxed for the same reason it is a `Pull` and not four
+    // scratch vectors loose in the callback: one allocation when the
+    // stream opens, none while it runs.
+    Monitor(Box<Monitor<StereoFrame>>),
+    // The pull is boxed for the same reason it is a `Pull` and not four
+    // scratch vectors loose in the callback: one allocation when the
+    // stream opens, none while it runs.
+    Graphed(Box<Pull>),
+}
+/// The application-side end of an open transport: the rings for a worker,
+/// or the slot a chain gets installed into. Which one a backend hands back
+/// is decided once, by whether the caller came through [`open`] or
+/// [`open_graphed`].
+enum OpenEnd {
+    Rings(Endpoints),
+    Graph(GraphHandle),
+}
 /// The two rings and the converter between them, sized from the same numbers
 /// every backend must answer: the two rates, the two quanta, and the
 /// application's input-latency target. Backend owners hand these to their
-/// callbacks; the application owns the other ends through `Endpoints`.
+/// callbacks; the application owns the other ends through `Endpoints`, or
+/// the chain's slot through [`GraphHandle`].
 pub(super) struct Rings {
     pub capture: rtrb::Producer<[f32; 2]>,
     pub input: rtrb::Consumer<[f32; 2]>,
     pub output: rtrb::Producer<StereoFrame>,
     pub monitor: Monitor<StereoFrame>,
+    /// Backlog beyond which the worker skips input rather than replay it:
+    /// the monitor's standing cushion plus two device callbacks of slack,
+    /// so ordinary arrival jitter never trips it but anything a live player
+    /// would feel as lag does.
+    pub stale_limit: usize,
+    /// How much of a skipped backlog survives: the freshest cushion, which
+    /// is exactly the latency the settings page declared acceptable.
+    pub stale_keep: usize,
 }
 pub(super) fn rings(
     input_rate: f64,
@@ -298,6 +674,8 @@ pub(super) fn rings(
         input,
         output,
         monitor,
+        stale_limit: target + 2 * tolerance,
+        stale_keep: target,
     })
 }
 /// The device ends of the two rings, filled from the driver's own thread.
@@ -312,7 +690,7 @@ pub(super) fn rings(
 #[cfg(all(windows, feature = "asio-host"))]
 struct Driver {
     capture: rtrb::Producer<[f32; 2]>,
-    monitor: Monitor<StereoFrame>,
+    body: Body,
     route: OutputChannels,
     counters: Arc<Counters>,
     /// The settings page's 1-based input channel, minus one: the index into each
@@ -328,26 +706,59 @@ impl crate::asio_io::Pump for Driver {
         for frame in interleaved.chunks_exact(self.inputs) {
             let sample = frame[self.selected];
             if self.capture.push([sample, sample]).is_err() {
-                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                self.counters.overflows.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.counters.input.fetch_add(1, Ordering::Release);
     }
 
     fn output(&mut self, interleaved: &mut [f32]) {
-        self.monitor.begin_block();
-        for frame in interleaved.chunks_exact_mut(self.outputs) {
-            let [l, r] = self.monitor.next_sample().0;
-            match self.route {
-                // A channel this route does not name keeps the zero the
-                // transport put there before asking: zero is silence in every
-                // format it writes. cpal filled its whole buffer with
-                // `T::EQUILIBRIUM` for the same reason
-                // (`cpal-0.18.2/src/host/asio/stream.rs:648`).
-                OutputChannels::Mono(channel) => frame[channel as usize - 1] = (l + r) * 0.5,
-                OutputChannels::Stereo([a, b]) => {
-                    frame[a as usize - 1] = l;
-                    frame[b as usize - 1] = r;
+        match &mut self.body {
+            Body::Monitor(monitor) => {
+                monitor.begin_block();
+                for frame in interleaved.chunks_exact_mut(self.outputs) {
+                    let [l, r] = monitor.next_sample().0;
+                    match self.route {
+                        // A channel this route does not name keeps the zero the
+                        // transport put there before asking: zero is silence in every
+                        // format it writes. cpal filled its whole buffer with
+                        // `T::EQUILIBRIUM` for the same reason
+                        // (`cpal-0.18.2/src/host/asio/stream.rs:648`).
+                        OutputChannels::Mono(channel) => {
+                            frame[channel as usize - 1] = (l + r) * 0.5
+                        }
+                        OutputChannels::Stereo([a, b]) => {
+                            frame[a as usize - 1] = l;
+                            frame[b as usize - 1] = r;
+                        }
+                    }
+                }
+                self.counters
+                    .dropouts
+                    .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+            }
+            // The graphed chain on the driver's own thread: this call and
+            // `input` above are the same `bufferSwitch`, so a block pushed in
+            // one is waiting in the ring when the other asks for it. The
+            // whole journey of the worker path's rings, measured in
+            // nanoseconds, and the deadline is the driver's own.
+            Body::Graphed(pull) => {
+                for block in interleaved.chunks_exact_mut(self.outputs * PULL_SPAN) {
+                    let frames = block.len() / self.outputs;
+                    pull.process(frames);
+                    let (out_left, out_right) = pull.output();
+                    for (index, frame) in block.chunks_exact_mut(self.outputs).enumerate() {
+                        let [l, r] = [out_left[index], out_right[index]];
+                        match self.route {
+                            OutputChannels::Mono(channel) => {
+                                frame[channel as usize - 1] = (l + r) * 0.5
+                            }
+                            OutputChannels::Stereo([a, b]) => {
+                                frame[a as usize - 1] = l;
+                                frame[b as usize - 1] = r;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -364,7 +775,10 @@ impl crate::asio_io::Pump for Driver {
 /// to open, a 1-based output route into a count — and the rings, sized from the
 /// same four numbers before the driver starts because the pump carries them in.
 #[cfg(all(windows, feature = "asio-host"))]
-fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, Endpoints), String> {
+fn open_asio<P: Preferences>(
+    settings: &Settings<P>,
+    graphed: bool,
+) -> Result<(DeviceStreams, OpenEnd), String> {
     let input_name = settings
         .input_device
         .as_deref()
@@ -411,6 +825,8 @@ fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
         input: input_queue,
         output: output_queue,
         monitor,
+        stale_limit,
+        stale_keep,
     } = rings(
         wanted.input_rate as f64,
         wanted.output_rate as f64,
@@ -422,11 +838,41 @@ fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
     // The pump has to know the shape of the block it will be handed, and `wanted`
     // is taken by `open` — so the two counts it implies are read out first.
     let (inputs, outputs) = (wanted.inputs as usize, wanted.outputs as usize);
+    // One driver carries both directions on one clock, so this is the one
+    // backend where the graphed promise is literally the hardware's: the
+    // input leg and the chain run back to back inside a single
+    // `bufferSwitch`, on the driver's thread, at the driver's priority.
+    let (body, end) = if graphed {
+        let (slot, finished, panicked, handle) = GraphHandle::new();
+        (
+            Body::Graphed(Box::new(Pull::new(
+                input_queue,
+                slot,
+                finished,
+                panicked,
+                counters.clone(),
+                stale_limit,
+                stale_keep,
+            ))),
+            OpenEnd::Graph(handle),
+        )
+    } else {
+        (
+            Body::Monitor(Box::new(monitor)),
+            OpenEnd::Rings(Endpoints {
+                input: input_queue,
+                output: output_queue,
+                counters: counters.clone(),
+                stale_limit,
+                stale_keep,
+            }),
+        )
+    };
     let stream = crate::asio_io::open(
         wanted,
         Driver {
             capture: capture_queue,
-            monitor,
+            body,
             route,
             counters: counters.clone(),
             selected: selected as usize,
@@ -446,10 +892,7 @@ fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
             errors: bounded(16).1,
             counters,
         },
-        Endpoints {
-            input: input_queue,
-            output: output_queue,
-        },
+        end,
     ))
 }
 
@@ -458,13 +901,77 @@ fn open_asio<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
 /// stereo input. The graph's stereo output is routed without mono downmixing
 /// unless an explicit mono destination is selected.
 pub fn open<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, Endpoints), String> {
+    match open_end(settings, false)? {
+        (streams, OpenEnd::Rings(endpoints)) => Ok((streams, endpoints)),
+        // Unreachable by construction: only `graphed` answers a graph, and
+        // this call says `false`.
+        _ => unreachable!("a worker open cannot answer a chain slot"),
+    }
+}
+/// Open the transport so the chain runs inside the device callback rather
+/// than on a worker between two rings — the settings' own promise of one
+/// clock, taken at its word. The transport starts empty: silence out, until
+/// [`GraphHandle::install`] puts a chain on it, which is also how a chain is
+/// swapped (reclaim, install) without the driver ever stopping. The
+/// capture-side ring stays — it is the handoff from the input leg, not an
+/// elastic store — and with it the freshness policy and the whole ledger;
+/// what is gone is the worker, its poll, and the resampler that reconciled
+/// two clocks that were never really two.
+///
+/// Refuses the split-clock settings this mode cannot honour; the caller
+/// falls back to [`open`] and its worker for those.
+pub fn open_graphed<P: Preferences>(
+    settings: &Settings<P>,
+) -> Result<(DeviceStreams, GraphHandle), String> {
+    if !graph_eligible(settings) {
+        return Err(
+            "Graphed transport needs one device at one rate and block for both directions".into(),
+        );
+    }
+    match open_end(settings, true)? {
+        (streams, OpenEnd::Graph(handle)) => Ok((streams, handle)),
+        _ => unreachable!("a graphed open cannot answer rings"),
+    }
+}
+/// Whether a chain could run inside this settings' device callback: one
+/// clock has to carry both directions, and only two arrangements can say
+/// so. A JACK client is born on the server's single clock whatever its
+/// ports are named; every other backend has to name the same device both
+/// ways, at one rate and one block — the pairs a settings page keeps
+/// matched when the names agree ([`crate::settings::buffers_must_match`]),
+/// stated here as the transport's own precondition rather than the page's
+/// habit. The rule is deliberately one that never infers: differently
+/// named entries over one hardware clock — a laptop's mic and speakers —
+/// stay on the worker road. Widening it from the macOS HAL's own clock-
+/// domain knowledge is analysed, unimplemented, in
+/// `docs/macos-single-clock-pairing.md`.
+pub fn graph_eligible<P: Preferences>(settings: &Settings<P>) -> bool {
+    match settings.backend.as_deref() {
+        Some("jack") => cfg!(target_os = "linux"),
+        Some("dummy") => false,
+        _ => {
+            let one_device = settings.input_device.as_deref().is_some_and(|input| {
+                !input.is_empty() && settings.output_device.as_deref() == Some(input)
+            });
+            one_device
+                && settings.sample_rate.is_some()
+                && settings.sample_rate == settings.output_sample_rate
+                && settings.period_size.is_some()
+                && settings.period_size == settings.output_period_size
+        }
+    }
+}
+fn open_end<P: Preferences>(
+    settings: &Settings<P>,
+    graphed: bool,
+) -> Result<(DeviceStreams, OpenEnd), String> {
     let backend = settings
         .backend
         .as_deref()
         .ok_or("Select an audio backend")?;
     if backend == "jack" {
         #[cfg(target_os = "linux")]
-        return jack_io::open(settings);
+        return jack_io::open(settings, graphed);
         #[cfg(not(target_os = "linux"))]
         return Err("JACK is offered by the Linux settings page only".into());
     }
@@ -474,12 +981,12 @@ pub fn open<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, En
     if backend == "asio" {
         // One driver, both directions, no cpal in the path: see `open_asio`.
         #[cfg(all(windows, feature = "asio-host"))]
-        return open_asio(settings);
+        return open_asio(settings, graphed);
         #[cfg(not(all(windows, feature = "asio-host")))]
         return Err("ASIO is offered by the Windows standalone build only".into());
     }
     #[cfg(not(windows))]
-    return open_cpal(settings);
+    return open_cpal(settings, graphed);
     // And there is no third transport to fall back on. This crate declares no
     // cpal on Windows (`Cargo.toml`), so a key that is neither
     // `asio` nor `dummy` names a host this binary does not contain — a settings
@@ -495,7 +1002,10 @@ pub fn open<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, En
 /// with its own clock, its own sample format and its own error callback, with
 /// [`crate::resample::Monitor`] between them.
 #[cfg(not(windows))]
-fn open_cpal<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, Endpoints), String> {
+fn open_cpal<P: Preferences>(
+    settings: &Settings<P>,
+    graphed: bool,
+) -> Result<(DeviceStreams, OpenEnd), String> {
     let backend = settings
         .backend
         .as_deref()
@@ -537,6 +1047,8 @@ fn open_cpal<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
         input: input_queue,
         output: output_queue,
         monitor,
+        stale_limit,
+        stale_keep,
     } = rings(
         input_config.sample_rate as f64,
         output_config.sample_rate as f64,
@@ -546,12 +1058,44 @@ fn open_cpal<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
     )?;
     let counter = Arc::new(Counters::default());
     let (sender, receiver) = bounded(16);
+    // The graphed chain lives in the output callback's body; the worker
+    // path's monitor does the same. On one device at one rate and block the
+    // two `cpal::Stream`s share the device's IO thread and its clock, so
+    // the ring the input callback feeds is a handoff of one block, not a
+    // store — the `Monitor` that reconciled two clocks stays in the other
+    // branch, for the settings that really do run two.
+    let (body, end) = if graphed {
+        let (slot, finished, panicked, handle) = GraphHandle::new();
+        (
+            Body::Graphed(Box::new(Pull::new(
+                input_queue,
+                slot,
+                finished,
+                panicked,
+                counter.clone(),
+                stale_limit,
+                stale_keep,
+            ))),
+            OpenEnd::Graph(handle),
+        )
+    } else {
+        (
+            Body::Monitor(Box::new(monitor)),
+            OpenEnd::Rings(Endpoints {
+                input: input_queue,
+                output: output_queue,
+                counters: counter.clone(),
+                stale_limit,
+                stale_keep,
+            }),
+        )
+    };
     macro_rules! output_stream {
         ($t:ty) => {
             playback::<$t>(
                 &output,
                 &output_config,
-                monitor,
+                body,
                 route,
                 counter.clone(),
                 sender.clone(),
@@ -615,9 +1159,204 @@ fn open_cpal<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, E
             errors: receiver,
             counters: counter,
         },
-        Endpoints {
-            input: input_queue,
-            output: output_queue,
-        },
+        end,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn endpoints(limit: usize, keep: usize) -> (Endpoints, rtrb::Producer<[f32; 2]>) {
+        let (mut capture, input) = rtrb::RingBuffer::new(8192);
+        for frame in 0..500 {
+            capture.push([frame as f32, 0.0]).unwrap();
+        }
+        (
+            Endpoints {
+                input,
+                output: rtrb::RingBuffer::new(8192).0,
+                counters: Arc::new(Counters::default()),
+                stale_limit: limit,
+                stale_keep: keep,
+            },
+            capture,
+        )
+    }
+    #[test]
+    fn a_backlog_past_the_limit_keeps_only_the_freshest_frames() {
+        let (mut io, mut capture) = endpoints(100, 10);
+        // The ring holds 500 frames, the newest of which ends at 499.
+        assert_eq!(io.trim_stale(), 490);
+        assert_eq!(io.input.slots(), 10);
+        assert_eq!(io.counters.stale.load(Ordering::Relaxed), 490);
+        // The kept frames are the freshest: the replay jumps to the present.
+        for expected in 490..500 {
+            assert_eq!(io.input.pop().unwrap()[0], expected as f32);
+        }
+        // A quiet ring earns no discards, and the second take is empty.
+        capture.push([500.0, 0.0]).unwrap();
+        assert_eq!(io.trim_stale(), 0);
+        assert_eq!(io.counters.stale.load(Ordering::Relaxed), 490);
+    }
+    #[test]
+    fn a_backlog_inside_the_deadband_is_played_in_full() {
+        let (mut io, _) = endpoints(500, 10);
+        // Exactly at the limit is inside the policy's trust: nothing goes.
+        assert_eq!(io.trim_stale(), 0);
+        assert_eq!(io.input.slots(), 500);
+    }
+    /// A [`Graph`] that hands back what it was given — right channel offset
+    /// by one — so a test can see exactly which frames arrived, in order.
+    struct Echo {
+        stopped: bool,
+        panics: bool,
+        heard: Arc<Mutex<Vec<f32>>>,
+    }
+    impl Graph for Echo {
+        fn process(
+            &mut self,
+            left: &[f32],
+            right: &[f32],
+            out_left: &mut [f32],
+            out_right: &mut [f32],
+        ) -> bool {
+            if self.panics {
+                panic!("the chain died mid-block");
+            }
+            self.heard.lock().unwrap().extend(left.iter().copied());
+            out_left.copy_from_slice(left);
+            for (slot, sample) in out_right.iter_mut().enumerate() {
+                *sample = right[slot] + 1.0;
+            }
+            !self.stopped
+        }
+    }
+    /// Everything a graphed transport needs but the device, and the
+    /// handles a test reads afterwards.
+    type Harness = (
+        Pull,
+        rtrb::Producer<[f32; 2]>,
+        GraphHandle,
+        Arc<Counters>,
+        Arc<Mutex<Vec<f32>>>,
+    );
+    /// A graphed transport with 300 frames already in the handoff and an
+    /// echoing chain installed — everything but the device.
+    fn pull(limit: usize, keep: usize) -> Harness {
+        let (mut capture, input) = rtrb::RingBuffer::new(1024);
+        for frame in 0..300 {
+            capture.push([frame as f32, frame as f32]).unwrap();
+        }
+        let counters = Arc::new(Counters::default());
+        let (slot, finished, panicked, handle) = GraphHandle::new();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: false,
+            heard: heard.clone(),
+        }));
+        let pull = Pull::new(
+            input,
+            slot,
+            finished,
+            panicked,
+            counters.clone(),
+            limit,
+            keep,
+        );
+        (pull, capture, handle, counters, heard)
+    }
+    #[test]
+    fn a_graphed_block_gets_its_own_frames_and_owes_its_own_silence() {
+        let (mut io, capture, _, counters, heard) = pull(usize::MAX, 0);
+        io.process(4);
+        assert_eq!(io.output().0, [0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(io.output().1, [1.0, 2.0, 3.0, 4.0]);
+        // The producer is gone; the ring still has 296, and every block
+        // rides them faithfully — no monitor, no pool, frame for frame.
+        drop(capture);
+        io.process(296);
+        assert_eq!(&io.output().0[..4], &[4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(io.output().0[295], 299.0);
+        // The store is empty now: silence out, and a gap for every frame
+        // the block was owed.
+        io.process(4);
+        assert_eq!(io.output().0, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(counters.gaps.load(Ordering::Relaxed), 4);
+        // Every frame handed out came from the ring in order — the echo
+        // hears the zero-filled tail too, so 304 for 304 frames run.
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 304);
+        assert!(
+            heard
+                .iter()
+                .take(300)
+                .copied()
+                .eq((0..300).map(|frame| frame as f32))
+        );
+        assert_eq!(&heard[300..], &[0.0, 0.0, 0.0, 0.0]);
+    }
+    #[test]
+    fn a_graphed_backlog_skips_to_the_present_like_a_worker_would() {
+        // 300 frames in the handoff, a policy that trusts only 10: the
+        // head goes — all 290 of it — and the freshest ten answer the
+        // next block, same policy and same arithmetic as the worker's.
+        let (mut io, _, _, counters, heard) = pull(10, 10);
+        io.process(4);
+        assert_eq!(io.output().0, [290.0, 291.0, 292.0, 293.0]);
+        assert_eq!(counters.stale.load(Ordering::Relaxed), 290);
+        assert_eq!(*heard.lock().unwrap(), vec![290.0, 291.0, 292.0, 293.0]);
+    }
+    #[test]
+    fn an_empty_slot_and_a_taken_one_both_play_silence() {
+        let (mut io, capture, handle, _, _) = pull(usize::MAX, 0);
+        drop(capture);
+        while io.input.pop().is_ok() {}
+        // Reclaiming from outside the callback takes the chain to the
+        // owner's thread; the transport keeps cycling, silent and counted.
+        assert!(handle.reclaim().is_some());
+        assert!(handle.reclaim().is_none());
+        io.process(2);
+        assert_eq!(io.output().0, [0.0, 0.0]);
+        assert!(!handle.finished(), "an empty slot is resting, not finished");
+    }
+    #[test]
+    fn a_stopping_chain_finishes_the_transport_for_its_owner() {
+        let (mut io, _, handle, _, _) = pull(usize::MAX, 0);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        handle.install(Box::new(Echo {
+            stopped: true,
+            panics: false,
+            heard,
+        }));
+        io.process(2);
+        assert!(handle.finished(), "the chain said it was done");
+        assert!(!handle.panicked());
+    }
+    #[test]
+    fn a_panicked_chain_is_caught_silenced_and_reported() {
+        // A chain unwinding inside the callback must not travel: silence
+        // out, the finished flag for the owner, and one honest extra word.
+        let (mut io, capture, handle, _, _) = pull(usize::MAX, 0);
+        drop(capture);
+        while io.input.pop().is_ok() {}
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: true,
+            heard,
+        }));
+        io.process(2);
+        assert_eq!(io.output().0, [0.0, 0.0]);
+        assert!(handle.finished());
+        assert!(handle.panicked());
+        // The next install opens the door again: same handle, new chain.
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: false,
+            heard: Arc::new(Mutex::new(Vec::new())),
+        }));
+        io.process(2);
+        assert!(!handle.finished());
+    }
 }

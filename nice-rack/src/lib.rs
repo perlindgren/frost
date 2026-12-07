@@ -81,6 +81,20 @@ pub struct SavedPlugin {
     /// before spans existed still loads and lays out exactly as it did.
     #[serde(default)]
     pub span: Option<(u64, u64)>,
+    /// The width, in channels, this card's main input carried when the rack
+    /// was saved. `None` is the card wearing the plugin's own default bus —
+    /// every card in a file written before the rack asked plugins for a
+    /// narrower bus, and every card dropped without an aim at a wire. A
+    /// plugin that offers more than one bus shape and took the width the
+    /// wire it was aimed at was carrying comes back wearing it, and the
+    /// chain is built around the same width it ran at. Unlike `stage`,
+    /// `branch` and `span`, this one is an audio fact: it is the shape of
+    /// the signal the card's wires carry, which is why a card that cannot
+    /// come back at its saved width stops the restore rather than quietly
+    /// rewiring the rack around a different one. `#[serde(default)]` on its
+    /// own, so a file written before widths were kept still loads.
+    #[serde(default)]
+    pub width: Option<u8>,
     pub path: std::path::PathBuf,
     pub class: String,
     pub name: String,
@@ -172,6 +186,7 @@ impl nice_common::Preferences for RackPreferences {
 
 mod editors;
 mod gui;
+mod history;
 mod persistence;
 pub mod runtime;
 pub use gui::run;
@@ -203,6 +218,11 @@ mod tests {
                 // is read for both shapes and the key survives as written.
                 branch: (id == 1).then_some(1),
                 span: None,
+                // One card was saved wearing a mono bus and one at whatever
+                // the plugin's own default is; both answers ride into the
+                // file and back out again, because the width is the shape
+                // of the wires the chain was built around.
+                width: (id == 1).then_some(1),
                 path: "/plugins/tuner.clap".into(),
                 class: "same-class".into(),
                 name: "Tuner".into(),
@@ -292,6 +312,10 @@ mod tests {
         assert!(
             !loaded.preferences.plugins[0].open_in && !loaded.preferences.plugins[0].open_out,
             "a file that predates breaks opens with every cable closed"
+        );
+        assert_eq!(
+            loaded.preferences.plugins[0].width, None,
+            "and a file that predates bus widths means the plugin's own default"
         );
     }
 

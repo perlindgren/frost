@@ -12,9 +12,26 @@ pub type Settings = nice_common::Settings<TunerPreferences>;
 pub struct TunerPreferences {
     pub muted: Option<bool>,
     pub a4_ref: Option<f32>,
-    pub gate_db: Option<f32>,
     pub in_tune_cents: Option<f32>,
     pub gauge_knee_cents: Option<f32>,
+    /// What the string mode is aimed at: 4, 5, 6, 7 or 8 strings — a
+    /// count only; which notes those strings carry is the tuning's
+    /// answer, bass rows included. Absent is
+    /// six — the guitar the dial was drawn for.
+    pub strings: Option<u8>,
+    /// The dial's tuning by name — "Standard", "Drop D", ... Absent is
+    /// Standard, like every other preference's factory row.
+    pub tuning: Option<String>,
+    /// Which face this window wears: `"chromatic"` (the absent default) or
+    /// `"strings"`. The switch that will offer the choice is a decision
+    /// still being made; the preference it will write is not.
+    pub tuner_mode: Option<String>,
+    /// The slot this panel last saved into or loaded from. The name lives
+    /// with the plugin state (the `#[persist]` field on `TunerParams`), and
+    /// the standalone mirrors it here because the settings file is the
+    /// standalone's session — so a reopened window opens knowing its own
+    /// name, as it does under a host.
+    pub current_preset: Option<String>,
 }
 impl nice_common::Preferences for TunerPreferences {
     const FILE_NAME: &'static str = FILE_NAME;
@@ -22,9 +39,13 @@ impl nice_common::Preferences for TunerPreferences {
     fn is_blank(&self) -> bool {
         self.muted.is_none()
             && self.a4_ref.is_none()
-            && self.gate_db.is_none()
             && self.in_tune_cents.is_none()
             && self.gauge_knee_cents.is_none()
+            && self.strings.is_none()
+            && self.tuning.is_none()
+            && self.tuner_mode.is_none()
+            // A remembered slot alone is still a decision the player made.
+            && self.current_preset.is_none()
     }
 }
 
@@ -44,6 +65,25 @@ mod tests {
         decode_ron_result(text).unwrap()
     }
 
+    /// A file written before the input gate retired must still open. The
+    /// preferences ride flattened into the settings map, so a key this build
+    /// no longer has a field for arrives as an unknown name and is dropped —
+    /// the honest outcome being that the player's A4, window and mute come
+    /// back whole and the threshold they once set simply stops being read.
+    #[test]
+    fn a_settings_file_naming_the_retired_gate_still_opens() {
+        let text = r#"(
+            muted: Some(true),
+            a4_ref: Some(432.0),
+            gate_db: Some(-40.0),
+            backend: Some("core-audio"),
+        )"#;
+        let restored = decode_ron(text);
+        assert_eq!(restored.backend.as_deref(), Some("core-audio"));
+        assert_eq!(restored.preferences.a4_ref, Some(432.0));
+        assert_eq!(restored.preferences.muted, Some(true));
+    }
+
     #[test]
     fn application_preferences_round_trip_through_ron() {
         let path = frost::scratch::claim("nice-tuner-ron").join("settings.ron");
@@ -52,7 +92,6 @@ mod tests {
             preferences: TunerPreferences {
                 muted: Some(true),
                 a4_ref: Some(432.0),
-                gate_db: Some(-40.0),
                 ..Default::default()
             },
             ..Default::default()

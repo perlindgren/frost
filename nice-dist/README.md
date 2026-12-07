@@ -1,10 +1,15 @@
 # Nice Dist
 
-A TS808/TS9/OD-1/SD-1/RAT/Centaur overdrive/distortion with a Frost editor, CLAP/VST3 exports and a standalone
-build using the same plugin processing implementation.
+Independent overdrive/distortion approximations with a Frost editor, CLAP/VST3
+exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**, **SH-1**, **CAT**, and **Nice Clone**. They are inspired by the
+TS808, TS9, OD-1, SD-1, RAT and Klon Centaur respectively; no manufacturer
+affiliation or endorsement is claimed. The OS selector controls oversampling.
+See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
-Drive, Tone and Level control the modeled circuit. The model selector switches
-between TS808, TS9, OD-1, SD-1, RAT and Nice Clone; the **OS** button cycles Off, 2x, 4x and 8x oversampling.
+Model indices, parameter IDs and numeric saved settings are unchanged. Historical
+names below identify reference hardware or earlier benchmark rows. Old host-text
+labels remain accepted on input; current output labels use the names above.
+
 8x is the default. Model/quality changes fade down over 64 host samples before
 reinitializing the circuit and resampler, then fade up over 64 samples. Controls
 are smoothed over approximately 10 ms, with network coefficients updated every
@@ -14,15 +19,25 @@ single mono input enters the circuit and a single mono output leaves; folding
 a stereo signal down, or widening the answer back out, is the host's work,
 not the pedal's. One circuit runs at the selected oversampling rate, and
 there is no second lane with state of its own.
-Existing TS808/TS9
-model indices are unchanged; SD-1 is appended as index 2 (standalone number 3).
+The saved model indices remain unchanged; SH-1 retains index 2 (standalone number 3).
 
 The host receives a constant 32-sample latency in every mode (0.667 ms at 48 kHz).
 Off adds an explicit 32-sample delay; the linear-phase up/down FIRs contribute
 that delay at 2x/4x/8x. This keeps parallel rack branches aligned when quality
 changes without requiring host latency renegotiation. The FIR implementation is
-shared with nice-clone in `nice-common::oversample`; Clone retains its own
+provided by `nice-common::oversample`; Clone retains its own
 existing latency/switching policy.
+
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows beside the settings cog do the
+same two things for a pointer, and an arrow is dim when there is nothing that way
+to take. One act is one step: a drag across a knob, however far it went, and a run
+of wheel notches on one knob, are each a single step back to where the knob was
+before you touched it, while every click on the model pill and every click on the
+OS pill is a step of its own. What the record holds is these three knobs and those
+two pills and nothing else — not the window's size, not which device the app is
+listening to — and it is kept in memory only, so a new window starts with nothing
+to undo.
 
 ## Models and references
 
@@ -252,16 +267,32 @@ Its bundles are Nice Dist.clap / Nice Dist.vst3; settings are now
 `nice-dist-settings.ron`. Provisional Lube Screecher host states and settings files
 are not automatically migrated to this renamed plugin.
 
-The Nice Clone model uses the same project-owned Centaur circuit as the separate
-Nice Clone plugin, extracted into `nice-common::clone_drive`. There is one circuit
+The Nice Clone model uses the project-owned Centaur circuit in `nice-common::clone_drive`. There is one circuit
 implementation, not a copied model or a nested plugin. Its Gain / Treble / Output
 controls map to the existing drive / tone / level parameter IDs. Existing Nice Dist
 model numbers remain unchanged; Clone is host index 5 / settings number 6.
 The family engine provides smoothing, switching and oversampling once. Nice Dist
 retains fixed 32-sample latency, including an explicit delay with oversampling Off;
-separate Nice Clone retains its existing zero latency in Off mode. A regression
+the original standalone Clone had zero latency in Off mode. A regression
 checks identical fixed-control samples against the existing Clone DSP after that
-latency alignment. See [Nice Clone's circuit documentation](../nice-clone/README.md)
+latency alignment. See [Nice Clone's circuit documentation](docs/clone-circuit.md)
 for component values, reference measurements and modelling limitations.
-The separate Nice Clone package, plugin IDs and preferences remain available.
+The separate Nice Clone package is retired; Clone remains model 5 in Nice Dist.
 Historical timing tables above predate this sixth model.
+
+The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
+Plugin-specific view construction lives in `src/editor.rs`; standalone
+activation follows the shared activate/reset sequence.
+
+## Inspiration and non-affiliation
+
+These are independent frost projects, not products sponsored, approved or
+endorsed by the manufacturers or authors of referenced equipment. Third-party
+names identify sources and inspiration only; trademarks belong to their
+respective owners. An "inspired by" description does not claim an exact circuit,
+measured sonic match, or trademark clearance. See the shared
+[inspiration and reference notes](../docs/plugin-inspiration.md).
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

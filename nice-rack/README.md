@@ -1,5 +1,8 @@
 # nice-rack
 
+For the integrated Windows/Baseview changes and macOS/Windows test commands, see
+[the migration notes](../docs/rack-baseview-migration.md).
+
 A standalone frost application for an in-process CLAP audio-effects chain. The
 GUI flows left to right through serial stages, with parallel branches stacked
 vertically. VST3 hosting remains a future step.
@@ -9,6 +12,12 @@ vertically. VST3 hosting remains a future step.
 ```sh
 cargo run -p nice-rack-standalone --release
 ```
+
+This branch continues the in-process baseline. The macOS threading measurements
+and isolation limitations are recorded in
+[macOS plugin threading findings](../docs/macos-plugin-threading-findings.md).
+The experimental implementation and benchmarks are preserved separately on
+`codex/rack-process-isolation`; they are not part of this baseline.
 
 The small `crates/window-input` wrapper reads the macOS and Windows cursor during
 OS file drags, which winit 0.30 does not include in its drop events. Its native
@@ -284,3 +293,148 @@ parameter setter whenever a persisted asset path or gate changes. The paths
 stay in serialized instance state. This avoids dependency changes, but adds a
 parameter solely for notification; a dedicated state-dirty API would express
 the intent more clearly. No upstream issue or message has been submitted.
+
+### Processing timing
+
+The card bars show elapsed wall time relative to the actual block budget
+(`frames / sample_rate`), including short blocks. Purple is time before a card;
+green includes that card's routing, trims, metering and processor. It is not a
+processor-only measurement or an operating-system CPU percentage. Parallel
+branches are currently processed serially; their elapsed costs accumulate.
+
+Tooltips retain the maximum cumulative budget fraction, maximum cumulative
+elapsed time, and count of blocks that exceeded the deadline at that point.
+Every observed block contributes, whether or not the editor was reading it.
+The maximum fraction and maximum time can belong to different blocks when block
+sizes change. Statistics reset when a graph is registered/rebuilt, and remain
+available after live readings expire. A deadline overrun here is not proof of an
+audible dropout; device buffering and scheduling are separate measurements.
+
+OUT measures the complete graph, including final mixing and output copies,
+rather than estimating the total from the last plugin. This also works for an
+empty graph. Graph observations include returns caused by processor failures;
+invalid buffers rejected before processing are not timed. A failed card has no
+completed card observation. Graph timing includes the cost of publishing card
+statistics; final graph-statistics publication itself is outside its boundary.
+
+The audio thread reads the monotonic clock and publishes fixed atomic fields.
+GUI reads make one attempt and never spin; no allocation, locks or logging are
+introduced in processing. Timing remains optional at the engine API: a plan
+without `attach_processing_times` performs no timing clock reads. Maxima are
+observed worst cases, not guaranteed worst-case execution bounds.
+
+The release-only, ignored `timing_distribution` benchmark in nice-rack-engine
+compares timing enabled/disabled at 32, 64 and 128 frames for 1, 5 and 16 cheap
+test cards, reporting median, p99 and maximum individual block times. On an
+Apple-silicon macOS run, 64-frame/16-card median time was 583 ns disabled and
+1166 ns enabled. Maximum observations were 26083 ns and 66292 ns respectively;
+these separate-run maxima include scheduling noise and must not be subtracted
+to claim instrumentation overhead. Run the benchmark on each deployment platform.
+
+`nice_common::timing` provides a safe every-call recorder with coherent snapshots
+for further instrumentation. Standalone transport/resampler timing
+and processor-only timing are not yet connected. Frost's existing GUI diagnostics
+are unchanged. No third-party sources or versions were changed.
+
+### UI-thread load prototype
+
+The main-view header shows `UI CPU …% · Late@<Hz> …`:
+
+- **UI CPU** is cumulative user+kernel CPU time for the rack UI thread divided
+  by elapsed wall time, sampled twice per second. 100% means one core. Waiting
+  for events/presentation does not count as CPU work. The reading includes Rack
+  maintenance and third-party plugin callbacks on that thread, not just drawing.
+  Plugin worker threads, separate editor threads and GPU work are excluded.
+- **Late@<Hz>** estimates missed display-rate slots between Rack process
+  callbacks. Winit supplies the current monitor's refresh rate in millihertz;
+  exclusive fullscreen uses its selected video mode. The reference is checked
+  twice per second, includes fractional rates such as 59.94 Hz, and resets the
+  count/timing baseline on display or rate changes. If the rate is unavailable
+  or zero, `Late@? —` disables estimation instead of assuming 60 Hz.
+  Gaps over 1.5 frame periods count as late, tolerating ordinary pacing jitter:
+  at 60 Hz a 33 ms gap adds one missed slot and a 50 ms gap adds two. Intentional
+  Rack occlusion/minimization does not add misses. This is a nominal display-rate
+  reference, not a hardware presentation/deadline query or audio xrun counter.
+  Variable-refresh displays and OS scheduling can differ from that reference.
+  GPU waits, scheduling and foreign callbacks can all increase it; it does not
+  identify an individual plugin or prove a CPU overload. It neither changes
+  redraw scheduling nor introduces an FPS limiter.
+
+Hover the readout for its meaning. Compare readings with editor windows open,
+closed and minimized to help locate unwanted GUI activity. Rack need not dispatch
+or instrument a third-party editor's rendering to see CPU work on the same thread.
+No extra wakeups are introduced. The app remains safe Rust; the native query
+lives in the existing project-owned `rack-window-input` boundary. It uses the
+thread CPU clock on 64-bit macOS/Linux and `GetThreadTimes` on Windows. An
+unavailable clock displays a dash. Only an existing Windows binding feature is
+enabled; no new crate or dependency version is needed.
+
+### Follow-up: high UI CPU before audio configuration
+
+Observed on macOS while testing the UI-load prototype: UI CPU was high before
+the audio transport was configured, then dropped after configuration. It has
+not yet been checked whether stopping audio after startup reproduces the rise.
+The cause is unconfirmed; this is recorded for later investigation, not fixed.
+
+When revisiting:
+
+1. Compare a warmed-up rack with audio running and stopped, using the same
+   plugin roster and editor visibility. Also compare an empty rack.
+2. Separate initial GUI/shader/plugin setup costs from sustained audio-off work.
+3. Capture `FROST_PROFILE` and a native main-thread profile in both states.
+   Check `Runtime::tick`, inactive-plugin parameter flushes/main-thread callbacks
+   and editor servicing. These are candidate paths, not established causes.
+
+### Shutdown and UI-thread boundaries
+
+Both normal DSP shutdown and audio-off plugin retirement are cooperative. The UI
+requests a stop and continues servicing the session, then joins only after the
+worker reports completion. Audio-off retirement keeps configuration changes busy
+until its worker finishes; close cannot destroy that session prematurely.
+
+If a runtime is unexpectedly dropped before its worker finishes, its session,
+editor parents, streams and worker handles enter a queue owned by the same UI
+thread. Later runtime ticks service that queue and destroy completed native
+instances on their owning thread. Drivers are released on a cleanup thread.
+There is no unconditional DSP join in Runtime::drop. If the UI thread exits
+with unfinished retirements, those resources are intentionally retained for
+process lifetime: a host cannot safely kill foreign code, unload it while it is
+executing, or move main-thread-only instances to a cleanup thread. This fallback
+is for forced teardown, not a replacement for close-and-poll. A future embedded
+rack must arrange continued retirement polling in its host event loop.
+
+Windows editor visibility repair now makes one scan per UI tick, for up to
+500 ms; it no longer sleeps on the UI thread while another GUI thread creates
+its child. The existing editor frame-pump thread is otherwise unchanged.
+
+Remaining boundaries from the threading audit:
+
+- Plugin loading/initialization, activation/deactivation, state serialization,
+  callbacks and native editor creation/destruction still call foreign code on
+  its required main thread. A hung plugin inside such a call needs process
+  isolation; moving the call to an arbitrary Rust thread is not a valid fix.
+- Device opening and stream release already use workers. The DSP path remains
+  serial, and graph changes occur after cooperative block-boundary shutdown.
+- Linux/XWayland editor-loop startup and frame creation are pending requests,
+  polled once per UI tick with ten-second deadlines. Native plugin attachment
+  still runs on the main thread after the hidden frame is ready. Removing a
+  card or closing the rack cancels pending frames; a cancelled or late startup
+  reply shuts down its loop. Cancelled frame cleanup is ordered after creation
+  and before a replacement request, so it cannot close a replacement editor.
+  Synchronous startup/open helpers remain only in explicit integration tests.
+  Xlib notification and native API calls themselves can still enter system code;
+  asynchronous replies remove host-side channel waits, not that boundary.
+- Offline host probe/render helpers synchronously service and wait for their
+  workers. The live rack does not invoke these helpers for audio processing.
+
+No new unsafe operations or dependency changes are required by the shutdown
+queue. Windows visibility repair uses the existing project-owned Win32 boundary.
+
+## Inspiration and non-affiliation
+
+These are independent frost projects, not products sponsored, approved or
+endorsed by the manufacturers or authors of referenced equipment. Third-party
+names identify sources and inspiration only; trademarks belong to their
+respective owners. An "inspired by" description does not claim an exact circuit,
+measured sonic match, or trademark clearance. See the shared
+[inspiration and reference notes](../docs/plugin-inspiration.md).

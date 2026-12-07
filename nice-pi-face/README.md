@@ -1,12 +1,12 @@
-# Nice Pi-Fase
+# Nice Pi Face
 
-A model of the **Mu-Tron Bi-Phase** as a CLAP/VST3 plugin: two phasor lanes of
+An independent dual phaser inspired by the **Mu-Tron Bi-Phase** as a CLAP/VST3 plugin: two phasor lanes of
 six all-pass sections each — "two independent six-stage phase shifters", as the
 owner's manual puts it — two sweep generators that are free to drift against
 each other, and the switching the original has: Shape, Sweep source, Sweep Sync,
 and the Phasor B Input switch, whose three positions *are* the machine's three
-basic modes of operation. The name is the user's spelling, *Pi-Fase*, chosen to
-clear any trademark; the thing it models is the machine documented below.
+basic modes of operation. Pi Face is our model name; it is not a claim of trademark clearance or
+manufacturer affiliation. See the shared [inspiration and reference notes](../docs/plugin-inspiration.md).
 
 **Current state: the sound is in; the face is not.** `dsp.rs` runs the whole
 signal path — two free-running generators, six lamp-swept all-pass sections a
@@ -140,6 +140,17 @@ feedback sounds like ("the Bi-Phase will pick out the individual notes and
 harmonics of a chord as it sweeps up and down") and the schematic has no diode
 stopping at ninety-five. Whether the model behaves there is the filter's problem,
 not a reason to shorten the control.
+
+Ctrl-Z takes the last thing you did back, Ctrl-Shift-Z puts it again; on macOS
+the Command key answers for Control. The two arrows at the panel's top-right
+corner — beside the cog, where the app shows one — do the same two things for a
+pointer, and an arrow is dim when there is nothing that way to take. One act is
+one step: a drag across a dial, however far it went, and a run of wheel notches
+on one dial, are each a single step back to where the dial was before you
+touched it, while every click on a switch is a step of its own. What the record
+holds is the panel's controls and nothing else — not the window's size, not
+which device the app is listening to — and it is kept in memory only, so a new
+window starts with nothing to undo.
 
 ### Where the controls sit on a fresh instance
 
@@ -295,3 +306,24 @@ What none of that tests is the three named assumptions — a 4 kHz top of the sw
 4 ms filament, a knee at half scale. No test can check an assumption against a
 document that does not state it; those three are `TODO.md`'s, and they are what an
 afternoon with a scope and a PH3A lamp would retire.
+
+The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
+Plugin-specific view construction lives in `src/editor.rs`; standalone
+activation follows the shared activate/reset sequence.
+
+The displayed product name is **Nice Pi Face**. The `nice-pi-face` package, plugin
+IDs, settings filename and legacy `Nice Pi-Fase` bundle filename remain stable
+so existing projects and rack paths still resolve.
+
+## Inspiration and non-affiliation
+
+These are independent frost projects, not products sponsored, approved or
+endorsed by the manufacturers or authors of referenced equipment. Third-party
+names identify sources and inspiration only; trademarks belong to their
+respective owners. An "inspired by" description does not claim an exact circuit,
+measured sonic match, or trademark clearance. See the shared
+[inspiration and reference notes](../docs/plugin-inspiration.md).
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

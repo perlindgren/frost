@@ -6,7 +6,9 @@
 mod graph;
 pub use graph::{Binding, EditorEvent, GraphReport, LiveAudio, LiveSession, LiveStatus, Parameter};
 
-use clack_extensions::{audio_ports::*, gui::*, latency::*, params::*, state::*};
+use clack_extensions::{
+    audio_ports::*, audio_ports_config::*, gui::*, latency::*, params::*, state::*,
+};
 
 use clack_host::{
     events::io::{InputEvents, OutputEvents},
@@ -104,6 +106,72 @@ impl HostHandlers for Host {
     }
 }
 
+/// The widths of an instance's main buses, read as the pair of numbers the
+/// rack draws on the card. The same question the graph adapter asks before it
+/// wires an instance in; here it is answered with the widths themselves.
+pub(crate) fn main_bus_widths(
+    instance: &mut PluginInstance<Host>,
+) -> Result<(nice_rack_engine::Channels, nice_rack_engine::Channels), String> {
+    let handle = instance.plugin_handle();
+    let extension = handle
+        .get_extension::<PluginAudioPorts>()
+        .ok_or("Plugin has no audio ports")?;
+    let mut buffer = AudioPortInfoBuffer::new();
+    let mut query = |direction| {
+        if extension.count(&handle, direction) != 1 {
+            return Err("Only a single main audio bus is supported".to_owned());
+        }
+        let port = extension
+            .get(&handle, 0, direction, &mut buffer)
+            .ok_or("Could not query plugin bus")?;
+        if !port.flags.contains(AudioPortFlags::IS_MAIN) {
+            return Err("Plugin bus is not a main bus".into());
+        }
+        u8::try_from(port.channel_count)
+            .ok()
+            .and_then(nice_rack_engine::Channels::new)
+            .ok_or_else(|| "Plugin main bus carries no usable channel count".into())
+    };
+    Ok((query(true)?, query(false)?))
+}
+
+/// Ask a deactivated instance to take the bus it is about to be wired into:
+/// walk its own port-config list — the list a plugin with more than one bus
+/// shape publishes, and nice-plug's CLAP wrapper publishes one entry per
+/// declared layout — and select the entry whose main input carries exactly
+/// `input` channels and, when `output` names a width, whose main output
+/// carries that too. After a success every port question the plugin answers,
+/// it answers about the new bus. A plugin with no list, or with no entry of
+/// the asked-for width, declines and the instance keeps the bus it came with.
+pub(crate) fn adopt_width(
+    instance: &mut PluginInstance<Host>,
+    input: u32,
+    output: Option<u32>,
+) -> bool {
+    let handle = instance.plugin_handle();
+    let Some(configs) = handle.get_extension::<PluginAudioPortsConfig>() else {
+        return false;
+    };
+    let mut buffer = AudioPortsConfigBuffer::new();
+    for index in 0..configs.count(&handle) {
+        let Some(config) = configs.get(&handle, index, &mut buffer) else {
+            continue;
+        };
+        let fits = config
+            .main_input
+            .is_some_and(|main| main.channel_count == input)
+            && output.is_none_or(|width| {
+                config
+                    .main_output
+                    .is_some_and(|main| main.channel_count == width)
+            });
+        if fits && configs.select(&handle, config.id).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct Descriptor {
     pub id: String,
@@ -172,6 +240,44 @@ impl Entry {
         &self,
         id: &str,
     ) -> Result<(nice_rack_engine::Channels, nice_rack_engine::Channels), String> {
+        main_bus_widths(&mut self.bus_instance(id)?)
+    }
+
+    /// The same question asked with a width: what would this class's main
+    /// buses be if the rack asked it to carry `want` on its input? A class
+    /// whose default bus is already that width answers it immediately; one
+    /// that is not is asked through its own port-config list — the list a
+    /// plugin with more than one bus shape publishes — and answers with the
+    /// config whose main input is exactly that width, output and all. A
+    /// class that offers no such config answers with its own default
+    /// anyway: refusing the card is the rack's job, not this one's.
+    ///
+    /// The answer is a query, not a commitment. CLAP keeps a selected
+    /// config on the instance it was selected on, and this instance is
+    /// thrown away; the chain builder selects again on the instance it
+    /// actually runs, and finds exactly the width this promised.
+    pub fn main_channels_taking(
+        &self,
+        id: &str,
+        want: Option<nice_rack_engine::Channels>,
+    ) -> Result<(nice_rack_engine::Channels, nice_rack_engine::Channels), String> {
+        let mut instance = self.bus_instance(id)?;
+        let (inputs, outputs) = main_bus_widths(&mut instance)?;
+        match want {
+            Some(want) if want != inputs => {
+                if adopt_width(&mut instance, want.count() as u32, None) {
+                    main_bus_widths(&mut instance)
+                } else {
+                    Ok((inputs, outputs))
+                }
+            }
+            _ => Ok((inputs, outputs)),
+        }
+    }
+
+    /// A throwaway instance of a class for asking it bus questions: nothing
+    /// activated, no state loaded, dropped as soon as it has answered.
+    fn bus_instance(&self, id: &str) -> Result<PluginInstance<Host>, String> {
         let class = CString::new(id).map_err(|error| error.to_string())?;
         let shared = Callbacks::default();
         let main = shared.clone();
@@ -182,30 +288,8 @@ impl Entry {
             "0.1.0",
         )
         .map_err(|error| error.to_string())?;
-        let mut instance =
-            PluginInstance::<Host>::new(|_| shared, |_| main, &self.0, &class, &info)
-                .map_err(|error| error.to_string())?;
-        let handle = instance.plugin_handle();
-        let extension = handle
-            .get_extension::<PluginAudioPorts>()
-            .ok_or("Plugin has no audio ports")?;
-        let mut buffer = AudioPortInfoBuffer::new();
-        let mut query = |direction| {
-            if extension.count(&handle, direction) != 1 {
-                return Err("Only a single main audio bus is supported".to_owned());
-            }
-            let port = extension
-                .get(&handle, 0, direction, &mut buffer)
-                .ok_or("Could not query plugin bus")?;
-            if !port.flags.contains(AudioPortFlags::IS_MAIN) {
-                return Err("Plugin bus is not a main bus".into());
-            }
-            u8::try_from(port.channel_count)
-                .ok()
-                .and_then(nice_rack_engine::Channels::new)
-                .ok_or_else(|| "Plugin main bus carries no usable channel count".into())
-        };
-        Ok((query(true)?, query(false)?))
+        PluginInstance::<Host>::new(|_| shared, |_| main, &self.0, &class, &info)
+            .map_err(|error| error.to_string())
     }
 
     pub fn descriptors(&self) -> Result<Vec<Descriptor>, String> {

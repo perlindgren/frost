@@ -2,15 +2,16 @@
 
 The README's disclaimer is the honest ceiling of what ships: the notch
 arithmetic is exact and measured by the suite, but *no manufacturer ever
-printed a sweep table for this family*, and two numbers in the mode table
+printed a sweep table for this family*, and two numbers in the model's
 — the 100–1.6 kHz rail and the feedback ratio 0.25 — are labelled guesses
 wearing measured clothes. This file records where the ceiling sits,
 tiered by how audible each simplification is, followed by the sources the
 code and the tiers were built from.
 
-What is modeled today: four (or two) ideal first-order allpass sections
-on one bilinear-warped corner, a memoryless feedback wire inside the wet
-path, a perfect sine as the sweep, everything linear at every level. Each
+What is modeled today: two to ten ideal first-order allpass sections on one
+bilinear-warped corner, a memoryless feedback wire inside the wet
+path, a modulator that is either a perfect sine or an ideal triangle and a rail
+that is either logarithmic or linear, everything linear at every level. Each
 of those is a promise the hardware does not quite make.
 
 ## Tier 1 — audible, and honestly modelable from published material
@@ -48,28 +49,41 @@ published what the trimmer at either stop, or the pot at either end,
 actually does; the top end in particular is chosen short of any air band
 because the family is a midrange effect, not because a measurement says
 1.6 kHz. A community-measured sweep capture of a real unit would move
-these numbers to the measured column; until then the mode table's
-comment, this file, and `DECISIONS.md` all say *guess*.
+these numbers to the measured column; until then the rail's comment,
+this file, and `DECISIONS.md` all say *guess*.
 
 **The speed knob's range is generous on purpose.** 0.05–20 Hz brackets
 the slow crawl and the fast swirl the recordings show. The specific lore
 — "6.5 seconds at minimum, 150 ms at maximum" — repeats across forum
 posts without ever acquiring a source, and the two script/block eras
 probably differed; the range covers both readings rather than picking
-one. What is *not* modeled: the hardware's LFO is a plain oscillator
-whose waveform near the ends is gentler than a sine's tangent, and some
-units' trimmer makes the bottom of the pot a freeze at a corner rather
-than a crawl.
+one. What is *not* modeled: some units' trimmer makes the bottom of the
+pot a freeze at a corner rather than a crawl, which this parameter's
+0.05 Hz floor politely refuses to be.
+
+**The two curve axes are switches, not answers.** LFO SHAPE and SWEEP LAW
+were added because the model was quietly holding two positions nobody can
+document — a sine, and a logarithmic rail — while the published schematics
+point at a ramp oscillator and the JFET's own physics points at a corner
+proportional to gate voltage (`DECISIONS.md` §10). Choosing is now possible;
+knowing is not. What would settle each one: a capture of a real unit's
+gate voltage against time for the shape, and the same capture against a
+swept sine for the law — the first would say how asymmetric the ramp is,
+which this crate's ideal triangle is not, and the second would say whether
+the rail's ends and its mapping are both wrong or only one of them. Until
+then the two switches carry the uncertainty instead of the DSP's default
+hiding it.
 
 ## Tier 2 — true of the model in a way the hardware is not
 
 **The 45↔90 move is a morph; the hardware's is a pop.** The real
 two-switch pedal relays or switches stages by lifting them out of the
 chain; the transition is a thump, and the sound between positions does
-not exist. Nice Phase crossfades a two-stage chain's output with a
-four-stage chain's over 20 ms, blended with the feedback on the same
-slew — click-free by construction and continuous under automation, which
-a stompbox switch is not. Someone wanting the hardware's behavior wants
+not exist. Nice Phase crossfades the tap instead — its widest move blends a
+four-section chain's output with a ten-section chain's — over 20 ms, on the
+same slew that carries the feedback wire and the two curve switches, which is
+click-free by construction and continuous under automation, as a stompbox
+switch is not. Someone wanting the hardware's behavior wants
 the opposite trade (a block-boundary hard flip); the crossfade is a
 deliberate differentiator, recorded in `DECISIONS.md`, not an oversight.
 
@@ -90,34 +104,38 @@ lane in this one.
 
 ## Tier 3 — the plugin surface
 
-**MODE is a float pretending to be a switch, because that is what the
-host gives.** It is a continuous `FloatParam` that the UI snaps and the
-DSP crossfades; CLAP and VST3 both have better words for enumerations
-than a bare float, and a host's parameter list would read better with
-the five names attached. Until nice-plug exposes integer-ish or
-enumerated parameters, the snapping lives in the UI and the automation
-lane keeps the morph for free — which some players will want anyway.
+**MODE is a float pretending to be a switch, because the morph is worth
+more than the tidy parameter list.** It is a continuous `FloatParam` that the
+UI snaps and the DSP crossfades, so a host that rides it between two positions
+blends the tap instead of jumping it. The three switches on the panel —
+FEEDBACK, LFO SHAPE, SWEEP LAW — are proper enumerated `IntParam`s with names
+on their positions, and nice-plug exposes them to a host's generic UI as
+`ON`/`OFF`, `SINE`/`TRIANGLE`, `LOG`/`LINEAR` rather than as integers. That is
+the arrangement the family's other plugins use; MODE stays a float by choice,
+and a host that wants a stepped lane can quantise the one lane it owns.
 
 **The rail's notch ticks hide beyond the rail's ends.** During a
-2↔4-stage crossfade the blended chain's holes can sit slightly outside
+tap crossfade the blended chain's holes can sit slightly outside
 100–1.6 kHz; rather than draw ticks clipped at the rail's edges and lie
 about the frequency, they simply do not draw. A bracket at the edge — "a
 hole is off-rail that way" — would be the honest upgrade.
 
 **No presets, no A/B.** A mode flip is one parameter write (automatable,
-undoable, host-preserved), which is the preset's whole job for five
-named rows; but there is no snapshot store, no compare, and the settings
+undoable, host-preserved), which is the preset's whole job for the five
+named rows that used to stand in for these parameters; but there is no
+snapshot store, no compare, and the settings
 file keeps one last-known state. When the rack's preset plumbing reaches
 the small plugins, this row is plumbing, not design.
 
 ## Sources — what was actually consulted
 
-The mode table, the feedback story and the tiers above were built from
+The old mode table, the feedback story and the tiers above were built from
 published circuit analyses, each used for what it is:
 
 - **ElectroSmash, MXR Phase 90 page** — the family's control surface and
   the script-vs-block silkscreen distinction that named four of the five
-  rows; its schematic tracing of the four JFET stages.
+  rows; its schematic tracing of the four JFET stages, and of the ramp
+  oscillator that the LFO SHAPE switch offers as `TRIANGLE`.
 - **Wikipedia, MXR Phase 90 and MXR pages** — era dates, the script/block
   enclosure history, the Phase 45/95 lineage the '45 rows follow.
 - **George C. Kean's phaser article (via the Wayback Machine of geofex

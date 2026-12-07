@@ -1,4 +1,4 @@
-//! The Pi-Fase editor view.
+//! The Pi Face editor view.
 //!
 //! **This is the family's face, not the Bi-Phase's.** It gives every control a
 //! place on screen and a readout, so the plugin, its parameters, the host's
@@ -17,10 +17,14 @@
 use crate::{PiFaceParams, PiFaceSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
+use nice_common::chord::Chords;
+use nice_common::history::buttons::{Ink, Pair};
+use nice_common::history::{Command, Direction, History};
 use nice_common::knob::{self, AMBER, BORE, GREEN, MUTED, PANEL, TEXT};
 use nice_common::meter::PeakMeter;
 use nice_plug::context::gui::GuiContext;
-use nice_plug::prelude::{FloatParam, IntParam, IntRange};
+use nice_plug::prelude::{FloatParam, IntParam};
+use nice_plugin::controls;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -33,11 +37,6 @@ use nice_common::ui::{AudioPanel, Event};
 /// carries a single `wght` axis spanning 300..700, so 700 is as black as it
 /// gets.
 const TEXT_WEIGHT: f32 = 700.0;
-
-/// How long the audio thread may have gone quiet before the meters are
-/// considered dead: a suspended host would otherwise keep the last frame lit
-/// forever.
-const METER_LIVE_MS: u64 = 250;
 
 /// The pointer travel that carries a dial from one end of its range to the
 /// other, in logical pixels; Shift stretches it for fine moves. The family's
@@ -52,26 +51,16 @@ const DIAL_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 /// be left out of the layout by forgetting to add it to a table.
 const GROUPS: [&str; 3] = ["SWEEP GENERATORS", "PHASOR A", "PHASOR B"];
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
-/// The window's ground — the one colour in this file `knob` does not hand out,
-/// because the family paints its backgrounds its own way. `rgb` stays for this
-/// and for the cog's resting tint, a hand-mixed third of the way from MUTED to
-/// TEXT that no name in the palette covers.
-const BG: Color = rgb(32, 28, 44);
+/// The window's ground and the cog's resting tint are palette roles now:
+/// `STAGE`, the ground every plugin's own window paints, and `LIVE`, the tint
+/// of a control that is ready and untouched.
+const BG: Color = nice_common::style::STAGE;
 
 /// The continuous controls. Each names itself, the parameter it owns and its
 /// place in the layout, and nothing else about a dial lives here — value, range
 /// and formatting come off the parameter itself, so a range change in `lib.rs`
 /// cannot leave the view disagreeing with the DSP.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dial {
     Gen1Rate,
     Gen2Rate,
@@ -156,7 +145,7 @@ impl Dial {
 /// the machine starts from that. There is no Mode control in this list because
 /// the machine has none: `BInput`'s three positions are its three basic modes of
 /// operation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Switch {
     Gen1Shape,
     Gen1RateSource,
@@ -242,16 +231,7 @@ impl Switch {
 
     /// The first and last integer this switch's parameter accepts.
     fn bounds(self, params: &PiFaceParams) -> (i32, i32) {
-        match self.param(params).range() {
-            IntRange::Linear { min, max } => (min, max),
-            IntRange::Reversed(range) => match *range {
-                IntRange::Linear { min, max } => (min, max),
-                IntRange::Reversed(inner) => match *inner {
-                    IntRange::Linear { min, max } => (min, max),
-                    IntRange::Reversed(_) => (0, 0),
-                },
-            },
-        }
+        controls::int_bounds(self.param(params))
     }
 
     /// The name of the position a value is on, clamped because a hand-edited
@@ -313,6 +293,97 @@ impl Placement for Switch {
     }
 }
 
+/// One reversible act at this window, in the two shapes this panel's controls
+/// come in: a dial moved, and a switch clicked. What lives here is only this
+/// panel's vocabulary — the machinery that takes acts back is
+/// [`nice_common::history`], and it asks nothing of a step that a caption and
+/// two values cannot answer.
+///
+/// Both values are carried, and neither is looked up at replay time, because
+/// the world the step returns to may have moved on: a step can be walked a
+/// hundred frames later, after automation has touched the same parameter, and
+/// a step that had to ask what used to be there would find out too late that
+/// nothing remembers.
+///
+/// A dial is a continuous thing — a drag is one act however many frames the
+/// pointer took, a run of wheel notches one act of the same kind — so a
+/// [`Step::Dial`] names the act it belongs to and the stack folds the frames
+/// of one gesture into one step to take back. A switch has positions and no
+/// travel: every click is an act of its own, and every step back walks one
+/// click, which is why [`Step::Switch`] names nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Dial { dial: Dial, from: f32, to: f32 },
+    Switch { switch: Switch, from: i32, to: i32 },
+}
+
+impl Step {
+    /// The one number the stack folds a run of writes onto: the dials in the
+    /// order the panel prints them, the grid's six and the pedal last — the
+    /// one number past the last dial in the grid, so a notch on the pedal can
+    /// never be taken for a notch on a grid dial.
+    ///
+    /// A switch has no number, and that is the whole reason there is no step
+    /// in the signature to take one from: [`Step::gesture`] gives a click no
+    /// number at all, and a number invented here for a click would name an
+    /// act-group that nothing folds on — or worse, borrow a dial's number and
+    /// let a click be taken for a drag.
+    fn column(dial: Dial) -> u64 {
+        match dial {
+            Dial::Gen1Rate => 0,
+            Dial::Gen2Rate => 1,
+            Dial::ADepth => 2,
+            Dial::AFeedback => 3,
+            Dial::BDepth => 4,
+            Dial::BFeedback => 5,
+            Dial::Pedal => 6,
+        }
+    }
+}
+
+impl Command for Step {
+    fn label(&self) -> String {
+        match self {
+            // The words the row itself prints: the caption, then the readout
+            // where the control was left.
+            Step::Dial { dial, to, .. } => format!("{} {}", dial.label(), dial.readout(*to)),
+            Step::Switch { switch, to, .. } => format!(
+                "{} {}",
+                switch.label(),
+                switch
+                    .positions()
+                    .get((*to).max(0) as usize)
+                    .copied()
+                    .unwrap_or("?")
+            ),
+        }
+    }
+
+    fn gesture(&self) -> Option<(u8, u64, u64)> {
+        match self {
+            Step::Dial { dial, .. } => Some((0, Self::column(*dial), 0)),
+            Step::Switch { .. } => None,
+        }
+    }
+
+    fn fold(&mut self, later: &Self) {
+        // Only dials get here. `History::record` folds when both sides name
+        // the same act and a click names none, so a switch step is never the
+        // tip a later write folds into — a second click is a second act, and
+        // an arm for it here would say otherwise.
+        if let (Step::Dial { to, .. }, Step::Dial { to: last, .. }) = (self, later) {
+            *to = *last;
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            Step::Dial { from, to, .. } => from == to,
+            Step::Switch { from, to, .. } => from == to,
+        }
+    }
+}
+
 /// One control as it sits on screen this frame: where it is, what it says, and
 /// what owns it. Drawing and hit testing read the same list, so what can be
 /// clicked is what can be seen.
@@ -345,6 +416,7 @@ pub struct PiFaceUi {
     input_meter: PeakMeter,
     output_meter: PeakMeter,
     was_down: bool,
+    replay_pointer: nice_common::chord::ReplayPointer,
     drag: Option<Drag>,
     /// The pointer coordinate and control value at the moment a drag grabbed:
     /// moves are deltas from there, so the value under the finger never jumps,
@@ -355,6 +427,21 @@ pub struct PiFaceUi {
     /// What the current press started on. A release over the same thing is a
     /// click; a release anywhere else was a drag that wandered off.
     armed: Option<Hit>,
+    /// What this window can take back. The stack belongs to the window and
+    /// not to the plugin, because it is the hand at this window's controls
+    /// that is being undone: two instances of this panel on the same
+    /// parameters each undo their own work, and neither is surprised by the
+    /// other.
+    history: History<Step>,
+    /// The chord this panel's window heard, parked there by the event thread.
+    /// Shared with the window, so a panel rebuilt after a lost device starts
+    /// listening on the box its operator has already been pressing.
+    chords: Arc<Chords>,
+    /// Whether what is being written right now came out of the history rather
+    /// than out of the operator's hand. Recording is off while it is set,
+    /// which is the whole of what keeps an undo from recording itself and
+    /// then offering the undo of the undo as a step.
+    replaying: bool,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -377,14 +464,18 @@ impl PiFaceUi {
             font,
             params: None,
             context: None,
-            input_meter: PeakMeter::new(crate::now_ms()),
-            output_meter: PeakMeter::new(crate::now_ms()),
+            input_meter: PeakMeter::new(nice_common::timing::now_ms()),
+            output_meter: PeakMeter::new(nice_common::timing::now_ms()),
             was_down: false,
+            replay_pointer: Default::default(),
             drag: None,
             drag_anchor: 0.0,
             drag_start: 0.0,
             hovered: None,
             armed: None,
+            history: Default::default(),
+            chords: Arc::new(Chords::new()),
+            replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -412,6 +503,14 @@ impl PiFaceUi {
         self.context = Some(context);
     }
 
+    /// Receives the box the window parks its `Ctrl-Z` in. The panel cannot
+    /// hear the chord itself — the events come to the window, and this end
+    /// only ever sees a frame — so the window hands over the mailbox and the
+    /// panel reads it once a frame, at the top.
+    pub fn set_chords(&mut self, chords: Arc<Chords>) {
+        self.chords = chords;
+    }
+
     fn text(&self, ctx: &mut Context, x: f32, y: f32, text: String, size: f32, color: Color) {
         ctx.text(x, y, &self.font, text, size, TEXT_WEIGHT, color, 0.5);
     }
@@ -425,46 +524,130 @@ impl PiFaceUi {
     /// public setter; the host's parameter everywhere else, where automation
     /// writes it and a paused host would leave a mirrored cell stale.
     fn dial_value(&self, params: &PiFaceParams, dial: Dial) -> f32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            dial.cell(&self.shared).load()
-        } else {
-            dial.param(params).value()
-        }
+        controls::value(
+            dial.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || dial.cell(&self.shared).load(),
+        )
     }
 
     fn switch_value(&self, params: &PiFaceParams, switch: Switch) -> i32 {
-        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
-            switch.cell(&self.shared).load()
-        } else {
-            switch.param(params).value()
-        }
+        controls::value(
+            switch.param(params),
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || switch.cell(&self.shared).load(),
+        )
     }
 
-    /// A dial write: clamp through the parameter's own range, ride the host's
-    /// automation door when there is one, and always leave the cell saying the
-    /// same thing — in a host the next block's mirror confirms it, in standalone
-    /// the cell *is* the sound.
+    /// A dial write, and the door through which every dial write becomes a
+    /// step: clamp through the parameter's own range, ride the host's
+    /// automation door when there is one, always leave the cell saying the
+    /// same thing — in a host the next block's mirror confirms it, in
+    /// standalone the cell *is* the sound — and write the step down with the
+    /// value the dial held before and the value that was *actually* written,
+    /// because the one the pointer asked for may never have existed on the
+    /// range, and a step holding it would move the dial somewhere the
+    /// parameter cannot go.
     fn set_dial(&mut self, params: &PiFaceParams, dial: Dial, value: f32) {
-        let param = dial.param(params);
-        let t = param.range().normalize(value).clamp(0.0, 1.0);
-        let value = param.range().unnormalize(t);
-        if let Some(context) = &self.context {
-            context.param_setter().set_parameter(param, value);
-        }
-        dial.cell(&self.shared).store(value);
+        let from = self.dial_value(params, dial);
+        let to = controls::write(self.context.as_ref(), dial.param(params), value, |value| {
+            dial.cell(&self.shared).store(value)
+        });
+        self.record(Step::Dial { dial, from, to });
     }
 
+    /// A switch write, and its own step door: the position clamped into the
+    /// parameter's range first, so the step records the position the switch
+    /// is on and not a number the switch does not have.
+    ///
+    /// It writes the parameter and writes the step, and nothing else: the
+    /// settings file is written by the act that ends here, not by the door,
+    /// which a walk comes through as readily as a click.
     fn set_switch(&mut self, params: &PiFaceParams, switch: Switch, position: i32) {
-        let param = switch.param(params);
-        let (min, max) = switch.bounds(params);
-        let position = position.clamp(min, max);
-        if let Some(context) = &self.context {
-            let setter = context.param_setter();
-            setter.begin_set_parameter(param);
-            setter.set_parameter(param, position);
-            setter.end_set_parameter(param);
+        let from = self.switch_value(params, switch);
+        let to = controls::set(
+            self.context.as_ref(),
+            switch.param(params),
+            position,
+            |value| switch.cell(&self.shared).store(value),
+        );
+        self.record(Step::Switch { switch, from, to });
+    }
+
+    /// Write a step down, unless it was the history that moved the value: a
+    /// step that recorded itself would leave the operator undoing an undo,
+    /// and the step back they asked for would be the thing that got taken
+    /// back.
+    fn record(&mut self, step: Step) {
+        if !self.replaying {
+            self.history.record_control(step, self.drag.is_some());
         }
-        switch.cell(&self.shared).store(position);
+    }
+
+    /// Close the active automation gesture before replay and require release
+    /// before another pointer edit can start.
+    fn cancel_drag(&mut self, params: &PiFaceParams) {
+        if let Some(drag) = self.drag.take()
+            && let Some(context) = &self.context
+        {
+            match drag {
+                Drag::Dial(dial) => controls::end(Some(context), dial.param(params)),
+            }
+        }
+        self.armed = None;
+        self.replay_pointer.cancel();
+        self.history.break_gesture();
+    }
+
+    /// Walk one step of the history, whichever way was asked for.
+    ///
+    /// The tip is read, run, and only then is the stack told to move: a step
+    /// that was not there has not happened to the history either. Running it
+    /// means the same two doors the operator's own hand uses — `set_dial` and
+    /// `set_switch`, with recording off for the duration, so a host hears a
+    /// walk as a write and the walk does not write itself down.
+    ///
+    /// It ends an act the way a hand ends one, so it writes the settings once.
+    /// A walk that left the panel looking undone and the file holding the
+    /// values that were just taken back would reopen the app with the thing
+    /// undone again, and no step on the stack to explain why.
+    fn apply_history(&mut self, params: &PiFaceParams, direction: Direction) {
+        let had_drag = self.drag.is_some();
+        self.cancel_drag(params);
+        let Some(step) = match direction {
+            Direction::Undo => self.history.undo(),
+            Direction::Redo => self.history.redo(),
+        }
+        .copied() else {
+            #[cfg(feature = "standalone")]
+            if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+                self.message = match direction {
+                    Direction::Undo => "Nothing left to undo".into(),
+                    Direction::Redo => "Nothing to redo".into(),
+                };
+            }
+            if had_drag {
+                self.save_preferences();
+            }
+            return;
+        };
+        #[cfg(feature = "standalone")]
+        if crate::STANDALONE_MODE.load(Ordering::Relaxed) {
+            self.message = format!("{} — {}", direction.word(), step.label());
+        }
+        self.replaying = true;
+        match (step, direction) {
+            (Step::Dial { dial, from, .. }, Direction::Undo) => self.set_dial(params, dial, from),
+            (Step::Dial { dial, to, .. }, Direction::Redo) => self.set_dial(params, dial, to),
+            (Step::Switch { switch, from, .. }, Direction::Undo) => {
+                self.set_switch(params, switch, from)
+            }
+            (Step::Switch { switch, to, .. }, Direction::Redo) => {
+                self.set_switch(params, switch, to)
+            }
+        }
+        self.replaying = false;
+        self.history.commit(direction);
         self.save_preferences();
     }
 
@@ -710,13 +893,27 @@ impl Process for PiFaceUi {
         }
         #[cfg(feature = "standalone")]
         if crate::STANDALONE_MODE.load(Ordering::Relaxed) && self.settings_page {
+            // The page owns the panel, including the chord: an ask heard here
+            // is emptied out rather than kept, because a step that walked the
+            // controls while the operator was choosing an audio device would
+            // arrive as news when the page closed.
+            self.chords.clear();
             self.draw_settings_page(ctx);
             return;
         }
         let Some(params) = self.params.clone() else {
-            self.text(ctx, 0.0, 0.0, "NICE PI-FASE".into(), 24.0, MUTED);
+            self.text(ctx, 0.0, 0.0, "NICE PI FACE".into(), 24.0, MUTED);
             return;
         };
+        // One step, if the operator asked for one — by the chord the window
+        // heard on its event stream, or by a click on the arrows beside the
+        // cog. It runs here, above everything the frame reads, so the picture
+        // drawn below is the picture after the walk. Requests are handled in event order.
+        let ask = self.chords.take();
+        let replayed = ask.is_some();
+        if let Some(direction) = ask {
+            self.apply_history(&params, direction);
+        }
         let (w, h) = ctx.size();
         let layout = Layout::new(w, h);
         let fit = layout.fit;
@@ -726,6 +923,16 @@ impl Process for PiFaceUi {
         let y_meter = h / 2.0 - 78.0 * fit;
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let cog_x = w / 2.0 - 26.0 * fit;
+        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
+        let arrows = Pair::toolbar(
+            [cog_x - 84.0, y_title],
+            Ink {
+                // Where the chrome of this panel is drawn, so the arrows sit
+                // with the title and the cog and not under the plates behind.
+                z: 1.0,
+                ..Default::default()
+            },
+        );
         let pedal_x = 0.0;
         let pedal_y = -h / 2.0 + 66.0 * fit;
         let pedal_half = w / 2.0 - 120.0 * fit;
@@ -741,11 +948,28 @@ impl Process for PiFaceUi {
         // ---- pointer bookkeeping: an edge on press, a delta against this
         // frame's position for drags, hover straight from containment ----
         let mouse = ctx.mouse_position();
-        let down = ctx.mouse_button_down(frost::MouseButton::Left);
+        let down = self
+            .replay_pointer
+            .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        if pressed {
+            self.history.break_gesture();
+        }
         let fine =
             ctx.key_down(frost::KeyCode::ShiftLeft) || ctx.key_down(frost::KeyCode::ShiftRight);
+
+        // An arrow gets the first claim on a press: it stands where nothing
+        // else is clickable, and a step taken here must not also grab the
+        // cog beside it if the corner ever grows closer.
+        if pressed
+            && let Some([mx, my]) = mouse
+            && let Some(direction) = arrows.press(&self.history, [mx, my])
+        {
+            // Asked for, not done: the walk runs at the top of the next
+            // frame, through the same door the chord uses.
+            self.chords.note(direction);
+        }
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
@@ -776,11 +1000,7 @@ impl Process for PiFaceUi {
                     .range()
                     .normalize(self.dial_value(&params, dial));
                 self.drag = Some(Drag::Dial(dial));
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .begin_set_parameter(dial.param(&params));
-                }
+                controls::begin(self.context.as_ref(), dial.param(&params));
             }
         }
         // A drag is a delta from where the press started, in normalised space,
@@ -796,12 +1016,9 @@ impl Process for PiFaceUi {
             self.set_dial(&params, dial, value);
         }
         if released {
+            self.history.break_gesture();
             if let Some(Drag::Dial(dial)) = self.drag.take() {
-                if let Some(context) = &self.context {
-                    context
-                        .param_setter()
-                        .end_set_parameter(dial.param(&params));
-                }
+                controls::end(self.context.as_ref(), dial.param(&params));
                 self.save_preferences();
             }
             if let Some(click) = self.armed.take().filter(|armed| Some(*armed) == hover) {
@@ -817,14 +1034,19 @@ impl Process for PiFaceUi {
                         let current = self.switch_value(&params, switch);
                         let next = Self::next_position(&params, switch, current);
                         self.set_switch(&params, switch, next);
+                        // A click is the whole act, so the act ends here and
+                        // the settings go down with it — once, and not from
+                        // the door, which a walk also comes through.
+                        self.save_preferences();
                     }
                     Hit::Dial(_) => {}
                 }
             }
+            self.history.break_gesture();
         }
         // Wheel: one percentile of the range per line, the same delta a mouse's
         // notch is worth everywhere else.
-        let wheel = ctx.mouse_wheel();
+        let wheel = if replayed { 0.0 } else { ctx.mouse_wheel() };
         if wheel != 0.0
             && let Some(Hit::Dial(dial)) = hover
         {
@@ -839,7 +1061,7 @@ impl Process for PiFaceUi {
 
         // ---- drawing, back to front ----
         let title_size = 21.0 * fit;
-        let title = "NICE PI-FASE";
+        let title = "NICE PI FACE";
         let title_w = self.text_width(ctx, title, title_size);
         self.text(
             ctx,
@@ -862,30 +1084,12 @@ impl Process for PiFaceUi {
 
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a suspended
-        // host) drops the meters to silence rather than freezing them lit.
-        let now = crate::now_ms();
-        let live = now.saturating_sub(
-            self.shared
-                .meter_updated
-                .load(std::sync::atomic::Ordering::Relaxed),
-        ) < METER_LIVE_MS;
-        let db = |value: f32| {
-            if live && value > 1e-7 {
-                20.0 * value.log10()
-            } else {
-                -120.0
-            }
-        };
-        self.input_meter.tick(
-            db(self.shared.input_rms.load()),
-            db(self.shared.input_peak.load()),
-            now,
-        );
-        self.output_meter.tick(
-            db(self.shared.output_rms.load()),
-            db(self.shared.output_peak.load()),
-            now,
-        );
+        // host) drops the meters to silence rather than freezing them lit —
+        // both rules live once in `nice_common::meter::feed`.
+        let now = nice_common::timing::now_ms();
+        self.shared
+            .meters
+            .tick(&mut self.input_meter, &mut self.output_meter, now);
         // The meter row, measured before it is placed: `PeakMeter::draw` paints
         // its scale at 16 px with `-48` as its widest numeral, and a width taken
         // from the same shaping is what the row subtracts at each end.
@@ -1025,16 +1229,22 @@ impl Process for PiFaceUi {
                 y_title,
                 &self.icon_font,
                 "\u{f6aa}",
-                24.0,
+                nice_common::fonts::TOOLBAR_ICON_SIZE,
                 400.0,
                 if hover == Some(Hit::Cog) {
                     AMBER
                 } else {
-                    rgb(180, 174, 193)
+                    nice_common::style::LIVE
                 },
                 1.0,
             );
         }
+
+        // The two arrows, last of the chrome and first to answer a press:
+        // what the chord does for the keyboard these do for the pointer, and
+        // an arrow is dim when there is nothing that way to take back.
+        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
+        arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
         // The app's one line of news, and its drops counter: the two things a
         // host would otherwise be the player's only channel for.
@@ -1090,18 +1300,29 @@ impl Process for PiFaceUi {
 
 /// baseview's button names to frost's; anything frost has no word for is simply
 /// not a button.
-pub fn map_mouse(button: baseview::MouseButton) -> Option<frost::MouseButton> {
-    Some(match button {
-        baseview::MouseButton::Left => frost::MouseButton::Left,
-        baseview::MouseButton::Right => frost::MouseButton::Right,
-        baseview::MouseButton::Middle => frost::MouseButton::Middle,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Dial, Layout, Placement, Switch};
+    use super::{Command, Dial, Direction, History, Ink, Layout, Pair, Placement, Step, Switch};
+
+    #[test]
+    fn undo_cancels_the_active_drag_until_the_pointer_is_released() {
+        use super::*;
+        let plugin = crate::PiFacePlugin::default();
+        let mut ui = PiFaceUi::new(plugin.shared.clone(), std::sync::Arc::from([]));
+        ui.drag = Some(Drag::Dial(Dial::ALL[0]));
+        ui.history.record(Step::Dial {
+            dial: Dial::ALL[0],
+            from: 0.2,
+            to: 0.7,
+        });
+        ui.apply_history(&plugin.params, Direction::Undo);
+        assert!(ui.drag.is_none());
+        assert!(ui.armed.is_none());
+        assert!(ui.history.can_redo());
+        assert!(!ui.replay_pointer.down(true));
+        assert!(!ui.replay_pointer.down(false));
+        assert!(ui.replay_pointer.down(true));
+    }
 
     #[test]
     fn every_control_has_a_caption_a_tip_and_a_place() {
@@ -1262,5 +1483,218 @@ mod tests {
             "the design width lost meter length: {}",
             design.half
         );
+    }
+
+    /// Walk the stack the one way its own doc asks for: read the tip, run it
+    /// — here, say nothing, since these tests are about the stack and not
+    /// about the parameters — and move the tip only for a step there was.
+    fn walk(history: &mut History<Step>, direction: Direction) -> Option<Step> {
+        let step = match direction {
+            Direction::Undo => history.undo(),
+            Direction::Redo => history.redo(),
+        }
+        .copied();
+        if step.is_some() {
+            history.commit(direction);
+        }
+        step
+    }
+
+    /// A dial write, spelled shortly, because these tests name a great many
+    /// of them.
+    fn dial(dial: Dial, from: f32, to: f32) -> Step {
+        Step::Dial { dial, from, to }
+    }
+
+    /// A switch click, likewise.
+    fn click(switch: Switch, from: i32, to: i32) -> Step {
+        Step::Switch { switch, from, to }
+    }
+
+    /// The pair as the panel places it, so the test argues about the same
+    /// numbers the drawing does.
+    fn arrows(cog_x: f32, y_title: f32) -> Pair {
+        Pair::toolbar([cog_x - 84.0, y_title], Ink::default())
+    }
+
+    #[test]
+    fn one_drag_across_a_dial_is_one_step_back() {
+        // The frames of one drag on generator 1's rate, spelled the way
+        // `set_dial` writes them: every frame carries the value the frame
+        // before left, because that is what a continuous control means — the
+        // value moved three times and the operator moved the dial once.
+        let mut history = History::default();
+        history.record(dial(Dial::Gen1Rate, 1.0, 2.4));
+        history.record(dial(Dial::Gen1Rate, 2.4, 5.0));
+        history.record(dial(Dial::Gen1Rate, 5.0, 12.5));
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Gen1Rate, 1.0, 12.5)),
+            "one step back, to where the drag picked the dial up"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Redo),
+            Some(dial(Dial::Gen1Rate, 1.0, 12.5)),
+            "and one step on puts it down where the drag left it"
+        );
+
+        // A slip: the pointer went down on a dial, wobbled, and came up on
+        // the value it found. The panel cannot know at the time, so it writes
+        // the write; the stack is what knows it was nothing.
+        history.record(dial(Dial::Gen2Rate, 3.0, 3.0));
+        assert!(
+            history.can_undo(),
+            "and a slip does not eat the step before it"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Gen1Rate, 1.0, 12.5)),
+            "so Ctrl-Z still takes back the drag, not the wobble"
+        );
+    }
+
+    #[test]
+    fn a_run_of_writes_folds_onto_its_own_dial_and_a_click_stands_alone() {
+        let mut history = History::default();
+        // Two notches of the wheel on the pedal: one act.
+        history.record(dial(Dial::Pedal, 0.0, 0.2));
+        history.record(dial(Dial::Pedal, 0.2, 0.45));
+        // Feedback in phasor B, in between: a different dial, so a different
+        // act even though the numbers are the same shape.
+        history.record(dial(Dial::BFeedback, 0.3, 0.5));
+        // And back to the pedal. The run folded at the tip has ended, so this
+        // is the operator's second act on that dial and takes back on its own.
+        history.record(dial(Dial::Pedal, 0.45, 1.0));
+        // Two clicks on one switch, which has positions and no travel.
+        history.record(click(Switch::BSync, 0, 1));
+        history.record(click(Switch::BSync, 1, 0));
+
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(click(Switch::BSync, 1, 0)),
+            "the second click first, and not folded into the first"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(click(Switch::BSync, 0, 1))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Pedal, 0.45, 1.0))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::BFeedback, 0.3, 0.5))
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            Some(dial(Dial::Pedal, 0.0, 0.45)),
+            "both pedal notches together, from the first of them"
+        );
+        assert_eq!(
+            walk(&mut history, Direction::Undo),
+            None,
+            "and no further back than that"
+        );
+
+        // A dial pushed up and pulled back down again: the frames were real,
+        // and there is nothing there for Ctrl-Z to take back.
+        let mut home = History::default();
+        home.record(dial(Dial::AFeedback, 0.2, 0.7));
+        home.record(dial(Dial::AFeedback, 0.7, 0.2));
+        assert!(
+            !home.can_undo(),
+            "a dial walked out and back to itself leaves no step behind"
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_control_and_where_it_left_it() {
+        // The words are the ones the row prints: caption, then the readout
+        // where the control was left.
+        assert_eq!(dial(Dial::Gen1Rate, 1.0, 4.2).label(), "GEN 1 RATE 4.20 Hz");
+        assert_eq!(dial(Dial::ADepth, 0.0, 0.45).label(), "A DEPTH 45%");
+        assert_eq!(dial(Dial::Pedal, 0.4, 1.0).label(), "PEDAL 100%");
+        assert_eq!(click(Switch::BSync, 0, 1).label(), "B SYNC Rev");
+        assert_eq!(click(Switch::BSweep, 1, 2).label(), "B SWEEP Pedal");
+        // A position the switch does not have — from a settings file, say —
+        // is still a step, and still says which control it belongs to.
+        assert_eq!(click(Switch::BSync, 0, 9).label(), "B SYNC ?");
+
+        // The number the stack folds on: the dials in the order the panel
+        // prints them, the pedal last of them, and no number at all for a
+        // click.
+        assert_eq!(
+            dial(Dial::Gen1Rate, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(0)
+        );
+        assert_eq!(
+            dial(Dial::BFeedback, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(5)
+        );
+        assert_eq!(
+            dial(Dial::Pedal, 0.0, 1.0).gesture().map(|(_, c, _)| c),
+            Some(6),
+            "the pedal is a dial too, so a notch on it never folds onto a grid dial"
+        );
+        assert_eq!(click(Switch::Gen1Shape, 0, 1).gesture(), None);
+    }
+
+    #[test]
+    fn the_arrows_stand_left_of_the_cog_that_owns_the_corner() {
+        // Two glyphs at the corner of a panel that scales and a chrome row
+        // that does not: the corner has to hold at every size the window can
+        // be resized to, which is what these three are. The two numbers are
+        // the ones `process` derives — the title's line, and the mark the cog
+        // stands on.
+        for (width, height) in [(620.0f32, 400.0), (900.0, 520.0), (2_000.0, 1_200.0)] {
+            let fit = (width / 900.0).clamp(0.45, 1.0);
+            let y_title = height / 2.0 - 26.0 * fit;
+            let cog_x = width / 2.0 - 26.0 * fit;
+            let arrows = arrows(cog_x, y_title);
+            // On the title's line, where the cog stands, so the three read
+            // as one group of window tools.
+            assert_eq!(arrows.at[1], y_title, "the arrows left the cog's row");
+            // Short of the cog's grab box — the sixteen pixels each way its
+            // hover test claims — with four of air, so no pointer is ever
+            // standing on two window tools at once.
+            assert!(
+                arrows.redo()[0] + arrows.touch <= cog_x - 16.0 - 4.0,
+                "the redo's box stands on the cog at {width} x {height}: it ends \
+                 at {}, the cog's grab starts at {}",
+                arrows.redo()[0] + arrows.touch,
+                cog_x - 16.0
+            );
+            // The two targets answer a pointer one at a time.
+            assert!(
+                arrows.at[0] + arrows.touch < arrows.redo()[0] - arrows.touch,
+                "the two boxes overlap at {width} x {height}"
+            );
+            // Inside the window, both ways, with the box and not just the
+            // ink: a target hanging off the edge is a target the pointer
+            // leaves.
+            assert!(
+                arrows.redo()[0] + arrows.touch < width / 2.0,
+                "the redo's box leaves the window at {width} x {height}"
+            );
+            assert!(
+                arrows.at[0] - arrows.touch > -width / 2.0,
+                "the undo's box leaves the window at {width} x {height}"
+            );
+            // And clear of the title and its subtitle, the only other things
+            // on the line. A test has no font, so the words are measured with
+            // the metric the family's tests state: seven pixels to a glyph of
+            // twelve, scaled to the size each line prints at.
+            let glyph = |size: f32| 7.0 * (size / 12.0) * fit;
+            let title = "NICE PI FACE".len() as f32 * glyph(21.0);
+            let subtitle = "MODELLED ON THE BI-PHASE".len() as f32 * glyph(12.0);
+            let end = -width / 2.0 + 22.0 * fit + title.max(subtitle);
+            assert!(
+                arrows.at[0] - arrows.touch > end,
+                "the arrows stand on the title at {width} x {height}: it ends at \
+                 {end}, the undo's box starts at {}",
+                arrows.at[0] - arrows.touch
+            );
+        }
     }
 }

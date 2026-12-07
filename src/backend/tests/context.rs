@@ -2,14 +2,14 @@
 
 use crate::objects::*;
 use crate::{Canvas, Context, KeyCode, MouseButton};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[test]
 fn context_reports_held_keys() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let mut keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mouse_buttons = HashSet::new();
     {
         let mut blit_filter = SpriteFilter::Linear;
@@ -76,8 +76,8 @@ fn context_reports_typed_character_of_held_key() {
     let keys = HashSet::new();
     // The Swedish `+` key: the physical position US calls `Minus`, typed
     // as '+'. char_down follows the character, key_down the position.
-    let mut typed = HashMap::new();
-    typed.insert(KeyCode::Minus, '+');
+    let typed = vec![(KeyCode::Minus, '+')];
+
     let mouse_buttons = HashSet::new();
     let mut blit_filter = SpriteFilter::Linear;
     let mut vsync = true;
@@ -113,7 +113,7 @@ fn context_reports_mouse_position() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mouse_buttons = HashSet::new();
     let mut blit_filter = SpriteFilter::Linear;
     let mut vsync = true;
@@ -174,7 +174,7 @@ fn context_reports_held_mouse_button() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mut mouse_buttons = HashSet::new();
     {
         let mut blit_filter = SpriteFilter::Linear;
@@ -239,7 +239,7 @@ fn context_reports_mouse_wheel_delta() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mouse_buttons = HashSet::new();
     let mut blit_filter = SpriteFilter::Linear;
     let mut vsync = true;
@@ -274,7 +274,7 @@ fn context_reports_no_gamepads_without_gilrs() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mouse_buttons = HashSet::new();
     let mut blit_filter = SpriteFilter::Linear;
     let mut vsync = true;
@@ -316,7 +316,7 @@ fn render_size_flips_mid_run() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mouse_buttons = HashSet::new();
     let mut blit_filter = SpriteFilter::Linear;
     let mut vsync = true;
@@ -363,7 +363,7 @@ fn context_moves_the_look_knobs() {
     let mut canvas = Canvas::new((100, 100), 1.0);
     let mut scene = Scene::default();
     let keys = HashSet::new();
-    let typed = HashMap::new();
+    let typed: Vec<(KeyCode, char)> = Vec::new();
     let mouse_buttons = HashSet::new();
     let mut blit_filter = SpriteFilter::Linear;
     let mut vsync = true;

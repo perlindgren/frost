@@ -27,15 +27,20 @@ $env:RUST_LOG="info"; cargo run --example gizmos
 
 ## Plugins and the rack
 
-Nine cards live in this workspace — `nice-tuner`, `nice-nam`, `nice-wah`,
-`nice-phase`, `nice-pi-face`, `nice-echo`, `nice-ecomplex`, `nice-clone` and `nice-dist` —
-and each one is a single editor and `process` implementation in two shapes: a
-plugin, built from the crate's `cdylib`, and a standalone application, built
-from its `src/main.rs`.
+Nine cards live in this workspace - `nice-tuner`, `nice-nam`, `nice-wah`,
+`nice-phase`, `nice-pi-face`, `nice-echo`,
+`nice-dist`, `nice-eq` and `nice-gate` - and each one is a single editor and `process`
+implementation in two shapes: a plugin, built from the crate's `cdylib`, and a
+standalone application, built from its `src/main.rs`.
 
 `nice-dist` combines TS808, TS9, OD-1, SD-1, RAT and Nice Clone models.
-The separate `nice-clone` plugin remains available; both share its Centaur DSP
-implementation in `nice-common`.
+The Clone circuit lives in `nice-common::clone_drive`; its separate plugin is retired.
+Nice Echo now contains Tape and Drum models; the separate nice-ecomplex plugin is retired.
+`nice-eq` is the graphic equaliser: seven
+faders on an octave ladder from 100 Hz to 6.4 kHz, ±15 dB each, with a spectrum
+analyser drawn under them. `nice-gate` is the noise gate: one model, a CRT of
+the rectified input on a ninety-six-decibel ladder, the door line dragged on the
+glass itself and a single lever for the release.
 
 The `RUSTFLAGS` in the commands below is an instruction-set baseline and not
 decoration: NeuralAmpModeler-rs wants AVX2, so `nice-nam` has no working models
@@ -73,8 +78,8 @@ Several at once takes `-p` per package, there being no `all`:
 ```shell
 RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo xtask bundle \
   -p nice-tuner -p nice-nam -p nice-wah -p nice-phase \
-  -p nice-pi-face -p nice-echo -p nice-ecomplex \
-  -p nice-clone -p nice-dist --release
+  -p nice-pi-face -p nice-echo \
+  -p nice-dist -p nice-eq -p nice-gate --release
 ```
 
 Bundles land in `target/bundled/` under the display name from
@@ -251,16 +256,16 @@ in [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE), and
 [assets/fonts/OFL.txt](assets/fonts/OFL.txt) carries the SIL Open Font License
 under which Fira Code is redistributed.
 
-What is built *with* the engine is not free in the same way. `antifrost/` and
-`immortal/` are the games, and they are under no licence: all rights reserved,
-deliberately not inheriting the workspace terms, so "the engine is open" and "a
-game built on it is open" are separate decisions. `immortal/` was an example
-*target* of the engine's own package until 2026-10-29, which meant the only
-licence statement anywhere near it was a claim about a crate it was not; as a
-package it names no `license`, and naming nothing is how a manifest says all
-rights reserved. The art follows the same split — 78 files live in
-`immortal/assets/`, the ten the engine's examples draw as well stayed at the
-repository root, and both homes are addressed by the same keys.
+The games have separate rights notices: [Antifrost (Ember Hill)](antifrost/LICENCE.txt)
+and [Immortal](immortal/LICENCE.txt). These reserve rights only in original
+material covered by those notices, while preserving third-party licences,
+earlier valid grants and statutory rights. The engine's open-source licences
+do not automatically license a game built with it. Conversely, the game notices
+do not restrict the engine or other separately licensed components.
+
+Cargo licence metadata and package boundaries describe the intended separation;
+they do not establish ownership or revoke existing permissions. Shared assets
+require their own provenance and permission checks.
 
 [docs/licensing.md](docs/licensing.md) is the ledger: which package carries
 which terms, which assets the engine shares with the games, and what is still

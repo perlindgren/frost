@@ -14,6 +14,15 @@
 //! the cursor moves. It keeps a marked range (the selection) that the
 //! editing keys act on.
 //!
+//! A field also carries an [`InputKind`]: the door the keyboard walks
+//! through. [`InputKind::Text`] — the default, and the shape every field
+//! had before modes existed — takes every character the user's keyboard
+//! carries, wherever its layout lives; [`InputKind::Name`] declines what a
+//! file name cannot hold; [`InputKind::Number`] and
+//! [`InputKind::SignedNumber`] leave a plain numeral. A mode decides only
+//! what the keyboard may add: [`TextInput::adopt`] still loads any string
+//! the caller owns.
+//!
 //! The field carries no system clipboard: frost has no clipboard
 //! dependency (`arboard` is a dev-dependency, visible to examples only,
 //! and the repository rules bar adding one to the library), so **Ctrl-C /
@@ -54,13 +63,42 @@ const INITIAL_DELAY: f32 = 0.3;
 /// The repeat interval, in seconds, while a key is held.
 const REPEAT: f32 = 0.075;
 
-/// The characters the field accepts, in the order `char_down` is polled.
-const TYPABLE: &[char] = &[
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L',
-    'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4',
-    '5', '6', '7', '8', '9', ' ', '.', ',', '!', '?', '-', '_', '(', ')', '/',
-];
+/// What a field lets the keyboard through.
+///
+/// A mode says nothing about what the buffer already holds: the caller may
+/// [`TextInput::adopt`] any string, and a mode only guards what typing adds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum InputKind {
+    /// Every character the keyboard carries, whatever the user's layout —
+    /// the Swedish `+` key, `å`, a composed `é`. The field shows what the
+    /// font has a glyph for; a character without one still lands in the
+    /// buffer, because the keyboard, not the font, is what the user spoke.
+    #[default]
+    Text,
+    /// Letters, digits, and the punctuation a file name holds: space, `-`,
+    /// `_`, `.`, `+`, `'`, `#`. Path separators and the shell's characters
+    /// stay out — a naming field's buffer becomes a file's row.
+    Name,
+    /// Digits only.
+    Number,
+    /// Digits with a sign and a decimal point: any `-`, `+` or `.` lands
+    /// where the cursor stands, and the caller's parse is the final judge
+    /// of what the numeral means (a parse that fails leaves the value as
+    /// it was).
+    SignedNumber,
+}
+
+/// Whether a field of mode `kind` takes the character `ch`.
+fn accepts(kind: InputKind, ch: char) -> bool {
+    match kind {
+        InputKind::Text => true,
+        InputKind::Name => {
+            ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.' | '+' | '\'' | '#')
+        }
+        InputKind::Number => ch.is_ascii_digit(),
+        InputKind::SignedNumber => ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.'),
+    }
+}
 
 /// A single-line text field: a fixed-width buffer that shows `COLS`
 /// characters at a time and scrolls the rest past as the cursor moves. It
@@ -77,6 +115,8 @@ pub struct TextInput {
     cursor: usize,
     scroll: usize,
     focused: bool,
+    /// What the keyboard may add (see [`InputKind`]).
+    kind: InputKind,
     /// The marked range `(start, end)`, `start <= end`, the cursor at one
     /// end; `None` when nothing is marked.
     sel: Option<(usize, usize)>,
@@ -125,6 +165,7 @@ impl TextInput {
             cursor: 0,
             scroll: 0,
             focused: false,
+            kind: InputKind::Text,
             sel: None,
             blink: 0.0,
             keys: KeyState::default(),
@@ -142,6 +183,26 @@ impl TextInput {
         if !focused {
             self.sel = None;
         }
+    }
+
+    /// Sets what the keyboard may add (see [`InputKind`]). Only typing is
+    /// gated: [`adopt`](Self::adopt) and [`insert_str`](Self::insert_str)
+    /// carry the caller's own words past any mode.
+    pub fn set_kind(&mut self, kind: InputKind) {
+        self.kind = kind;
+    }
+
+    /// The same mode, set as the field is built:
+    /// `TextInput::default().with_kind(InputKind::Name)`.
+    #[must_use]
+    pub fn with_kind(mut self, kind: InputKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// The field's input mode.
+    pub fn kind(&self) -> InputKind {
+        self.kind
     }
 
     /// Places the cursor at the character under `x` (in the field's
@@ -404,18 +465,39 @@ impl TextInput {
             &mut self.keys.repeat_delete,
             dt,
         );
-        let mut tick_typed: HashSet<char> = HashSet::new();
-        for &ch in TYPABLE {
-            let held = !ctrl && ctx.char_down(ch);
+        // The characters held down right now, in the order the keys went
+        // down: whatever the user's keyboard typed, read through the
+        // field's mode. Walking the keyboard's own characters is what lets
+        // a Swedish `+` or an `å` arrive at all — a fixed alphabet polled
+        // through `char_down` can only name the keys it was written with.
+        let held_chars: Vec<char> = ctx
+            .chars_held()
+            .filter(|ch| !ctrl && !ch.is_control() && accepts(self.kind, *ch))
+            .collect();
+        // Let go of a repeat the frame its character is no longer held, so
+        // the next press waits the keyboard's own delay.
+        self.keys.repeat_typed.retain(|ch, acc| {
+            if held_chars.contains(ch) {
+                true
+            } else {
+                *acc = 0.0;
+                false
+            }
+        });
+        // The characters to insert this frame — this frame's presses, and
+        // the repeats of keys held through it — in the order the keys went
+        // down.
+        let mut tick_typed: Vec<char> = Vec::new();
+        for &ch in &held_chars {
             let was = self.keys.was_typed.contains(&ch);
             let tick = key_tick(
-                held,
+                true,
                 was,
                 self.keys.repeat_typed.entry(ch).or_insert(0.0),
                 dt,
             );
             if tick {
-                tick_typed.insert(ch);
+                tick_typed.push(ch);
             }
         }
 
@@ -446,7 +528,8 @@ impl TextInput {
             if tick_delete {
                 self.delete();
             }
-            // Typed characters insert at the cursor.
+            // Typed characters insert at the cursor, in the order the keys
+            // went down.
             for &ch in &tick_typed {
                 self.insert(ch);
             }
@@ -458,11 +541,7 @@ impl TextInput {
         self.keys.was_right = right;
         self.keys.was_backspace = backspace;
         self.keys.was_delete = delete;
-        self.keys.was_typed = TYPABLE
-            .iter()
-            .copied()
-            .filter(|&ch| !ctrl && ctx.char_down(ch))
-            .collect();
+        self.keys.was_typed = held_chars.iter().copied().collect();
 
         committed
     }
@@ -784,3 +863,6 @@ fn draw_field(
         *z += 1.0;
     }
 }
+
+#[cfg(test)]
+mod tests;

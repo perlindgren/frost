@@ -59,10 +59,28 @@ fn circle_scissor_includes_aa_band() {
         diagnostic: false,
         center: [50.0, 50.0],
         radius: 10.0,
+        inner: 0.0,
         color: black(),
         z: 0.0,
     };
     assert_eq!(draw.scissor_rect([100, 100]), Some([39, 39, 22, 22]));
+}
+
+#[test]
+fn ring_scissor_cuts_around_the_outer_edge_of_the_band() {
+    // The band's recorded radius is its outer geometric edge — a ring of
+    // center-line 10 and width 4 arrives as radius 12, inner 8 — so the
+    // scissor pad is the disc's formula unchanged: 12 + AA_BAND = 12.75,
+    // (37.25, 37.25)..(62.75, 62.75).
+    let draw = Draw::Circle {
+        diagnostic: false,
+        center: [50.0, 50.0],
+        radius: 12.0,
+        inner: 8.0,
+        color: black(),
+        z: 0.0,
+    };
+    assert_eq!(draw.scissor_rect([100, 100]), Some([37, 37, 26, 26]));
 }
 
 #[test]
@@ -83,6 +101,7 @@ fn off_screen_draw_has_no_scissor() {
         diagnostic: false,
         center: [-200.0, -200.0],
         radius: 10.0,
+        inner: 0.0,
         color: black(),
         z: 0.0,
     };

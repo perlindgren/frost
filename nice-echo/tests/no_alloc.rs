@@ -38,12 +38,16 @@ fn a_block_costs_nothing_to_the_allocator() {
     // Every mode the machine has: the twelve positions pick different head and
     // spring combinations, so if the path ever branches on them, each branch
     // gets measured. The spring-only position rides last in the same sweep.
-    for mode in 0..MODES as i32 {
-        let controls = Controls {
+    for (echo_type, mode) in (0..2).flat_map(|kind| (0..MODES as i32).map(move |mode| (kind, mode)))
+    {
+        let mut controls = Controls {
+            echo_type,
             mode,
             intensity: 0.6,
             ..Controls::default()
         };
+        controls.drum.heads = drum_mask(mode);
+        controls.drum.selector = mode % 3;
         let mut echo = Echo::new(48_000.0, &controls);
         let input = [0.25f32; BLOCK];
         let mut mono = [0.0f32; BLOCK];
@@ -77,6 +81,19 @@ fn moving_the_controls_costs_nothing_either() {
         for i in 0i32..64 {
             controls.mode = i % MODES as i32;
             controls.repeat_rate = (i % 16) as f32 / 15.0;
+            controls.echo_type = (i / 4) % 2;
+            controls.drum.oversampling = i % 4;
+            controls.drum.input_model = (i / 4) % 3;
+            controls.drum.heads = i % 16;
+            controls.drum.selector = i % 3;
+            controls.drum.input = (i % 11) as f32 / 10.0;
+            controls.drum.swell = (i % 13) as f32 / 12.0;
+            controls.drum.volume = (i % 17) as f32 / 16.0;
+            controls.drum.tone = (i % 19) as f32 / 18.0;
+            controls.drum.tempo = 20.0 + (i % 7) as f32 * 60.0;
+            controls.drum.division = i % 15;
+            controls.drum.tap_gain_db = [((i % 13) - 6) as f32; 4];
+            controls.drum.tap_positions = [0.2, 0.4, 0.8];
             controls.intensity = (i % 21) as f32 / 20.0;
             controls.echo_volume = (i % 11) as f32 / 10.0;
             controls.reverb_volume = 1.0 - (i % 11) as f32 / 10.0;
@@ -136,4 +153,36 @@ fn reset_is_allocation_free_and_matches_a_fresh_machine() {
             }
         }
     }
+}
+
+#[test]
+fn switching_models_drops_the_old_tail_and_uses_no_allocator() {
+    let mut c = Controls::default();
+    let mut engine = Echo::new(48_000.0, &c);
+    let mut output = [0.0; BLOCK];
+    for _ in 0..512 {
+        engine.process_mono(&c, &[0.8; BLOCK], &mut output);
+    }
+    c.echo_type = 1;
+    let counted = allocation_counter::measure(|| {
+        for _ in 0..512 {
+            engine.process_mono(&c, &[0.0; BLOCK], &mut output);
+            assert_eq!(output, [0.0; BLOCK], "Tape tail leaked into Drum");
+        }
+    });
+    assert_eq!(counted.count_total, 0);
+    for _ in 0..512 {
+        engine.process_mono(&c, &[0.8; BLOCK], &mut output);
+    }
+    c.echo_type = 0;
+    let mut fresh = Echo::new(48_000.0, &c);
+    let mut reference = [0.0; BLOCK];
+    let counted = allocation_counter::measure(|| {
+        for _ in 0..512 {
+            engine.process_mono(&c, &[0.0; BLOCK], &mut output);
+            fresh.process_mono(&c, &[0.0; BLOCK], &mut reference);
+            assert_eq!(output, reference, "Drum tail leaked into Tape");
+        }
+    });
+    assert_eq!(counted.count_total, 0);
 }

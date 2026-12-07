@@ -62,6 +62,13 @@ pub struct Monitor<F: Frame = f32> {
     tolerance: usize,
     started: bool,
     same_rate: bool,
+    /// Silent frames handed to the device since the last take: frames the
+    /// worker owed the listener and did not deliver in time. Silence counts
+    /// only after the ring has once filled to target — the ramp-up before
+    /// that is priming, not a fault.
+    starved: u64,
+    /// Whether audio has ever flowed: after that, silence is a fault.
+    primed: bool,
 }
 
 impl<F: Frame> Monitor<F> {
@@ -121,6 +128,8 @@ impl<F: Frame> Monitor<F> {
             tolerance,
             started: false,
             same_rate: ratio == 1.0,
+            starved: 0,
+            primed: false,
         }
     }
 
@@ -133,6 +142,7 @@ impl<F: Frame> Monitor<F> {
                 return;
             }
             self.started = true;
+            self.primed = true;
         }
         let error = available as f64 - self.target as f64;
         let correction = if error.abs() <= self.tolerance as f64 {
@@ -147,11 +157,15 @@ impl<F: Frame> Monitor<F> {
 
     pub fn next_sample(&mut self) -> F {
         if !self.started {
+            if self.primed {
+                self.starved += 1;
+            }
             return F::default();
         }
         while self.needed > 0 {
             let Ok(sample) = self.input.pop() else {
                 self.started = false;
+                self.starved += 1;
                 return F::default();
             };
             self.head = (self.head + 1) % TAPS;
@@ -180,7 +194,30 @@ impl<F: Frame> Monitor<F> {
         let advance = self.phase + self.ratio;
         self.needed = advance.floor() as usize;
         self.phase = advance.fract();
+        if self.same_rate && self.ratio == self.nominal_ratio {
+            // The corrector is idle — the ring sits inside its deadband. Home
+            // the interpolation fraction to zero: a two-tap read at a resting
+            // fraction is a static high-frequency tilt (-3 dB at 12 kHz when
+            // parked at a half), while a fraction of zero is bit-transparent
+            // pass-through, exact to the sample. Decaying rather than snapping
+            // keeps the aperture gliding, so the tilt unwinds slowly instead
+            // of jumping; the one sample of timing that surrenders on the way
+            // is inaudible, and a correction that wakes before the end simply
+            // takes the fraction in hand again. Different rates are excluded:
+            // there the fraction is the read position itself, not a choice.
+            self.phase *= 0.99996;
+            if self.phase < 1e-4 {
+                self.phase = 0.0;
+            }
+        }
         value
+    }
+
+    /// The frames this monitor handed the device as silence after audio had
+    /// flowed — output dropouts — and the clearing of that count. Each
+    /// transport calls this once per callback and reports what it gets.
+    pub fn take_starved(&mut self) -> u64 {
+        std::mem::take(&mut self.starved)
     }
 }
 
@@ -268,6 +305,61 @@ mod tests {
             ],
             [0.0, 0.25, -0.5, 0.75, 0.0]
         );
+    }
+
+    #[test]
+    fn silence_counts_as_a_dropout_only_after_audio_has_flowed() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(8);
+        let mut monitor = Monitor::new(consumer, 48000.0, 48000.0, 4, 2);
+        // Silence before the ring has ever filled to target is priming.
+        monitor.begin_block();
+        assert_eq!(monitor.next_sample(), 0.0);
+        assert_eq!(monitor.take_starved(), 0);
+        for value in [0.25, -0.5, 0.75, -0.25] {
+            producer.push(value).unwrap();
+        }
+        monitor.begin_block();
+        for _ in 0..4 {
+            monitor.next_sample();
+        }
+        // The ring has run dry after audio flowed: every frame owed now is
+        // a dropout the listener did not hear.
+        for _ in 0..3 {
+            assert_eq!(monitor.next_sample(), 0.0);
+        }
+        assert_eq!(monitor.take_starved(), 3);
+        // The take cleared the account, as each transport reports per block.
+        assert_eq!(monitor.take_starved(), 0);
+    }
+
+    #[test]
+    fn an_idle_same_rate_monitor_homes_its_fraction_to_exact_pass_through() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(64);
+        let mut monitor = Monitor::new(consumer, 48000.0, 48000.0, 8, 2);
+        for value in 0..8 {
+            producer.push(value as f32).unwrap();
+        }
+        monitor.begin_block();
+        // Park the interpolation fraction mid-aperture, as a correction that
+        // ended inside the deadband would have left it.
+        monitor.phase = 0.4;
+        let mut last = 0.0;
+        let mut previous = 0.0;
+        for step in 100u32..300_000 {
+            let value = step as f32;
+            producer.push(value).unwrap();
+            last = monitor.next_sample();
+            if step == 1_000 {
+                // Decaying, but not snapped: the aperture glides toward zero.
+                assert!(monitor.phase > 0.0 && monitor.phase < 0.4);
+            }
+            previous = value;
+        }
+        assert_eq!(monitor.phase, 0.0);
+        // At rest the output is bit-exactly the input stream, delayed by the
+        // monitor's standing cushion: the eight primed frames plus the one
+        // frame of lookahead the interpolator keeps.
+        assert_eq!(last, previous - 9.0);
     }
 }
 

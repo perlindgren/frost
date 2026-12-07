@@ -9,7 +9,7 @@
 //! cycle later, whose samples do reach full scale. The number that decides
 //! whether a converter clips, or whether a file will clip on someone else's
 //! device after one more resample, is the crest of the reconstruction, and that
-//! is what [`TruePeak`] measures: the industry's inter-sample peak, the
+//! is what [`TruePeak`](crate::true_peak::TruePeak) measures: the industry's inter-sample peak, the
 //! dBTP of ITU-R BS.1770. Measured on the case above — a full-scale tone a
 //! quarter cycle out of step with the samples — the sample peak reports 0.707
 //! and this reports 0.979.
@@ -26,7 +26,7 @@
 //! * The signal at the sample instants themselves, `|x[n]|`.
 //! * The signal a quarter, a half and three quarters of a sample *after* it,
 //!   from three 8-tap filters reading the current sample and the seven stored
-//!   in [`TruePeak::hist`].
+//!   in `TruePeak::hist`.
 //!
 //! The four filters are the four phases of one 33-tap Blackman-windowed sinc
 //! whose cutoff sits at exactly the input Nyquist. Two properties fall out of
@@ -103,7 +103,7 @@
 //! reads 1.0976 times itself for the first few samples until the history
 //! fills. That is the step response above, met by a signal that began with an
 //! edge. Code that wants the settled number should hand the estimator a full
-//! [`TAPS`] window first — as
+//! `TAPS` window first — as
 //! `a_constant_input_reads_exactly_itself_once_it_has_settled` does.
 //!
 //! # Cost

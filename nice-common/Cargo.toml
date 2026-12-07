@@ -9,7 +9,12 @@ publish = false
 [features]
 default = []
 audio-io = ["devices", "standalone"]
-widgets = ["dep:frost"]
+# Shared view widgets: the knob, fonts and tooltips every panel draws with,
+# and the wall-clock plumbing that feeds the meters (`meter::feed`). Every
+# plugin enables this feature in hosted and standalone builds alike, so it
+# carries `crossbeam` alongside `frost` — the audio-side meter publish is an
+# `AtomicCell` story wherever a plugin runs.
+widgets = ["dep:frost", "dep:crossbeam"]
 ui = ["devices", "widgets", "dep:crossbeam"]
 devices = ["dep:cpal", "dep:jack", "dep:core-audio-device"]
 asio-host = ["devices", "dep:azo", "dep:crossbeam"]
@@ -44,8 +49,20 @@ jack = { version = "0.13.5", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-audio-device = { path = "../nice-tuner/crates/core-audio-device", optional = true }
+# The caption half of `frame` speaks through AppKit, and this is the
+# project's one door onto AppKit — the same view a plugin renders into.
+macos-metal-view = { path = "crates/macos-metal-view" }
 
 [target.'cfg(windows)'.dependencies]
+# The frame arrangements (`frame`) read and write window properties, thread
+# queues and focus — no COM, no allocations, just the same locked `windows`
+# release the plugin framework and the rack use, so one set of bindings.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # `azo` declares the ASIO COM interfaces itself instead of compiling Steinberg's
 # headers, so a driver can be asked what it can do and then driven with no SDK,
 # no `CPAL_ASIO_DIR`, no libclang and no C compiler — see the note in

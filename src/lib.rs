@@ -132,7 +132,7 @@
 //! [`Context::expected_fps`] reports. [`run_configured`] takes a [`Config`]
 //! to turn vsync off for uncapped frame rates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 
 use wgpu::Instance;
@@ -243,8 +243,8 @@ pub use diagnostics::{Diagnostics, DiagnosticsFlags};
 
 mod ui;
 pub use ui::{
-    Align, Answer, Col, ColSize, ItemKind, Menu, MenuEvent, MenuItem, TextInput, TreeEvent,
-    TreeLine, TreeOut, TreeSpec, TreeState, TreeStyle, Ui, UiStyle,
+    Align, Answer, Col, ColSize, InputKind, ItemKind, Menu, MenuEvent, MenuItem, TextInput,
+    TreeEvent, TreeLine, TreeOut, TreeSpec, TreeState, TreeStyle, Ui, UiStyle,
 };
 
 mod rng;
@@ -274,8 +274,9 @@ pub struct Context<'c> {
     scene: &'c mut Scene,
     keys: &'c HashSet<KeyCode>,
     /// The character each held key typed as it went down, under the user's
-    /// keyboard layout (see [`Context::char_down`]).
-    typed: &'c HashMap<KeyCode, char>,
+    /// keyboard layout, in the order the keys went down (see
+    /// [`Context::char_down`]).
+    typed: &'c [(KeyCode, char)],
     /// The engine's live stretch filter, mutable so a running app can flip
     /// it (see [`Context::set_blit_filter`]).
     blit_filter: &'c mut SpriteFilter,
@@ -360,13 +361,32 @@ impl Context<'_> {
     /// the press (a macOS Option, which rewrites characters) shows up in
     /// it. Multi-character presses match on their first character.
     pub fn char_down(&self, ch: char) -> bool {
-        !*self.keys_frozen && self.typed.values().any(|&c| c == ch)
+        !*self.keys_frozen && self.typed.iter().any(|&(_, c)| c == ch)
     }
 
     /// [`Context::char_down`], unread by the key freeze (see
     /// [`Context::key_down_raw`]).
     pub fn char_down_raw(&self, ch: char) -> bool {
-        self.typed.values().any(|&c| c == ch)
+        self.typed.iter().any(|&(_, c)| c == ch)
+    }
+
+    /// Every character a held key typed as it went down, under the user's
+    /// keyboard layout, in the order the keys went down — the same
+    /// layout-following truth [`Context::char_down`] answers one character
+    /// at a time with, read whole. A text field that takes whatever the
+    /// keyboard gives it walks this instead of asking after a fixed
+    /// alphabet, so a layout's own characters arrive as plain news. The
+    /// character stays in the list as long as its key is held, so this is
+    /// the level [`Context::char_down`] reports, not a key's one-time edge.
+    /// The key freeze silences it like it silences [`Context::char_down`].
+    pub fn chars_held(&self) -> impl Iterator<Item = char> + '_ {
+        self.chars_held_raw().filter(|_| !*self.keys_frozen)
+    }
+
+    /// [`Context::chars_held`], unread by the key freeze (see
+    /// [`Context::char_down_raw`]).
+    pub fn chars_held_raw(&self) -> impl Iterator<Item = char> + '_ {
+        self.typed.iter().map(|&(_, c)| c)
     }
 
     /// Asks the engine to close the application when this frame is
@@ -728,6 +748,18 @@ pub struct Config {
     /// [`Context::set_vsync`]), and the [`Diagnostics`] overlay answers
     /// Alt-V with exactly that.
     pub vsync: bool,
+    /// Desired maximum number of frames queued for presentation.
+    ///
+    /// Defaults to `2`, preserving wgpu's usual buffering and allowing more
+    /// CPU/GPU overlap. Set `1` for a shallower queue: this can reduce input
+    /// latency, at the cost of less buffering to absorb timing variation.
+    /// The per-frame time budget is unchanged. Actual buffering and waits
+    /// depend on the graphics backend, driver, and presentation mode.
+    ///
+    /// `0` is clamped to `1`. This setting applies to native windows owned by
+    /// Frost; embedded surfaces keep their host's configuration. The browser
+    /// controls presentation for WebAssembly builds.
+    pub frame_latency: u32,
     /// Open the window already fullscreen.
     ///
     /// `true` asks for [`Fullscreen::Borderless(None)`] at creation: the
@@ -924,11 +956,12 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// Vsync on, windowed, a resizable window, bilinear upscaling, no bloom,
-    /// and the platform's default size.
+    /// Vsync on, two frames of swap-chain latency, windowed, a resizable
+    /// window, bilinear upscaling, no bloom, and the platform's default size.
     fn default() -> Self {
         Self {
             vsync: true,
+            frame_latency: 2,
             fullscreen: false,
             window_size: None,
             window_size_px: None,
@@ -972,6 +1005,45 @@ pub(crate) fn record_adapter_name(name: &str) {
 /// has to be able to say what it measured.
 static ADAPTER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Select a preferred backend for instances created through [`gpu_instance`].
+///
+/// No process environment is changed. Independently loaded Nice plugins make
+/// the same surface-independent query in their own copy of Frost, then use the
+/// preference for their editor surface. This aligns our windows on typical
+/// systems, but cannot dictate the backend of arbitrary third-party plugins.
+/// `WGPU_BACKEND`, when supplied by the launcher, takes precedence.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pin_gpu_backend() -> Option<wgpu::Backend> {
+    if std::env::var_os("WGPU_BACKEND").is_some() {
+        return None;
+    }
+    *PREFERRED_GPU_BACKEND.get_or_init(|| {
+        let instance = Instance::default();
+        block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+            .ok()
+            .map(|adapter| adapter.get_info().backend)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static PREFERRED_GPU_BACKEND: std::sync::OnceLock<Option<wgpu::Backend>> =
+    std::sync::OnceLock::new();
+
+/// Create an instance using the launcher's environment or our explicit backend
+/// preference. Unlike process-environment mutation, this is safe after threads
+/// or foreign plugins have started. Call [`pin_gpu_backend`] first to select a
+/// preference; applications that do not call it keep wgpu's normal selection.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gpu_instance() -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+    if std::env::var_os("WGPU_BACKEND").is_none()
+        && let Some(Some(backend)) = PREFERRED_GPU_BACKEND.get()
+    {
+        descriptor.backends = wgpu::Backends::from(*backend);
+    }
+    wgpu::Instance::new(descriptor)
+}
+
 /// Opens the window and runs the event loop, calling `process` once per
 /// frame and drawing `scene` after each call.
 ///
@@ -998,7 +1070,7 @@ pub fn run_configured<P: Process>(
 ) -> Result<(), Box<dyn Error>> {
     log::info!("frost starting up");
 
-    let instance = Instance::default();
+    let instance = gpu_instance();
     let adapter = block_on(instance.request_adapter(&RequestAdapterOptions::default()))
         .expect("no suitable GPU adapter found");
     log::info!("using adapter: {:?}", adapter.get_info().name);
@@ -1014,6 +1086,7 @@ pub fn run_configured<P: Process>(
         device,
         queue,
         config.vsync,
+        config.frame_latency,
         config.window_size,
         config.window_size_px,
         config.fullscreen,
@@ -1063,6 +1136,7 @@ pub fn run_configured<P: Process>(
         scene,
         process,
         config.vsync,
+        config.frame_latency,
         config.window_size,
         config.window_size_px,
         config.fullscreen,

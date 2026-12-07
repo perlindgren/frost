@@ -1,13 +1,20 @@
-//! Nice Phase: the family's four-stage phaser as a CLAP/VST3 plugin,
-//! with a frost editor. The DSP lives in [`dsp`]; this file is the
-//! interface to the host — parameters the host can automate, a shared
-//! view of the metering and the sweep for the editor, and the two
-//! plugin-API identities.
+//! Nice Phase: the family's phaser as a CLAP/VST3 plugin, with a frost
+//! editor. The DSP lives in [`dsp`]; this file is the interface to the host —
+//! parameters the host can automate, a shared view of the metering, the sweep
+//! and the cancellations for the editor, and the two plugin-API identities.
+//!
+//! Eight parameters, of which five are continuous and three are switches: the
+//! modulator's speed, the stage tap, the feedback wire, the modulator's shape,
+//! the rail's law, the summer's depth, the dry/wet blend and the output trim.
+//! There are no named settings any more — the tap and the wire are the two
+//! things the five named rows used to differ by, and a model of the SCRIPT /
+//! BLOCK / EVH machines is now a preset over these two rather than a row in a
+//! table. [`dsp`] keeps the reasoning, `DECISIONS.md` §9 keeps the cost, and §10
+//! the two curve axes the hardware never printed an answer for.
 #![deny(unsafe_code)]
 
 mod dsp;
 mod editor;
-mod gui;
 #[cfg(feature = "standalone")]
 pub mod settings;
 #[cfg(feature = "standalone")]
@@ -16,6 +23,8 @@ mod ui;
 
 use crossbeam::atomic::AtomicCell;
 use editor::PhaseEditor;
+use nice_common::meter::block_stats;
+use nice_common::meter::feed::MeterCells;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
 use std::num::NonZeroU32;
@@ -51,27 +60,21 @@ use nice_plug::prelude::*;
 /// thread must never block behind the UI, and a torn meter reading is not
 /// worth a lock.
 pub struct PhaseSharedState {
-    pub input_rms: AtomicCell<f32>,
-    /// Linear *true* peak (dBTP) of the input: the crest of the waveform the
-    /// DAC rebuilds between the samples, not the loudest sample. A reading
-    /// above 1.0 is a finding, not an overflow.
-    pub input_peak: AtomicCell<f32>,
-    pub output_rms: AtomicCell<f32>,
-    /// As the input peak, of what the plugin sent out.
-    pub output_peak: AtomicCell<f32>,
-    /// Where the sine stood, 0..1, and the stage frequency that position
+    /// The four meter readings and the stamp of the last publish, on the
+    /// crossing every plugin panel shares (`nice_common::meter::feed`).
+    pub meters: MeterCells,
+    /// Where the modulator stood, 0..1, and the stage frequency that position
     /// named — the sweep as the thread that knows the sample rate ran it.
     pub lfo: AtomicCell<f32>,
     pub center_hz: AtomicCell<f32>,
-    /// Where the two notches actually stand this block — the filter's
-    /// exact answer, published rather than recomputed in the view,
-    /// because computing it needs the sample rate and the view does not
-    /// own one. `notch_hi` reads 0.0 when the chain is a two-stage one:
-    /// there is no second hole to mark.
-    pub notch_lo: AtomicCell<f32>,
-    pub notch_hi: AtomicCell<f32>,
-    pub meter_updated: AtomicU64,
-    /// The five parameters as the two threads last saw them. In a host
+    /// Where the cancellations actually stand this block — the filter's exact
+    /// answer, published rather than recomputed in the view, because computing
+    /// it needs the sample rate and the view does not own one. All
+    /// [`dsp::MAX_NOTCHES`] cells are written every block whatever the position
+    /// says, and a cell the chain does not reach reads `0.0`: a two-section
+    /// chain has one hole, so four of the five mark nothing.
+    pub notches: [AtomicCell<f32>; dsp::MAX_NOTCHES],
+    /// The eight parameters as the two threads last saw them. In a host
     /// `process()` mirrors these from the parameters each block, so they say
     /// what the filter actually ran on. In standalone the mirror is skipped
     /// and these cells are the parameters' truth: nice-plug gives a
@@ -79,6 +82,15 @@ pub struct PhaseSharedState {
     /// write through, and the view writes these cells directly.
     pub speed: AtomicCell<f32>,
     pub mode: AtomicCell<f32>,
+    /// The feedback switch, in the parameter's own integers: `0` open, `1`
+    /// closed. The filter is handed a [`bool`] and slews whatever that means.
+    pub feedback: AtomicCell<i32>,
+    /// The modulator's shape and the rail's law, likewise in their parameter
+    /// integers — `0`/`1` each, read back through [`dsp::LfoShape::from_index`]
+    /// and [`dsp::SweepLaw::from_index`] so a stray value cannot reach the
+    /// filter as anything but a real curve.
+    pub lfo_shape: AtomicCell<i32>,
+    pub sweep_law: AtomicCell<i32>,
     pub depth: AtomicCell<f32>,
     pub mix: AtomicCell<f32>,
     pub out_db: AtomicCell<f32>,
@@ -119,6 +131,9 @@ impl PhaseSharedState {
         dsp::Controls {
             speed: self.speed.load(),
             mode: self.mode.load(),
+            feedback: self.feedback.load() != 0,
+            shape: dsp::LfoShape::from_index(self.lfo_shape.load()),
+            law: dsp::SweepLaw::from_index(self.sweep_law.load()),
             depth: self.depth.load(),
             mix: self.mix.load(),
             gain_db: self.out_db.load(),
@@ -130,25 +145,90 @@ impl PhaseSharedState {
     fn publish(&self, controls: &dsp::Controls) {
         self.speed.store(controls.speed);
         self.mode.store(controls.mode);
+        self.feedback.store(controls.feedback as i32);
+        self.lfo_shape.store(controls.shape.index());
+        self.sweep_law.store(controls.law.index());
         self.depth.store(controls.depth);
         self.mix.store(controls.mix);
         self.out_db.store(controls.gain_db);
     }
 }
 
-/// The five parameters, each exactly as the host sees it. Every one is a
-/// plain float the host can automate; the mode is a float too, which is
-/// how every selector in this family's history ends up under a host's
-/// cursor — a stepped lane if the host offers one, a hard snap by
-/// [`dsp::mode_of`] whatever it sends.
+/// The feedback switch's two positions, in the order the parameter's integers
+/// run. One list for the parameter's own host labels, the panel's buttons and
+/// the undo step's words, so a position cannot exist in one of them and not the
+/// others.
+const FEEDBACK_POSITIONS: [&str; 2] = ["OFF", "ON"];
+
+/// A switch's position names, in the order its integers run.
+type Labels = &'static [&'static str];
+/// The two conversions that let a host show a switch as its positions instead
+/// of as an integer: a value to its label, and a typed label back to a value.
+type ValueToLabel = Arc<dyn Fn(i32) -> String + Send + Sync>;
+type LabelToValue = Arc<dyn Fn(&str) -> Option<i32> + Send + Sync>;
+
+/// A switch the host sees as a stepped integer with names on its positions.
+///
+/// The feedback wire is a switch, not a knob, and a host's generic UI should
+/// say so rather than print a `1`. One helper, so the labels, the parsing of a
+/// typed label and the range all come from the same list — the arrangement
+/// nice-pi-face, nice-echo and nice-eq run for every switch they publish.
+fn switch(name: &str, default: i32, labels: Labels) -> IntParam {
+    let low = 0;
+    let high = low + labels.len() as i32 - 1;
+    let to_text: ValueToLabel = Arc::new(move |value| {
+        labels
+            .get((value - low) as usize)
+            .copied()
+            .unwrap_or("?")
+            .to_string()
+    });
+    let to_value: LabelToValue = Arc::new(move |text: &str| {
+        let text = text.trim();
+        labels
+            .iter()
+            .position(|label| label.eq_ignore_ascii_case(text))
+            .map(|index| low + index as i32)
+    });
+    IntParam::new(
+        name,
+        default,
+        IntRange::Linear {
+            min: low,
+            max: high,
+        },
+    )
+    .with_value_to_string(to_text)
+    .with_string_to_value(to_value)
+}
+
+/// The eight parameters, each exactly as the host sees it. Five are plain floats
+/// the host can automate; the stage selector is a float too, which is how every
+/// selector in this family's history ends up under a host's cursor — a stepped
+/// lane if the host offers one, a hard snap by [`dsp::stages_of`] whatever it
+/// sends, and a morph between two taps if the host rides one. The other three are
+/// the family's stepped integer with names on its positions, because a switch
+/// should read `ON` in a host's generic UI rather than `1`.
 #[derive(Params)]
 pub struct PhaseParams {
-    /// The sine, in cycles per second.
+    /// The modulator, in cycles per second.
     #[id = "speed"]
     pub speed: FloatParam,
-    /// The selector, 0 .. 4, read by [`dsp::mode_of`].
+    /// The stage tap, 0 .. 3, read by [`dsp::stages_of`]. The id stays `mode`
+    /// because an id is the wire format of every automation a host has written;
+    /// what the positions *mean* changed, and `DECISIONS.md` §9 says what an
+    /// old session therefore does.
     #[id = "mode"]
     pub mode: FloatParam,
+    /// The feedback switch: `0` open, `1` closed.
+    #[id = "feedback"]
+    pub feedback: IntParam,
+    /// What walks the rail: `0` sine, `1` triangle.
+    #[id = "lfo_shape"]
+    pub lfo_shape: IntParam,
+    /// How the position maps onto the rail: `0` logarithmic, `1` linear.
+    #[id = "sweep_law"]
+    pub sweep_law: IntParam,
     /// How deep the notches cut.
     #[id = "depth"]
     pub depth: FloatParam,
@@ -162,9 +242,11 @@ pub struct PhaseParams {
 
 impl Default for PhaseParams {
     fn default() -> Self {
-        // The script-logo board at its middle speed, full phase, and no
-        // trim of the player's — the sound the family is known by, until
-        // a selector move or a preset says otherwise.
+        // Four sections at the modulator's middle speed, the switch open, full
+        // phase, and no trim of the player's — the wiring the family is known
+        // by, until a selector move or a preset says otherwise. The two curve
+        // axes open on the positions this plugin has always run: a sine, on a
+        // logarithmic rail.
         Self {
             speed: FloatParam::new(
                 "Speed",
@@ -176,12 +258,15 @@ impl Default for PhaseParams {
             ),
             mode: FloatParam::new(
                 "Mode",
-                0.0,
+                dsp::DEFAULT_STAGE_INDEX as f32,
                 FloatRange::Linear {
                     min: 0.0,
-                    max: (dsp::MODES.len() - 1) as f32,
+                    max: (dsp::STAGES.len() - 1) as f32,
                 },
             ),
+            feedback: switch("Feedback", 0, &FEEDBACK_POSITIONS),
+            lfo_shape: switch("LFO Shape", 0, &dsp::LfoShape::LABELS),
+            sweep_law: switch("Sweep Law", 0, &dsp::SweepLaw::LABELS),
             depth: FloatParam::new("Depth", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
             mix: FloatParam::new("Mix", 1.0, FloatRange::Linear { min: 0.0, max: 1.0 }),
             out_db: FloatParam::new(
@@ -201,42 +286,14 @@ impl PhaseParams {
         dsp::Controls {
             speed: self.speed.value(),
             mode: self.mode.value(),
+            feedback: self.feedback.value() != 0,
+            shape: dsp::LfoShape::from_index(self.lfo_shape.value()),
+            law: dsp::SweepLaw::from_index(self.sweep_law.value()),
             depth: self.depth.value(),
             mix: self.mix.value(),
             gain_db: self.out_db.value(),
         }
     }
-}
-
-/// The metering's two questions to one block of scratch: total energy, and
-/// the loudest *true* peak. Over the channel dimension first and the sample
-/// dimension second — a mixup of those two once crashed the metering inside
-/// a real host while every in-crate test stayed green, which is why this
-/// is a function with a test rather than four expressions inlined twice.
-///
-/// The caller lends the per-channel estimators, which is what makes the peak
-/// honest across a block boundary: the crest of a hump lands a few samples
-/// *after* the samples that cause it, so an estimator that forgot its history
-/// at every block would cap that hump at its loudest sample — the very number
-/// the interpolator exists to exceed. Both answers still come from the one
-/// pass over the scratch, as they must on the audio thread.
-fn block_stats(
-    scratch: &[[f32; dsp::BLOCK]; 2],
-    channels: usize,
-    n: usize,
-    tp: &mut [TruePeak; 2],
-) -> (f64, f32) {
-    let mut energy = 0.0f64;
-    let mut peak = 0.0f32;
-    for (channel, meter) in scratch[..channels].iter().zip(&mut tp[..channels]) {
-        meter.process(&channel[..n]);
-        peak = peak.max(meter.take());
-        energy += channel[..n]
-            .iter()
-            .map(|&x| f64::from(x).powi(2))
-            .sum::<f64>();
-    }
-    (energy, peak)
 }
 
 pub struct PhasePlugin {
@@ -275,23 +332,35 @@ pub(crate) fn seed_standalone_params(
     seed(&shared.depth, &params.depth, prefs.depth);
     seed(&shared.mix, &params.mix, prefs.mix);
     seed(&shared.out_db, &params.out_db, prefs.out_db);
+    // The three switches seed on their integers rather than the float
+    // round-trip: a hand-edited value outside a switch's positions is clamped to
+    // one of them, which is `IntParam`'s own reachability promise — and a file
+    // written before a switch existed leaves that switch at its default, because
+    // `None` is the absence the field means.
+    let seed_switch = |cell: &AtomicCell<i32>, param: &IntParam, saved: Option<i32>| {
+        if let Some(value) = saved {
+            let (low, high) = nice_plugin::controls::int_bounds(param);
+            cell.store(value.clamp(low, high));
+        }
+    };
+    seed_switch(&shared.feedback, &params.feedback, prefs.feedback);
+    seed_switch(&shared.lfo_shape, &params.lfo_shape, prefs.lfo_shape);
+    seed_switch(&shared.sweep_law, &params.sweep_law, prefs.sweep_law);
 }
 
 impl Default for PhasePlugin {
     fn default() -> Self {
         let params = Arc::new(PhaseParams::default());
         let shared = Arc::new(PhaseSharedState {
-            input_rms: AtomicCell::new(0.0),
-            input_peak: AtomicCell::new(0.0),
-            output_rms: AtomicCell::new(0.0),
-            output_peak: AtomicCell::new(0.0),
+            meters: MeterCells::new(),
             lfo: AtomicCell::new(0.5),
             center_hz: AtomicCell::new(0.0),
-            notch_lo: AtomicCell::new(0.0),
-            notch_hi: AtomicCell::new(0.0),
-            meter_updated: AtomicU64::new(0),
+            notches: std::array::from_fn(|_| AtomicCell::new(0.0)),
             speed: AtomicCell::new(params.speed.value()),
             mode: AtomicCell::new(params.mode.value()),
+            feedback: AtomicCell::new(params.feedback.value()),
+            lfo_shape: AtomicCell::new(params.lfo_shape.value()),
+            sweep_law: AtomicCell::new(params.sweep_law.value()),
             depth: AtomicCell::new(params.depth.value()),
             mix: AtomicCell::new(params.mix.value()),
             out_db: AtomicCell::new(params.out_db.value()),
@@ -355,10 +424,10 @@ impl Plugin for PhasePlugin {
     }
 
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Self::Editor> {
-        Some(PhaseEditor {
-            params: self.params.clone(),
-            shared: self.shared.clone(),
-        })
+        Some(crate::editor::create(
+            self.params.clone(),
+            self.shared.clone(),
+        ))
     }
 
     fn activate(
@@ -430,23 +499,20 @@ impl Plugin for PhasePlugin {
             }
         }
         if count > 0 {
-            // The metering is the same pass the filter just ran: energy
-            // accumulated as f64 so a long block at low level still reports
-            // a truth, published only when the block loop has actually seen
-            // samples, so a zero-length call leaves the last truth standing.
-            self.shared
-                .input_rms
-                .store((input_energy / count as f64).sqrt() as f32);
-            self.shared
-                .output_rms
-                .store((output_energy / count as f64).sqrt() as f32);
-            self.shared.input_peak.store(input_peak);
-            self.shared.output_peak.store(output_peak);
             self.shared.lfo.store(self.filter.lfo_position());
             self.shared.center_hz.store(self.filter.center_hz());
-            self.shared.notch_lo.store(self.filter.notch_hz(0));
-            self.shared.notch_hi.store(self.filter.notch_hz(1));
-            self.shared.meter_updated.store(now_ms(), Ordering::Relaxed);
+            // Every cell, every block, whatever the position says: the editor
+            // draws one fixed set of ticks, and a chain that reaches fewer holes
+            // says `0.0` for the rest rather than leaving a stale frequency
+            // standing where its notch used to be.
+            for (index, cell) in self.shared.notches.iter().enumerate() {
+                cell.store(self.filter.notch_hz(index));
+            }
+            // The metering is the same pass the filter just ran, published
+            // through the shared `meter::feed` crossing every panel reads.
+            self.shared
+                .meters
+                .publish(count, input_energy, input_peak, output_energy, output_peak);
         }
         ProcessStatus::Normal
     }
@@ -455,8 +521,9 @@ impl Plugin for PhasePlugin {
 impl ClapPlugin for PhasePlugin {
     const CLAP_ID: &'static str = "com.frost.nice-phase";
     const CLAP_DESCRIPTION: Option<&'static str> =
-        Some("The family's four-stage phaser, five settings and all");
-    const CLAP_MANUAL_URL: Option<&'static str> = None;
+        Some("A phaser: two to ten allpass stages, feedback in or out, one shared sweep");
+    const CLAP_MANUAL_URL: Option<&'static str> =
+        Some("https://github.com/perlindgren/frost/blob/main/docs/plugin-inspiration.md");
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Phaser];
 }
@@ -470,13 +537,6 @@ impl Vst3Plugin for PhasePlugin {
 nice_export_clap!(PhasePlugin);
 nice_export_vst3!(PhasePlugin);
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,21 +545,37 @@ mod tests {
     fn the_host_sees_exactly_the_parameters_we_promised() {
         // The parameter ids are the wire format of every automation a host
         // has ever written; renaming one silently orphans a session. This
-        // test exists to make that loud.
+        // test exists to make that loud — including the one id that survived
+        // a change of meaning, which is `DECISIONS.md` §9's trade.
         let plugin = PhasePlugin::default();
         let map = plugin.params().param_map();
         let mut ids: Vec<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["depth", "mix", "mode", "out_db", "speed"]);
+        assert_eq!(
+            ids,
+            [
+                "depth",
+                "feedback",
+                "lfo_shape",
+                "mix",
+                "mode",
+                "out_db",
+                "speed",
+                "sweep_law"
+            ]
+        );
     }
 
     #[test]
-    fn the_defaults_are_the_script_board() {
-        // Script logo at its middle speed, the summer's own depth, fully
-        // wet, level in as level out: the sound out of the box.
+    fn the_defaults_are_four_sections_and_the_wire_open() {
+        // Four sections at the modulator's middle speed, the switch open, the
+        // summer's own depth, fully wet, level in as level out: the wiring the
+        // family is known by, which is what the old default row meant and what
+        // these two parameters now say outright.
         let params = PhaseParams::default();
         assert_eq!(params.speed.value(), 0.5);
-        assert_eq!(params.mode.value(), 0.0);
+        assert_eq!(dsp::stages_of(params.mode.value()), 4);
+        assert_eq!(params.feedback.value(), 0);
         assert_eq!(params.depth.value(), 1.0);
         assert_eq!(params.mix.value(), 1.0);
         assert_eq!(params.out_db.value(), 0.0);
@@ -509,40 +585,92 @@ mod tests {
     fn publishing_leaves_the_cells_saying_what_the_filter_runs_on() {
         // The host half of the deal: `process()` publishes the parameters
         // before reading the cells, so the DSP and the editor answer to one
-        // set of numbers even while a host automates them mid-block.
+        // set of numbers even while a host automates them mid-block. The switch
+        // crosses an integer-to-bool boundary on the way, so it is in the
+        // round-trip being proved.
         let plugin = PhasePlugin::default();
         let mut controls = plugin.params.controls();
         controls.speed = 4.5;
         controls.gain_db = -2.5;
+        controls.feedback = true;
         plugin.shared.publish(&controls);
         let read = plugin.shared.controls();
         assert_eq!(read.speed, 4.5);
         assert_eq!(read.gain_db, -2.5);
+        assert!(
+            read.feedback,
+            "a closed switch stays closed through the cells"
+        );
+        assert_eq!(plugin.shared.feedback.load(), 1);
     }
 
     #[test]
-    fn every_mode_fits_the_parameter_that_carries_it() {
-        // The selector is one float and the table is its legend; a mode the
-        // parameter cannot name would be a mode the host can never load.
+    fn the_modelling_switches_speak_their_positions_in_their_own_order() {
+        // The names and the integers are one list now: `LABELS` is both the host's
+        // parameter labels and the panel's plates. What can still go wrong is the
+        // order — an integer that reads back as a different position than the
+        // plate that wrote it is a switch whose plates lie.
+        for (index, label) in dsp::LfoShape::LABELS.iter().enumerate() {
+            assert_eq!(
+                dsp::LfoShape::from_index(index as i32).index(),
+                index as i32,
+                "{label} is not the {index}th shape"
+            );
+        }
+        for (index, label) in dsp::SweepLaw::LABELS.iter().enumerate() {
+            assert_eq!(
+                dsp::SweepLaw::from_index(index as i32).index(),
+                index as i32,
+                "{label} is not the {index}th law"
+            );
+        }
+        // And both ship on their own lowest position, so a fresh instance is the
+        // plugin that existed before either switch was added.
         let params = PhaseParams::default();
-        let last = (dsp::MODES.len() - 1) as f32;
+        assert_eq!(params.lfo_shape.value(), dsp::LfoShape::Sine.index());
+        assert_eq!(params.sweep_law.value(), dsp::SweepLaw::Log.index());
+    }
+
+    #[test]
+    fn every_position_fits_the_parameter_that_carries_it() {
+        // The selector is one float and `STAGES` is its legend: a position the
+        // parameter cannot carry would be a position no host can load, and a
+        // position past the parameter's own end would be silently unreachable.
+        let params = PhaseParams::default();
+        let last = (dsp::STAGES.len() - 1) as f32;
+        assert_eq!(dsp::stages_of(last), *dsp::STAGES.last().unwrap());
+        assert!(params.mode.range().normalize(last) <= 1.0);
+        assert!(params.mode.range().normalize(0.0) >= 0.0);
+        // Beyond the end the selector clamps rather than wraps — the same total
+        // promise the parameter makes to a hand-typed settings file.
+        assert_eq!(dsp::stages_of(99.0), 10);
+        assert_eq!(dsp::stages_of(-7.0), 2);
+    }
+
+    #[test]
+    fn a_switch_offers_its_two_positions_and_shows_the_one_it_is_on() {
+        // A host prints a parameter's `Display` and lets a player type a value
+        // back in, so the two names are part of what a host sees — and the
+        // range must hold exactly those two positions, with the default sitting
+        // inside it. The same arrangement nice-pi-face and nice-echo run for
+        // every switch they publish.
+        let params = PhaseParams::default();
+        let IntRange::Linear { min, max } = params.feedback.range() else {
+            panic!("a switch is a linear integer range");
+        };
+        assert_eq!((min, max), (0, FEEDBACK_POSITIONS.len() as i32 - 1));
         assert_eq!(
-            dsp::mode_of(last).name,
-            dsp::MODES[dsp::MODES.len() - 1].name
+            nice_plugin::controls::int_bounds(&params.feedback),
+            (min, max)
         );
-        // Beyond the end the selector clamps rather than wraps — the same
-        // total promise the parameter makes to a hand-typed settings file.
-        assert_eq!(
-            dsp::mode_of(99.0).name,
-            dsp::MODES[dsp::MODES.len() - 1].name
-        );
-        assert_eq!(dsp::mode_of(-7.0).name, dsp::MODES[0].name);
-        // And every trim the modes ask for is a level the trim parameter
-        // can reach: the round-trip through the parameter's own
-        // normalization is the reachability, proved on the host's own scale.
-        for mode in dsp::MODES {
-            let t = params.out_db.range().normalize(mode.trim_db);
-            assert!((0.0..=1.0).contains(&t), "{}: trim out of reach", mode.name);
+        assert_eq!(params.feedback.value(), 0);
+        assert_eq!(format!("{}", params.feedback), "OFF");
+        // Names are unique, or a typed value would be a coin toss between two
+        // positions.
+        for (i, a) in FEEDBACK_POSITIONS.iter().enumerate() {
+            for b in FEEDBACK_POSITIONS[i + 1..].iter() {
+                assert_ne!(a.to_lowercase(), b.to_lowercase(), "{a} vs {b}");
+            }
         }
     }
 
@@ -556,7 +684,10 @@ mod tests {
             &plugin.params,
             &settings::PhasePreferences {
                 speed: Some(2.5),
-                mode: Some(3.0),
+                mode: Some(2.0),
+                feedback: Some(1),
+                lfo_shape: Some(1),
+                sweep_law: Some(1),
                 depth: Some(0.6),
                 mix: Some(0.4),
                 out_db: Some(3.5),
@@ -568,7 +699,14 @@ mod tests {
         // of its symmetric range need not come back bit for bit.
         let close = |a: f32, b: f32| (a - b).abs() <= 0.01f32.max(a.abs() * 1e-3);
         assert!(close(seeded.speed, 2.5));
-        assert!(close(seeded.mode, 3.0));
+        assert!(close(seeded.mode, 2.0));
+        assert!(seeded.feedback, "a saved closed switch comes back closed");
+        assert_eq!(
+            seeded.shape,
+            dsp::LfoShape::Triangle,
+            "and so does a saved shape"
+        );
+        assert_eq!(seeded.law, dsp::SweepLaw::Linear, "and so does a saved law");
         assert!(close(seeded.depth, 0.6));
         assert!(close(seeded.mix, 0.4));
         assert!(close(seeded.gain_db, 3.5));
@@ -581,19 +719,26 @@ mod tests {
             &settings::PhasePreferences::default(),
         );
         assert_eq!(untouched.shared.controls().speed, defaults.speed);
+        assert!(!untouched.shared.controls().feedback);
         // A hand-edited file cannot push a parameter off its range; the
-        // round-trip clamps the way a host's write would have.
+        // round-trip clamps the way a host's write would have, and the switch
+        // clamps to one of its two positions rather than inventing a third.
         seed_standalone_params(
             &plugin.shared,
             &plugin.params,
             &settings::PhasePreferences {
                 out_db: Some(900.0),
                 mode: Some(99.0),
+                feedback: Some(-4),
                 ..Default::default()
             },
         );
         assert_eq!(plugin.shared.out_db.load(), 12.0);
-        assert_eq!(plugin.shared.mode.load(), 4.0);
+        assert_eq!(plugin.shared.mode.load(), 3.0);
+        assert_eq!(plugin.shared.feedback.load(), 0);
+        // The selector's answer is a position either way: ten sections at the
+        // clamped end, and the clamped switch is still a switch.
+        assert_eq!(dsp::stages_of(plugin.shared.mode.load()), 10);
     }
 
     /// The shape that crashed the metering inside a real host: a full block

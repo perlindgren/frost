@@ -89,6 +89,17 @@ rows offer and refuse.
   IRs are resampled to the processing rate by the engine. The output device can
   independently use another rate.
 
+Undo reaches the gate and nothing else. `Ctrl-Z` takes the last input-gate pick
+back and `Ctrl-Shift-Z` puts it again (the Command key answers for Control on
+macOS), and two arrows at the panel's top-right corner do the same for a
+pointer — left of the settings cog, where a standalone build draws one. A dim
+arrow is the whole answer for a direction with nothing to take: the record
+lives in memory only, so a fresh window has nothing to undo. The gate selector
+has rows and no travel, so nothing folds: every pick is one act, and a pick
+that leaves the threshold where it was is no act at all. The file rows are not
+steps — loading, swapping and removing a model or cabinet moves files about,
+which is not a control with a value to return to.
+
 The background loader prepares models and cabinet FFTs, negotiates a maximum
 256-sample inference block, and transfers ownership through bounded SPSC queues.
 Plugin DSP splits arbitrary host blocks, allocates no buffers and takes
@@ -186,3 +197,20 @@ compatibility workaround for nice-plug 0.4.2's lack of a public non-parameter
 state-dirty notification. Host calls happen only after releasing the preferences
 mutex, so a synchronous state save cannot re-enter that lock. Standalone builds
 continue to save their own RON configuration without requiring a host context.
+
+The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
+Plugin-specific view construction lives in `src/editor.rs`; standalone
+activation follows the shared activate/reset sequence.
+
+## Inspiration and non-affiliation
+
+These are independent frost projects, not products sponsored, approved or
+endorsed by the manufacturers or authors of referenced equipment. Third-party
+names identify sources and inspiration only; trademarks belong to their
+respective owners. An "inspired by" description does not claim an exact circuit,
+measured sonic match, or trademark clearance. See the shared
+[inspiration and reference notes](../docs/plugin-inspiration.md).
+
+Undo grouping, queued shortcuts, drag cancellation and save-error behavior follow
+the [shared history policy](../nice-common/README.md#undo-and-redo). Separate drags
+remain separate steps; wheel runs expire after 350 ms without another notch.

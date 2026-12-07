@@ -1,6 +1,6 @@
 //! One block-budget meter per rack card. Purple is time already consumed;
 //! green is this card, amber is approaching the deadline, red is over budget.
-use frost::{Color, Context};
+use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
 
@@ -11,6 +11,20 @@ pub(super) struct TimingMeter {
     overload: f32,
     paused: bool,
     host_overhead: f64,
+    pub summary: Option<nice_common::timing::Snapshot>,
+    /// Transport faults, for the master meter only: a card measures work,
+    /// the master can also say what the transport lost. Input frames
+    /// discarded by a full ring, output frames delivered as silence,
+    /// input frames the worker skipped as too late to matter, and — on a
+    /// graphed transport — frames whose input never arrived at all.
+    pub overflows: Option<u64>,
+    pub dropouts: Option<u64>,
+    pub stale: Option<u64>,
+    pub gaps: Option<u64>,
+    /// Which road the open transport runs its chain on, for the master
+    /// meter's first tooltip line: in the device's callback, on the
+    /// worker, or — with no transport open — not at all.
+    pub graphed: Option<bool>,
 }
 impl TimingMeter {
     pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
@@ -96,19 +110,7 @@ impl TimingMeter {
         let half = (w / 2.0 - 16.0).min(250.0);
         let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
         let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
-        ctx.rectangle(
-            tx,
-            ty,
-            half,
-            52.0,
-            Color {
-                r: 13.0 / 255.0,
-                g: 10.0 / 255.0,
-                b: 22.0 / 255.0,
-                a: 1.0,
-            },
-            0.9,
-        );
+        ctx.rectangle(tx, ty, half, 52.0, nice_common::style::FLOAT, 0.9);
         let rows = if self.paused {
             [
                 "PAUSED: DSP 0.0%".into(),
@@ -120,20 +122,67 @@ impl TimingMeter {
                 },
             ]
         } else if self.live {
+            let mut peak = self.summary.map_or_else(
+                || "100% = one audio block's deadline".into(),
+                |s| {
+                    format!(
+                        "Peak {:.1}% | max {:.0} us | over {}/{}",
+                        s.maximum_budget * 100.0,
+                        s.maximum_ns as f64 / 1000.0,
+                        s.overruns,
+                        s.calls
+                    )
+                },
+            );
+            if let Some(overflows) = self.overflows {
+                peak.push_str(&format!(" | overflowed {overflows}"));
+            }
+            if let Some(dropouts) = self.dropouts {
+                peak.push_str(&format!(" | dropouts {dropouts}"));
+            }
+            if let Some(stale) = self.stale {
+                peak.push_str(&format!(" | stale {stale}"));
+            }
+            // Gaps belong to the graphed transport alone; a worker-path
+            // master keeps a quiet ledger row rather than a permanent zero.
+            if let Some(gaps) = self.gaps.filter(|gaps| *gaps > 0) {
+                peak.push_str(&format!(" | gaps {gaps}"));
+            }
             [
-                format!("Audio budget: {:.1}% used", self.value.total() * 100.0),
+                format!(
+                    "Audio budget: {:.1}% used{}",
+                    self.value.total() * 100.0,
+                    match self.graphed {
+                        // Which road the open transport runs the chain on:
+                        // the answer to "am I testing what I think I'm
+                        // testing?", in the one place the ledger lives.
+                        Some(true) => "  ·  in the callback",
+                        Some(false) => "  ·  on the worker",
+                        None => "",
+                    }
+                ),
                 format!(
                     "Before {:.1}%  + card {:.1}%",
                     self.value.incoming * 100.0,
                     self.value.added * 100.0
                 ),
-                "100% = one audio block's deadline".into(),
+                peak,
             ]
         } else {
             [
                 "Audio budget".into(),
                 "No live processing timing".into(),
-                "Purple: before  |  Green: this card".into(),
+                self.summary.filter(|s| s.calls > 0).map_or_else(
+                    || "Purple: before  |  Green: this card".into(),
+                    |s| {
+                        format!(
+                            "Saved peak {:.1}%; overruns {}/{}",
+                            s.maximum_budget * 100.0,
+                            s.overruns,
+                            s.calls
+                        )
+                    },
+                ),
             ]
         };
         for (i, row) in rows.into_iter().enumerate() {

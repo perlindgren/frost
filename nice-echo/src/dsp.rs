@@ -81,8 +81,28 @@
 //! A block touches no allocator (see `tests/no_alloc.rs`): the loop and the
 //! tank's memory are allocated at activation and never again.
 
-/// The family's block: the most samples any call below carries, matching
-/// `standalone::process`'s transport plan.
+#[path = "drum.rs"]
+mod drum;
+#[path = "drum_amplifiers.rs"]
+pub mod drum_amplifiers;
+pub use drum::DrumControls;
+pub const DRUM_DIVISION_LABELS: [&str; 15] = drum::DRUM_DIVISION_LABELS;
+/// Human-readable Drum head selection for the editor.
+pub fn drum_caption(mask: i32) -> String {
+    drum::drum_caption(mask)
+}
+pub fn drum_mode(mask: i32) -> Option<usize> {
+    drum::drum_mode(mask)
+}
+pub fn drum_mask(mode: i32) -> i32 {
+    drum::drum_mask(mode)
+}
+/// Last-head Drum delay for the tempo/rhythm timeline.
+pub fn drum_seconds(tempo: f32, division: i32) -> f32 {
+    drum::drum_seconds(tempo, division)
+}
+
+/// Maximum frames per DSP call, matching the standalone transport.
 pub const BLOCK: usize = 64;
 
 /// The twelve positions of the mode selector, numbered from 0 the way the
@@ -270,6 +290,9 @@ fn lp_coeff(fc: f32, rate: f32) -> f32 {
 /// from panel names to these; the DSP only ever sees this.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Controls {
+    pub drum: DrumControls,
+    /// 0 = three-head tape with spring; 1 = four-head magnetic drum.
+    pub echo_type: i32,
     /// Mode selector, 0..=11 (the panel's 1..=12).
     pub mode: i32,
     /// Repeat Rate: tape speed across **A-3**, 0 = slowest.
@@ -295,6 +318,8 @@ impl Default for Controls {
     /// delay, a few repeats, both tone knobs centred, dry signal passing.
     fn default() -> Self {
         Self {
+            echo_type: 0,
+            drum: DrumControls::default(),
             mode: 10,
             repeat_rate: 0.45,
             intensity: 0.4,
@@ -486,6 +511,10 @@ fn recipe(c: &Controls) -> Recipe {
 /// the transport's wow and flutter are shared, because the motor does not
 /// wobble differently for signals that are not there.
 pub struct Echo {
+    tape_latency: [f32; 32],
+    tape_cursor: usize,
+    drum: drum::Drum,
+    selected: i32,
     rate: f32,
     tape: Tape,
     spring: Spring,
@@ -521,6 +550,10 @@ pub struct Echo {
 impl Echo {
     pub fn new(rate: f32, controls: &Controls) -> Self {
         let mut echo = Self {
+            tape_latency: [0.0; 32],
+            tape_cursor: 0,
+            drum: drum::Drum::default(),
+            selected: controls.echo_type.clamp(0, 1),
             rate: 0.0,
             tape: Tape::default(),
             spring: Spring::default(),
@@ -543,6 +576,7 @@ impl Echo {
             tone_treble_a: 0.0,
         };
         echo.set_rate(rate);
+        echo.drum.reset(controls);
         echo
     }
 
@@ -551,6 +585,7 @@ impl Echo {
     pub fn set_rate(&mut self, rate: f32) {
         let rate = rate.max(8_000.0);
         self.rate = rate;
+        self.drum.set_rate(rate);
         // The longest delay the transport can ask for is the far head at
         // slowest speed, stretched by A-11's wander and riding the full
         // wow depth; the loop is that, with room to spare.
@@ -587,6 +622,10 @@ impl Echo {
     /// Clear audio and modulation history without allocating or freeing storage.
     /// Controls are preserved; transport speed starts at the current knob value.
     pub fn reset(&mut self, controls: &Controls) {
+        self.selected = controls.echo_type.clamp(0, 1);
+        self.tape_latency.fill(0.0);
+        self.tape_cursor = 0;
+        self.drum.reset(controls);
         self.tape.line.fill(0.0);
         self.tape.write = 0;
         self.tape.heads = [Head::default(); 3];
@@ -606,12 +645,30 @@ impl Echo {
 
     /// Process one mono block — at most [`BLOCK`] frames. One tape, one
     /// spring, one transport: this is the only voice the machine has.
+    pub fn drum_level(&self) -> f32 {
+        if self.selected == 1 {
+            self.drum.level()
+        } else {
+            0.0
+        }
+    }
+
     pub fn process_mono(&mut self, controls: &Controls, input: &[f32], output: &mut [f32]) {
+        if controls.echo_type.clamp(0, 1) != self.selected {
+            self.reset(controls);
+        }
+        if self.selected == 1 {
+            self.drum.process(controls, input, output);
+            return;
+        }
         let r = recipe(controls);
         let n = input.len().min(output.len()).min(BLOCK);
         for i in 0..n {
             let off = self.tick(&r);
-            output[i] = self.voice(&r, input[i], off);
+            let next = self.voice(&r, input[i], off);
+            output[i] = self.tape_latency[self.tape_cursor];
+            self.tape_latency[self.tape_cursor] = next;
+            self.tape_cursor = (self.tape_cursor + 1) % 32;
         }
     }
 
@@ -737,6 +794,8 @@ mod tests {
     /// so the dry does not hide the echo being measured.
     fn controls_with(f: impl Fn(&mut Controls)) -> Controls {
         let mut c = Controls {
+            echo_type: 0,
+            drum: DrumControls::default(),
             mode: 0,
             repeat_rate: 0.0,
             intensity: 0.0,
@@ -1485,6 +1544,8 @@ mod tests {
         // and the wander all hang off one transport, so the mono path is
         // exactly reproducible — and it is the only path there is.
         let c = Controls {
+            echo_type: 0,
+            drum: DrumControls::default(),
             mode: 10,
             intensity: 0.4,
             echo_switch: 0,

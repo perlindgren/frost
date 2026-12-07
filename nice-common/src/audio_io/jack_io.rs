@@ -1,6 +1,9 @@
-//! Named-port JACK transport for the rack. It serves the same two rings as
-//! the cpal path, so the application's DSP thread remains the only plugin
-//! owner and recovery sees one transport through `DeviceStreams::failure`.
+//! Named-port JACK transport for the rack. It serves the same rings as
+//! the cpal path, and the same two ways of crossing them: a worker thread
+//! as the sole plugin owner, or — for the graphed transport, which is this
+//! backend's natural shape — the chain itself inside the process cycle,
+//! one client on the server's one clock. Recovery sees one transport either
+//! way through `DeviceStreams::failure`.
 //!
 //! JACK ports are mono, so the rack's stereo pairing is expressed by port
 //! count, not by a channel map: the selected destination receives the left
@@ -9,7 +12,9 @@
 //! different destination registers a right port and delivers true stereo
 //! (tuner/NAM dual-mono their own output because theirs is mono; the rack
 //! graph is stereo, so its second port carries the right channel).
-use super::{Counters, DeviceStreams, Endpoints, Rings, Streams, rings};
+use super::{
+    Body, Counters, DeviceStreams, Endpoints, GraphHandle, OpenEnd, Pull, Rings, Streams, rings,
+};
 use crate::Preferences;
 use crate::resample::StereoFrame;
 use crate::settings::Settings;
@@ -23,7 +28,12 @@ struct Handler {
     left: Port<jack::AudioOut>,
     right: Option<Port<jack::AudioOut>>,
     capture: rtrb::Producer<[f32; 2]>,
-    monitor: crate::resample::Monitor<StereoFrame>,
+    /// Which loop fills the ports: the worker path's resampled drain, or
+    /// the chain run in place. JACK is one client on the server's single
+    /// clock, so the graphed promise is exact here — this function is one
+    /// cycle, input arrays in, output arrays out — and the ring it drains
+    /// is a handoff written a few lines above.
+    body: Body,
     counter: Arc<Counters>,
     last_tick: Arc<AtomicU64>,
     started: Instant,
@@ -33,27 +43,42 @@ impl jack::ProcessHandler for Handler {
     fn process(&mut self, _: &Client, scope: &ProcessScope) -> Control {
         for &sample in self.input.as_slice(scope) {
             if self.capture.push([sample, sample]).is_err() {
-                self.counter.dropped.fetch_add(1, Ordering::Relaxed);
+                self.counter.overflows.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.counter.input.fetch_add(1, Ordering::Release);
         let left = self.left.as_mut_slice(scope);
         left.fill(0.0);
-        self.monitor.begin_block();
-        match &mut self.right {
-            Some(right) => {
-                let right = right.as_mut_slice(scope);
-                right.fill(0.0);
-                for (left, right) in left.iter_mut().zip(right) {
-                    let [l, r] = self.monitor.next_sample().0;
-                    *left = l;
-                    *right = r;
-                }
+        match &mut self.body {
+            Body::Monitor(monitor) => {
+                monitor_ports(&mut self.right, monitor, left, scope);
+                self.counter
+                    .dropouts
+                    .fetch_add(monitor.take_starved(), Ordering::Relaxed);
             }
-            None => {
-                for slot in left {
-                    let [l, r] = self.monitor.next_sample().0;
-                    *slot = (l + r) * 0.5;
+            Body::Graphed(pull) => {
+                let mut right: Option<&mut [f32]> = match &mut self.right {
+                    Some(port) => Some(port.as_mut_slice(scope)),
+                    None => None,
+                };
+                let frames = left.len();
+                let mut done = 0;
+                while done < frames {
+                    let span = (frames - done).min(super::PULL_SPAN);
+                    pull.process(span);
+                    let (out_left, out_right) = pull.output();
+                    match &mut right {
+                        Some(right) => {
+                            left[done..done + span].copy_from_slice(&out_left[..span]);
+                            right[done..done + span].copy_from_slice(&out_right[..span]);
+                        }
+                        None => {
+                            for slot in 0..span {
+                                left[done + slot] = (out_left[slot] + out_right[slot]) * 0.5;
+                            }
+                        }
+                    }
+                    done += span;
                 }
             }
         }
@@ -61,6 +86,35 @@ impl jack::ProcessHandler for Handler {
         self.last_tick
             .store(self.started.elapsed().as_millis() as u64, Ordering::Release);
         Control::Continue
+    }
+}
+/// The worker path's port fill: resample at the server's rate, hand the
+/// left channel to the named destination and the right to its partner —
+/// or the mono average to a lone destination, matching an explicitly mono
+/// cpal route.
+fn monitor_ports(
+    right: &mut Option<Port<jack::AudioOut>>,
+    monitor: &mut crate::resample::Monitor<StereoFrame>,
+    left: &mut [f32],
+    scope: &ProcessScope,
+) {
+    monitor.begin_block();
+    match right {
+        Some(right) => {
+            let right = right.as_mut_slice(scope);
+            right.fill(0.0);
+            for (left, right) in left.iter_mut().zip(right) {
+                let [l, r] = monitor.next_sample().0;
+                *left = l;
+                *right = r;
+            }
+        }
+        None => {
+            for slot in left {
+                let [l, r] = monitor.next_sample().0;
+                *slot = (l + r) * 0.5;
+            }
+        }
     }
 }
 
@@ -137,7 +191,8 @@ fn connect(client: &Client, source: &str, destination: &str) -> Result<(), Strin
 /// one server rate, one linked quantum, mono-named ports.
 pub(super) fn open<P: Preferences>(
     settings: &Settings<P>,
-) -> Result<(DeviceStreams, Endpoints), String> {
+    graphed: bool,
+) -> Result<(DeviceStreams, OpenEnd), String> {
     let source = settings
         .input_device
         .clone()
@@ -185,6 +240,8 @@ pub(super) fn open<P: Preferences>(
         input,
         output,
         monitor,
+        stale_limit,
+        stale_keep,
     } = rings(
         rate as f64,
         rate as f64,
@@ -216,6 +273,32 @@ pub(super) fn open<P: Preferences>(
     let started = Instant::now();
     let last_tick = Arc::new(AtomicU64::new(0));
     let (_, errors) = crossbeam::channel::bounded(16);
+    let (body, end) = if graphed {
+        let (slot, finished, panicked, handle) = GraphHandle::new();
+        (
+            Body::Graphed(Box::new(Pull::new(
+                input,
+                slot,
+                finished,
+                panicked,
+                counter.clone(),
+                stale_limit,
+                stale_keep,
+            ))),
+            OpenEnd::Graph(handle),
+        )
+    } else {
+        (
+            Body::Monitor(Box::new(monitor)),
+            OpenEnd::Rings(Endpoints {
+                input,
+                output,
+                counters: counter.clone(),
+                stale_limit,
+                stale_keep,
+            }),
+        )
+    };
     let client = client
         .activate_async(
             (),
@@ -224,7 +307,7 @@ pub(super) fn open<P: Preferences>(
                 left,
                 right,
                 capture,
-                monitor,
+                body,
                 counter: counter.clone(),
                 last_tick: last_tick.clone(),
                 started,
@@ -248,7 +331,7 @@ pub(super) fn open<P: Preferences>(
             errors,
             counters: counter,
         },
-        Endpoints { input, output },
+        end,
     ))
 }
 
@@ -378,7 +461,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let (io, Endpoints { mut input, output }) = super::super::open(&resolved).unwrap();
+        let (
+            io,
+            Endpoints {
+                mut input, output, ..
+            },
+        ) = super::super::open(&resolved).unwrap();
         assert!(
             crate::devices::snapshot("jack", None, None)
                 .inputs
@@ -440,7 +528,7 @@ mod tests {
                 ..resolved.clone()
             })
             .unwrap();
-        let (io, Endpoints { input, output }) = super::super::open(&single).unwrap();
+        let (io, Endpoints { input, output, .. }) = super::super::open(&single).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let feeder = feed(output, Arc::clone(&stop));
         let deadline = Instant::now() + Duration::from_secs(5);

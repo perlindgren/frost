@@ -16,11 +16,18 @@ pub(crate) use app::*;
 
 mod copy;
 
+/// Phase-by-phase frame timing, off unless `FROST_PROFILE` names a file.
+mod profile;
+
 /// The guest path: frost driven on a surface someone else made.
 pub mod embed;
 
 mod frame;
 pub(crate) use frame::*;
+
+/// The size pump: Windows border drags draw the size they are about to
+/// show, inside the message that proposes it. See the module doc.
+mod size_pump;
 
 mod windowing;
 

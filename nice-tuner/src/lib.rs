@@ -7,23 +7,46 @@
 
 #![deny(unsafe_code)]
 
-use baseview::{HandlerError, WindowContext, WindowSettings};
 use crossbeam::atomic::AtomicCell;
 use nice_common::true_peak::TruePeak;
-use nice_plug::context::gui::GuiContext;
-use nice_plug::editor::dpi::{LogicalSize, NativeSize};
-use nice_plug::editor::{EditorHandle, HostMethods, SpawnedEditor};
+use nice_plug::editor::dpi::LogicalSize;
 use nice_plug::prelude::*;
-use std::error::Error;
 use std::sync::atomic::AtomicU64;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(480.0, 320.0);
-const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(640.0, 400.0);
-const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_SIZE);
+/// The narrowest window the tuner accepts. The editor is aspect-locked to
+/// the design canvas, so the height follows from the width — a minimum that
+/// cannot exist on that ratio would only let the lock argue with the frame.
+const MIN_SIZE: LogicalSize<f32> =
+    LogicalSize::new(480.0, 480.0 * tuner_ui::DESIGN_H / tuner_ui::DESIGN_W);
+const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(tuner_ui::DESIGN_W, tuner_ui::DESIGN_H);
+/// The editor keeps the design canvas's proportions: standalone windows hold
+/// the ratio (a native drag lock where the platform wrapper offers it, an
+/// after-the-fact correction everywhere else), hosted resize negotiation gets
+/// the same constraint through nice-plug, and a native maximize lifts the lock
+/// for as long as it lasts (`WindowState::resize_hint` in editor.rs).
+const RESIZE_HINT: ResizeHint = ResizeHint {
+    preserve_aspect_ratio: true,
+    ..ResizeHint::resizable()
+        .with_min_logical_size(MIN_SIZE)
+        .with_aspect_ratio(tuner_ui::DESIGN_W as u32, tuner_ui::DESIGN_H as u32)
+};
+
+/// The size a stored width asks for on restart: the width is the player's
+/// decision and survives (clamped to what the face can be drawn in), the
+/// height is derived from the canvas's own ratio. A stored height is
+/// history — the window may have been maximized, or predates the lock,
+/// when it was written — and a window that OPENS off the locked ratio
+/// gives every resize the window answers a previous to argue with, which
+/// is the noise. nice-echo's restoration law, same words, its numbers.
+#[cfg(feature = "standalone")]
+pub(crate) fn restored_editor_size(width: f32, _height: f32) -> LogicalSize<f32> {
+    let width = width.max(MIN_SIZE.width);
+    LogicalSize::new(width, width * tuner_ui::DESIGN_H / tuner_ui::DESIGN_W)
+}
 
 // ---------------------------------------------------------------------------------------------------
 // GUI <-> audio-thread shared state
@@ -36,6 +59,12 @@ pub struct TunerSharedState {
     /// Whether the editor's window is currently open. The audio thread uses
     /// this to gate expensive detection work.
     open: AtomicBool,
+    /// Whether the standalone window is currently natively maximized. A
+    /// maximize owns the outer rectangle, so the aspect lock lifts for as
+    /// long as it lasts and a restore puts it back — `resize_hint` in
+    /// editor.rs reads this; nice-plugin writes it through
+    /// `WindowState::maximized_changed`.
+    editor_maximized: AtomicBool,
     scale_factor: AtomicCell<f64>,
     /// Latest pitch estimate in Hz (0.0 = no detection yet).
     pub freq_hz: AtomicCell<f64>,
@@ -81,12 +110,14 @@ pub struct TunerSharedState {
     /// treats the signal as absent when this goes stale (the detector only
     /// reports confident windows).
     pub last_detection_ms: AtomicU64,
+    /// The caption the view stated last — the preset slot it stands under.
+    /// `nice-plugin` reads it back through `WindowState::title_suffix` every
+    /// frame: the standalone renames its window from it, and a host of this
+    /// family is offered the same words (see the echo's same arrangement).
+    pub window_title: std::sync::Mutex<Option<String>>,
     /// A4 reference frequency in Hz, mirrored from the param so the GUI can
     /// label notes with the user's tuning standard. Stored as bits of f64.
     pub a4_ref_bits: AtomicU64,
-    /// Gate threshold in dB, mirrored from the param for the GUI's
-    /// signal-present decision.
-    pub gate_db: AtomicCell<f32>,
     /// Sample rate reported by `activate()`; the UI-thread detector is
     /// (re)built against this value whenever it changes.
     pub sample_rate_hz: AtomicCell<f64>,
@@ -111,6 +142,7 @@ impl TunerSharedState {
         Self {
             logical_size: AtomicCell::new(DEFAULT_SIZE),
             open: AtomicBool::new(false),
+            editor_maximized: AtomicBool::new(false),
             scale_factor: AtomicCell::new(1.0),
             freq_hz: AtomicCell::new(0.0),
             clarity: AtomicCell::new(0.0),
@@ -128,8 +160,8 @@ impl TunerSharedState {
             window_pos: std::sync::Mutex::new(None),
             pending_geom: std::sync::Mutex::new(None),
             last_detection_ms: AtomicU64::new(0),
+            window_title: std::sync::Mutex::new(None),
             a4_ref_bits: AtomicU64::new(440.0f64.to_bits()),
-            gate_db: AtomicCell::new(-60.0),
             sample_rate_hz: AtomicCell::new(0.0),
             input_channels: AtomicCell::new(0),
             output_channels: AtomicCell::new(0),
@@ -173,11 +205,10 @@ impl TunerSharedState {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// The embedded window: frost renderer hosted by baseview (src/gui.rs),
+// The embedded window is supplied by the shared nice-plugin adapter,
 // tuner scene + UI logic in src/tuner_ui.rs.
 #[cfg(feature = "standalone")]
 pub mod devices;
-mod gui;
 mod host_controls;
 pub use nice_common::meter;
 pub mod settings;
@@ -197,7 +228,7 @@ pub static STANDALONE_BOOT: std::sync::OnceLock<(settings::Settings, Option<Stri
     std::sync::OnceLock::new();
 
 /// Standalone param ownership: with no host to drive `FloatParam`s, the
-/// saved file (and later the settings page) owns A4/gate. Pure function of
+/// saved file (and later the settings page) owns A4. Pure function of
 /// (state, settings) so it is unit-testable without process-global mode.
 pub fn seed_standalone_params(shared: &TunerSharedState, s: &settings::Settings) {
     shared
@@ -208,9 +239,6 @@ pub fn seed_standalone_params(shared: &TunerSharedState, s: &settings::Settings)
             .a4_ref_bits
             .store((a4 as f64).to_bits(), Ordering::Relaxed);
     }
-    if let Some(gate) = s.gate_db {
-        shared.gate_db.store(gate);
-    }
     if let Some(ch) = s.input_channel {
         shared.input_channel.store(ch);
     }
@@ -219,6 +247,73 @@ pub fn seed_standalone_params(shared: &TunerSharedState, s: &settings::Settings)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_locked_to_the_design_canvas_ratio() {
+        // The editor's proportions live in one place: `DESIGN_W`/`DESIGN_H`
+        // are the default size, the resize hint's ratio, and the ratio the
+        // minimum height is derived from, so a layout change moves the
+        // window's proportions with the canvas instead of letterboxing it.
+        const { assert!(RESIZE_HINT.preserve_aspect_ratio) };
+        assert_eq!(
+            (
+                RESIZE_HINT.aspect_ratio_width,
+                RESIZE_HINT.aspect_ratio_height
+            ),
+            (tuner_ui::DESIGN_W as u32, tuner_ui::DESIGN_H as u32)
+        );
+        assert_eq!(
+            (DEFAULT_SIZE.width, DEFAULT_SIZE.height),
+            (tuner_ui::DESIGN_W, tuner_ui::DESIGN_H)
+        );
+        let ratio = tuner_ui::DESIGN_W / tuner_ui::DESIGN_H;
+        assert!((MIN_SIZE.height - MIN_SIZE.width / ratio).abs() < 1e-3);
+    }
+
+    /// The saved width is a decision and survives the restart; the saved
+    /// height is history — a maximized window, or one from before the
+    /// lock, wrote it. Restoration keeps the first and derives the
+    /// second from the locked ratio, so the window opens already wearing
+    /// the shape every later resize assumes and no correction has a
+    /// previous to fight. nice-echo's law, the tuner's numbers.
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn restored_geometry_keeps_the_width_and_derives_the_height() {
+        for (width, height) in [
+            (900.0, 520.0),
+            (1100.0, 600.0),
+            (640.0, 554.0),
+            (400.0, 900.0),
+        ] {
+            let size = restored_editor_size(width, height);
+            assert_eq!(size.width, width.max(MIN_SIZE.width));
+            assert!(
+                (size.height / size.width - tuner_ui::DESIGN_H / tuner_ui::DESIGN_W).abs() < 1e-3,
+                "{width} x {height} must return on the canvas ratio, got {} x {}",
+                size.width,
+                size.height
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_maximize_lifts_the_aspect_lock_until_it_is_restored() {
+        use nice_plugin::WindowState;
+        let shared = TunerSharedState::new();
+        assert!(
+            shared.resize_hint().unwrap().preserve_aspect_ratio,
+            "a normal window keeps its proportions"
+        );
+        shared.maximized_changed(true);
+        assert!(
+            !shared.resize_hint().unwrap().preserve_aspect_ratio,
+            "a maximized window owns its rectangle"
+        );
+        shared.maximized_changed(false);
+        let hint = shared.resize_hint().unwrap();
+        assert!(hint.preserve_aspect_ratio);
+        assert_eq!(hint.aspect_ratio_width, tuner_ui::DESIGN_W as u32);
+    }
 
     #[test]
     fn output_mute_silences_the_channel_and_metering() {
@@ -274,16 +369,7 @@ mod tests {
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        assert_eq!(
-            ids,
-            [
-                "a4_ref",
-                "gate",
-                "in_tune_cents",
-                "gauge_knee_cents",
-                "mute"
-            ]
-        );
+        assert_eq!(ids, ["a4_ref", "in_tune_cents", "gauge_knee_cents", "mute"]);
         assert_eq!(params.in_tune_cents.value(), 3.0);
         assert_eq!(params.gauge_knee_cents.value(), 5.0);
     }
@@ -298,7 +384,6 @@ mod tests {
             &settings::Settings {
                 preferences: crate::settings::TunerPreferences {
                     a4_ref: Some(432.0),
-                    gate_db: Some(-45.0),
                     ..Default::default()
                 },
                 input_channel: Some(1),
@@ -306,244 +391,21 @@ mod tests {
             },
         );
         assert_eq!(shared.a4_ref(), 432.0);
-        assert_eq!(shared.gate_db.load(), -45.0);
         assert_eq!(shared.input_channel.load(), 1);
 
         // Absent fields must not clobber: values survive a seed pass.
         seed_standalone_params(&shared, &settings::Settings::default());
         assert_eq!(shared.a4_ref(), 432.0);
-        assert_eq!(shared.gate_db.load(), -45.0);
         assert_eq!(shared.input_channel.load(), 1);
     }
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Editor + handle (nice-plug integration)
-
-pub struct TunerEditor {
-    params: Arc<TunerParams>,
-    shared: Arc<TunerSharedState>,
-}
-
-impl TunerEditor {
-    fn spawn_window(
-        &self,
-        parent: Option<ParentWindowHandle>,
-        wait_for_parent: bool,
-        fallback_scale_factor: Option<f64>,
-        host: Option<HostMethods>,
-        gui_context: Option<GuiContext>,
-    ) -> Result<SpawnedEditor<TunerEditorHandle>, Box<dyn Error>> {
-        let params = Arc::clone(&self.params);
-        let shared = Arc::clone(&self.shared);
-
-        // Standalone top-level only: restore the saved window geometry.
-        // Size rides in through logical_size (baseview's with_size); the
-        // position queues in pending_geom for the window handler to apply
-        // once via the platform API (baseview has no position concept).
-        // A plugin inside a host never touches any of this — the host
-        // owns window placement.
-        if STANDALONE_MODE.load(Ordering::Relaxed) && parent.is_none() {
-            let (s, _) = settings::Settings::load();
-            if let Some(g) = s.window {
-                shared.set_logical_size(LogicalSize::new(
-                    g.width.max(MIN_SIZE.width),
-                    g.height.max(MIN_SIZE.height),
-                ));
-                *shared.pending_geom.lock().unwrap() = g.x.zip(g.y);
-            }
-        }
-
-        let redraw_requested = Arc::new(AtomicBool::new(true));
-        let redraw_requested_2 = Arc::clone(&redraw_requested);
-
-        // The host is a re-implementation of baseview's `HostCallbacks` /
-        // `HostMainThreadCaller` to keep `baseview` out of nice-plug-core.
-        // Adapt it to baseview's traits (same adapter as byo_gui_wgpu v0.4.2).
-        let host = {
-            struct HostCallbackAdapter {
-                host: Box<dyn nice_plug::editor::HostCallbacks>,
-            }
-            impl baseview::host::HostCallbacks for HostCallbackAdapter {
-                fn request_resize(
-                    &mut self,
-                    new_size: baseview::WindowSize,
-                ) -> Result<(), HandlerError> {
-                    self.host
-                        .request_resize(new_size.physical.into(), new_size.scale_factor)
-                        .map_err(HandlerError::from_boxed)
-                }
-
-                fn destroyed(&mut self) {
-                    self.host.destroyed();
-                }
-            }
-            struct HostMainThreadCallerAdapter {
-                host: Box<dyn nice_plug::editor::HostMainThreadCaller>,
-            }
-            impl baseview::host::HostMainThreadCaller for HostMainThreadCallerAdapter {
-                fn call_main_thread(&mut self) {
-                    self.host.call_main_thread();
-                }
-            }
-            host.map(|host| {
-                baseview::host::Host::new()
-                    .with_callbacks(HostCallbackAdapter {
-                        host: host.callbacks,
-                    })
-                    .with_main_thread(HostMainThreadCallerAdapter {
-                        host: host.main_thread_caller,
-                    })
-            })
-        };
-
-        let window = baseview::Window::create_with_host(
-            WindowSettings::new()
-                .with_title("Nice Tuner")
-                .with_size(self.shared.logical_size())
-                .with_min_size::<LogicalSize<f32>>(Some(MIN_SIZE))
-                .with_resizable(RESIZE_HINT.can_resize)
-                .with_parent(parent.as_ref())
-                .with_wait_for_parent(wait_for_parent)
-                .with_fallback_scale_factor(fallback_scale_factor),
-            move |window: WindowContext| -> Result<gui::TunerWindow, HandlerError> {
-                gui::TunerWindow::new(window, params, shared, redraw_requested_2, gui_context)
-            },
-            host,
-        )?;
-
-        self.shared.open.store(true, Ordering::Release);
-
-        Ok(SpawnedEditor {
-            handle: TunerEditorHandle {
-                shared: Arc::clone(&self.shared),
-                redraw_requested,
-            },
-            window,
-        })
-    }
-}
-
-impl Editor for TunerEditor {
-    type Handle = TunerEditorHandle;
-
-    fn spawn(
-        &self,
-        parent: Option<ParentWindowHandle>,
-        wait_for_parent: bool,
-        fallback_scale_factor: Option<f64>,
-        gui_context: GuiContext,
-        host: Option<HostMethods>,
-    ) -> Result<SpawnedEditor<Self::Handle>, Box<dyn Error>> {
-        self.spawn_window(
-            parent,
-            wait_for_parent,
-            fallback_scale_factor,
-            host,
-            Some(gui_context),
-        )
-    }
-
-    fn size(&self) -> NativeSize<u32> {
-        NativeSize::from_size(
-            self.shared.logical_size().into(),
-            self.shared.scale_factor(),
-        )
-    }
-
-    fn resize_hint(&self) -> ResizeHint {
-        RESIZE_HINT
-    }
-}
-
-/// A handle to a spawned instance of our editor.
-pub struct TunerEditorHandle {
-    shared: Arc<TunerSharedState>,
-    redraw_requested: Arc<AtomicBool>,
-}
-
-impl EditorHandle for TunerEditorHandle {
-    type Window = baseview::Window;
-    type Error = baseview::Error;
-
-    fn run_until_closed(window: Self::Window) -> Result<(), Self::Error> {
-        window.run_until_closed()
-    }
-
-    fn set_parent(
-        &self,
-        parent: ParentWindowHandle,
-        window: &Self::Window,
-    ) -> Result<(), Self::Error> {
-        window.set_parent(&parent)
-    }
-
-    fn show(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        let res = window.show();
-
-        // baseview quirk: `WindowEvent::Focused` does not always fire after
-        // `show()` (see byo_gui_wgpu v0.4.2) — force a redraw manually.
-        self.redraw_requested.store(true, Ordering::Relaxed);
-
-        res
-    }
-
-    fn hide(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        window.hide()
-    }
-
-    fn host_main_thread_callback(&self, window: &Self::Window) {
-        window.host_main_thread_callback();
-    }
-
-    fn set_size(
-        &self,
-        new_size: NativeSize<u32>,
-        window: &Self::Window,
-    ) -> Result<(), Self::Error> {
-        window.resize(new_size)
-    }
-
-    fn set_fallback_scale_factor(
-        &self,
-        scale_factor: f64,
-        window: &Self::Window,
-    ) -> Result<(), Self::Error> {
-        window.suggest_fallback_scale_factor(scale_factor)
-    }
-
-    /// Return the closest supported size.
-    fn adjust_size(
-        &self,
-        new_size: NativeSize<u32>,
-        window: &Self::Window,
-    ) -> Option<NativeSize<u32>> {
-        let current_size = window.size();
-        Some(RESIZE_HINT.adjust_size(
-            new_size,
-            NativeSize::from_logical_or_physical(current_size.logical, current_size.physical),
-            current_size.scale_factor,
-        ))
-    }
-
-    fn state_changed(&self) {
-        self.redraw_requested.store(true, Ordering::Relaxed);
-    }
-
-    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
-        self.redraw_requested.store(true, Ordering::Relaxed);
-    }
-
-    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
-        self.redraw_requested.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Drop for TunerEditorHandle {
-    fn drop(&mut self) {
-        self.shared.open.store(false, Ordering::Release);
-    }
-}
+// The same project-owned editor adapter used by every other nice-* plugin.
+mod editor;
+pub use editor::TunerEditor;
+#[cfg(feature = "standalone")]
+use editor::TunerEditorHandle;
 
 // ---------------------------------------------------------------------------------------------------
 // Plugin
@@ -578,9 +440,6 @@ pub struct TunerParams {
     /// A4 concert pitch reference, in Hz.
     #[id = "a4_ref"]
     pub a4_ref: FloatParam,
-    /// Detection gate in dBFS (audio passthrough is unaffected).
-    #[id = "gate"]
-    pub gate_db: FloatParam,
     #[id = "in_tune_cents"]
     pub in_tune_cents: FloatParam,
     #[id = "gauge_knee_cents"]
@@ -588,6 +447,14 @@ pub struct TunerParams {
     /// Output silence, independently of analysis and host bypass.
     #[id = "mute"]
     pub mute: BoolParam,
+
+    /// The slot this panel last saved into or loaded from — the name the
+    /// corner shows. Not a parameter no host turns: it is the plugin's own
+    /// state, written down beside the parameters by every DAW and the rack
+    /// and brought back with the session, so a reopened panel opens knowing
+    /// its own name. The standalone keeps the same name in its settings file.
+    #[persist = "current_preset"]
+    pub current_preset: std::sync::RwLock<Option<String>>,
 }
 
 impl Default for TunerPlugin {
@@ -598,12 +465,22 @@ impl Default for TunerPlugin {
         let (producer, consumer) = rtrb::RingBuffer::new(1 << 15);
         let shared = Arc::new(TunerSharedState::new());
         shared.put_consumer(consumer);
+        let params = Arc::new(TunerParams::default());
         if STANDALONE_MODE.load(Ordering::Relaxed) {
             // Standalone: no host exists to move params, so the settings
-            // page owns A4/gate. Seed from the saved file; `process()`
+            // page owns A4. Seed from the saved file; `process()`
             // leaves the mirrors alone in this mode (see below).
             let (s, _warning) = settings::Settings::load();
             seed_standalone_params(&shared, &s);
+            // The remembered slot comes back the same way: the settings file
+            // is this mode's session, and the name row reads the same field
+            // a host's state blob restores.
+            if let Some(name) = s.preferences.current_preset.clone() {
+                *params
+                    .current_preset
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(name);
+            }
             #[cfg(feature = "standalone")]
             if let Some((applied, _)) = STANDALONE_BOOT.get() {
                 shared
@@ -612,7 +489,7 @@ impl Default for TunerPlugin {
             }
         }
         Self {
-            params: Arc::new(TunerParams::default()),
+            params,
             shared,
             audio_ring: producer,
             tp_in: TruePeak::new(),
@@ -636,16 +513,6 @@ impl Default for TunerParams {
             )
             .with_unit(" Hz")
             .with_step_size(0.1),
-            gate_db: FloatParam::new(
-                "Gate",
-                -60.0,
-                FloatRange::Linear {
-                    min: -80.0,
-                    max: -20.0,
-                },
-            )
-            .with_unit(" dB")
-            .with_step_size(1.0),
             in_tune_cents: FloatParam::new(
                 "In-tune Window",
                 3.0,
@@ -666,6 +533,7 @@ impl Default for TunerParams {
             )
             .with_unit(" cents")
             .with_step_size(1.0),
+            current_preset: std::sync::RwLock::new(None),
         }
     }
 }
@@ -698,10 +566,10 @@ impl Plugin for TunerPlugin {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
-        Some(TunerEditor {
-            params: Arc::clone(&self.params),
-            shared: Arc::clone(&self.shared),
-        })
+        Some(crate::editor::create(
+            Arc::clone(&self.params),
+            Arc::clone(&self.shared),
+        ))
     }
 
     fn activate(
@@ -753,7 +621,6 @@ impl Plugin for TunerPlugin {
                 (self.params.a4_ref.value() as f64).to_bits(),
                 Ordering::Relaxed,
             );
-            self.shared.gate_db.store(self.params.gate_db.value());
             self.shared
                 .muted
                 .store(self.params.mute.value(), Ordering::Relaxed);

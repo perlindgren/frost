@@ -7,6 +7,8 @@ use winit::{
     event_loop::ActiveEventLoop,
     window::{Window, WindowId},
 };
+#[cfg(any(target_os = "linux", test))]
+mod request;
 #[cfg(target_os = "linux")]
 mod x11;
 /// The frame an editor hangs from.
@@ -20,6 +22,83 @@ enum Frame {
     Winit(Arc<Window>),
     #[cfg(target_os = "linux")]
     X11(x11::Frame),
+}
+/// The editor frame's size pump: move the plugin's GUI child to the
+/// rectangle the sizing loop is about to give the frame, before that
+/// rectangle is shown.
+///
+/// The frame has no content of its own — the plugin's child window *is*
+/// the content — so pumping the frame means pumping the child: `MoveWindow`
+/// takes effect synchronously, the child's `WM_SIZE` makes the plugin
+/// resize and paint there and then, and when the frame's rectangle lands
+/// on screen the child already fills it drawn. Without this the news
+/// travels the long way (`frame → host → CLAP → plugin → child`), one
+/// event-loop beat behind the compositor's stretched picture of the old
+/// one — the black edge at a drag's growing border.
+///
+/// `context` is the frame's own `HWND`, the integer attach was handed.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "the `Pump` contract requires an `unsafe fn`")]
+// SAFETY: called only from the frame's own window procedure, on the
+// thread that owns it, with the `HWND` this module attached; moving the
+// frame's children is exactly what the `Resized` arm below does, one
+// message earlier.
+unsafe extern "system" fn fill_ahead(context: *mut std::ffi::c_void, width: u32, height: u32) {
+    let moved = rack_window_input::fill_plugin_child_at(context as isize, width, height);
+    // The trace of the one line the pump pays per mouse message: the
+    // feature gates the call itself, so a shipped build does not even
+    // format inside the sizing loop.
+    #[cfg(feature = "trace")]
+    pump_trace(&format!("fill_ahead {width:>4}x{height:<4} moved={moved}"));
+    #[cfg(not(feature = "trace"))]
+    let _ = moved;
+}
+
+/// One line to the `NICE_TRACE` file when the `trace` feature is compiled
+/// in and the variable names one; silent otherwise. The pump calls run
+/// inside a sizing loop, where an unasked-for file write is a stall nobody
+/// wanted. The cold call sites — once per frame open — format for this
+/// even with the feature off; the hot one above gates its own call.
+#[cfg(windows)]
+fn pump_trace(line: &str) {
+    #[cfg(feature = "trace")]
+    {
+        use std::io::Write;
+        let Ok(path) = std::env::var("NICE_TRACE") else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    #[cfg(not(feature = "trace"))]
+    let _ = line;
+}
+
+/// Whether the system's sizing loop holds this frame right now — the
+/// user is dragging its border or title bar at this moment. The frame's
+/// pump watches the loop's enter and exit messages, so its table is the
+/// nearest thing to a direct answer; and it is exactly the frames that
+/// pump watches whose `Resized` events arrive mid-drag, interleaved
+/// with the loop's own steps.
+#[cfg(windows)]
+fn frame_is_sizing(window: &Window) -> bool {
+    rack_window_input::window_hwnd(window).is_some_and(frost::embedded::is_sizing)
+}
+
+/// Nowhere but Windows does a border drag keep a window's messages from
+/// the event loop, so everywhere else every `Resized` is a settled one
+/// and negotiation always runs.
+#[cfg(not(windows))]
+fn frame_is_sizing(_window: &Window) -> bool {
+    false
 }
 #[derive(Default)]
 pub(crate) struct Windows {
@@ -48,11 +127,20 @@ pub(crate) struct Windows {
     /// to hand them back to, which keeps a plugin from being asked to destroy its
     /// interface while its audio is still being pulled.
     dismissed: Vec<NodeId>,
+    /// Frames a border drag ended on while negotiation stood down (see the
+    /// `Resized` arm). The size the cursor left the frame at still has to be
+    /// agreed with the plugin — but only once the sizing loop lets the frame
+    /// go, which is what `settle_drags` waits for.
+    settle: Vec<NodeId>,
     /// The second windowing loop, up only when frost itself runs on Wayland and
     /// an editor has been asked for. A start that fails (no XWayland) is retried
     /// at the next asking rather than remembered as broken.
     #[cfg(target_os = "linux")]
     x11: Option<x11::Service>,
+    #[cfg(target_os = "linux")]
+    x11_starting: Option<request::Request<x11::Service>>,
+    #[cfg(target_os = "linux")]
+    x11_pending: BTreeMap<NodeId, x11::OpenRequest>,
     /// Whether frost's window is a Wayland surface, read once from its own
     /// handle. `None` means not yet looked.
     #[cfg(target_os = "linux")]
@@ -115,8 +203,15 @@ impl Windows {
     /// rebuild does not bring it back. The window belongs to the caller, and by
     /// the time this runs it is gone.
     fn forget(&mut self, id: NodeId) {
+        #[cfg(target_os = "linux")]
+        self.x11_pending.remove(&id);
         self.wanted.retain(|wanted| *wanted != id);
         self.pending.retain(|pending| *pending != id);
+        self.settle.retain(|dragged| *dragged != id);
+        #[cfg(target_os = "linux")]
+        if self.wanted.is_empty() && self.x11.is_none() {
+            self.x11_starting = None;
+        }
     }
     /// Take a frame down without giving up on the editor. The plugin its editor
     /// was drawn by is gone; the card that names that plugin is still in the rack,
@@ -131,6 +226,18 @@ impl Windows {
         {
             service.close(id);
         }
+        // Unarm the drag pump with the frame it pumped. The window's own
+        // destroy message would do this too (`fill_ahead`'s pump lives in
+        // a table the destroy message prunes), but asking is honest
+        // hygiene: the pump stops the moment the frame is finished with.
+        #[cfg(windows)]
+        if let Some(Frame::Winit(window)) = self.windows.get(&id)
+            && let Some(hwnd) = rack_window_input::window_hwnd(&**window)
+        {
+            frost::embedded::detach_size_pump(hwnd);
+            let _ = window_position::unlock(&**window);
+        }
+        self.settle.retain(|dragged| *dragged != id);
         self.windows.remove(&id);
     }
     /// Close every frame whose plugin no longer has an editor.
@@ -199,7 +306,88 @@ impl Windows {
             }
         }
     }
+    /// Wear each plugin's own caption on the frame we built for it.
+    ///
+    /// A panel built on `nice-plugin` states what it is showing — `Nice Echo -
+    /// Drum Classic 1` — and neither CLAP nor VST3 gives a plugin any way to ask
+    /// a host to put that on a window, so it publishes the words on its own
+    /// child window and marks them as an offer (`nice_common::frame::offer_title`).
+    /// Accepting an offer is this thread's work twice over: the frame and the
+    /// child inside it are both owned here, so reading the words and renaming the
+    /// frame are calls rather than messages sent to a thread that may be busy
+    /// with a paint.
+    ///
+    /// A third-party editor offers nothing, so nothing is taken: the frame keeps
+    /// the card's name and the plugin keeps whatever it prints inside itself —
+    /// which is also what our own panels do on a platform without the mark, or in
+    /// a host that does not know the arrangement.
+    fn sync_titles(&mut self) {
+        for frame in self.windows.values() {
+            match frame {
+                Frame::Winit(window) => {
+                    let Some(child) = rack_window_input::plugin_child(window.as_ref()) else {
+                        continue;
+                    };
+                    if let Some(caption) = nice_common::frame::take_title(child) {
+                        trace_open(&format!("frame wears: {caption}"));
+                        window.set_title(&caption);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                // The X11 shim has no window text to read, so there is nothing to
+                // take there; those frames wear the card's name.
+                Frame::X11(_) => {}
+            }
+        }
+    }
+    /// Give the keyboard to the editor that asked for it, while its frame is
+    /// the focused window and the child does not already hold the keys.
+    ///
+    /// A frame's keys belong to nobody in the frame: the frame has no content,
+    /// the plugin's child window *is* the content, and Windows sends keys to
+    /// the focused window — which a click leaves here, a window with nothing
+    /// to type into. So where the child carries the
+    /// [`nice_common::frame::takes_keys`] mark, the focus goes to the child
+    /// (`hand_keys` is that module's two-queue hand), and every later press
+    /// arrives at the plugin's own
+    /// window procedure without this loop ever touching a key event. A
+    /// third-party child carries no mark and nothing is taken from the frame
+    /// for it — the old silence, kept on purpose for windows whose hosts
+    /// make their own arrangements.
+    #[cfg(windows)]
+    fn sync_keys(&mut self) {
+        for frame in self.windows.values() {
+            match frame {
+                Frame::Winit(window) => {
+                    if !window.has_focus() {
+                        continue;
+                    }
+                    let Some(child) = rack_window_input::plugin_child(window.as_ref()) else {
+                        continue;
+                    };
+                    if nice_common::frame::takes_keys(child)
+                        && !nice_common::frame::keys_held(child)
+                    {
+                        // Nothing to do with the answer: a hand that failed is
+                        // tried again next round by this same glance, which is
+                        // also how a child that is not focusable yet (a hidden
+                        // editor, say) is caught the moment it is.
+                        nice_common::frame::hand_keys(child);
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                // The X11 shim's frames have no Win32 child to hand anything
+                // to; that platform's keys go wherever its own loop sends them.
+                Frame::X11(_) => {}
+            }
+        }
+    }
     pub fn close(&mut self, runtime: &mut Runtime) {
+        #[cfg(target_os = "linux")]
+        {
+            self.x11_pending.clear();
+            self.x11_starting = None;
+        }
         self.capture(runtime);
         if let Some(session) = &mut runtime.session {
             session.close_editors();
@@ -252,6 +440,17 @@ impl Windows {
         // on the queue: dropping a plugin into the rack is not a request to
         // close the editors of the plugins that were already there.
         self.requeue_wanted();
+        // Drags that ended while negotiation stood down come to terms with
+        // their plugins here — once, and only once, the sizing loop has let
+        // the frame go.
+        self.settle_drags(runtime);
+        // What each panel has to say about itself, worn by the frame we built
+        // for it where the panel offers it.
+        self.sync_titles();
+        // And the keyboard, handed to the editor that asked for it while its
+        // frame holds the focus the click gave it.
+        #[cfg(windows)]
+        self.sync_keys();
         if let Some(session) = &mut runtime.session {
             for id in std::mem::take(&mut self.dismissed) {
                 session.close_editor(id);
@@ -332,12 +531,19 @@ impl Windows {
                 .with_title(&card.name)
                 .with_visible(false)
                 .with_inner_size(LogicalSize::new(640.0, 480.0));
+            let name = card.name.clone();
+            let begun = std::time::Instant::now();
+            trace_open(&format!("'{name}': building a frame to hand to the plugin"));
             let result = (|| {
                 let window = Arc::new(
                     event_loop
                         .create_window(attributes)
                         .map_err(|e| e.to_string())?,
                 );
+                trace_open(&format!(
+                    "'{name}': frame ready after {} ms",
+                    begun.elapsed().as_millis()
+                ));
                 if let Some(position) = saved.and_then(|g| g.position) {
                     // Discard positions stranded on a disconnected display.
                     if window.available_monitors().any(|m| {
@@ -362,21 +568,129 @@ impl Windows {
                     .as_mut()
                     .ok_or("Plugin instances are unavailable")?
                     .open_editor(id, window.clone(), size, window.scale_factor())?;
+                trace_open(&format!(
+                    "'{name}': plugin attached its editor in {} ms, {size:?} resizable {resizable}",
+                    begun.elapsed().as_millis()
+                ));
                 window.set_resizable(resizable);
                 let _ = window.request_inner_size(api_size(&window, size));
                 window.set_visible(true);
+                trace_open(&format!(
+                    "'{name}': editor shown, {} ms all told",
+                    begun.elapsed().as_millis()
+                ));
                 Ok::<_, String>(window)
             })();
             match result {
                 Ok(window) => {
+                    // Arm the drag pump on the frame itself: its sizing
+                    // loop runs while the border is held, and every
+                    // rectangle it proposes gets its child moved before
+                    // the rectangle shows (see `fill_ahead`).
+                    //
+                    // And ask the plugin what shape it insists on, so the
+                    // frame's own sizing loop never proposes another: the
+                    // `WM_SIZING` lock edits the drag rect live, the way
+                    // the standalone plugin clamps its border drags. A
+                    // drag that stays legal never has to snap back when
+                    // it ends. The answer is asked once, here: a plugin
+                    // that changes the shape it insists on mid-session
+                    // keeps this clamp until the frame reopens — accepted,
+                    // because a plugin is either freely resizable or
+                    // locked and does not switch (see `docs/windows-size-
+                    // pump.md`, "A known edge").
+                    #[cfg(windows)]
+                    if let Some(hwnd) = rack_window_input::window_hwnd(&*window) {
+                        let armed = frost::embedded::attach_size_pump(
+                            hwnd,
+                            fill_ahead,
+                            hwnd as *mut std::ffi::c_void,
+                        );
+                        pump_trace(&format!("frame pump armed hwnd={hwnd} ok={armed}"));
+                        let shape = runtime
+                            .session
+                            .as_mut()
+                            .and_then(|session| session.editor_shape(id));
+                        pump_trace(&format!("editor shape for {id:?}: {shape:?}"));
+                        match shape.and_then(|shape| shape.ratio) {
+                            Some(ratio) => {
+                                let minimum =
+                                    shape.and_then(|shape| shape.minimum).unwrap_or([200, 100]);
+                                let locked = window_position::lock_ratio(
+                                    &*window,
+                                    ratio,
+                                    [f64::from(minimum[0]), f64::from(minimum[1])],
+                                );
+                                pump_trace(&format!("frame {hwnd} ratio lock: {locked:?}"));
+                            }
+                            None => {
+                                let _ = window_position::unlock(&*window);
+                            }
+                        }
+                    }
                     self.windows.insert(id, Frame::Winit(window));
                 }
                 // A plugin that will not open an editor should not be asked
                 // every frame, so the asking ends with the failure.
                 Err(error) => {
+                    trace_open(&format!(
+                        "'{name}': refused after {} ms: {error}",
+                        begun.elapsed().as_millis()
+                    ));
                     self.forget(id);
                     runtime.message = error;
                 }
+            }
+        }
+    }
+    /// Ask the plugin what shape a frame may be and, when the answer is not
+    /// the size asked for, ask the frame for the answer instead — which
+    /// re-enters the `Resized` arm with the corrected size and agrees it
+    /// there. True when the frame already wears the agreed size.
+    fn negotiate_size(
+        &self,
+        node: NodeId,
+        window: &Window,
+        size: [u32; 2],
+        runtime: &mut Runtime,
+    ) -> bool {
+        let mut accepted = true;
+        if let Some(session) = &mut runtime.session {
+            match session.resize_editor(node, size) {
+                Ok(adjusted) if adjusted != size => {
+                    accepted = false;
+                    let _ = window.request_inner_size(api_size(window, adjusted));
+                }
+                Ok(_) => {}
+                Err(error) => runtime.message = error,
+            }
+        }
+        accepted
+    }
+    /// Agree the sizes of frames whose drag has just ended with their
+    /// plugins (see the `Resized` arm for why a running drag is not
+    /// negotiated with). A frame still held by its sizing loop is left on
+    /// the list for the next beat; a frame that is gone has nothing left to
+    /// settle.
+    fn settle_drags(&mut self, runtime: &mut Runtime) {
+        let settling = std::mem::take(&mut self.settle);
+        for node in settling {
+            let Some(window) = (match self.windows.get(&node) {
+                Some(Frame::Winit(window)) => Some(Arc::clone(window)),
+                #[cfg(target_os = "linux")]
+                Some(Frame::X11(_)) | None => None,
+                #[cfg(not(target_os = "linux"))]
+                None => None,
+            }) else {
+                continue;
+            };
+            if frame_is_sizing(&window) {
+                self.settle.push(node);
+                continue;
+            }
+            let size = api_dimensions(&window, window.inner_size());
+            if self.negotiate_size(node, &window, size, runtime) {
+                rack_window_input::fill_plugin_child(&*window);
             }
         }
     }
@@ -392,6 +706,7 @@ impl Windows {
         };
         match event {
             WindowEvent::CloseRequested => {
+                let begun = std::time::Instant::now();
                 self.capture(runtime);
                 if runtime.busy() || runtime.session.is_none() {
                     self.dismissed.push(node);
@@ -401,17 +716,52 @@ impl Windows {
                 self.close_window(node);
                 self.forget(node);
                 runtime.persist_document();
+                trace_open(&format!(
+                    "editor {} closed in {} ms",
+                    node.0,
+                    begun.elapsed().as_millis()
+                ));
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
-                let size = api_dimensions(window, *size);
-                if let Some(session) = &mut runtime.session {
-                    match session.resize_editor(node, size) {
-                        Ok(adjusted) if adjusted != size => {
-                            let _ = window.request_inner_size(api_size(window, adjusted));
-                        }
-                        Ok(_) => {}
-                        Err(error) => runtime.message = error,
+                let window = Arc::clone(window);
+                let size = api_dimensions(&window, *size);
+                // While the sizing loop holds the frame, the cursor is the
+                // authority and `fill_ahead` has drawn its size into the
+                // child already; the plugin's answer still describes the
+                // size from a round trip ago, and asserting it over every
+                // proposed step would rubber-band the frame back each time
+                // the user moves the border — which is the flicker this
+                // replaced. A drag is agreed with the plugin when the loop
+                // has released the frame; see `settle_drags`.
+                //
+                // Negotiating at rest happens before anything fills the
+                // frame: the answer may correct the request — a
+                // fixed-ratio plugin answers the cursor's rectangle with
+                // its own — and the correction re-enters this arm with the
+                // accepted size. Filling first would show the plugin its
+                // uncorrected shape, and the negotiation, which starts
+                // from what the plugin already is, would then agree with
+                // the stretch instead of the ratio.
+                let accepted = if frame_is_sizing(&window) {
+                    if !self.settle.contains(&node) {
+                        self.settle.push(node);
                     }
+                    true
+                } else {
+                    self.settle.retain(|dragged| *dragged != node);
+                    self.negotiate_size(node, &window, size, runtime)
+                };
+                // Stretch the plugin's GUI over the frame the beat this
+                // message arrives, without waiting for the plugin to hear
+                // about the size and move it on its own beat: until it does,
+                // the patch of frame the child does not cover is an unpainted
+                // window, and a drag shows that black at its edge for every
+                // step of the round trip. Only the accepted size fills: a
+                // frame that moved on to its correction is about to be this
+                // arm's guest again with the size the plugin agreed to, and
+                // it is that one the screen will show.
+                if accepted {
+                    rack_window_input::fill_plugin_child(&*window);
                 }
                 self.capture(runtime);
             }
@@ -435,10 +785,28 @@ impl Windows {
         runtime: &mut Runtime,
     ) -> Result<(), String> {
         if self.x11.is_none() {
-            self.x11 = Some(x11::Service::start()?);
+            let pending = self.x11_starting.get_or_insert_with(x11::Service::begin);
+            match pending.poll() {
+                Ok(Some(service)) => {
+                    self.x11 = Some(service);
+                    self.x11_starting = None;
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    self.x11_starting = None;
+                    return Err(error);
+                }
+            }
         }
         let service = self.x11.as_ref().ok_or("the X11 editor loop is gone")?;
-        let opened = service.open(id, title, saved.and_then(|g| g.position))?;
+        let pending = self
+            .x11_pending
+            .entry(id)
+            .or_insert_with(|| service.begin_open(id, title, saved.and_then(|g| g.position)));
+        let Some(opened) = pending.poll()? else {
+            return Ok(());
+        };
+        self.x11_pending.remove(&id);
         // The frame's own scale, not the main window's: these are different
         // outputs as far as XWayland is concerned.
         let size = saved.map(|g| {
@@ -471,6 +839,11 @@ impl Windows {
         for event in events {
             match event {
                 x11::WorkerEvent::Resized { id, size, scale } => {
+                    // A hidden frame can emit configuration events before the
+                    // pending reply has been attached to a plugin.
+                    if !matches!(self.windows.get(&id), Some(Frame::X11(_))) {
+                        continue;
+                    }
                     if let Some(Frame::X11(frame)) = self.windows.get_mut(&id) {
                         frame.inner = size;
                         frame.scale = scale;
@@ -537,6 +910,23 @@ fn api_dimensions(window: &Window, size: PhysicalSize<u32>) -> [u32; 2] {
         [s.width, s.height]
     } else {
         [size.width, size.height]
+    }
+}
+/// Whether editor opens are narrated to stderr. See [`trace_open`].
+static TRACING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Narrate the building of one editor window, to stderr.
+///
+/// A plugin builds its GUI inside this call, on this thread, and a plugin that
+/// stops there stops the rack with it: no window paints, no button answers, and
+/// nothing on disk says what was asked for last. Timing each step tells the
+/// three different things an operator then sees apart — a plugin that never came
+/// back, a plugin that took seconds, and a rack that was fine at the moment it
+/// looked frozen. stderr is unbuffered, so the last line survives a process that
+/// has to be killed. Set `NICE_EDITOR_TRACE` to get these.
+fn trace_open(text: &str) {
+    if *TRACING.get_or_init(|| std::env::var_os("NICE_EDITOR_TRACE").is_some()) {
+        eprintln!("[editor] {text}");
     }
 }
 
@@ -624,7 +1014,7 @@ mod tests {
             .expect("the test export contains at least one plugin")
             .id
             .clone();
-        let card = Card::new(NodeId(2), path, entry, class, "Test plugin".into()).unwrap();
+        let card = Card::new(NodeId(2), path, entry, class, "Test plugin".into(), None).unwrap();
         // A route wide enough for the plugin both ways: this test witnesses
         // the frame, not the width transitions.
         let route = Route {
@@ -664,6 +1054,453 @@ mod tests {
         service.close(NodeId(2));
         service.quit();
         assert!(result.is_ok(), "the plugin refused the X11 frame");
+    }
+
+    /// The same question the test above asks on X11, asked here on Windows,
+    /// where the frame comes out of this loop: an operator opened an editor and
+    /// the whole rack went quiet — no window painted, no button answered — and
+    /// nothing on disk said what had been asked for last.
+    ///
+    /// It walks the road the rack walks: a hidden frame from `create_window`,
+    /// the same `open_editor`, then `Windows::service` and the session's own
+    /// servicing out of `about_to_wait`, which is where the rack builds the
+    /// frame at all. What is left out is frost's frame loop, so a thread that
+    /// stops in here has stopped in the plugin: nothing between this and the
+    /// plugin is the engine's.
+    ///
+    /// `NICE_RACK_TEST_CLAP` names the `.clap` to load. Every pass is announced
+    /// on stderr before it starts, so a run that never comes back names the pass
+    /// it stopped on, and a stop inside `service` is a stop inside `open_editor`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_CLAP and a desktop to open a window on"]
+    #[allow(unsafe_code)]
+    fn a_real_plugin_editor_does_not_wedge_the_window_thread() {
+        use crate::runtime::{Card, Route, chain};
+        use std::{
+            collections::BTreeMap,
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+        use winit::application::ApplicationHandler;
+        use winit::event_loop::{ActiveEventLoop, ControlFlow};
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP")
+                .expect("Set NICE_RACK_TEST_CLAP to the .clap to open an editor for"),
+        );
+        // SAFETY: explicit test opt-in to a plugin this machine named.
+        let entry = unsafe { nice_clap_host::Entry::load(&path) }.unwrap();
+        let class = entry
+            .descriptors()
+            .unwrap()
+            .first()
+            .expect("the plugin named by NICE_RACK_TEST_CLAP has no entry")
+            .id
+            .clone();
+        let card = Card::new(NodeId(2), path, entry, class, "Probe plugin".into(), None).unwrap();
+        let route = Route {
+            input: crate::routing::Channels::Stereo,
+            input_rate: None,
+            output: crate::routing::Channels::Stereo,
+            output_rate: None,
+        };
+        let cards = vec![card];
+        let (graph, bindings) = chain(&cards, route).unwrap();
+        let (session, _audio) = nice_clap_host::LiveSession::prepare(
+            &graph,
+            &bindings,
+            48000.0,
+            1024,
+            &BTreeMap::new(),
+        )
+        .expect("the probe chain builds");
+
+        struct Probe {
+            windows: Windows,
+            runtime: Runtime,
+            passes: u32,
+        }
+        impl ApplicationHandler for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
+            fn window_event(
+                &mut self,
+                _event_loop: &ActiveEventLoop,
+                window_id: winit::window::WindowId,
+                event: winit::event::WindowEvent,
+            ) {
+                self.windows.event(window_id, &event, &mut self.runtime);
+            }
+            fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+                self.passes += 1;
+                if self.passes < 4 || self.passes.is_multiple_of(2000) {
+                    eprintln!(
+                        "[probe] pass {}: busy {} cards {} pending {:?} wanted {:?} windows {}",
+                        self.passes,
+                        self.runtime.busy(),
+                        self.runtime.cards.len(),
+                        self.windows.pending,
+                        self.windows.wanted,
+                        self.windows.windows.len(),
+                    );
+                }
+                self.windows.service(event_loop, &mut self.runtime);
+                if let Some(session) = &mut self.runtime.session {
+                    // The editor's own servicing, which is the part of
+                    // `Runtime::tick` an open editor leans on. The rest of the
+                    // tick builds chains and opens devices, which is neither on
+                    // trial here nor something to do to this machine from a test.
+                    let _ = session.service();
+                }
+            }
+        }
+
+        let mut runtime = Runtime::new(crate::Settings::default());
+        runtime.cards = cards;
+        runtime.session = Some(session);
+        // The chain this probe stands in for is already up: `Runtime::new` starts
+        // with the action that would put it there, and `busy()` reads that as a
+        // chain still on its way — which is the one state in which the rack will
+        // not build an editor for anything.
+        runtime.chain_is_up();
+        let mut windows = Windows::default();
+        // The editor button's own call: the queue is what the pass below works off.
+        windows.open(NodeId(2));
+        let mut probe = Probe {
+            windows,
+            runtime,
+            passes: 0,
+        };
+
+        // The harness runs this on a worker thread, and winit warns — loudly, by
+        // panicking — about an event loop off the main thread. The hazard it
+        // warns of is Cocoa's, and Windows takes it quietly; what is being
+        // witnessed here is the plugin, not the loop's apartment.
+        let mut event_loop = winit::event_loop::EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(6) {
+            event_loop.pump_app_events(Some(Duration::from_millis(20)), &mut probe);
+        }
+        eprintln!("[probe] open survived: {} passes", probe.passes);
+        assert!(
+            probe.passes > 10,
+            "the loop ran only {} passes",
+            probe.passes
+        );
+        assert!(
+            probe.windows.windows.contains_key(&NodeId(2)),
+            "six seconds of service built no editor window"
+        );
+        assert!(
+            probe
+                .runtime
+                .session
+                .as_ref()
+                .is_some_and(|session| session.has_editor(NodeId(2))),
+            "the window stands over an instance with no editor"
+        );
+
+        // Closing is the other half of the walk: the editor's windows come down
+        // between the plugin's `hide` and its `destroy`, and a frame still in
+        // flight at that moment is a plugin drawing into a handle that is gone.
+        if let Some(session) = &mut probe.runtime.session {
+            session.close_editor(NodeId(2));
+        }
+        eprintln!("[probe] editor closed");
+        let closed = Instant::now();
+        while closed.elapsed() < Duration::from_secs(1) {
+            event_loop.pump_app_events(Some(Duration::from_millis(20)), &mut probe);
+        }
+        eprintln!("[probe] closed survived: {} passes", probe.passes);
+    }
+
+    /// One editor open is not the workload, and measuring it as if it were is
+    /// how the lag survived this long.
+    ///
+    /// Every editor's frames are clocked by a message posted every 15 ms (see
+    /// `start_editor_frame_pump`), posted messages never coalesce, and every one
+    /// of them is answered on the thread that also moves the windows — so N
+    /// editors is N × 66 frames a second for one thread. What one pass of that
+    /// thread's loop costs is therefore exactly how long a window drag, a click,
+    /// or a knob is allowed to stall: the thread cannot answer a message in the
+    /// middle of a pass.
+    ///
+    /// Measured on this machine with four of our own plugins open, one pass cost
+    /// 1.9 s. The cause was not the number of frames: it was that the host draws
+    /// its window on one graphics API and the plugin editors pick another per
+    /// window, so every frame of every window is a device-context switch inside
+    /// one thread. Pinning the whole process to one API took the same pass from
+    /// 261 ms to 0.1 ms with two editors.
+    ///
+    /// Opens an editor for every plugin named in `NICE_RACK_TEST_CLAPS`
+    /// (`;`-separated), pumps six seconds to let them all come up, then measures
+    /// three seconds of steady state. Every steady pass must fit in
+    /// [`PASS_BUDGET_MS`]; the opening pass is reported, not asserted, because
+    /// building a GPU device is allowed to be slow once.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_CLAPS and a desktop to open windows on"]
+    #[allow(unsafe_code)]
+    fn many_plugin_editors_do_not_drown_the_window_thread() {
+        const PASS_BUDGET_MS: f64 = 33.0;
+
+        // The line the rack's own `main` writes before anything else runs, so
+        // that what this measures is the policy the product actually runs under
+        // rather than an accident of which window was created first.
+        frost::pin_gpu_backend();
+
+        use crate::runtime::{Card, Route, chain};
+        use std::{
+            collections::BTreeMap,
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+        use winit::application::ApplicationHandler;
+        use winit::event_loop::{ActiveEventLoop, ControlFlow};
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        /// The `n`th of a thousand parts of the samples, so `percentile(.., 0.95)`
+        /// is the pass ninety-five percent of passes beat.
+        fn percentile(samples: &mut [f64], part: f64) -> f64 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let index = ((samples.len() - 1) as f64 * part).round() as usize;
+            samples[index]
+        }
+
+        let paths: Vec<PathBuf> = std::env::var_os("NICE_RACK_TEST_CLAPS")
+            .expect("Set NICE_RACK_TEST_CLAPS to `;`-separated .clap paths")
+            .to_string_lossy()
+            .split(';')
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        assert!(!paths.is_empty(), "NICE_RACK_TEST_CLAPS named no plugin");
+
+        let mut cards = Vec::new();
+        let mut ids = Vec::new();
+        for (nth, path) in paths.iter().enumerate() {
+            let id = NodeId(nth as u64 + 2);
+            // SAFETY: explicit test opt-in to the plugins this machine named.
+            let entry = unsafe { nice_clap_host::Entry::load(path) }.unwrap();
+            let class = entry
+                .descriptors()
+                .unwrap()
+                .first()
+                .unwrap_or_else(|| panic!("{} has no entry", path.display()))
+                .id
+                .clone();
+            cards.push(
+                Card::new(id, path.clone(), entry, class, format!("Probe {nth}"), None).unwrap(),
+            );
+            ids.push(id);
+        }
+        let route = Route {
+            input: crate::routing::Channels::Stereo,
+            input_rate: None,
+            output: crate::routing::Channels::Stereo,
+            output_rate: None,
+        };
+        let (graph, bindings) = match chain(&cards, route) {
+            Ok(built) => built,
+            Err(error) => {
+                panic!(
+                    "the probe chain of {} plugins does not build: {error:?}",
+                    paths.len()
+                )
+            }
+        };
+        let (session, _audio) = nice_clap_host::LiveSession::prepare(
+            &graph,
+            &bindings,
+            48000.0,
+            1024,
+            &BTreeMap::new(),
+        )
+        .expect("the probe chain builds");
+
+        struct Probe {
+            windows: Windows,
+            runtime: Runtime,
+            /// Wall time between one `about_to_wait` and the next: how long the
+            /// thread was busy with something else before it could look at a new
+            /// message again. A plugin's frames are answered inside the pump, in
+            /// baseview's window proc, woken by the tick the pump thread posts —
+            /// so that cost shows up here and nowhere in the splits below, and
+            /// this is the span a window drag is actually waiting on.
+            gaps: Vec<f64>,
+            /// The part of that span this thread spent on purpose: building and
+            /// ticking editor windows, and serving the CLAP main thread. What is
+            /// left over is message handling and presents.
+            host: Vec<f64>,
+            clap: Vec<f64>,
+            /// The work of one `about_to_wait`, `host` and `clap` added.
+            passes: Vec<f64>,
+            /// Running maxima rather than recomputed folds: a probe that folds
+            /// its own samples on every pass is quadratic in the pass count, and
+            /// a thread doing fifteen thousand passes a second turns that into a
+            /// run that looks hung.
+            worst_gap: f64,
+            worst: f64,
+            last: Option<Instant>,
+        }
+        impl Probe {
+            fn record(&mut self, total: f64, host: f64, clap: f64) {
+                self.passes.push(total);
+                self.host.push(host);
+                self.clap.push(clap);
+                self.worst = self.worst.max(total);
+            }
+            /// The worst pass of what has been measured since the last reset.
+            fn worst(&self) -> f64 {
+                self.worst
+            }
+            fn reset(&mut self) {
+                self.gaps.clear();
+                self.host.clear();
+                self.clap.clear();
+                self.passes.clear();
+                self.worst_gap = 0.0;
+                self.worst = 0.0;
+                self.last = None;
+            }
+        }
+        impl ApplicationHandler for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
+            fn window_event(
+                &mut self,
+                _event_loop: &ActiveEventLoop,
+                window_id: winit::window::WindowId,
+                event: winit::event::WindowEvent,
+            ) {
+                self.windows.event(window_id, &event, &mut self.runtime);
+            }
+            fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+                let now = Instant::now();
+                if let Some(previous) = self.last {
+                    let gap = (now - previous).as_secs_f64() * 1000.0;
+                    self.gaps.push(gap);
+                    self.worst_gap = self.worst_gap.max(gap);
+                }
+                self.last = Some(now);
+                let begun = Instant::now();
+                self.windows.service(event_loop, &mut self.runtime);
+                let host = begun.elapsed().as_secs_f64() * 1000.0;
+                let begun = Instant::now();
+                if let Some(session) = &mut self.runtime.session {
+                    let _ = session.service();
+                }
+                let clap = begun.elapsed().as_secs_f64() * 1000.0;
+                self.record(host + clap, host, clap);
+            }
+        }
+
+        let mut runtime = Runtime::new(crate::Settings::default());
+        runtime.cards = cards;
+        runtime.session = Some(session);
+        runtime.chain_is_up();
+        let mut windows = Windows::default();
+        for &id in &ids {
+            windows.open(id);
+        }
+        let mut probe = Probe {
+            windows,
+            runtime,
+            gaps: Vec::new(),
+            host: Vec::new(),
+            clap: Vec::new(),
+            passes: Vec::new(),
+            worst_gap: 0.0,
+            worst: 0.0,
+            last: None,
+        };
+
+        let mut event_loop = winit::event_loop::EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(6) {
+            event_loop.pump_app_events(Some(Duration::from_millis(5)), &mut probe);
+        }
+        eprintln!(
+            "[probe] {} editors standing after 6 s: worst gap {:.1} ms, worst work {:.1} ms",
+            probe.windows.windows.len(),
+            probe.worst_gap,
+            probe.worst(),
+        );
+
+        // Steady state: every editor is up, nothing is being built. This is the
+        // part of the run an operator is living in while they drag a window.
+        probe.reset();
+        let begun = Instant::now();
+        let mut second = 1;
+        let mut seen = 0;
+        // Stop at the gap that is the runaway signature — a queue of frame
+        // requests growing faster than the loop can drain it, which is a gap of
+        // seconds, not milliseconds — and never run longer than twenty seconds.
+        // Bailing at the first pass over budget instead measures forty
+        // milliseconds of a three second run and reports it as steady, which is
+        // how a late frame and a wedged thread read the same.
+        const RUNAWAY_MS: f64 = 2_000.0;
+        while begun.elapsed() < Duration::from_secs(3) {
+            event_loop.pump_app_events(Some(Duration::from_millis(5)), &mut probe);
+            if probe.worst_gap >= RUNAWAY_MS || begun.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            if begun.elapsed().as_secs() >= second {
+                eprintln!(
+                    "[probe] steady second {second}: {} loop iterations, worst gap {:.1} ms",
+                    probe.gaps.len() - seen,
+                    probe.worst_gap,
+                );
+                seen = probe.gaps.len();
+                second += 1;
+            }
+        }
+        let seconds = begun.elapsed().as_secs_f64();
+        let editors = probe.windows.windows.len();
+        let samples = probe.gaps.len();
+        let rate = samples as f64 / seconds;
+        let (mut gaps, mut host, mut clap) = (probe.gaps, probe.host, probe.clap);
+        let p50 = percentile(&mut gaps, 0.50);
+        let p95 = percentile(&mut gaps, 0.95);
+        let max = percentile(&mut gaps, 1.0);
+        eprintln!(
+            "[probe] {editors} editors steady: {samples} loop iterations in {seconds:.1} s \
+             ({rate:.0}/s), gap p50 {p50:.2} p95 {p95:.2} max {max:.2} ms; work at p95 \
+             {:.2} ms in the editors, {:.2} ms in the CLAP main thread",
+            percentile(&mut host, 0.95),
+            percentile(&mut clap, 0.95),
+        );
+
+        assert_eq!(
+            editors,
+            ids.len(),
+            "only {editors} of {} editors were standing after six seconds of service",
+            ids.len()
+        );
+        assert!(
+            p95 < PASS_BUDGET_MS,
+            "{editors} editors open: ninety-five percent of loop iterations took over \
+             {p95:.1} ms and the worst took {max:.1} ms, against a {PASS_BUDGET_MS} ms budget. \
+             Between one iteration and the next this thread cannot answer a message, so that \
+             gap is the drag, the click and the knob. {samples} iterations were measured at \
+             {rate:.0} a second, so it is not one unlucky frame.",
+        );
     }
 
     /// Quitting is the one interruption after which nothing is asked for again:
