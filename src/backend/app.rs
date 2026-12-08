@@ -809,7 +809,7 @@ impl<P: Process> Frost<P> {
             mapped_at_creation: false,
         });
 
-        // A sprite uniform slot must hold the uniform (96 bytes) and start on
+        // A sprite uniform slot must hold the uniform (112 bytes) and start on
         // a multiple of the device's uniform-offset alignment, because a
         // dynamic offset must be aligned: 256 bytes on every backend
         // measured so far.
@@ -992,7 +992,7 @@ impl<P: Process> Frost<P> {
             arena_offsets: Vec::new(),
             prim_binds: HashMap::new(),
             // A dynamic offset must be a multiple of this alignment, and a
-            // slot must hold the uniform: 96 bytes rounded up to a multiple
+            // slot must hold the uniform: 112 bytes rounded up to a multiple
             // of the alignment, which is 256 on every backend measured so
             // far.
             arena_stride,

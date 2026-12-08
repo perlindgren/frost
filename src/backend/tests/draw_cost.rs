@@ -602,7 +602,7 @@ fn a_uniform_per_draw_versus_an_arena() {
         for item in items {
             packed.extend_from_slice(&item.bytes);
             // The slot is padded to the alignment a dynamic offset must
-            // honour; the bytes past a draw's 96 are never read.
+            // honour; the bytes past a draw's own uniform are never read.
             let pad = stride as usize - item.bytes.len();
             packed.resize(packed.len() + pad, 0);
         }
@@ -657,7 +657,7 @@ fn a_uniform_per_draw_versus_an_arena() {
 
     // The stride an arena slot needs: a dynamic offset must be a multiple of
     // the device's uniform-offset alignment — 256 on every backend so far,
-    // against the sprite uniform's 96 bytes — so an arena carries the frame
+    // against the sprite uniform's 112 bytes — so an arena carries the frame
     // at up to 2.7 times the uniforms' own bytes, and uploads them once.
     let stride = {
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
@@ -854,7 +854,7 @@ fn a_uniform_per_draw_versus_an_arena() {
                     // bound window, so wgpu allows offsets only within the
                     // slack the binding leaves — bind the whole buffer and
                     // the maximum offset is zero. The window is the uniform's
-                    // own 96 bytes, and each draw slides it to its slot.
+                    // own 112 bytes, and each draw slides it to its slot.
                     resource: BindingResource::Buffer(BufferBinding {
                         buffer: &arena,
                         offset: 0,
@@ -897,7 +897,7 @@ fn a_uniform_per_draw_versus_an_arena() {
             .map(|_| {
                 let uniform = device.create_buffer(&BufferDescriptor {
                     label: Some("pooled uniform"),
-                    size: 96,
+                    size: SPRITE_UNIFORM_BYTES,
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
