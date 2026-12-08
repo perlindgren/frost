@@ -911,6 +911,22 @@ struct GuiLane {
     /// boundary its tail runs out to.
     end: usize,
 }
+/// What the `IN` card's own DSP bar reports. The engine clocks the head
+/// card's `incoming` as the time from the block's first instant until the
+/// first plugin sees a sample — the capture being fed, its trim, the
+/// metering of the wire that carries it — which is exactly the input path's
+/// own share of the block, and nothing of the head card's processing, which
+/// the head card reports for itself. No audio has run yet, or the rack is
+/// empty, is no bar at all, the same silence every card's bar keeps until
+/// its first block.
+fn input_load(
+    head: Option<nice_rack_engine::audio::ProcessingTime>,
+) -> Option<nice_rack_engine::audio::ProcessingTime> {
+    head.map(|head| nice_rack_engine::audio::ProcessingTime {
+        incoming: 0.0,
+        added: head.incoming.max(0.0),
+    })
+}
 fn groups(cards: &[Card]) -> Vec<Vec<GuiLane>> {
     crate::runtime::branches(cards)
         .iter()
@@ -3592,6 +3608,21 @@ impl Process for RackUi {
                 self.runtime.paused(card.id.0),
             );
         }
+        // The `IN` card wears a DSP bar as its own, fed by the head card's
+        // incoming: the block's own clock says how long it spent delivering
+        // the input before the first plugin saw a sample. The head is the
+        // first card in the list, which the load-time arrange and every edit
+        // since have kept equal to the order the signal flows in.
+        let head_load = input_load(
+            self.runtime
+                .cards
+                .first()
+                .and_then(|head| self.runtime.timings.sample(head.id)),
+        );
+        self.timing_meters
+            .entry(INPUT_JACK)
+            .or_default()
+            .tick(head_load, dt, false);
         // Measure the complete graph through final mixing/output copies, rather
         // than estimating it from the last plugin's cumulative timestamp.
         let master = self
@@ -6672,6 +6703,26 @@ mod tests {
                 "{pos:?} stands upstream of the clicked wire and owes it nothing"
             );
         }
+    }
+    #[test]
+    fn the_input_card_reports_the_time_before_the_first_card() {
+        // The head card's `incoming` is the input path's cost — the capture
+        // arriving, its trim, the feeding of the first card — and its
+        // `added` is the head card's own work, which the head card reports
+        // for itself. So the `IN` card's bar carries the former as its own
+        // and drops the latter, and no block means no bar.
+        let head = nice_rack_engine::audio::ProcessingTime {
+            incoming: 0.25,
+            added: 0.4,
+        };
+        assert_eq!(
+            input_load(Some(head)),
+            Some(nice_rack_engine::audio::ProcessingTime {
+                incoming: 0.0,
+                added: 0.25,
+            })
+        );
+        assert_eq!(input_load(None), None);
     }
     #[test]
     fn a_clip_reports_itself_and_everything_the_signal_reaches_after() {
