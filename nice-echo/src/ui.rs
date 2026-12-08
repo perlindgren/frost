@@ -2538,7 +2538,11 @@ impl Process for EchoUi {
             if space && !self.was_space {
                 let live = self.capture_picture(&params);
                 let name = self.stored_preset(&params);
-                if let Some(values) = self.compare.toggle(name, live) {
+                // The memory's payload can only be this panel's own tongue:
+                // a snapshot written through this same door was numbers.
+                if let Some(nice_common::presets::Payload::Values(values)) =
+                    self.compare.toggle(name, live)
+                {
                     self.apply_picture(&params, &values);
                 }
             } else if ctx.key_down(frost::KeyCode::Enter) && self.compare.comparing() {
@@ -2558,7 +2562,9 @@ impl Process for EchoUi {
                 // goes on the controls and the memory stays for the next
                 // step, carrying whatever was edited while it was shown.
                 let live = self.capture_picture(&params);
-                if let Some(values) = self.compare.escape(live) {
+                if let Some(nice_common::presets::Payload::Values(values)) =
+                    self.compare.escape(live)
+                {
                     self.apply_picture(&params, &values);
                 }
             }
@@ -3664,7 +3670,7 @@ impl Process for EchoUi {
             self.load_hot,
             pressed,
             dt,
-            move || picture,
+            move || nice_common::presets::Payload::Values(picture),
         );
         match outcome {
             Some(nice_common::presets::Outcome::Saved { name }) => {
@@ -3679,29 +3685,37 @@ impl Process for EchoUi {
                 self.compare.settled();
                 self.set_status(Some(format!("Saved preset {name}")));
             }
-            Some(nice_common::presets::Outcome::Loaded { name, values }) => {
+            Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
                 // A load is a save read backwards; the Default row carries
                 // neither name nor numbers, and the panel's own default picture
-                // answers. The picture this load displaces is the one the space
-                // bar will recall: read it while the controls still hold it.
+                // answers — as it answers any picture this panel cannot wear,
+                // a document among its numbers being the one case. The picture
+                // this load displaces is the one the space bar will recall:
+                // read it while the controls still hold it.
                 let displaced_name = self.stored_preset(&params);
                 let displaced = self.capture_picture(&params);
-                if values.is_empty() {
-                    self.load_default(&params);
-                } else {
-                    self.apply_picture(&params, &values);
+                let worn = match &payload {
+                    nice_common::presets::Payload::Values(values) if !values.is_empty() => {
+                        Some(values)
+                    }
+                    _ => None,
+                };
+                match worn {
+                    Some(values) => self.apply_picture(&params, values),
+                    None => self.load_default(&params),
                 }
                 self.history = History::default();
                 let stored = name
                     .clone()
+                    .filter(|_| worn.is_some())
                     .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
                 self.store_preset(&params, Some(stored));
                 self.compare.replaced(displaced_name, displaced);
-                let news = match &name {
-                    Some(name) => Some(format!("Loaded preset {name}")),
+                let news = match (worn, &name) {
+                    (Some(_), Some(name)) => Some(format!("Loaded preset {name}")),
                     // The name row reads `Default` by then, so what the news
                     // adds is what that word turns out to mean here.
-                    None => {
+                    _ => {
                         let drum = self.drum_machine(&params);
                         Some(self.default_tidings(&params, drum))
                     }
@@ -5269,6 +5283,9 @@ mod tests {
             .toggle(Some("warm".into()), live)
             .expect("the untouched picture is remembered");
         let born = crate::EchoPlugin::default();
+        let nice_common::presets::Payload::Values(back) = back else {
+            panic!("the panel remembers its own tongue");
+        };
         let intensity = back
             .iter()
             .find(|(id, _)| id == "intensity")

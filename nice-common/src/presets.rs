@@ -49,7 +49,7 @@
 //! file without the slot and the list goes on without it. The last row cannot
 //! be deleted, and a slot's disappearance never renames the panel: the
 //! file forgets, the session does not. [`Saver`] reports [`Outcome::Loaded`]:
-//! a slot carries its name and values, the `Default` row carries neither, and the panel
+//! a slot carries its name and payload, the `Default` row carries neither, and the panel
 //! restores its own defaults when it sees neither — which is why the defaults
 //! belong to the panel and not to this module. Loading is a save in reverse: the panel clears its
 //! undo stack — the picture is kept again, in the other direction — and hands
@@ -104,8 +104,10 @@
 //!
 //! `<name>_presets.ron`, in the process working directory — the same policy
 //! [`Settings`](crate::Settings) states for its own file: a flat list of slots,
-//! each a name and the plugin's parameter snapshot, in the order the player
-//! saved them. A missing file is an empty collection, not an error; a broken
+//! each a name and the plugin's picture — [`Values`] for a parameter panel, a
+//! single [`Text`](Payload::Text) document for a panel whose picture is a
+//! whole graph — in the order the player saved them. A missing file is an
+//! empty collection, not an error; a broken
 //! one is reported and the list starts empty rather than pretending. Values
 //! are f64 under the parameter ids the host sees, which keeps a preset honest
 //! across a rebuild that reorders fields but not ids.
@@ -161,29 +163,72 @@ pub const LIVE: &str = "live";
 /// the plain values the panel showed when the player pressed Enter.
 pub type Values = Vec<(String, f64)>;
 
+/// The picture itself, in whichever tongue the panel speaks. The parameter
+/// panels write [`Values`](Payload::Values): host-visible ids and numbers.
+/// A panel whose picture is a whole document — the rack, whose preset is a
+/// roster, a routing and per-plugin byte-state — writes
+/// [`Text`](Payload::Text): one string the panel itself reads back. One
+/// file and one flow serve both tongues; a panel that meets a payload it
+/// cannot read answers as the [`DEFAULT`] row does, which is the one
+/// picture that is always true.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Payload {
+    Values(Values),
+    Text(String),
+}
+
+impl From<Values> for Payload {
+    fn from(values: Values) -> Self {
+        Self::Values(values)
+    }
+}
+
+impl From<String> for Payload {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
 /// What a frame of [`Saver::chrome`] decided, in the panel's terms.
 #[derive(Clone, Debug)]
 pub enum Outcome {
     /// The file holds this picture under this name now. Clear the undo stack
     /// and settle the comparison; the save icon goes dark.
     Saved { name: String },
-    /// Restore this picture. `None` name and empty values mean the panel's
+    /// Restore this picture. `None` name and an empty payload mean the panel's
     /// own default picture - the load list's `Default` row, whose defaults are
-    /// the panel's business, not this module's. The same contract as
+    /// the panel's business, not this module's — and a payload the panel
+    /// cannot read answers the same way, because a reset is the only honest
+    /// thing left to apply. The same contract as
     /// a save, read backwards: clear the stack and remember the name (or
     /// [`DEFAULT`] itself) as the current slot — and hand [`Compare::replaced`]
     /// the picture the load displaced, the one the space bar recalls.
     Loaded {
         name: Option<String>,
-        values: Values,
+        payload: Payload,
     },
 }
 
-/// One saved slot.
+/// One saved slot: a name, and a picture in one of the two tongues. A
+/// `Text` slot carries no values and a `Values` slot no text, and the
+/// skip-when-empty fields keep a values-only file byte-for-byte what it
+/// was before documents could live beside numbers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Slot {
     name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     values: Values,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+}
+
+impl Slot {
+    fn payload(&self) -> Payload {
+        match &self.text {
+            Some(text) => Payload::Text(text.clone()),
+            None => Payload::Values(self.values.clone()),
+        }
+    }
 }
 
 /// The file: the saved slots, in the order the player saved them. Saving
@@ -237,11 +282,20 @@ impl Collection {
         std::fs::rename(&temp, path).map_err(|problem| format!("{}: {problem}", path.display()))
     }
 
-    /// Save under `name`: replace the slot that holds it, or append.
-    pub fn insert(&mut self, name: String, values: Values) {
+    /// Save under `name`: replace the slot that holds it — in whichever
+    /// tongue the payload speaks, discarding the other's leftovers — or
+    /// append.
+    pub fn insert(&mut self, name: String, payload: impl Into<Payload>) {
+        let (values, text) = match payload.into() {
+            Payload::Values(values) => (values, None),
+            Payload::Text(text) => (Vec::new(), Some(text)),
+        };
         match self.slots.iter_mut().find(|slot| slot.name == name) {
-            Some(slot) => slot.values = values,
-            None => self.slots.push(Slot { name, values }),
+            Some(slot) => {
+                slot.values = values;
+                slot.text = text;
+            }
+            None => self.slots.push(Slot { name, values, text }),
         }
     }
 
@@ -276,8 +330,8 @@ impl Collection {
         self.slots.iter().position(|slot| slot.name == name)
     }
 
-    fn values(&self, index: usize) -> Option<&[(String, f64)]> {
-        self.slots.get(index).map(|slot| slot.values.as_slice())
+    fn payload(&self, index: usize) -> Option<Payload> {
+        self.slots.get(index).map(Slot::payload)
     }
 }
 
@@ -462,7 +516,7 @@ impl Saver {
         load_hot: bool,
         pressed: bool,
         dt: f32,
-        capture: impl FnOnce() -> Values,
+        capture: impl FnOnce() -> Payload,
     ) -> Option<Outcome> {
         self.draw_icons(ctx, icons, chrome, dirty, save_hot, load_hot);
         let decided = match self.stage {
@@ -756,26 +810,23 @@ impl Saver {
     /// restore its own defaults.
     fn pick_load(&mut self, index: usize) -> Outcome {
         let slot = match self.collection.name(index) {
-            Some(name) => Some((
-                name.to_owned(),
-                self.collection.values(index).unwrap().to_vec(),
-            )),
+            Some(name) => Some((name.to_owned(), self.collection.payload(index).unwrap())),
             None => None,
         };
         self.stage = Stage::Closed;
         match slot {
-            Some((name, values)) => {
+            Some((name, payload)) => {
                 self.remember(Some(name.clone()));
                 Outcome::Loaded {
                     name: Some(name),
-                    values,
+                    payload,
                 }
             }
             None => {
                 self.remember(Some(DEFAULT.to_owned()));
                 Outcome::Loaded {
                     name: None,
-                    values: Vec::new(),
+                    payload: Payload::Values(Vec::new()),
                 }
             }
         }
@@ -807,7 +858,7 @@ impl Saver {
         fit: f32,
         chrome: &Pair,
         dt: f32,
-        capture: impl FnOnce() -> Values,
+        capture: impl FnOnce() -> Payload,
     ) -> Option<String> {
         // The list stays open behind the field, marking the row being named;
         // it answers no clicks, so a slip of the pointer can never silently
@@ -996,7 +1047,7 @@ impl Saver {
 #[derive(Clone, Debug)]
 struct Snapshot {
     name: Option<String>,
-    values: Values,
+    payload: Payload,
 }
 
 /// The A/B comparison: one remembered picture — the one the panel **gave
@@ -1022,10 +1073,10 @@ pub struct Compare {
 impl Compare {
     /// A transition just happened: `previous` is the picture the controls
     /// held as it happened, and it becomes the remembered one.
-    pub fn replaced(&mut self, previous: Option<String>, values: Values) {
+    pub fn replaced(&mut self, previous: Option<String>, payload: impl Into<Payload>) {
         self.last = Some(Snapshot {
             name: previous,
-            values,
+            payload: payload.into(),
         });
         self.preview = None;
     }
@@ -1061,19 +1112,19 @@ impl Compare {
     /// off it, leaving whatever was edited while it was shown on the side
     /// the edits were made on. `None` when there is nothing remembered — a
     /// panel that has given up nothing since it settled has nothing to see.
-    pub fn toggle(&mut self, current: Option<String>, live: Values) -> Option<Values> {
+    pub fn toggle(&mut self, current: Option<String>, live: impl Into<Payload>) -> Option<Payload> {
         if let Some(home) = self.preview.take() {
             if let Some(kept) = self.last.as_mut() {
-                kept.values = live;
+                kept.payload = live.into();
             }
-            Some(home.values)
+            Some(home.payload)
         } else {
             let kept = self.last.as_ref()?;
             self.preview = Some(Snapshot {
                 name: current,
-                values: live,
+                payload: live.into(),
             });
-            Some(kept.values.clone())
+            Some(kept.payload.clone())
         }
     }
 
@@ -1093,12 +1144,12 @@ impl Compare {
     /// Answers with the picture to restore, or `None` when no step was on.
     /// Only a transition replaces the memory, and only a settle — [`Compare::commit`]
     /// or [`Compare::settled`] — ends it.
-    pub fn escape(&mut self, live: Values) -> Option<Values> {
+    pub fn escape(&mut self, live: impl Into<Payload>) -> Option<Payload> {
         let home = self.preview.take()?;
         if let Some(kept) = self.last.as_mut() {
-            kept.values = live;
+            kept.payload = live.into();
         }
-        Some(home.values)
+        Some(home.payload)
     }
 
     /// The two names for the name row while the memory is shown — the
@@ -1421,10 +1472,10 @@ mod tests {
         match loaded {
             Outcome::Loaded {
                 name: Some(name),
-                values,
+                payload,
             } => {
                 assert_eq!(name, "bright");
-                assert_eq!(values, vec![("a".into(), 2.0)]);
+                assert_eq!(payload, Payload::Values(vec![("a".into(), 2.0)]));
             }
             _ => panic!("a named row must come back named and full"),
         }
@@ -1436,10 +1487,10 @@ mod tests {
 
         saver.open_load();
         match saver.pick_load(saver.collection.len()) {
-            Outcome::Loaded { name, values } => {
+            Outcome::Loaded { name, payload } => {
                 assert_eq!(name, None, "the Default row carries no slot's identity");
                 assert!(
-                    values.is_empty(),
+                    matches!(&payload, Payload::Values(values) if values.is_empty()),
                     "the Default row carries no slot's numbers"
                 );
             }
@@ -1447,6 +1498,67 @@ mod tests {
         }
         // And the panel is left saying so in the name row.
         assert_eq!(saver.current.as_deref(), Some(DEFAULT));
+    }
+
+    #[test]
+    fn a_document_slot_round_trips_beside_the_numbers() {
+        // The rack's picture is a whole document, and it lives in the same
+        // flat list as every parameter snapshot — one file, both tongues,
+        // each slot answering in the one it was saved in.
+        let path = scratch("text-slot").join("mixed.ron");
+        let mut collection = two_slots();
+        collection.insert("rack".into(), "( plugins: [] )".to_owned());
+        collection.save(&path).unwrap();
+        let (again, problem) = Collection::load(&path);
+        assert!(problem.is_none());
+        assert_eq!(again.len(), 3);
+        assert_eq!(
+            again.payload(2),
+            Some(Payload::Text("( plugins: [] )".to_owned()))
+        );
+        assert_eq!(
+            again.payload(0),
+            Some(Payload::Values(vec![("a".into(), 1.0)]))
+        );
+        // Renaming the document over a number slot speaks it over in place:
+        // one slot holds one tongue, not leftovers of both.
+        let mut swapped = again.clone();
+        swapped.insert("warm".into(), "( plugins: [x] )".to_owned());
+        assert_eq!(
+            swapped.payload(0),
+            Some(Payload::Text("( plugins: [x] )".to_owned()))
+        );
+    }
+
+    #[test]
+    fn number_only_files_keep_their_old_bytes_and_old_files_still_read() {
+        // Both halves of the file law: a family that shipped values-only
+        // files must keep shipping byte-compatible ones, and every file
+        // written before documents existed must keep loading.
+        let path = scratch("compat").join("old.ron");
+        std::fs::write(
+            &path,
+            "( slots: [ ( name: \"legacy\", values: [(\"a\", 1.0)] ) ] )",
+        )
+        .unwrap();
+        let (again, problem) = Collection::load(&path);
+        assert!(
+            problem.is_none(),
+            "the old shape must still read: {problem:?}"
+        );
+        assert_eq!(
+            again.payload(0),
+            Some(Payload::Values(vec![("a".into(), 1.0)]))
+        );
+        // And writing a values-only file adds no vocabulary the old reader
+        // would trip over: no `text` field appears in it at all.
+        let written = scratch("compat").join("new.ron");
+        two_slots().save(&written).unwrap();
+        let text = std::fs::read_to_string(&written).unwrap();
+        assert!(
+            !text.contains("text"),
+            "a numbers-only file must not acquire document vocabulary:\n{text}"
+        );
     }
 
     #[test]
@@ -1488,7 +1600,7 @@ mod tests {
         ab.replaced(Some("warm".into()), vec![("a".into(), 1.0)]);
         assert_eq!(
             ab.toggle(Some("bright".into()), vec![("a".into(), 2.0)]),
-            Some(vec![("a".into(), 1.0)]),
+            Some(Payload::Values(vec![("a".into(), 1.0)])),
             "the space activates the last picture, B notwithstanding"
         );
         assert!(ab.showing_b());
@@ -1498,20 +1610,20 @@ mod tests {
         // the tweak stays on A for the next step.
         assert_eq!(
             ab.toggle(Some("bright".into()), vec![("a".into(), 9.0)]),
-            Some(vec![("a".into(), 2.0)]),
+            Some(Payload::Values(vec![("a".into(), 2.0)])),
             "home is the current picture, not the saved file"
         );
         assert!(!ab.comparing());
         assert_eq!(
             ab.toggle(Some("bright".into()), vec![("a".into(), 2.0)]),
-            Some(vec![("a".into(), 9.0)]),
+            Some(Payload::Values(vec![("a".into(), 9.0)])),
             "the remembered picture kept what was edited while it was shown"
         );
 
         // Escape means restore — and the memory remains: a way back to the
         // current picture, not a way out of remembering A.
         let home = ab.escape(vec![("a".into(), 9.0)]);
-        assert_eq!(home, Some(vec![("a".into(), 2.0)]));
+        assert_eq!(home, Some(Payload::Values(vec![("a".into(), 2.0)])));
         assert!(!ab.comparing());
         assert!(ab.anchored(), "escape keeps the memory for the next step");
         assert_eq!(
@@ -1521,7 +1633,7 @@ mod tests {
         );
         assert_eq!(
             ab.toggle(Some("bright".into()), vec![("a".into(), 2.0)]),
-            Some(vec![("a".into(), 9.0)]),
+            Some(Payload::Values(vec![("a".into(), 9.0)])),
             "the memory, edits and all, survived the escape"
         );
 

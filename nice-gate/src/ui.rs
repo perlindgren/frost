@@ -1697,7 +1697,7 @@ impl Process for GateUi {
             load_hot,
             pressed,
             dt,
-            move || picture,
+            move || presets::Payload::Values(picture),
         );
         match outcome {
             Some(Outcome::Saved { name }) => {
@@ -1706,21 +1706,28 @@ impl Process for GateUi {
                 self.news = Some(format!("Saved preset {name}"));
                 self.save_preferences();
             }
-            Some(Outcome::Loaded { name, values }) => {
+            Some(Outcome::Loaded { name, payload }) => {
                 // A load is a save read backwards; the Default row carries
                 // neither name nor numbers, and the panel's own default
-                // picture answers.
-                if values.is_empty() {
-                    self.load_default(&params);
-                } else {
-                    self.apply_picture(&params, &values);
+                // picture answers — as it answers a picture written in a
+                // tongue this panel does not speak.
+                let worn = match &payload {
+                    presets::Payload::Values(values) if !values.is_empty() => Some(values),
+                    _ => None,
+                };
+                match worn {
+                    Some(values) => self.apply_picture(&params, values),
+                    None => self.load_default(&params),
                 }
                 self.history = History::default();
-                let stored = name.clone().unwrap_or_else(|| presets::DEFAULT.to_owned());
+                let stored = name
+                    .clone()
+                    .filter(|_| worn.is_some())
+                    .unwrap_or_else(|| presets::DEFAULT.to_owned());
                 self.store_preset(&params, Some(stored));
-                self.news = Some(match &name {
-                    Some(name) => format!("Loaded preset {name}"),
-                    None => "Loaded the default picture".to_owned(),
+                self.news = Some(match (&name, worn) {
+                    (Some(name), Some(_)) => format!("Loaded preset {name}"),
+                    _ => "Loaded the default picture".to_owned(),
                 });
                 self.save_preferences();
             }

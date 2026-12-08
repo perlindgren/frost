@@ -1560,7 +1560,7 @@ impl Process for TunerUi {
                 self.load_hot,
                 clicked,
                 dt,
-                move || picture,
+                move || nice_common::presets::Payload::Values(picture),
             );
             match outcome {
                 Some(nice_common::presets::Outcome::Saved { name }) => {
@@ -1572,18 +1572,26 @@ impl Process for TunerUi {
                     self.store_preset(Some(name));
                     self.commit_live_preferences();
                 }
-                Some(nice_common::presets::Outcome::Loaded { name, values }) => {
+                Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
                     // A load is a save read backwards — and the `Default` row
                     // carries neither name nor numbers: the panel's own
                     // factory picture answers, under the module's word, so
-                    // the offer and the answer read alike.
-                    if values.is_empty() {
-                        self.load_default();
-                    } else {
-                        self.apply_picture(&values);
+                    // the offer and the answer read alike. A picture in a
+                    // tongue this panel does not speak answers the same way.
+                    let worn = match &payload {
+                        nice_common::presets::Payload::Values(values) if !values.is_empty() => {
+                            Some(values)
+                        }
+                        _ => None,
+                    };
+                    match worn {
+                        Some(values) => self.apply_picture(values),
+                        None => self.load_default(),
                     }
                     self.history = History::default();
-                    let stored = name.unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
+                    let stored = name
+                        .filter(|_| worn.is_some())
+                        .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
                     self.store_preset(Some(stored));
                     self.commit_live_preferences();
                 }
