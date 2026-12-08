@@ -372,6 +372,14 @@ cargo test -p nice-common --features widgets \
 # rather than hiding inside the host's. A missing toolchain is a failure rather
 # than a warning: the check that cannot run is exactly the hole the check exists
 # to close, so the remedy travels with the refusal.
+#
+# Its scope is the engine's own browser build — antifrost, what web/build.sh
+# ships — and nothing else: no plugin, rack or standalone compiles for the web.
+# A CLAP is native software, and its suites are the host-target lines above.
+# What the browser build does inherit is the engine's shared machinery, so
+# machinery of a native platform is native-only code there, gated at its module
+# line rather than tested around (the present desk and its thread, 520bfd0 and
+# 94c1c02, is the standing example).
 wasm_target=wasm32-unknown-unknown
 if ! command -v rustup >/dev/null 2>&1; then
     printf 'pre-push: no rustup on PATH - the web target cannot be checked.\n' >&2

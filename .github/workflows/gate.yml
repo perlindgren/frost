@@ -456,6 +456,14 @@ jobs:
             exit 1
           fi
 
+      # Scope of the web target, stated where it runs: this checks the engine's
+      # own browser build — antifrost, what web/build.sh ships — and nothing
+      # else. No plugin, rack or standalone compiles for the web; a CLAP is
+      # native software, and its suites are the host-target steps below. What
+      # the browser build does inherit is the engine's shared machinery, so
+      # machinery of a native platform is native-only code there, gated at its
+      # module line rather than tested around (the present desk and its thread,
+      # 520bfd0 and 94c1c02, is the standing example).
       - name: The engine compiles for the web
         run: cargo check --target wasm32-unknown-unknown -p antifrost
 
