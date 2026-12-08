@@ -3383,10 +3383,10 @@ impl Process for RackUi {
         // only pacing anywhere in it.
         let plan: Vec<_> = self.runtime.cards.iter().map(|card| card.id).collect();
         self.windows.poke(&plan);
-        // The frame's two shares of drawing, kept apart: the panels'
-        // paints are the poke's own sum, and the rack's pass is timed
-        // from here to the last drawn command at the bottom of this call.
-        let panels_ms = self.windows.painting();
+        // The rack's own share of the frame's drawing, timed from here to
+        // the last drawn command at the bottom of this call — the amber
+        // the OUT card wears once the chain's green stack (every poked
+        // panel's reported paint) is added below it on the same bar.
         let own_begun = std::time::Instant::now();
         self.ui_load.poll();
         if let Some(window) = ctx.window() {
@@ -3416,6 +3416,25 @@ impl Process for RackUi {
         // refresh the blocking present paces to, queried twice a second
         // by the load meter above and settled long before any card draws.
         let frame_ms = self.ui_load.frame_budget_ms();
+        // The render meters stack along the chain, as the audio bar above
+        // each of them already does: every card's bar carries what the
+        // editors upstream have spent (green) plus its own load (amber),
+        // so a plugin moved later shows the room it arrived into and the
+        // whole chain's stack arrives, summed, on the OUT card — whose
+        // amber is then the rack's own pass, timed with the pokes this
+        // very frame. Plan order is the chain order; the sum walks it.
+        let mut stacked = 0.0_f64;
+        for card in &self.runtime.cards {
+            if let Some(meter) = self.timing_meters.get_mut(&card.id) {
+                meter.editor_incoming = meter.editor_paint.map(|_| stacked);
+                if let Some(paint) = meter.editor_paint {
+                    stacked += paint.average_ms;
+                }
+            }
+        }
+        if let Some(master) = self.timing_meters.get_mut(&NodeId(MASTER_WIRE_KEY)) {
+            master.editor_incoming = Some(stacked);
+        }
         self.windows.probe_shell(ctx.window());
         // Ctrl-Z and Ctrl-Shift-Z, or a click on the buttons beside the cog,
         // before anything else reads the keyboard, so a frame spent undoing is
@@ -4754,7 +4773,7 @@ impl Process for RackUi {
             // The rack's whole audio budget, drawn exactly like a card's
             // own bar: purple is spent before the last card ran, green
             // is that card, and hovering opens the same budget tooltip.
-            let out_timing_hover = hit(mouse, out.x, layout.flow - 54.0, CARD_WIDTH / 2.0, 5.0);
+            let out_timing_hover = hit(mouse, out.x, layout.flow - 50.0, CARD_WIDTH / 2.0, 9.0);
             if let Some(meter) = self.timing_meters.get(&NodeId(MASTER_WIRE_KEY)) {
                 meter.draw(
                     ctx,
@@ -4885,7 +4904,7 @@ impl Process for RackUi {
                 style::MUTED,
                 0.21,
             );
-            let timing_hover = hit(mouse, x, y - 54.0, CARD_WIDTH / 2.0, 5.0);
+            let timing_hover = hit(mouse, x, y - 50.0, CARD_WIDTH / 2.0, 9.0);
             if let Some(meter) = self.timing_meters.get(&card.id) {
                 meter.draw(
                     ctx,
@@ -5380,16 +5399,18 @@ impl Process for RackUi {
         if let Some(id) = self.overlay {
             self.draw_parameters(ctx, id, overlay_clicked, down);
         }
-        // The OUT card's second meter: everything this frame drew — every
-        // poked panel and the rack's own pass — kept in one ledger whose
-        // mean the master meter wears above the rack's audio bar, against
-        // the frame the display asked for. The present still follows this
-        // call (frost's, after `process` returns) and is the one part of
-        // a frame no in-process clock can price: a GPU or display that
-        // outlasts both shares shows up in the UI loop's `Late@` misses
-        // rather than here. Fed after the draw, read by next frame's.
+        // The OUT card's amber: the rack's own pass, timed from just after
+        // the pokes to the last drawn command here. The bar it rides on
+        // already carries the chain's green stack from every card's own
+        // ledger, so the master's two shares together are the whole GUI's
+        // render work, each measured by the party that paid it. The
+        // present still follows this call (frost's, after `process`
+        // returns) and is the one part of a frame no in-process clock can
+        // price: a GPU or display that outlasts every share here shows up
+        // as missed retraces in the `Late@` row of the same tooltip.
+        // Fed after the draw, read by next frame's.
         self.render_paint
-            .observe(panels_ms + own_begun.elapsed().as_secs_f64() * 1000.0);
+            .observe(own_begun.elapsed().as_secs_f64() * 1000.0);
         self.timing_meters
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default()

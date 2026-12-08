@@ -1,9 +1,11 @@
 //! One block-budget meter per rack card. Purple is time already consumed;
 //! green is this card, amber is approaching the deadline, red is over budget.
-//! Where a frame budget is being carried — one editor's own paints on its
-//! card, the whole GUI's render work (every panel plus the rack's own pass)
-//! on the master — a second bar of the same language stands one step above,
-//! read against the retrace instead of the audio block.
+//! Where a frame budget is being carried, a second bar stands one step
+//! above, stacking the way the DSP graph runs — green is the render work
+//! every card upstream has already spent by the time the chain reaches
+//! this one, amber is this plugin's own load, red is over budget — read
+//! against the retrace instead of the audio block. The master carries the
+//! whole chain's stack as green and the rack's own pass as amber.
 use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
@@ -29,11 +31,19 @@ pub(super) struct TimingMeter {
     /// meter's first tooltip line: in the device's callback, on the
     /// worker, or — with no transport open — not at all.
     pub graphed: Option<bool>,
-    /// The hosted editor's own paint time, as the rack's beat measured it
-    /// (`None` while no editor of this card has been poked): the average
-    /// wears itself on the card just above this bar, and the accumulation
-    /// behind it opens here beside the audio numbers it is the GUI twin of.
+    /// The hosted editor's own paint time, as the panel reported it to the
+    /// rack's beat (`None` while no editor of this card has been poked):
+    /// the average wears the amber of the bar above this one, and the
+    /// accumulation behind it opens here beside the audio numbers it is
+    /// the GUI twin of.
     pub editor_paint: Option<crate::editors::Paint>,
+    /// The render work the chain has stacked upstream of this card — the
+    /// mean paints of every editor ahead of it in plan order, worn in
+    /// green on the bar above. `None` when no editor of this card has
+    /// been poked: an unopened editor stacks nothing and shows nothing.
+    /// The master carries the whole chain's stack here and wears its own
+    /// pass in amber — the card that owns the rack's output owns its cost.
+    pub editor_incoming: Option<f64>,
     /// The UI loop's own health line — CPU share and display-rate misses,
     /// as the load meter words them — offered only to the master meter,
     /// so one hover over the rack's output opens the whole GUI picture:
@@ -79,14 +89,15 @@ impl TimingMeter {
     pub fn reading(&self) -> Option<f64> {
         self.live.then_some(self.value.total())
     }
-    /// The hosted editor's mean inline paint as a fraction of the frame
-    /// budget the display asked for — the number the meter above this
-    /// card's bar wears. `None` while no editor of this card has been
-    /// poked; a fraction over 1.0 is real (a panel costing more than a
+    /// The stacked render load against the frame budget the display asked
+    /// for: the work every upstream card's editor has spent already, and
+    /// this card's own. `None` while no editor of this card has been
+    /// poked; fractions over 1.0 are real (a chain costing more than a
     /// whole frame) and the meter says so in red.
-    pub fn editor_fraction(&self, frame_ms: f64) -> Option<f64> {
-        self.editor_paint
-            .map(|p| p.average_ms / frame_ms.max(f64::EPSILON))
+    pub fn editor_fractions(&self, frame_ms: f64) -> Option<(f64, f64)> {
+        let frame = frame_ms.max(f64::EPSILON);
+        let own = self.editor_paint?.average_ms / frame;
+        Some((self.editor_incoming.unwrap_or(0.0) / frame, own))
     }
     pub fn draw(
         &self,
@@ -125,28 +136,42 @@ impl TimingMeter {
         if self.overload > 0.0 {
             ctx.rectangle(x + width / 2.0 - 1.5, at, 1.5, 3.0, RED, 0.25);
         }
-        // The editor's own meter, one bar above the audio budget's: the
-        // panel's mean inline paint against the frame the display asked
-        // for, drawn in the same language — green inside budget, amber
-        // near it, red over, with the same over-budget tick — because it
-        // is the same kind of promise, just kept against the retrace
-        // instead of the audio block. Absent while no editor of this card
-        // stands open: nothing poked, nothing to promise.
-        if let Some(fraction) = self.editor_fraction(frame_ms) {
+        // The editor's meter, one bar above the audio budget's, stacking
+        // the way the DSP graph runs and speaking the audio bar's oldest
+        // language: green is the render work every card upstream has
+        // already spent by the time the chain reaches this one, amber is
+        // this plugin's own load — so a plugin moved later in the chain
+        // shows the room it arrived into, and its amber width is the
+        // work it is. Red with the over-budget tick when the two pass a
+        // frame. Absent while no editor of this card stands open.
+        if let Some(fractions) = self.editor_fractions(frame_ms) {
+            let (incoming, own) = fractions;
             let at = at + 8.0;
             ctx.rectangle(x, at, width / 2.0, 2.0, PANEL, 0.23);
-            let color = if fraction >= 1.0 {
-                RED
-            } else if fraction >= 0.85 {
-                AMBER
-            } else {
-                GREEN
-            };
-            let shown = fraction.min(1.0) as f32 * width;
-            if shown > 0.0 {
-                ctx.rectangle(left + shown / 2.0, at, shown / 2.0, 2.0, color, 0.24);
+            let over = incoming + own >= 1.0;
+            let in_end = incoming.min(1.0) as f32;
+            if in_end > 0.0 {
+                ctx.rectangle(
+                    left + in_end * width / 2.0,
+                    at,
+                    in_end * width / 2.0,
+                    2.0,
+                    if over { RED } else { GREEN },
+                    0.24,
+                );
             }
-            if fraction > 1.0 {
+            let all_end = (incoming + own).min(1.0) as f32;
+            if all_end > in_end {
+                ctx.rectangle(
+                    left + (in_end + all_end) * width / 2.0,
+                    at,
+                    (all_end - in_end) * width / 2.0,
+                    2.0,
+                    if over { RED } else { AMBER },
+                    0.24,
+                );
+            }
+            if incoming + own > 1.0 {
                 ctx.rectangle(x + width / 2.0 - 1.5, at, 1.5, 3.0, RED, 0.25);
             }
         }
@@ -175,10 +200,11 @@ impl TimingMeter {
             } else {
                 format!("{:.1} min", p.total_ms / 60_000.0)
             };
+            let stacked = self.editor_incoming.unwrap_or(0.0) + p.average_ms;
             format!(
                 "Render paint: {:.2} ms avg · {:.0}% of frame · worst {:.1} ms · {total} over {} frames",
-                p.average_ms,
-                100.0 * p.average_ms / frame_ms.max(f64::EPSILON),
+                stacked,
+                100.0 * stacked / frame_ms.max(f64::EPSILON),
                 p.peak_ms,
                 p.frames
             )
