@@ -407,6 +407,18 @@ pub(crate) struct Frost<P: Process> {
     /// completes. Reported to the next frame's `Context` (see
     /// `Context::frame_processing_ms`).
     frame_processing_ms: f64,
+    /// The same span as [`Self::frame_processing_ms`] — the engine's CPU
+    /// time from just after a frame's surface acquire to the submission of
+    /// its command buffer — but zeroed at the top of every frame, so a
+    /// frame that skipped before submitting says `0.0` rather than
+    /// repeating its predecessor. This is the number an embedded host
+    /// reports as its panel's paint cost (see
+    /// [`Embedded::last_frame_cpu_ms`](super::embed::Embedded::last_frame_cpu_ms)):
+    /// what a panel drew, with the swap chain's waits — the acquire before,
+    /// the present handoff after — excluded, because those are the driver
+    /// admitting a frame, which is the host's beat paying for the display,
+    /// not this panel's drawing.
+    frame_cpu_ms: f64,
     /// The GPU draw calls the engine issued for the last completed frame:
     /// one per `pass.draw` / `pass.draw_indexed` that actually executed —
     /// draws skipped as off-screen, background, light, or empty (a
@@ -1008,6 +1020,7 @@ impl<P: Process> Frost<P> {
             ),
             last_millis: None,
             frame_processing_ms: 0.0,
+            frame_cpu_ms: 0.0,
             frame_draw_calls: 0,
             frame_diagnostic_draw_calls: 0,
             profile: FrameProfile::from_env(now_millis()),
@@ -1149,6 +1162,14 @@ impl<P: Process> Frost<P> {
         if self.exit_requested {
             log::debug!("process requested exit; the host decides");
         }
+    }
+
+    /// What the most recent frame drew, in CPU milliseconds — the span of
+    /// [`Self::frame_cpu_ms`], zero for a frame that skipped. An embedded
+    /// host reads this after [`Self::step`] to report the panel's own
+    /// paint cost to whoever is paying for the frame.
+    pub(crate) fn frame_cpu_ms(&self) -> f64 {
+        self.frame_cpu_ms
     }
 
     /// One phase of the frame in progress, timed from `from` — a
@@ -3556,6 +3577,12 @@ impl<P: Process> Frost<P> {
     }
 
     fn render(&mut self) {
+        // A frame that never reaches its submission — no surface, a
+        // texture mid-flight, a size mid-collapse — drew nothing, and its
+        // cost is zero. `frame_processing_ms` keeps the previous frame's
+        // value for the next frame's `Context`; this field answers only
+        // for the frame that just ran.
+        self.frame_cpu_ms = 0.0;
         // Truth before events. winit's configure dedup drops a
         // compositor configure that matches a wish we already sent
         // through `request_inner_size` (source: `new_size !=
@@ -4476,6 +4503,7 @@ impl<P: Process> Frost<P> {
         // so these values reach the next frame's, where they are the "last
         // frame's" values.
         self.frame_processing_ms = now_millis() - t0;
+        self.frame_cpu_ms = self.frame_processing_ms;
         self.frame_draw_calls = draw_calls;
         self.frame_diagnostic_draw_calls = diagnostic_draws;
         self.note_phase(Phase::Submit, t_submit);

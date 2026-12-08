@@ -85,12 +85,19 @@ fn pump_trace(line: &str) {
 /// One hosted editor's share of the rack's beat, as the beat measured it.
 ///
 /// [`Windows::poke`] paints a host-paced child inline — `UpdateWindow` runs
-/// the panel's whole draw inside the call — so the call's two clock reads
-/// bound the panel's CPU-side paint time exactly, one pair per editor per
-/// frame. `average_ms` is a frame-to-frame mean (first paint starts it,
-/// each later one pulls it a tenth of the way), which is the number worth
-/// wearing on the card; `total_ms` and `frames` are the accumulated render
-/// time behind it, and `peak_ms` the worst beat since the editor opened.
+/// the panel's whole draw inside the call — and the number kept is the
+/// panel's own: what it drew, from after its surface acquire to its command
+/// submission, reported across the window property
+/// (`nice_common::frame::report_paint`) the moment the poke returns. The
+/// swap chain's waits — the driver admitting a frame — are excluded from
+/// that span by the arrangement, because the beat pays for them and already
+/// says so in the header's own numbers; a panel built before the
+/// arrangement answers nothing, and the call's wall clock, which carries
+/// those waits, stands in. `average_ms` is a frame-to-frame mean (first
+/// paint starts it, each later one pulls it a tenth of the way), which is
+/// the number worth wearing on the card; `total_ms` and `frames` are the
+/// accumulated render time behind it, and `peak_ms` the worst beat since
+/// the editor opened.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Paint {
     pub average_ms: f64,
@@ -426,14 +433,16 @@ impl Windows {
             }
             let begun = Instant::now();
             if rack_window_input::repaint_now(child) {
-                // The panel's own number, kept if it gave one: only the
-                // painting thread can time a frame past the driver's queue
-                // (see `nice_common::frame::report_paint`), and this
-                // dispatch — the older, rougher number, which also carries
-                // the wake-up of the panel's thread and whatever wait the
-                // poke's submits pay behind every other device's queued
-                // work, in plan order, not in justice — stands in for a
-                // panel built before the arrangement answered nothing.
+                // The panel's own number, kept if it gave one: what it
+                // drew, from after its surface acquire to its submission
+                // (see `nice_common::frame::report_paint`) — a skipped
+                // frame answers zero, and only the painting thread can
+                // tell drew from waited. This dispatch — the older,
+                // rougher number, which carries the wake-up of the panel's
+                // thread and the swap chain's waits as well, whatever the
+                // driver happened to be admitting — stands in only for a
+                // panel built before the arrangement, which answered
+                // nothing.
                 let ms = match nice_common::frame::last_paint(child) {
                     Some(microseconds) => microseconds as f64 / 1000.0,
                     None => begun.elapsed().as_secs_f64() * 1000.0,

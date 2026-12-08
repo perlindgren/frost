@@ -343,6 +343,19 @@ impl<P: Process> Embedded<P> {
         Ok(())
     }
 
+    /// What the frame that [`Self::frame`] just ran drew, in CPU
+    /// milliseconds: from after the surface acquire to the command
+    /// submission, with the swap chain's waits excluded — the acquire
+    /// waited for a back buffer and the present handoff waits for the
+    /// compositor, and both are the driver admitting a frame, which the
+    /// host's own beat meter already charges. `0.0` when the frame
+    /// skipped. A host reads this immediately after `frame` to say what
+    /// the panel's paint cost; it is the number
+    /// `nice_common::frame::report_paint` carries.
+    pub fn last_frame_cpu_ms(&self) -> f64 {
+        self.frost.frame_cpu_ms()
+    }
+
     // ==================== input ====================
     //
     // The host translates its OS events into the calls below; each is the

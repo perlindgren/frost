@@ -32,9 +32,14 @@
 //!   — the one frame whose cost a host cannot time honestly from outside,
 //!   because a submit that waits on the GPU waits behind whoever submitted
 //!   last — and [`report_paint`]s the microseconds to the child via
-//!   [`last_paint`], which the host reads after its poke. A panel that
-//!   predates the arrangement answers nothing, and the host measures its
-//!   own dispatch instead: the older, rougher number.
+//!   [`last_paint`], which the host reads after its poke. Those microseconds
+//!   are what the panel *drew*: the engine's CPU time from after its surface
+//!   acquire to its command submission, the swap chain's waits excluded —
+//!   those are the driver admitting a frame, the host's beat paying for the
+//!   display rather than this panel drawing — and a frame skipped before it
+//!   submitted reports zero rather than repeating its predecessor. A panel
+//!   that predates the arrangement answers nothing, and the host measures
+//!   its own dispatch instead: the older, rougher number.
 //!
 //! Windows keeps these agreements in window properties and thread input
 //! queues; macOS keeps the caption half in associated objects on the
@@ -156,15 +161,21 @@ pub fn host_paced(_window: isize) -> bool {
 /// swallows the wake-up of the panel's thread and, worse, whatever wait the
 /// panel's submit pays behind other devices' queued GPU work — a cost that
 /// then follows the panel's *position in the plan*, not its own drawing.
-/// Only the painting thread knows where its own frame begins and ends.
+/// Only the painting thread knows where its own drawing begins and ends —
+/// and it is the drawing that is reported, from after the surface acquire
+/// to the command submission, so the driver's waits bracketing that span
+/// stay with the host's beat meter, which is what already pays for them.
 #[cfg(windows)]
 const PAINT: windows::core::PCWSTR = windows::core::w!("NicePaintUs");
 
 /// Report from the panel's side: `window` (its child HWND as an integer)
-/// just painted a frame that cost `microseconds` of its thread. The value
-/// is worn as `microseconds + 1` — a zero-cost frame is possible at these
-/// resolutions, and a null property handle means *no report at all*, the
-/// answer a panel predating this arrangement gives.
+/// just painted a frame whose drawing cost `microseconds` of its thread —
+/// the engine's span from after the surface acquire to the command
+/// submission, the swap chain's waits excluded, and zero for a frame
+/// skipped before it submitted. The value is worn as `microseconds + 1` — a
+/// zero-cost frame is possible at these resolutions, and a null property
+/// handle means *no report at all*, the answer a panel predating this
+/// arrangement gives.
 #[cfg(windows)]
 #[allow(unsafe_code)] // SAFETY: stated at the call.
 pub fn report_paint(window: isize, microseconds: u64) -> bool {

@@ -539,6 +539,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             gui_context,
             chords: Arc::clone(&chords),
             frames: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(windows)]
+            last_cpu_ms: std::cell::Cell::new(0.0),
         };
         // The retrace clock rides the window's whole life, from before the
         // first frame to the drop that closes the editor - in a window this
@@ -832,13 +834,12 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         #[cfg(windows)]
         self.sync_keys();
         // The beat's cost, measured where it is actually paid: this thread,
-        // this frame, from the first tick to the last submitted command. No
-        // outside clock can name it — a host's stop watch around a poke also
-        // swallows the wake-up of this thread and whatever wait a submit pays
-        // behind other devices' queued GPU work, which follows the plan's
-        // order rather than this panel's drawing.
-        #[cfg(windows)]
-        let frame_begun = std::time::Instant::now();
+        // this frame, and named by the engine's own clock — what it drew,
+        // from after the surface acquire to the command submission. No
+        // outside clock can name it: a host's stop watch around a poke also
+        // swallows the wake-up of this thread and either of the swap
+        // chain's waits, and those waits are the driver admitting a frame
+        // at the host's beat, not this panel drawing.
         self.frame.tick()?;
         #[cfg(all(unix, not(target_os = "macos")))]
         self.paints.set(self.paints.get() + 1);
@@ -885,8 +886,7 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
                 // this frame's, never a stale one. A host pokes only what it
                 // stamped, so the latch is the whole filter.
                 if let Some(child) = pump_target(&self.window) {
-                    let microseconds =
-                        (frame_begun.elapsed().as_secs_f64() * 1_000_000.0).max(0.0) as u64;
+                    let microseconds = (self.frame.last_cpu_ms.get() * 1000.0).max(0.0) as u64;
                     nice_common::frame::report_paint(child, microseconds);
                 }
             } else {
@@ -1066,6 +1066,14 @@ struct FrameDriver<U: frost::Process + 'static> {
     chords: Arc<Chords>,
     /// Ticks answered, for `trace_frame`.
     frames: std::sync::atomic::AtomicU64,
+    /// Windows only: the CPU milliseconds the last tick that actually drew
+    /// cost — zero for one that skipped — taken from the engine's own clock
+    /// between surface acquire and command submission. A host-paced frame
+    /// wears this on the child window as its paint cost (see
+    /// [`nice_common::frame::report_paint`]): `tick` writes it, `draw`
+    /// reads it.
+    #[cfg(windows)]
+    last_cpu_ms: std::cell::Cell<f64>,
 }
 
 /// Whether the editor heartbeat lines are wanted. Read once: the variable is set
@@ -1219,6 +1227,11 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
     fn tick(&self) -> Result<(), HandlerError> {
         trace_frame(self.config.title, &self.frames);
         let Ok(mut guard) = self.engine.try_borrow_mut() else {
+            // Somebody else holds the engine — a size pump mid-frame. This
+            // tick drew nothing, and a frame that did nothing reports
+            // nothing rather than repeating the last one's cost.
+            #[cfg(windows)]
+            self.last_cpu_ms.set(0.0);
             return Ok(());
         };
         match guard.as_mut() {
@@ -1235,22 +1248,39 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
                             .map_err(|e| HandlerError::from_boxed(e.to_string().into()))?;
                         engine.embedded.replace_surface(fresh, engine.format);
                     }
+                    // The frame's cost, from the engine's own clock: what
+                    // it drew, with the swap chain's waits left out —
+                    // those are the driver admitting a frame, and the beat
+                    // that pays for them belongs to the host's meter, not
+                    // to this panel's name.
+                    #[cfg(windows)]
+                    self.last_cpu_ms.set(engine.embedded.last_frame_cpu_ms());
                     Ok(())
                 }
                 // SizeInvalid = zero-sized panel mid-collapse: nothing was
                 // ever presented, so there is nothing "lost"; `resize`
                 // resumes. Never surface it to baseview — a HandlerError
                 // tears the window down.
-                Err(FrameError::SizeInvalid) => Ok(()),
+                Err(FrameError::SizeInvalid) => {
+                    #[cfg(windows)]
+                    self.last_cpu_ms.set(0.0);
+                    Ok(())
+                }
                 // The device is gone: rebuild device+surface+scene wholesale;
                 // the baseview window itself is still alive.
                 Err(FrameError::DeviceLost) | Err(_) => {
+                    #[cfg(windows)]
+                    self.last_cpu_ms.set(0.0);
                     drop(guard);
                     *self.engine.borrow_mut() = None;
                     self.spawn_engine()
                 }
             },
-            None => self.spawn_engine(),
+            None => {
+                #[cfg(windows)]
+                self.last_cpu_ms.set(0.0);
+                self.spawn_engine()
+            }
         }
     }
 }
