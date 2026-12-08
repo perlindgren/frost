@@ -1,4 +1,5 @@
-//! Approximate UI-thread utilization and missed display-rate frame opportunities.
+//! Approximate UI-thread utilization, the pace the loop keeps, and missed
+//! display-rate frame opportunities.
 use std::{
     thread::ThreadId,
     time::{Duration, Instant},
@@ -15,6 +16,14 @@ pub(super) struct UiLoad {
     frame_period: Option<Duration>,
     rendering: bool,
     percent: Option<f64>,
+    /// Frames delivered per second, as a 0.5 s average of the real gaps
+    /// between drawn frames — what the display actually got, whatever the
+    /// refresh rate turned out to be.
+    fps: Option<f64>,
+    /// The published pair the label last showed — fps to the tenth, and
+    /// the late count — so relabelling happens when what the label says
+    /// moves, not on every drawn frame.
+    shown: Option<(f64, u64)>,
     late: u64,
     label: String,
 }
@@ -30,8 +39,10 @@ impl Default for UiLoad {
             frame_period: None,
             rendering: true,
             percent: None,
+            fps: None,
+            shown: None,
             late: 0,
-            label: "UI CPU — · Late@? —".into(),
+            label: "UI CPU — · — fps · Late@? —".into(),
         }
     }
 }
@@ -104,27 +115,45 @@ impl UiLoad {
     }
     pub(super) fn reset_frames(&mut self) {
         self.last_frame = None;
+        self.fps = None;
+        self.shown = None;
         self.late = 0;
         self.relabel();
     }
+    /// One drawn frame, at `now`: feeds both halves of the loop's public
+    /// health — the pace the display actually got, and the misses against
+    /// the rate it asked for. The gap between frames is the only honest
+    /// fps clock here: everything upstream of it is work, not delivery.
     pub(super) fn frame(&mut self, now: Instant) {
         if !self.rendering {
             return;
         }
-        let Some(period) = self.frame_period else {
-            self.last_frame = None;
-            return;
-        };
         if let Some(previous) = self.last_frame.replace(now)
             && let Some(gap) = now.checked_duration_since(previous)
-            && gap > period * 3 / 2
+            && gap.as_secs_f64() > 0.0
         {
-            // A 1.5-frame tolerance avoids treating normal pacing jitter as a
-            // miss. This estimates skipped slots, not hardware presentation.
-            let missed =
-                ((gap.as_secs_f64() / period.as_secs_f64()).round() as u64).saturating_sub(1);
-            self.late = self.late.saturating_add(missed);
-            self.relabel();
+            // A time-based average over the CPU sample's own 0.5 s window,
+            // so the pace settles like the share beside it and one dragged
+            // frame cannot swing the published number by itself.
+            let gap = gap.as_secs_f64();
+            let arrived = 1.0 / gap;
+            let step = (gap / SAMPLE_PERIOD.as_secs_f64()).min(1.0);
+            self.fps = Some(
+                self.fps
+                    .map_or(arrived, |held| held + step * (arrived - held)),
+            );
+            if let Some(period) = self.frame_period
+                && gap > period.as_secs_f64() * 1.5
+            {
+                // A 1.5-frame tolerance avoids treating normal pacing jitter as a
+                // miss. This estimates skipped slots, not hardware presentation.
+                let missed = ((gap / period.as_secs_f64()).round() as u64).saturating_sub(1);
+                self.late = self.late.saturating_add(missed);
+            }
+            let shown = ((self.fps.unwrap_or(0.0) * 10.0).round(), self.late);
+            if self.shown.replace(shown) != Some(shown) {
+                self.relabel();
+            }
         }
     }
     fn relabel(&mut self) {
@@ -132,16 +161,20 @@ impl UiLoad {
             Some(value) => format!("UI CPU {value:.1}%"),
             None => "UI CPU —".into(),
         };
+        let pace = match self.fps {
+            Some(fps) => format!("{fps:.1} fps"),
+            None => "— fps".into(),
+        };
         self.label = match self.refresh_millihertz {
             Some(rate) => {
                 let hz = format!("{:.3}", f64::from(rate) / 1000.0);
                 format!(
-                    "{cpu} · Late@{} {}",
+                    "{cpu} · {pace} · Late@{} {}",
                     hz.trim_end_matches('0').trim_end_matches('.'),
                     self.late
                 )
             }
-            None => format!("{cpu} · Late@? —"),
+            None => format!("{cpu} · {pace} · Late@? —"),
         };
     }
 
@@ -189,6 +222,23 @@ mod tests {
         assert_eq!(load.late, 1);
         load.frame(now + Duration::from_millis(118));
         assert_eq!(load.late, 3);
+    }
+    #[test]
+    fn publishes_the_pace_the_loop_actually_kept() {
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        load.set_refresh_rate(Some(60_000));
+        let period = load.frame_period.unwrap();
+        load.frame(now);
+        load.frame(now + period);
+        assert!(load.label().contains("60.0 fps"), "{}", load.label());
+        // Half the display's slots missed, sustained: the pace is a 0.5 s
+        // average, so it takes roughly that long of 30 fps frames before
+        // the label says 30 — one dragged frame alone never moves it far.
+        for i in 1..=120 {
+            load.frame(now + period * (1 + i * 2));
+        }
+        assert!(load.label().contains("30.0 fps"), "{}", load.label());
     }
     #[test]
     fn hidden_windows_do_not_accumulate_fake_misses_on_restore() {
