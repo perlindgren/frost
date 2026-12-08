@@ -875,18 +875,24 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         self.window.request_redraw();
         #[cfg(windows)]
         if !self.retrace_paced {
-            if !self.host_paced.get()
-                && pump_target(&self.window).is_some_and(nice_common::frame::host_paced)
-            {
-                self.host_paced.set(true);
-            }
-            if self.host_paced.get() {
+            // The mark is a fact about a window, never a promise: the
+            // child stamped at attach can be recreated under the
+            // belief, and a panel that keeps standing down for the
+            // vanished handle paints for nobody — its frame stays the
+            // colour of its background. So the belief is recomputed
+            // every frame from the child that exists now: marked, the
+            // beat owns the next ask; unmarked, the panel's own clock
+            // takes the next frame back.
+            let child = pump_target(&self.window);
+            let marked = child.is_some_and(nice_common::frame::host_paced);
+            self.host_paced.set(marked);
+            if marked {
                 // The beat answers back: the frame just painted wore its
                 // cost on the child, where the poking host will read it the
                 // moment its poke returns — synchronous, so the number is
                 // this frame's, never a stale one. A host pokes only what it
                 // stamped, so the latch is the whole filter.
-                if let Some(child) = pump_target(&self.window) {
+                if let Some(child) = child {
                     let microseconds = (self.frame.last_cpu_ms.get() * 1000.0).max(0.0) as u64;
                     nice_common::frame::report_paint(child, microseconds);
                 }

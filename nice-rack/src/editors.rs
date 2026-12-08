@@ -189,6 +189,13 @@ fn frame_is_sizing(_window: &Window) -> bool {
 #[derive(Default)]
 pub(crate) struct Windows {
     windows: BTreeMap<NodeId, Frame>,
+    /// The children the rack stamped with the host's beat mark at open —
+    /// the family's own panels. The mark lives on a window handle, and a
+    /// handle recreated under the stamp arrives unmarked; this ledger is
+    /// what tells `poke` to re-claim one of its own instead of leaving a
+    /// panel painted for a host that vanished — a white window nobody
+    /// owns. A third-party child never enters it and keeps its own clock.
+    stamped: std::collections::BTreeSet<NodeId>,
     pending: Vec<NodeId>,
     /// The editors the user is asking for, as this layer understands it.
     ///
@@ -449,8 +456,23 @@ impl Windows {
             let Some(child) = rack_window_input::plugin_child(&**window) else {
                 continue;
             };
-            if !nice_common::frame::host_paced(child) || nice_common::frame::paced_by_owner(child) {
+            if nice_common::frame::paced_by_owner(child) {
                 continue;
+            }
+            if !nice_common::frame::host_paced(child) {
+                // A third-party child was never stamped and keeps
+                // whatever clock its own host offers: stand down. But
+                // one of ours that lost the mark — the child recreated
+                // under the stamp — has its beat re-claimed here, on
+                // the handle that exists now, and is painted on this
+                // same frame: a panel that believes the host paces
+                // must never find an unmarked pair of hands, because
+                // it then paints for nobody and its frame stays the
+                // colour of its background.
+                if !cfg!(windows) || !self.stamped.contains(&id) {
+                    continue;
+                }
+                nice_common::frame::host_paces(child);
             }
             let begun = Instant::now();
             if rack_window_input::repaint_now(child) {
@@ -472,6 +494,7 @@ impl Windows {
             }
         }
         self.paints.retain(|id, _| self.windows.contains_key(id));
+        self.stamped.retain(|id| self.windows.contains_key(id));
     }
     /// What the beat last measured for one card's editor, aged to this
     /// instant: an editor whose feed stopped fades out of the bars within
@@ -823,6 +846,14 @@ impl Windows {
                                 let _ = window_position::unlock(&*window);
                             }
                         }
+                    }
+                    #[cfg(windows)]
+                    if rack_window_input::plugin_child(&*window).is_some() {
+                        // The open path stamped the beat mark at attach;
+                        // the ledger is what later tells `poke` this
+                        // child is the rack's own to re-mark should the
+                        // handle churn under the stamp.
+                        self.stamped.insert(id);
                     }
                     self.windows.insert(id, Frame::Winit(window));
                 }
