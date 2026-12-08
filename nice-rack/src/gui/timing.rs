@@ -2,11 +2,12 @@
 //! green is this card, amber is approaching the deadline, red is over budget.
 //! Where a frame budget is being carried, a second bar stands one step
 //! below the audio bar, clear of the card's face, stacking the way the
-//! DSP graph runs — green is the render work every card upstream has
-//! already spent by the time the chain reaches this one, amber is this
-//! plugin's own load, red is over budget — read against the retrace
-//! instead of the audio block. The master carries the whole chain's
-//! stack as green and the rack's own pass as amber.
+//! DSP graph runs — green is the render work the chain has already spent
+//! reaching this card, amber is this party's own load, red is over
+//! budget — read against the retrace instead of the audio block. The
+//! head of the chain is the `IN` card, wearing the rack's own canvas
+//! pass in amber; every bar downstream carries it in green, the `OUT`
+//! card ending the walk as the whole stack and nothing of its own.
 use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
@@ -39,11 +40,10 @@ pub(super) struct TimingMeter {
     /// the GUI twin of.
     pub editor_paint: Option<crate::editors::Paint>,
     /// The render work the chain has stacked upstream of this card — the
-    /// mean paints of every editor ahead of it in plan order, worn in
-    /// green on the bar below. `None` when no editor of this card has
-    /// been poked: an unopened editor stacks nothing and shows nothing.
-    /// The master carries the whole chain's stack here and wears its own
-    /// pass in amber — the card that owns the rack's output owns its cost.
+    /// rack's own pass at the head, then every editor ahead in plan
+    /// order, worn in green on the bar below. `None` only where no render
+    /// meter belongs. The master carries the whole chain's stack here and
+    /// has no amber of its own: the rack's cost is counted once, at `IN`.
     pub editor_incoming: Option<f64>,
     /// The UI loop's own health line — CPU share and display-rate misses,
     /// as the load meter words them — offered only to the master meter,
@@ -91,14 +91,21 @@ impl TimingMeter {
         self.live.then_some(self.value.total())
     }
     /// The stacked render load against the frame budget the display asked
-    /// for: the work every upstream card's editor has spent already, and
-    /// this card's own. `None` while no editor of this card has been
-    /// poked; fractions over 1.0 are real (a chain costing more than a
-    /// whole frame) and the meter says so in red.
+    /// for: the work the chain has spent reaching this card — the rack's
+    /// own pass at the head, every upstream editor's too — and this card's
+    /// own. `None` only where no render meter belongs at all; a card with
+    /// an unopened editor shows the chain's stack in green and no amber,
+    /// as the OUT card does. Fractions over 1.0 are real (a chain costing
+    /// more than a whole frame) and the meter says so in red.
     pub fn editor_fractions(&self, frame_ms: f64) -> Option<(f64, f64)> {
+        if self.editor_paint.is_none() && self.editor_incoming.is_none() {
+            return None;
+        }
         let frame = frame_ms.max(f64::EPSILON);
-        let own = self.editor_paint?.average_ms / frame;
-        Some((self.editor_incoming.unwrap_or(0.0) / frame, own))
+        Some((
+            self.editor_incoming.unwrap_or(0.0) / frame,
+            self.editor_paint.map_or(0.0, |p| p.average_ms) / frame,
+        ))
     }
     pub fn draw(
         &self,
@@ -194,23 +201,33 @@ impl TimingMeter {
         // above-bar meter averages over. "Editor" on a card, "All render"
         // on the master: the same ledger shape, one measured over one
         // panel's pokes and one over the whole GUI's drawn work.
-        let paint = self.editor_paint.map(|p| {
-            let total = if p.total_ms < 1000.0 {
-                format!("{:.0} ms", p.total_ms)
-            } else if p.total_ms < 60_000.0 {
-                format!("{:.1} s", p.total_ms / 1000.0)
-            } else {
-                format!("{:.1} min", p.total_ms / 60_000.0)
-            };
-            let stacked = self.editor_incoming.unwrap_or(0.0) + p.average_ms;
-            format!(
-                "Render paint: {:.2} ms avg · {:.0}% of frame · worst {:.1} ms · {total} over {} frames",
-                stacked,
-                100.0 * stacked / frame_ms.max(f64::EPSILON),
-                p.peak_ms,
-                p.frames
-            )
-        });
+        let paint = match (self.editor_paint, self.editor_incoming) {
+            (Some(p), incoming) => {
+                let total = if p.total_ms < 1000.0 {
+                    format!("{:.0} ms", p.total_ms)
+                } else if p.total_ms < 60_000.0 {
+                    format!("{:.1} s", p.total_ms / 1000.0)
+                } else {
+                    format!("{:.1} min", p.total_ms / 60_000.0)
+                };
+                let stacked = incoming.unwrap_or(0.0) + p.average_ms;
+                Some(format!(
+                    "Render paint: {:.2} ms avg · {:.0}% of frame · worst {:.1} ms · {total} over {} frames",
+                    stacked,
+                    100.0 * stacked / frame_ms.max(f64::EPSILON),
+                    p.peak_ms,
+                    p.frames
+                ))
+            }
+            // The OUT card's own line: nothing of its own to charge, so
+            // the chain's stack, arrived in full, is the whole story.
+            (None, Some(incoming)) => Some(format!(
+                "Render paint: {:.2} ms avg · {:.0}% of frame (all upstream)",
+                incoming,
+                100.0 * incoming / frame_ms.max(f64::EPSILON)
+            )),
+            (None, None) => None,
+        };
         let extra = u8::from(paint.is_some()) + u8::from(self.gui_line.is_some());
         let height = 52.0 + f32::from(extra) * 24.0;
         ctx.rectangle(tx, ty, half, height, nice_common::style::FLOAT, 0.9);

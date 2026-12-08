@@ -180,10 +180,9 @@ struct RackUi {
     /// twice, so a leftover meter can only ever read silence.
     wire_meters: std::collections::BTreeMap<(u64, bool), WireMeter>,
     timing_meters: std::collections::BTreeMap<NodeId, TimingMeter>,
-    /// The whole GUI's render work in one ledger: each drawn frame's
-    /// panel paints (the poke's sum) added to the rack's own canvas pass
-    /// — worn by the OUT card above its audio bar as the frame budget, so
-    /// the card that owns the rack's output owns the rack's whole cost.
+    /// The rack's own canvas pass, frame by frame: the cost every frame
+    /// carries before any plugin paints, worn in amber by the `IN` card
+    /// at the chain's head and joining every bar downstream in green.
     render_paint: crate::editors::Paint,
     /// Gain slider grab: `(plugin id — or `u64::MAX` for the master
     /// output — is_output, pointer height last frame)`. The drag is
@@ -3385,8 +3384,8 @@ impl Process for RackUi {
         self.windows.poke(&plan);
         // The rack's own share of the frame's drawing, timed from here to
         // the last drawn command at the bottom of this call — the amber
-        // the OUT card wears once the chain's green stack (every poked
-        // panel's reported paint) is added below it on the same bar.
+        // the `IN` card wears at the chain's head, every downstream bar
+        // carrying it onward in green.
         let own_begun = std::time::Instant::now();
         self.ui_load.poll();
         if let Some(window) = ctx.window() {
@@ -3417,13 +3416,18 @@ impl Process for RackUi {
         // by the load meter above and settled long before any card draws.
         let frame_ms = self.ui_load.frame_budget_ms();
         // The render meters stack along the chain, as the audio bar over
-        // each of them already does: every card's bar carries what the
-        // editors upstream have spent (green) plus its own load (amber),
-        // so a plugin moved later shows the room it arrived into and the
-        // whole chain's stack arrives, summed, on the OUT card — whose
-        // amber is then the rack's own pass, timed with the pokes this
-        // very frame. Plan order is the chain order; the sum walks it.
-        let mut stacked = 0.0_f64;
+        // each of them already does — and the chain starts at `IN`, which
+        // is exactly where the rack's own pass belongs: it is the work
+        // every frame carries before any plugin paints, worn amber on the
+        // IN card and joining every bar downstream as green. Each plugin
+        // adds its editor's reported paint in amber; the OUT card ends the
+        // walk carrying the whole stack in green and no amber of its own,
+        // for the rack's cost is counted once, at the head. Plan order is
+        // the chain order; the sum walks it.
+        let mut stacked = self.render_paint.average_ms;
+        let head = self.timing_meters.entry(INPUT_JACK).or_default();
+        head.editor_paint = Some(self.render_paint);
+        head.editor_incoming = Some(0.0);
         for card in &self.runtime.cards {
             if let Some(meter) = self.timing_meters.get_mut(&card.id) {
                 meter.editor_incoming = meter.editor_paint.map(|_| stacked);
@@ -3433,6 +3437,7 @@ impl Process for RackUi {
             }
         }
         if let Some(master) = self.timing_meters.get_mut(&NodeId(MASTER_WIRE_KEY)) {
+            master.editor_paint = None;
             master.editor_incoming = Some(stacked);
         }
         self.windows.probe_shell(ctx.window());
@@ -4217,11 +4222,15 @@ impl Process for RackUi {
         // The trim corner at the card's right edge keeps its own clicks,
         // exactly like the `OUT` card's: without this veto, opening the
         // dB editor would also grab the face and open the device page.
+        // The meter bars under the card keep theirs too — the head of the
+        // chain is drawn here, amber with the rack's own pass.
         let [in_gain_x, in_gain_y] = gain_center(input.x, layout.flow, true);
+        let in_timing_hover = hit(mouse, input.x, layout.flow - 58.0, CARD_WIDTH / 2.0, 9.0);
         if clicked
             && in_hover
             && self.drag.is_none()
             && !hit(mouse, in_gain_x, in_gain_y, GAIN_HALF_W, GAIN_HALF_H)
+            && !in_timing_hover
         {
             self.settings_page = true;
             self.settings_scope = card_page_scope(PageScope::Input, cfg!(windows));
@@ -4289,6 +4298,25 @@ impl Process for RackUi {
                 stub_color(self.wire_meters.get(&input_key), gate, wire),
                 0.25,
             );
+            // The head of the render chain: nothing has arrived, and the
+            // amber is the rack's own canvas pass — the cost every frame
+            // carries before the first plugin paints, counted here once
+            // and carried green by every bar downstream. Hovering opens
+            // the same render line the rest of the chain wears.
+            if let Some(meter) = self.timing_meters.get(&INPUT_JACK) {
+                meter.draw(
+                    ctx,
+                    &self.font,
+                    [input.x, layout.flow],
+                    CARD_WIDTH,
+                    in_timing_hover
+                        && self.drag.is_none()
+                        && self.choosing.is_none()
+                        && self.overlay.is_none()
+                        && self.gain_edit.is_none(),
+                    self.ui_load.frame_budget_ms(),
+                );
+            }
         }
         // The wire arrives from the rack's `IN` card's own stub. The run
         // into the `OUT` card is the master wire, whoever it last passed
@@ -5399,22 +5427,17 @@ impl Process for RackUi {
         if let Some(id) = self.overlay {
             self.draw_parameters(ctx, id, overlay_clicked, down);
         }
-        // The OUT card's amber: the rack's own pass, timed from just after
-        // the pokes to the last drawn command here. The bar it rides on
-        // already carries the chain's green stack from every card's own
-        // ledger, so the master's two shares together are the whole GUI's
-        // render work, each measured by the party that paid it. The
-        // present still follows this call (frost's, after `process`
-        // returns) and is the one part of a frame no in-process clock can
-        // price: a GPU or display that outlasts every share here shows up
-        // as missed retraces in the `Late@` row of the same tooltip.
-        // Fed after the draw, read by next frame's.
+        // The rack's own pass, timed from just after the pokes to the last
+        // drawn command here — the cost the `IN` card wears in amber as
+        // the frame's starting one, and which every bar downstream then
+        // carries in green, counted once. The present still follows this
+        // call (frost's, after `process` returns) and is the one part of a
+        // frame no in-process clock can price: a GPU or display that
+        // outlasts every share here shows up as missed retraces in the
+        // `Late@` row of the OUT card's tooltip. Fed after the draw, read
+        // by next frame's head bar.
         self.render_paint
             .observe(own_begun.elapsed().as_secs_f64() * 1000.0);
-        self.timing_meters
-            .entry(NodeId(MASTER_WIRE_KEY))
-            .or_default()
-            .editor_paint = Some(self.render_paint);
     }
 }
 
