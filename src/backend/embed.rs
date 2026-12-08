@@ -279,6 +279,22 @@ impl<P: Process> Embedded<P> {
             // it arrives, and from this frame no chain call this engine
             // makes happens on the host's thread again.
             frost.want_desk();
+            // And the same law asked of the device itself. A desk
+            // reconfigures its chain while the engine beside it keeps
+            // submitting, and wgpu's answer to that collision is a
+            // validation error raised through the device's uncaptured
+            // sink — which by default panics, on whatever thread the
+            // configure ran on. A panic is not something a guest may
+            // hand a host, and certainly not on the thread whose only
+            // duty is the chain: it would kill the presenter and leave
+            // the panel frozen at its last frame. The desk's own
+            // quiesce protocol keeps the collision rare; this keeps a
+            // rare loss fatal to nothing. The error is said aloud, the
+            // chain stays unconfigured, and the desk tries again on its
+            // next pass.
+            device.on_uncaptured_error(std::sync::Arc::new(move |error| {
+                log::error!("frost: wgpu error on the desk's device: {error}");
+            }));
         }
         frost.attach_surface(surface, surface_format, physical, scale_factor);
         Self {

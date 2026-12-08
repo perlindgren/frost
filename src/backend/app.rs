@@ -3772,6 +3772,13 @@ impl<P: Process> Frost<P> {
         }
         let t_acquire = now_millis();
         let desk_mode = self.desk.is_some();
+        if desk_mode && self.desk.as_ref().is_some_and(desk::Desk::quiesced) {
+            // The desk is rebuilding the chain and asked for a quiet
+            // device: a beat that lands mid-rebuild is dropped exactly
+            // like a beat whose acquire came back empty, and the next
+            // one submits again once the stand-down ends.
+            return;
+        }
         let output = if desk_mode {
             // No acquire: the frame will draw into the offscreen buffer
             // and the desk will carry it to the display, paying the

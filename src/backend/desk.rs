@@ -40,13 +40,21 @@
 //!   frame side last finished — so whatever the chain still asks of it
 //!   (a reconfigure's wait for idle, a driver that paces anyway) has
 //!   nowhere else to leak to.
+//! - *The device goes quiet for a rebuild.* `Surface::configure` waits
+//!   for the queue to drain, and wgpu's DX12 backend turns a submission
+//!   that lands during that wait into a validation error — a panic at
+//!   the default sink, on this thread, which would kill the presenter.
+//!   So a rebuild stamps a brief stand-down on the shared clock, the
+//!   frame side answers it by dropping the beat instead of submitting
+//!   one, and the stamp's expiry makes the promise self-healing: a desk
+//!   that dies mid-rebuild starves no painter forever.
 //!
 //! The desk is opt-in per surface. A frost app that owns its window keeps
 //! its inline present — its wait is its clock, and an experiment must
 //! earn its keep before it replaces a working one.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
@@ -173,7 +181,40 @@ pub(crate) struct Desk {
     /// side reads it after its frame and starts the host's rebuild
     /// dance, same as before.
     lost: Arc<AtomicBool>,
+    /// The quiesce stamp: an expiry instant (millis since the epoch)
+    /// during which the frame side must not submit, because the desk is
+    /// rebuilding the chain. `Surface::configure` waits for the device
+    /// to go quiet, and wgpu's DX12 backend answers a submission that
+    /// lands during that wait with a validation error — raised by
+    /// default as a panic on the desk's own thread. The desk shares one
+    /// device with the frame side, and the frame side submits every
+    /// beat, so a reconfigure racing a live stream is the rule, not the
+    /// exception — every first-open storm is one. The stamp is an
+    /// expiry rather than a flag so the protocol is self-healing: if
+    /// this thread dies for any reason, the frame side resumes on its
+    /// own after the expiry and no panel is starved by a dead promise.
+    quiesce: Arc<AtomicU64>,
 }
+
+/// Whether a quiesce stamp currently holds: set, unexpired. Pure, so
+/// the self-healing law is testable without a display.
+fn quiesce_active(stamp_ms: u64, now_ms: u64) -> bool {
+    stamp_ms != 0 && now_ms < stamp_ms
+}
+
+/// Millis since the epoch, the clock both ends of the quiesce stamp read.
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// How long a quiesce stamp stays credible: long enough to outlast a
+/// chain rebuild (buffer frees and creates answer in milliseconds),
+/// short enough that a desk which dies mid-rebuild starves nobody for
+/// more than a blink.
+const QUIESCE_MS: u64 = 250;
 
 impl Desk {
     /// Start the desk over `surface`, configured at `width`x`height` (zero
@@ -192,6 +233,8 @@ impl Desk {
         let (tx, rx) = channel();
         let lost = Arc::new(AtomicBool::new(false));
         let lost_thread = Arc::clone(&lost);
+        let quiesce = Arc::new(AtomicU64::new(0));
+        let quiesce_thread = Arc::clone(&quiesce);
         let join = std::thread::Builder::new()
             .name("frost-present".into())
             .spawn(move || {
@@ -203,6 +246,7 @@ impl Desk {
                     size,
                     config,
                     lost_thread,
+                    quiesce_thread,
                 )
             })
             .expect("spawn frost-present");
@@ -210,7 +254,17 @@ impl Desk {
             tx: Some(tx),
             join: Some(join),
             lost,
+            quiesce,
         }
+    }
+
+    /// Whether the frame side must not submit right now, because the
+    /// desk is rebuilding the chain and wgpu requires a quiet device
+    /// while it does. A frame answered by skipping is the cost: one
+    /// missed beat per chain rebuild, against a panic where a race
+    /// lost it before.
+    pub(crate) fn quiesced(&self) -> bool {
+        quiesce_active(self.quiesce.load(Ordering::Acquire), epoch_ms())
     }
 
     /// Post a finished frame. Never blocks: the channel is unbounded and
@@ -249,6 +303,10 @@ impl Desk {
 
 impl Drop for Desk {
     fn drop(&mut self) {
+        // Whatever the thread was last promising the frame side, this
+        // desk is gone; take the promise back rather than let the
+        // expiry stand as a reason to drop frames until it lapses.
+        self.quiesce.store(0, Ordering::Release);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(DeskMsg::Stop);
         }
@@ -265,6 +323,11 @@ impl Drop for Desk {
 /// the display, and hold whatever the display makes it wait for —
 /// here, on the thread whose whole purpose is the chain, and nowhere
 /// that drew a frame.
+// The parameter list is the thread's whole world handed over at spawn:
+// the channel, the shared device and queue, the chain it owns, the size
+// and law it starts with, and the two words the frame side reads back.
+// A struct around them would rename nothing that matters.
+#[allow(clippy::too_many_arguments)]
 fn run(
     rx: Receiver<DeskMsg>,
     device: Device,
@@ -273,6 +336,7 @@ fn run(
     mut size: (u32, u32),
     config: DeskConfig,
     lost: Arc<AtomicBool>,
+    quiesce: Arc<AtomicU64>,
 ) {
     let mut inbox = Inbox::default();
     // Whether the chain is configured and may be asked for a texture.
@@ -368,7 +432,22 @@ fn run(
             // Vulkan the image count clamps to the supported maximum —
             // so the chain never holds a poster at the door.
             chain.desired_maximum_frame_latency = u32::MAX;
+            // `configure` waits for the device to go quiet, and wgpu's
+            // DX12 backend answers a submission that lands during that
+            // wait with a validation error — reported, by the default
+            // sink, as a panic on this thread, which would kill the
+            // presenter and leave the panel frozen at its last frame.
+            // So ask the frame side to stand down (a stand-down with an
+            // expiry, so this thread dying cannot starve the painter),
+            // give the in-flight scene submissions their moment to
+            // retire, and rebuild. Whatever configure makes of it —
+            // the embedded engine's error sink logs a loss instead of
+            // panicking, and the failed chain simply stays unconfigured
+            // for the next pass — the stand-down ends here.
+            quiesce.store(epoch_ms().saturating_add(QUIESCE_MS), Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(2));
             surface.0.configure(&device, &chain);
+            quiesce.store(0, Ordering::Release);
             configured = true;
         }
         // The burst: acquire, blit, submit, present, back to the wait
@@ -436,6 +515,8 @@ fn run(
             }
         }
     }
+    // No stand-down outlives the thread that asked for it.
+    quiesce.store(0, Ordering::Release);
     // The surface goes here, on this thread, before the cloned device
     // this thread holds drops with the function's scope.
     drop(surface);
@@ -450,6 +531,31 @@ mod tests {
     // them: the sorting law is the part with opinions, and the two
     // payload-carrying slots each hold one line (`= Some(…)`) with none
     // to check. The live proof of those is the probe rack itself.
+
+    /// The self-healing law of the quiesce stamp: it holds while fresh
+    /// (the desk is rebuilding and the frame side must not submit), and
+    /// it lapses on its own if the desk dies mid-rebuild — a dead
+    /// presenter must never be a reason to stop painting forever.
+    #[test]
+    fn a_quiesce_holds_while_fresh_and_lapses_when_the_desk_dies() {
+        assert!(!quiesce_active(0, 1_000), "no stamp, no stand-down");
+        assert!(
+            quiesce_active(1_200, 1_000),
+            "a stamp expiring in the future holds the frame side"
+        );
+        assert!(
+            quiesce_active(1_001, 1_000),
+            "one millisecond of promise is still a promise"
+        );
+        assert!(
+            !quiesce_active(1_000, 1_000),
+            "at the expiry instant the frame side is free again"
+        );
+        assert!(
+            !quiesce_active(999, 1_000),
+            "a stamp left behind by a dead desk lapses and starves nobody"
+        );
+    }
 
     #[test]
     fn a_resize_burst_coalesces_to_the_newest_size() {
