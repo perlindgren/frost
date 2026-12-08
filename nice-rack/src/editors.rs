@@ -150,6 +150,27 @@ impl Paint {
     }
 }
 
+/// What one poke's measurement means, given who is answering and who has
+/// answered before: the panel's own microseconds when they arrive, the
+/// dispatch's wall clock only for a panel built before the arrangement, and
+/// deliberate silence — no sample at all, aging alone tells the story — for
+/// a panel that knows the contract but cannot show it this frame because
+/// its child handle is mid-recreation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sample {
+    Reported(f64),
+    Wall(f64),
+    Silence,
+}
+
+fn paint_sample(keeps_contract: bool, reported: Option<u64>, wall_ms: f64) -> Sample {
+    match reported {
+        Some(microseconds) => Sample::Reported(microseconds as f64 / 1000.0),
+        None if keeps_contract => Sample::Silence,
+        None => Sample::Wall(wall_ms),
+    }
+}
+
 /// The frames the beat visits, in dispatch order: the plan's own order
 /// first — a panel then always paints after every panel upstream of it, so
 /// the per-card paint times read like the chain's own timing strip, in the
@@ -196,6 +217,16 @@ pub(crate) struct Windows {
     /// panel painted for a host that vanished — a white window nobody
     /// owns. A third-party child never enters it and keeps its own clock.
     stamped: std::collections::BTreeSet<NodeId>,
+    /// The editors that have answered the paint arrangement at least once —
+    /// panels that demonstrably know the contract, as opposed to ones built
+    /// before it existed. The distinction decides what a silent frame means:
+    /// for a contract-keeping panel, silence is the child handle mid-churn
+    /// (a recreate wipes the property with it), and the wall-clock stand-in
+    /// would feed the ledger the panel-thread wake-up and the swap chain's
+    /// waits — the very time the contract exists to exclude — poisoning an
+    /// EMA that should hold nothing but paint. For a panel that has never
+    /// answered, the stand-in is all there is to read.
+    contract_keeping: std::collections::BTreeSet<NodeId>,
     pending: Vec<NodeId>,
     /// The editors the user is asking for, as this layer understands it.
     ///
@@ -485,16 +516,34 @@ impl Windows {
                 // thread and the swap chain's waits as well, whatever the
                 // driver happened to be admitting — stands in only for a
                 // panel built before the arrangement, which answered
-                // nothing.
-                let ms = match nice_common::frame::last_paint(child) {
-                    Some(microseconds) => microseconds as f64 / 1000.0,
-                    None => begun.elapsed().as_secs_f64() * 1000.0,
-                };
-                self.paints.entry(id).or_default().observe(ms);
+                // nothing. `contract_keeping` is what makes *only* true:
+                // a panel that has answered once goes silent only when its
+                // handle is mid-churn, and such a frame is skipped rather
+                // than measured by this stand-in.
+                let keeps = self.contract_keeping.contains(&id);
+                match paint_sample(
+                    keeps,
+                    nice_common::frame::last_paint(child),
+                    begun.elapsed().as_secs_f64() * 1000.0,
+                ) {
+                    Sample::Reported(ms) => {
+                        // A panel that answers is a panel that knows the
+                        // arrangement: from now on its stand-in is retired,
+                        // whatever the next frame does.
+                        self.contract_keeping.insert(id);
+                        self.paints.entry(id).or_default().observe(ms);
+                    }
+                    Sample::Wall(ms) => self.paints.entry(id).or_default().observe(ms),
+                    // No news beats false news: the mean keeps aging, and
+                    // an aging mean says *quiet* rather than *expensive*.
+                    Sample::Silence => {}
+                }
             }
         }
         self.paints.retain(|id, _| self.windows.contains_key(id));
         self.stamped.retain(|id| self.windows.contains_key(id));
+        self.contract_keeping
+            .retain(|id| self.windows.contains_key(id));
     }
     /// What the beat last measured for one card's editor, aged to this
     /// instant: an editor whose feed stopped fades out of the bars within
@@ -1801,6 +1850,37 @@ mod tests {
         assert_eq!(paint.peak_ms, 3.0, "a worst frame is never forgotten");
         assert_eq!(paint.total_ms, 4.0);
         assert_eq!(paint.frames, 2);
+    }
+    /// The stand-in clause: a panel that has answered the arrangement once is
+    /// never measured by the dispatch's wall clock again — a silent frame
+    /// from it means a child handle mid-recreation, and the wall clock there
+    /// carries the panel thread's wake-up and the swap chain's waits, which
+    /// is how a first-open churn fed multi-millisecond "paints" to a panel
+    /// whose real work was 0.4 ms. A panel that has never answered is one
+    /// built before the arrangement, and the wall clock is all it can say.
+    #[test]
+    fn a_panel_that_knows_the_contract_is_never_measured_by_the_stand_in() {
+        use super::{Sample, paint_sample};
+        assert_eq!(
+            paint_sample(false, Some(443), 12.0),
+            Sample::Reported(0.443),
+            "the panel's own number outranks everything"
+        );
+        assert_eq!(
+            paint_sample(true, Some(443), 12.0),
+            Sample::Reported(0.443),
+            "and answers from a recreated handle read the same as any other"
+        );
+        assert_eq!(
+            paint_sample(true, None, 12.0),
+            Sample::Silence,
+            "mid-churn silence from a known panel is no news, not expensive news"
+        );
+        assert_eq!(
+            paint_sample(false, None, 12.0),
+            Sample::Wall(12.0),
+            "a panel built before the arrangement is still measured somehow"
+        );
     }
     /// The museum clause: a mean nobody is feeding must leave the bar,
     /// not stand there as news — the frozen first-open average wearing
