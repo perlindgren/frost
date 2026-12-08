@@ -3970,9 +3970,10 @@ impl Process for RackUi {
                     "UI CPU: this thread, including editor callbacks; 100% = one core.",
                     "0.5 s average; excludes sleeping, GPU and other threads.",
                     "fps: frames this window delivered per second, over the same 0.5 s.",
-                    "Late@Hz: frames late against the beat as the frames prove it —",
-                    "a display running past its reported rate is read at the faster one.",
-                    "Resets on display/rate changes; includes scheduling delays, not xruns.",
+                    "Late@Hz: slots missed in the last half second, against the beat",
+                    "the frames prove — a display past its reported rate is read at",
+                    "the faster one. A healed stall goes dark; a slept frame is no",
+                    "miss. Includes scheduling delays, not xruns.",
                 ];
                 let half = (w / 2.0 - 12.0).min(245.0);
                 let widest = lines

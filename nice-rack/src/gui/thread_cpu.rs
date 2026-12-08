@@ -1,5 +1,5 @@
-//! Approximate UI-thread utilization, the pace the loop keeps, and missed
-//! display-rate frame opportunities.
+//! Approximate UI-thread utilization, the pace the loop keeps, and the
+//! display-rate frame opportunities it missed within the last beat window.
 use std::{
     thread::ThreadId,
     time::{Duration, Instant},
@@ -17,6 +17,14 @@ const BEAT_FLOOR: Duration = Duration::from_micros(500);
 const BEAT_WINDOW: usize = 32;
 /// The number of gaps the median needs before it is a beat at all.
 const BEAT_MIN: usize = 8;
+/// The most one gap may charge to the late count. A gap of more than this
+/// many slots is one story — the loop lost the beat — and not 119 of them:
+/// a loop that slept between frames (nothing was owed, nothing was turned
+/// down) used to bill the whole length of its sleep as missed retraces, so
+/// a healthy 60 fps loop watched a healthy header climb for hours after a
+/// few editor opens and drags. The stall still reads, at its worst honest
+/// size, and then heals like every other meter.
+const LATE_CHARGE_CAP: u64 = 8;
 
 pub(super) struct UiLoad {
     last_poll: Option<Instant>,
@@ -50,7 +58,12 @@ pub(super) struct UiLoad {
     /// the median law can prove a beat after the pace has already settled,
     /// and a proven beat the label never admits is a header that lies.
     shown: Option<((f64, u64), Option<u32>)>,
+    /// Slots missed across the last full window of gaps — the same thirty
+    /// frames the beat is read from, so a stall that heals goes dark in
+    /// half a second instead of wearing its history forever.
     late: u64,
+    /// Each windowed gap's own charge, so `late` can forget in step.
+    charges: std::collections::VecDeque<u64>,
     label: String,
 }
 impl Default for UiLoad {
@@ -69,6 +82,7 @@ impl Default for UiLoad {
             fps: None,
             shown: None,
             late: 0,
+            charges: std::collections::VecDeque::new(),
             label: "UI CPU — · — fps · Late@? —".into(),
         }
     }
@@ -159,16 +173,18 @@ impl UiLoad {
         Some(gaps[gaps.len() / 2])
     }
     /// One inter-frame gap: too fast for any retrace, it is reconfigure
-    /// noise and the window never sees it; otherwise it joins the window,
+    /// noise and the window never sees it — the answer says so, and the
+    /// gap earns no late charge either; otherwise it joins the window,
     /// whose median the beat is read from.
-    fn observe_gap(&mut self, gap: Duration) {
+    fn observe_gap(&mut self, gap: Duration) -> bool {
         if gap < BEAT_FLOOR {
-            return;
+            return false;
         }
         if self.beats.len() == BEAT_WINDOW {
             self.beats.pop_front();
         }
         self.beats.push_back(gap);
+        true
     }
     /// The frame the loop actually got, in milliseconds: the reciprocal of
     /// the delivered rate the header publishes — what winit and the present
@@ -204,12 +220,15 @@ impl UiLoad {
         self.fps = None;
         self.shown = None;
         self.late = 0;
+        self.charges.clear();
         self.relabel();
     }
     /// One drawn frame, at `now`: feeds both halves of the loop's public
     /// health — the pace the display actually got, and the misses against
-    /// the rate it asked for. The gap between frames is the only honest
-    /// fps clock here: everything upstream of it is work, not delivery.
+    /// the rate it asked for, kept over the same window as the beat so a
+    /// healed stall goes dark within half a second. The gap between frames
+    /// is the only honest fps clock here: everything upstream of it is
+    /// work, not delivery.
     pub(super) fn frame(&mut self, now: Instant) {
         if !self.rendering {
             return;
@@ -221,7 +240,7 @@ impl UiLoad {
             // A time-based average over the CPU sample's own 0.5 s window,
             // so the pace settles like the share beside it and one dragged
             // frame cannot swing the published number by itself.
-            self.observe_gap(gap);
+            let recorded = self.observe_gap(gap);
             let gap = gap.as_secs_f64();
             let arrived = 1.0 / gap;
             let step = (gap / SAMPLE_PERIOD.as_secs_f64()).min(1.0);
@@ -229,13 +248,24 @@ impl UiLoad {
                 self.fps
                     .map_or(arrived, |held| held + step * (arrived - held)),
             );
-            if let Some(period) = self.effective_period()
-                && gap > period.as_secs_f64() * 1.5
-            {
-                // A 1.5-frame tolerance avoids treating normal pacing jitter as a
-                // miss. This estimates skipped slots, not hardware presentation.
-                let missed = ((gap / period.as_secs_f64()).round() as u64).saturating_sub(1);
-                self.late = self.late.saturating_add(missed);
+            if recorded {
+                // A 1.5-frame tolerance avoids treating normal pacing jitter
+                // as a miss, and the cap refuses to bill a sleep at its full
+                // length: a frame that was never owed was not a slot the
+                // display offered and the loop turned down.
+                let missed = self
+                    .effective_period()
+                    .filter(|period| gap > period.as_secs_f64() * 1.5)
+                    .map_or(0, |period| {
+                        ((gap / period.as_secs_f64()).round() as u64)
+                            .saturating_sub(1)
+                            .min(LATE_CHARGE_CAP)
+                    });
+                self.late += missed;
+                self.charges.push_back(missed);
+                while self.charges.len() > BEAT_WINDOW {
+                    self.late -= self.charges.pop_front().unwrap_or(0);
+                }
             }
             let rate = self
                 .effective_period()
@@ -258,7 +288,9 @@ impl UiLoad {
         // The `Late@` rate is the beat the misses are counted against —
         // the queried refresh corrected down by the pace the frames mostly
         // keep, so a display running at its ceiling while its query
-        // reports its floor is billed, and read, at its ceiling.
+        // reports its floor is billed, and read, at its ceiling. The count
+        // beside it is the misses of the last full window: what the loop
+        // is losing now, not what it has ever lost.
         self.label = match self
             .effective_period()
             .map(|period| 1.0_f64 / period.as_secs_f64())
@@ -319,6 +351,47 @@ mod tests {
         assert_eq!(load.late, 1);
         load.frame(now + Duration::from_millis(118));
         assert_eq!(load.late, 3);
+    }
+    #[test]
+    fn a_stall_that_heals_goes_dark_within_a_window() {
+        // The field complaint this law answers: a header whose Late count
+        // only ever grew, watched climbing for hours on a loop delivering
+        // a clean 60 fps — misses as lifetime history read as the present
+        // tense. A stall is news about the last half second; once the beat
+        // keeps, the meter must say so.
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        load.set_refresh_rate(Some(60_000));
+        let period = load.frame_period.unwrap();
+        load.frame(now);
+        load.frame(now + period * 3);
+        assert_eq!(load.late, 2);
+        for i in 4..40 {
+            load.frame(now + period * i);
+        }
+        assert_eq!(load.late, 0);
+        assert!(load.label().contains("Late@60 0"), "{}", load.label());
+    }
+    #[test]
+    fn a_sleeping_loop_charges_one_hitch_not_the_length_of_its_sleep() {
+        // Two seconds without a drawn frame — nothing owed, nothing turned
+        // down — then the beat resumes. Before the cap this gap billed 119
+        // misses of a beat the display never offered the sleeping loop,
+        // and a starting rack's editor opens and drags wound the header up
+        // with nothing wrong in the frames it did draw.
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        load.set_refresh_rate(Some(60_000));
+        let period = load.frame_period.unwrap();
+        load.frame(now);
+        load.frame(now + Duration::from_secs(2));
+        assert_eq!(load.late, LATE_CHARGE_CAP);
+        // And even that one hitch is recent news only. The window holds
+        // thirty-two gaps, so the thirty-third honest frame buries it.
+        for i in 1..34 {
+            load.frame(now + Duration::from_secs(2) + period * i);
+        }
+        assert_eq!(load.late, 0);
     }
     #[test]
     fn publishes_the_pace_the_loop_actually_kept() {
