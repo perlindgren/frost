@@ -2910,33 +2910,23 @@ impl RackUi {
             format!("{name} {side} wire is closed again")
         };
     }
-    /// Whether the meter at `pos` is red. Every wire the rack carries has a
-    /// meter from the frame its card appeared, so a stub that has never been
-    /// clicked can be red here and owes an acknowledgement like any other;
-    /// only a wire that is gone has no meter to ask.
-    fn meter_clipping(&self, pos: MeterPos) -> bool {
-        match pos {
-            MeterPos::MasterIn => self.input.clipping(),
-            MeterPos::MasterOut => self.output.clipping(),
-            MeterPos::Wire(id, side) => self
-                .wire_meters
-                .get(&(id, side))
-                .is_some_and(|wire| wire.clipping()),
-        }
-    }
     /// Acknowledge a clip: the meter clicked goes back to its resting colour
     /// and so does every meter downstream of it, which is the rule for a rack
     /// rather than for a meter — a clip three stages upstream has already been
     /// measured again by everything after it, and clearing one of them by hand
     /// while the rest stay red would describe a signal that no longer exists.
     ///
-    /// A click on a meter that is *not* red acknowledges nothing: there is
-    /// nothing there to report, and wiping the rack's downstream reports to
-    /// open a fresh meter would hide a clip nobody has read.
+    /// The click is the read, wherever it lands and whether or not the meter
+    /// clicked is itself red. An older law required the clicked meter to be
+    /// red — a guard against wiping unread reports when a meter was merely
+    /// opened — but it made the rack unusable in its most ordinary weather:
+    /// once the head of a hot stretch had cleared, every click there was a
+    /// silent no-op, and the reds further along could not be reached from
+    /// anywhere the operator's hand naturally went. A deliberate click at a
+    /// point on the chain now says *this report is retired from here on*;
+    /// what it cannot retire is the signal — a clip that is still live
+    /// re-latches every meter the click cleared, immediately and honestly.
     fn acknowledge_clip(&mut self, clicked: MeterPos) {
-        if !self.meter_clipping(clicked) {
-            return;
-        }
         let covered = acknowledged(clicked, &groups(&self.runtime.cards));
         for pos in covered {
             match pos {
