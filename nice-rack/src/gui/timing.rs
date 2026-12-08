@@ -386,10 +386,9 @@ mod tests {
         assert_eq!(meter.editor_fractions(8.0), None);
         meter.editor_incoming = Some(2.0);
         assert_eq!(meter.editor_fractions(8.0), Some((0.25, 0.0)));
-        meter.editor_paint = Some(crate::editors::Paint {
-            average_ms: 1.0,
-            ..Default::default()
-        });
+        let mut paint = crate::editors::Paint::default();
+        paint.average_ms = 1.0;
+        meter.editor_paint = Some(paint);
         assert_eq!(meter.editor_fractions(8.0), Some((0.25, 0.125)));
     }
 }

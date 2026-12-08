@@ -3527,7 +3527,7 @@ impl Process for RackUi {
                 }
             }
             self.timing_meters.entry(card.id).or_default().editor_paint =
-                self.windows.paint(card.id).copied();
+                self.windows.paint(card.id);
             self.timing_meters.entry(card.id).or_default().tick(
                 sample,
                 dt,

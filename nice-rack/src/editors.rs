@@ -94,17 +94,32 @@ fn pump_trace(line: &str) {
 /// says so in the header's own numbers; a panel built before the
 /// arrangement answers nothing, and the call's wall clock, which carries
 /// those waits, stands in. `average_ms` is a frame-to-frame mean (first
-/// paint starts it, each later one pulls it a tenth of the way), which is
-/// the number worth wearing on the card; `total_ms` and `frames` are the
-/// accumulated render time behind it, and `peak_ms` the worst beat since
-/// the editor opened.
+/// paint starts it, each later one pulls it a tenth of the way) *as of the
+/// last frame that answered* — a mean with no fresh sample is a history
+/// book, and the card must not wear one as news, so [`Self::aged`] fades
+/// what a reader sees by a half-life of rest: a feed that stops visibly
+/// darkens out of the bar within a second instead of holding, frozen,
+/// whatever the last poke happened to measure (and the first frames of an
+/// editor are dear — pipelines, atlases, fonts — so a frozen mean is dear
+/// too). `total_ms` and `frames` are the accumulated render time behind
+/// it, and `peak_ms` the worst beat since the editor opened: history, in
+/// the tooltip's words, honestly kept.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Paint {
     pub average_ms: f64,
     pub peak_ms: f64,
     pub total_ms: f64,
     pub frames: u64,
+    /// When a poke last heard from this editor. `None` only before the
+    /// first sample, when there is nothing yet to age.
+    seen: Option<std::time::Instant>,
 }
+
+/// What a rest of one half-life costs the displayed mean: halved. A
+/// poke that misses a frame or two (a border held, a claim of ownership
+/// for a beat) barely moves it; a feed that has truly stopped goes dark
+/// in seconds.
+const PAINT_REST_HALF_LIFE: f64 = 0.5;
 
 impl Paint {
     /// One measured paint. Kept apart from the Win32 calls so the ledger's
@@ -118,6 +133,20 @@ impl Paint {
         self.peak_ms = self.peak_ms.max(ms);
         self.total_ms += ms;
         self.frames += 1;
+        self.seen = Some(std::time::Instant::now());
+    }
+    /// The mean as it deserves to be read at `now`: untouched while the
+    /// feed ran at this instant, halved for every half-life of silence
+    /// since. The accumulations ride out untouched — they are what they
+    /// are, and say when they were.
+    pub(crate) fn aged(&self, now: std::time::Instant) -> f64 {
+        match self.seen {
+            Some(seen) if self.frames > 0 => {
+                let rest = now.saturating_duration_since(seen).as_secs_f64();
+                self.average_ms * 0.5f64.powf(rest / PAINT_REST_HALF_LIFE)
+            }
+            _ => self.average_ms,
+        }
     }
 }
 
@@ -444,10 +473,13 @@ impl Windows {
         }
         self.paints.retain(|id, _| self.windows.contains_key(id));
     }
-    /// What the beat measured for one card's editor, if that editor has
-    /// ever painted inline.
-    pub fn paint(&self, id: NodeId) -> Option<&Paint> {
-        self.paints.get(&id)
+    /// What the beat last measured for one card's editor, aged to this
+    /// instant: an editor whose feed stopped fades out of the bars within
+    /// a second or two rather than wearing its last sample forever.
+    pub fn paint(&self, id: NodeId) -> Option<Paint> {
+        let mut paint = *self.paints.get(&id)?;
+        paint.average_ms = paint.aged(std::time::Instant::now());
+        Some(paint)
     }
     /// Whether the rack owes some hosted editor its beat. Only the beat's
     /// absence should ever stop the canvas from drawing (see
@@ -1738,5 +1770,24 @@ mod tests {
         assert_eq!(paint.peak_ms, 3.0, "a worst frame is never forgotten");
         assert_eq!(paint.total_ms, 4.0);
         assert_eq!(paint.frames, 2);
+    }
+    /// The museum clause: a mean nobody is feeding must leave the bar,
+    /// not stand there as news — the frozen first-open average wearing
+    /// an idle card's amber for minutes is the lie this retires.
+    #[test]
+    fn a_rest_from_pokes_fades_the_mean_instead_of_lying() {
+        use super::Paint;
+        use std::time::Duration;
+        let mut paint = Paint::default();
+        paint.observe(8.0);
+        let seen = paint.seen.unwrap();
+        assert!((paint.aged(seen) - 8.0).abs() < 1e-9, "no rest, no fade");
+        let half = paint.aged(seen + Duration::from_millis(500));
+        assert!((half - 4.0).abs() < 1e-9, "one half-life halves the news");
+        assert!(
+            paint.aged(seen + Duration::from_secs(8)) < 0.01,
+            "silence goes dark"
+        );
+        assert_eq!(paint.peak_ms, 8.0, "the tooltip's history stays kept");
     }
 }
