@@ -1385,16 +1385,17 @@ enum MeterPos {
 /// * a card's *output* meter owes nothing to its input meter, but a clip on
 ///   the way **in** came out of the same card, so the input meter owes its
 ///   output one;
-/// * the cards further along **the same branch** are next in that chain, so
-///   both of their meters go too;
-/// * every card in a *later* stage sees that signal, so both of their meters
-///   go as well, and so does the rack's output meter;
-/// * a branch **beside** this one in the same stage keeps its report — but
-///   only while it split off *before* the clicked card's wire: a clip never
-///   travelled through a branch fed upstream of the click. A branch that
-///   takes its feed **from** the clicked wire (a card dropped above or below
-///   it, `start` at or after the column the clicked card's wire leaves) is
-///   downstream of the click like any later card, and owes both meters too;
+/// * downstream is followed where the clip's **signal actually flows**:
+///   rightward along its own chain past the clicked wire; onto the stage's
+///   trunk where the clicked lane ends — or, when the clicked lane *is* the
+///   trunk (the stage's one full-span lane), along the trunk from the
+///   clicked wire itself; and from the trunk into every lane that leaves it
+///   carrying. That reaches the next card of the chain, the card dropped
+///   above or below the wire, and the chain onwards from where a dropped
+///   lane rejoins it; a lane that left the trunk **before** the click
+///   carries the signal nowhere, however far right its cards stand — the
+///   branch that split off upstream keeps its report until its own red is
+///   clicked, and so does every branch beside a true parallel stage;
 /// * the capture entering the rack is metered twice over — the panel meter
 ///   above the canvas and the `IN` jack's meter standing on it, one signal with
 ///   two faces — so acknowledging either clears both, and both stand before
@@ -1405,11 +1406,10 @@ enum MeterPos {
 fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
     let mut out = vec![from];
     let mut first_downstream = 0;
-    let mut rest_of_branch: &[NodeId] = &[];
-    // The clicked card's stage and the column its wire leaves at, kept so
-    // the walk below can tell a beside branch that split off upstream (keeps
-    // its report) from one fed by the clicked wire (owes it).
-    let mut beside: Option<(usize, usize)> = None;
+    // Where the clicked card stands, when it is a card at all: its stage,
+    // its lane there, and its row within that lane. The walk below follows
+    // the clip's signal from there through the stage's lane geometry.
+    let mut on_wire: Option<(usize, usize, usize)> = None;
     match from {
         // Both input arms leave `first_downstream` at zero and the branch
         // empty, which is what makes the loops below walk the whole rack. The
@@ -1427,35 +1427,68 @@ fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
                 out.push(MeterPos::Wire(id, true));
             }
             let located = stages.iter().enumerate().find_map(|(stage, lanes)| {
-                lanes.iter().find_map(|lane| {
-                    lane.ids
-                        .iter()
-                        .position(|&card| card == NodeId(id))
-                        .map(|row| (stage, row, lane))
-                })
+                lanes
+                    .iter()
+                    .position(|lane| lane.ids.contains(&NodeId(id)))
+                    .zip(
+                        lanes
+                            .iter()
+                            .find_map(|lane| lane.ids.iter().position(|&card| card == NodeId(id))),
+                    )
+                    .map(|(lane, row)| (stage, lane, row))
             });
             match located {
-                Some((stage, row, lane)) => {
+                Some((stage, lane, row)) => {
                     first_downstream = stage + 1;
-                    rest_of_branch = &lane.ids[row + 1..];
-                    beside = Some((stage, lane.start + row + 1));
+                    on_wire = Some((stage, lane, row));
                 }
                 None => first_downstream = stages.len(),
             }
         }
     }
-    for id in rest_of_branch {
-        out.extend([MeterPos::Wire(id.0, false), MeterPos::Wire(id.0, true)]);
-    }
-    // A lane whose span starts at or beyond the column the clicked card's
-    // wire leaves at takes its feed from that wire or from something after
-    // it inside the stage — the stage walk below cannot reach it, so this
-    // walk must, or the card dropped above the wire keeps a red the operator
-    // has already acknowledged downstream of its own input.
-    if let Some((stage, exit)) = beside {
-        for lane in stages[stage].iter().filter(|lane| lane.start >= exit) {
-            for id in &lane.ids {
-                out.extend([MeterPos::Wire(id.0, false), MeterPos::Wire(id.0, true)]);
+    if let Some((stage, lane_ix, row)) = on_wire {
+        let lanes = &stages[stage];
+        let clicked = &lanes[lane_ix];
+        // The column the clicked card's wire leaves at.
+        let exit = clicked.start + row + 1;
+        let width = lanes.iter().map(|lane| lane.end).max().unwrap_or(1);
+        let trunk = |lane: &GuiLane| lane.start == 0 && lane.end == width;
+        // Where the clip joins the stage's trunk. A click riding the
+        // stage's lone full-span lane rides the trunk from the clicked wire
+        // itself; a click on a shorter lane joins the trunk where that lane
+        // ends, so the trunk is carried only from there; and a stage of
+        // several full-span lanes is parallel branches of an implicit
+        // trunk, which a click in one reaches only at the stage's end.
+        let carried = if !trunk(clicked) {
+            clicked.end
+        } else if lanes
+            .iter()
+            .any(|lane| trunk(lane) && !std::ptr::eq(lane, clicked))
+        {
+            width
+        } else {
+            exit
+        };
+        for (ix, lane) in lanes.iter().enumerate() {
+            for (column, id) in lane.ids.iter().enumerate() {
+                let column = lane.start + column;
+                // Downstream is where the signal flows: along the clicked
+                // lane right of the clicked wire; along the trunk right of
+                // the column it carries from; and wholly through any other
+                // lane, which leaves the trunk already carrying. A lane
+                // that left the trunk before the click carries the signal
+                // nowhere, however far right its cards stand — the branch
+                // that split off upstream keeps its report.
+                let downstream = if ix == lane_ix {
+                    column >= exit
+                } else if trunk(lane) {
+                    column >= carried
+                } else {
+                    lane.start >= carried
+                };
+                if downstream {
+                    out.extend([MeterPos::Wire(id.0, false), MeterPos::Wire(id.0, true)]);
+                }
             }
         }
     }
@@ -6723,19 +6756,21 @@ mod tests {
             ]
         );
     }
-    /// The shape the operator builds with *above/below a wire: parallel* —
-    /// a card sharing its stage with the wire it hangs off. `1 → [3 ∥ 5] → 7`,
-    /// where lane `[1, 3]` runs columns 0 to 2 and card `5` spans only 1 to 2:
-    /// the clip on `1`'s output wire has passed through `5` exactly as
-    /// through `3`, so acknowledging it owes `5` as much.
+    /// The shapes the operator builds with *above/below a wire: parallel*.
+    /// Stage one: lane `[1, 3, 4]` runs the full width (columns 0 to 3),
+    /// card `5` hangs at column 1 and rejoins at column 2. A clip on `1`'s
+    /// wire has passed through `5` as much as through `3`; a clip on `5`'s
+    /// output has passed through `4`, standing at the very column where the
+    /// dropped lane rejoins — but not through `3`, parallel to it, nor `1`,
+    /// upstream of the split.
     #[test]
     fn a_card_dropped_onto_a_wire_is_downstream_of_everything_it_carries() {
         let stages = vec![
             vec![
                 GuiLane {
-                    ids: vec![NodeId(1), NodeId(3)],
+                    ids: vec![NodeId(1), NodeId(3), NodeId(4)],
                     start: 0,
-                    end: 2,
+                    end: 3,
                 },
                 GuiLane {
                     ids: vec![NodeId(5)],
@@ -6749,23 +6784,64 @@ mod tests {
                 end: 1,
             }],
         ];
-        let out = acknowledged(MeterPos::Wire(1, false), &stages);
+        let faces = |out: &[MeterPos], id: u64| {
+            out.contains(&MeterPos::Wire(id, false)) && out.contains(&MeterPos::Wire(id, true))
+        };
+        let from_first = acknowledged(MeterPos::Wire(1, true), &stages);
+        assert!(faces(&from_first, 5), "the dropped card is fed by the wire");
         assert!(
-            out.contains(&MeterPos::Wire(5, false)) && out.contains(&MeterPos::Wire(5, true)),
-            "the card fed by the clicked wire saw the clip too, both faces"
+            faces(&from_first, 3) && faces(&from_first, 4),
+            "the chain onwards"
         );
-        assert!(out.contains(&MeterPos::Wire(3, false)), "the chain onwards");
-        assert!(out.contains(&MeterPos::Wire(7, false)), "the later stage");
-        assert!(out.contains(&MeterPos::MasterOut), "and the rack's own out");
-        // The mirror: click 3's output (column 1, wire leaves at 2) and the
-        // beside card is gone — 5's feed split off upstream of that wire, so
-        // its report stays until its own red is clicked.
-        let after = acknowledged(MeterPos::Wire(3, false), &stages);
+        assert!(faces(&from_first, 7) && from_first.contains(&MeterPos::MasterOut));
+        // The merge: clicking the dropped card's output owes every card
+        // standing where, and after, its wire rejoins the chain.
+        let from_dropped = acknowledged(MeterPos::Wire(5, true), &stages);
+        assert!(faces(&from_dropped, 4), "the chain onwards from the rejoin");
+        assert!(faces(&from_dropped, 7) && from_dropped.contains(&MeterPos::MasterOut));
         assert!(
-            !after.contains(&MeterPos::Wire(5, false)) && !after.contains(&MeterPos::Wire(5, true)),
-            "a branch that split upstream keeps its report"
+            !faces(&from_dropped, 3),
+            "the card it ran parallel to keeps its report"
         );
-        assert!(after.contains(&MeterPos::Wire(7, false)));
+        assert!(
+            !faces(&from_dropped, 1),
+            "and so does the one upstream of the split"
+        );
+        // And from the chain side: 3's output owes 4 and the dropped card's
+        // rejoin onwards, but 5's own red is 5's to acknowledge.
+        let from_chain = acknowledged(MeterPos::Wire(3, true), &stages);
+        assert!(faces(&from_chain, 4) && faces(&from_chain, 7));
+        assert!(
+            !faces(&from_chain, 5),
+            "the parallel branch keeps its report"
+        );
+    }
+    /// The old shape — several lanes running the stage's whole width — is a
+    /// true parallel stage: no lane's trunk carries another's clip until
+    /// the stage end, so a click in one branch owes only the later stages.
+    #[test]
+    fn a_parallel_stages_branch_keeps_its_report_whatever_stands_where() {
+        let stages = vec![vec![
+            GuiLane {
+                ids: vec![NodeId(1), NodeId(2)],
+                start: 0,
+                end: 2,
+            },
+            GuiLane {
+                ids: vec![NodeId(3), NodeId(4)],
+                start: 0,
+                end: 2,
+            },
+        ]];
+        let out = acknowledged(MeterPos::Wire(1, true), &stages);
+        assert!(faces_in(&out, 2), "its own chain onwards");
+        assert!(
+            !faces_in(&out, 3) && !faces_in(&out, 4),
+            "the sibling branch keeps its report"
+        );
+    }
+    fn faces_in(out: &[MeterPos], id: u64) -> bool {
+        out.contains(&MeterPos::Wire(id, false)) && out.contains(&MeterPos::Wire(id, true))
     }
     #[test]
     fn a_collapsed_meter_still_reports_the_clip_it_remembered() {
