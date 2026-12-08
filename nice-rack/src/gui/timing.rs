@@ -133,7 +133,7 @@ impl TimingMeter {
         // instead of the audio block. Absent while no editor of this card
         // stands open: nothing poked, nothing to promise.
         if let Some(fraction) = self.editor_fraction(frame_ms) {
-            let at = at - 8.0;
+            let at = at + 8.0;
             ctx.rectangle(x, at, width / 2.0, 2.0, PANEL, 0.23);
             let color = if fraction >= 1.0 {
                 RED
