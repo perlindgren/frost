@@ -90,12 +90,14 @@ impl TimingMeter {
     pub fn reading(&self) -> Option<f64> {
         self.live.then_some(self.value.total())
     }
-    /// The stacked render load against the frame budget the display asked
-    /// for: the work the chain has spent reaching this card — the rack's
+    /// The stacked render load against the frame the loop actually got:
+    /// the work the chain has spent reaching this card — the rack's
     /// own pass at the head, every upstream editor's too — and this card's
-    /// own. `None` only where no render meter belongs at all; a card with
-    /// an unopened editor shows the chain's stack in green and no amber,
-    /// as the OUT card does. Fractions over 1.0 are real (a chain costing
+    /// own. Every card on the chain wears the bar, open or closed: an
+    /// editor that stands open adds amber, one that stands closed shows
+    /// the chain's stack in green and no amber, as the OUT card does.
+    /// `None` remains only where no render meter belongs at all.
+    /// Fractions over 1.0 are real (a chain costing
     /// more than a whole frame) and the meter says so in red.
     pub fn editor_fractions(&self, frame_ms: f64) -> Option<(f64, f64)> {
         if self.editor_paint.is_none() && self.editor_incoming.is_none() {
@@ -152,7 +154,9 @@ impl TimingMeter {
         // this plugin's own load — so a plugin moved later in the chain
         // shows the room it arrived into, and its amber width is the
         // work it is. Red with the over-budget tick when the two pass a
-        // frame. Absent while no editor of this card stands open.
+        // frame. Every card wears it, open or closed: a closed editor
+        // shows the green the chain had spent arriving there, and no
+        // amber.
         if let Some(fractions) = self.editor_fractions(frame_ms) {
             let (incoming, own) = fractions;
             let at = at - 8.0;
@@ -373,6 +377,20 @@ mod tests {
         );
         meter.tick(None, 0.016, false);
         assert_eq!(meter.reading(), None);
+    }
+    #[test]
+    fn every_card_wears_the_stack_bar_open_or_closed() {
+        // A closed editor adds no amber but still wears the chain's
+        // incoming green; nothing measured at all is the only absence.
+        let mut meter = TimingMeter::default();
+        assert_eq!(meter.editor_fractions(8.0), None);
+        meter.editor_incoming = Some(2.0);
+        assert_eq!(meter.editor_fractions(8.0), Some((0.25, 0.0)));
+        meter.editor_paint = Some(crate::editors::Paint {
+            average_ms: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(meter.editor_fractions(8.0), Some((0.25, 0.125)));
     }
 }
 

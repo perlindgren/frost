@@ -3411,26 +3411,32 @@ impl Process for RackUi {
             );
         }
         self.ui_load.frame(std::time::Instant::now());
-        // The frame budget the editors' meter reads: the period of the
-        // refresh the blocking present paces to, queried twice a second
-        // by the load meter above and settled long before any card draws.
-        let frame_ms = self.ui_load.frame_budget_ms();
+        // The frame budget the editors' meter reads: the frame the loop
+        // actually got — the reciprocal of the delivered fps the header
+        // publishes — so a paint is a share of the frame it really shared,
+        // settled long before any card draws.
+        let frame_ms = self.ui_load.frame_ms();
         // The render meters stack along the chain, as the audio bar over
         // each of them already does — and the chain starts at `IN`, which
         // is exactly where the rack's own pass belongs: it is the work
         // every frame carries before any plugin paints, worn amber on the
-        // IN card and joining every bar downstream as green. Each plugin
-        // adds its editor's reported paint in amber; the OUT card ends the
-        // walk carrying the whole stack in green and no amber of its own,
-        // for the rack's cost is counted once, at the head. Plan order is
-        // the chain order; the sum walks it.
+        // IN card and joining every bar downstream as green. Every card
+        // wears the bar, open or closed: a closed editor adds no amber
+        // and nothing to the stack, but the chain still runs through the
+        // card, so its green shows the work the frame had already spent
+        // arriving there — the same reading the OUT card has always
+        // carried. An open plugin adds its editor's reported paint in
+        // amber; the OUT card ends the walk carrying the whole stack in
+        // green and no amber of its own, for the rack's cost is counted
+        // once, at the head. Plan order is the chain order; the sum
+        // walks it.
         let mut stacked = self.render_paint.average_ms;
         let head = self.timing_meters.entry(INPUT_JACK).or_default();
         head.editor_paint = Some(self.render_paint);
         head.editor_incoming = Some(0.0);
         for card in &self.runtime.cards {
             if let Some(meter) = self.timing_meters.get_mut(&card.id) {
-                meter.editor_incoming = meter.editor_paint.map(|_| stacked);
+                meter.editor_incoming = Some(stacked);
                 if let Some(paint) = meter.editor_paint {
                     stacked += paint.average_ms;
                 }
@@ -4317,7 +4323,7 @@ impl Process for RackUi {
                         && self.choosing.is_none()
                         && self.overlay.is_none()
                         && self.gain_edit.is_none(),
-                    self.ui_load.frame_budget_ms(),
+                    self.ui_load.frame_ms(),
                 );
             }
         }
@@ -4816,7 +4822,7 @@ impl Process for RackUi {
                         && self.choosing.is_none()
                         && self.overlay.is_none()
                         && self.gain_edit.is_none(),
-                    self.ui_load.frame_budget_ms(),
+                    self.ui_load.frame_ms(),
                 );
             }
         }

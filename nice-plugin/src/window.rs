@@ -539,6 +539,7 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             gui_context,
             chords: Arc::clone(&chords),
             frames: std::sync::atomic::AtomicU64::new(0),
+            standalone,
             #[cfg(windows)]
             last_cpu_ms: std::cell::Cell::new(0.0),
         };
@@ -1066,6 +1067,11 @@ struct FrameDriver<U: frost::Process + 'static> {
     chords: Arc<Chords>,
     /// Ticks answered, for `trace_frame`.
     frames: std::sync::atomic::AtomicU64,
+    /// Whether this window is frost's own editor rather than a panel
+    /// hosted in someone else's window: a hosted panel's chain goes to a
+    /// present desk, so the driver has to know which shape it is
+    /// spawning (see [`frost::embedded::EmbeddedConfig::present_desk`]).
+    standalone: bool,
     /// Windows only: the CPU milliseconds the last tick that actually drew
     /// cost — zero for one that skipped — taken from the engine's own clock
     /// between surface acquire and command submission. A host-paced frame
@@ -1190,7 +1196,18 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
             scale,
             scene,
             ui,
-            EmbeddedConfig::default(),
+            // A hosted panel never pays a display wait on the host's
+            // thread: the present desk takes the chain and every wait
+            // the compositor makes for it. frost's own standalone editor
+            // keeps the inline chain, where that wait is its own clock.
+            // The desk's first proving ground is Windows' compositor,
+            // which waits inside `present` whatever the present mode
+            // promises; the other platforms keep the arrangement that
+            // has always worked there.
+            EmbeddedConfig {
+                present_desk: !self.standalone && cfg!(windows),
+                ..EmbeddedConfig::default()
+            },
         );
 
         // The engine lives in a box: the size pump is armed on the box's

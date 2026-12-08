@@ -170,12 +170,30 @@ impl UiLoad {
         }
         self.beats.push_back(gap);
     }
-    /// The frame budget the display actually asked for, in milliseconds:
-    /// the period of the beat the loop is kept to — the queried refresh
-    /// corrected by the pace the frames mostly keep — which is the budget
-    /// every hosted editor's paint is measured against. Sixty hertz stands
-    /// in only until the first frames have proven some beat at all — which
-    /// is the same first frames that draw any meter at all.
+    /// The frame the loop actually got, in milliseconds: the reciprocal of
+    /// the delivered rate the header publishes — what winit and the present
+    /// cadence really handed the loop, not what the monitor advertised.
+    /// This is the denominator every hosted editor's paint is measured
+    /// against, because the honest question a paint answers is what share
+    /// of *this* frame it was: a loop held to every other retrace has a
+    /// frame twice as wide as the display's query would ever bill it for,
+    /// and painting into that frame is half its cost, not over budget.
+    /// The display's ask (`effective_period`) stays the clock for misses —
+    /// a frame the display offered and the loop skipped is a miss however
+    /// wide the frame it got instead turned out to be. The achieved rate
+    /// arrives only once frames have proven one; until then the queried
+    /// refresh, and before that 60 Hz, stands in — the same first frames
+    /// that draw any meter at all.
+    pub(super) fn frame_ms(&self) -> f64 {
+        match self.fps {
+            Some(fps) if fps > 0.0 => 1000.0 / fps,
+            _ => self.frame_budget_ms(),
+        }
+    }
+    /// The frame budget the display asked for — the queried refresh
+    /// corrected by the beat the frames mostly keep. The misses are
+    /// counted against this; [`Self::frame_ms`] falls back to it until
+    /// the loop has delivered frames enough to prove its own pace.
     pub(super) fn frame_budget_ms(&self) -> f64 {
         self.effective_period()
             .map_or(1000.0 / 60.0, |period| period.as_secs_f64() * 1000.0)
@@ -495,5 +513,32 @@ mod refresh_tests {
         load.reset_frames();
         assert_eq!(load.late, 0);
         assert!(load.last_frame.is_none());
+    }
+    #[test]
+    fn editor_denominator_follows_delivered_frames_not_a_faster_query() {
+        // A 240 Hz panel whose loop the rack cannot keep up with, settling
+        // at ~117 fps. The misses are still billed against the display's
+        // ask (skipped retraces are real), but a paint is a share of the
+        // frame the loop actually got — ~8.5 ms — not of the 240 Hz ask.
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        load.set_refresh_rate(Some(240_000)); // 4.17 ms ask
+        let step = Duration::from_micros(8547); // ~117 fps delivered
+        let mut t = now;
+        for _ in 0..10 {
+            t += step;
+            load.frame(t);
+        }
+        let delivered = load.frame_ms();
+        assert!(
+            (delivered - 8.547).abs() < 0.6,
+            "paint should be measured against the ~8.5 ms frame delivered, got {delivered}"
+        );
+        // The display's own ask stays the miss clock, untouched by pace.
+        let ask = load.frame_budget_ms();
+        assert!(
+            (ask - 4.167).abs() < 0.6,
+            "the miss clock stays on the queried 240 Hz, got {ask}"
+        );
     }
 }

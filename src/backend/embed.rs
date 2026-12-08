@@ -99,16 +99,29 @@ pub struct EmbeddedConfig {
     ///
     /// [`Context::set_tone_map`]: crate::Context::set_tone_map
     pub tone_map: f32,
+    /// Hand the surface to a present desk: the swap chain — its
+    /// configure, acquire and present, and every wait the display makes
+    /// for them — lives on a frost thread of its own, and the host's
+    /// thread paints the panel and posts the frame. The embedded path
+    /// promises `AutoNoVsync` so a guest never blocks a host across a
+    /// refresh; on drivers where the compositor extracts that promise
+    /// from the present call itself — waiting inside `present` whatever
+    /// the mode says — the desk is how the promise is actually kept. A
+    /// host that drives its own beat and can afford the wait in its own
+    /// ledger may leave this false; a third-party DAW never should.
+    pub present_desk: bool,
 }
 
 impl Default for EmbeddedConfig {
-    /// No fixed render size, bilinear upscaling, no bloom, no tone map.
+    /// No fixed render size, bilinear upscaling, no bloom, no tone map,
+    /// and the chain inline — the desk is opt-in until a host asks.
     fn default() -> Self {
         Self {
             render_size: None,
             blit_filter: SpriteFilter::Linear,
             bloom: 0.0,
             tone_map: 0.0,
+            present_desk: false,
         }
     }
 }
@@ -261,6 +274,12 @@ impl<P: Process> Embedded<P> {
             scene,
             process,
         );
+        if config.present_desk {
+            // Say it before the attach: the surface goes to its desk as
+            // it arrives, and from this frame no chain call this engine
+            // makes happens on the host's thread again.
+            frost.want_desk();
+        }
         frost.attach_surface(surface, surface_format, physical, scale_factor);
         Self {
             frost,

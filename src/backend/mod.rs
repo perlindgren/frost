@@ -12,6 +12,7 @@
 
 mod app;
 mod bloom;
+mod desk;
 pub(crate) use app::*;
 
 mod copy;

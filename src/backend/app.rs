@@ -40,6 +40,7 @@ use winit::window::{Window, WindowId};
 
 use crate::backend::bloom::Bloom;
 use crate::backend::copy::pad_rows;
+use crate::backend::desk;
 use crate::backend::frame::*;
 use crate::backend::profile::{FrameProfile, Phase};
 #[cfg(target_arch = "wasm32")]
@@ -419,6 +420,17 @@ pub(crate) struct Frost<P: Process> {
     /// admitting a frame, which is the host's beat paying for the display,
     /// not this panel's drawing.
     frame_cpu_ms: f64,
+    /// The surface's present desk, when the surface was attached to one:
+    /// the chain — its configure, acquire and present, and every wait the
+    /// display makes for them — lives on the desk's thread, and this
+    /// engine paints frames and posts them. `None`: this engine carries
+    /// its own chain, as frost's own windows always have, because there
+    /// the present wait is the loop's clock rather than a toll on
+    /// somebody else's.
+    desk: Option<desk::Desk>,
+    /// Whether the surface about to be attached should go to a desk; set
+    /// by [`Self::want_desk`] before the attach that consumes it.
+    desk_wanted: bool,
     /// The GPU draw calls the engine issued for the last completed frame:
     /// one per `pass.draw` / `pass.draw_indexed` that actually executed —
     /// draws skipped as off-screen, background, light, or empty (a
@@ -1021,6 +1033,8 @@ impl<P: Process> Frost<P> {
             last_millis: None,
             frame_processing_ms: 0.0,
             frame_cpu_ms: 0.0,
+            desk: None,
+            desk_wanted: false,
             frame_draw_calls: 0,
             frame_diagnostic_draw_calls: 0,
             profile: FrameProfile::from_env(now_millis()),
@@ -1099,6 +1113,58 @@ impl<P: Process> Frost<P> {
         // the host's timer is the only cadence there is (see
         // `Context::expected_fps`).
         self.expected_fps = None;
+        if let Some(existing) = self.desk.as_ref() {
+            // A rebuilt native surface after a loss — the host's answer
+            // to `surface_lost` — and the desk adopts it: same window,
+            // same size the frame side already believes, same format.
+            // The desk configures the new chain before its next present
+            // and clears its own lost flag with the posting.
+            self.surface_gone = None;
+            self.surface_needs_recreation = false;
+            existing.recreate(surface);
+            log::info!("present desk adopts a rebuilt surface");
+            return;
+        }
+        if self.desk_wanted {
+            // The chain belongs to the desk now: every call the display
+            // answers — configure, acquire, present, and the waits that
+            // are admission's price — happens on the desk's thread, and
+            // no frame drawn here pays for any of them. The frame side
+            // keeps what a frame needs: the size to draw at, the format
+            // to honour, and the desk's answer to `surface_lost`.
+            self.surface_format = Some(surface_format);
+            self.format = None;
+            self.surface_gone = None;
+            self.surface_needs_recreation = false;
+            // The desk configures itself before its first present, from
+            // its own thread; the frame side never waits on that and
+            // never asks, so no unconfigured guard applies here.
+            self.surface_unconfigured = false;
+            self.chain_px = physical;
+            self.desk = Some(desk::Desk::start(
+                self.device.clone(),
+                self.queue.clone(),
+                surface,
+                physical,
+                desk::DeskConfig {
+                    adapter: self.adapter.clone(),
+                    host_format: Some(surface_format),
+                },
+            ));
+            log::info!(
+                "host surface attached to a present desk ({}x{} @ {:.2}x)",
+                self.logical_size.0,
+                self.logical_size.1,
+                self.scale
+            );
+            // Settle the format and build the pipelines before the first
+            // frame asks for them — the same work the inline attach does
+            // through `reconfigure_surface`, now landing in its desk
+            // branch: post the size, honour the host's format pin, and
+            // build against it.
+            self.reconfigure_surface("desk attach");
+            return;
+        }
         self.surface = Some(surface);
         self.surface_format = Some(surface_format);
         // The new chain has proven nothing yet: the format the old one
@@ -1170,6 +1236,17 @@ impl<P: Process> Frost<P> {
     /// paint cost to whoever is paying for the frame.
     pub(crate) fn frame_cpu_ms(&self) -> f64 {
         self.frame_cpu_ms
+    }
+
+    /// Ask that the next attached surface go to a present desk of its
+    /// own: this thread will draw frames and post them, and never make a
+    /// chain call. Set before the [`Self::attach_surface`] that consumes
+    /// it; a guest in someone else's window is who it is for, and an
+    /// engine with a window of its own has no reason to ask — its own
+    /// present wait is its loop's clock, which is worth paying for and
+    /// worth keeping.
+    pub(crate) fn want_desk(&mut self) {
+        self.desk_wanted = true;
     }
 
     /// One phase of the frame in progress, timed from `from` — a
@@ -1342,6 +1419,11 @@ impl<P: Process> Frost<P> {
     /// Whether acquisition reported an actual lost native surface. Temporary
     /// occlusion/timeouts skip frames without asking the host to replace it.
     pub(crate) fn surface_lost(&self) -> bool {
+        if let Some(desk) = self.desk.as_ref() {
+            // The desk is the only thread that ever asks this chain; its
+            // verdict is the verdict.
+            return desk.surface_lost();
+        }
         self.surface_needs_recreation
     }
 
@@ -1830,12 +1912,12 @@ impl<P: Process> ApplicationHandler for Frost<P> {
 /// Recovery follows wgpu's acquisition contract. Temporary lack of a drawable
 /// is normal for hidden Metal windows, not evidence of a lost native surface.
 #[derive(Debug, PartialEq, Eq)]
-enum SurfaceRecovery {
+pub(crate) enum SurfaceRecovery {
     Retry,
     Reconfigure,
     Recreate,
 }
-fn surface_failure(result: &CurrentSurfaceTexture) -> (&'static str, SurfaceRecovery) {
+pub(crate) fn surface_failure(result: &CurrentSurfaceTexture) -> (&'static str, SurfaceRecovery) {
     match result {
         CurrentSurfaceTexture::Occluded => ("surface occluded", SurfaceRecovery::Retry),
         CurrentSurfaceTexture::Timeout => ("surface timeout", SurfaceRecovery::Retry),
@@ -2229,6 +2311,35 @@ impl<P: Process> Frost<P> {
     /// now runs with, or `None` while no surface exists.
     fn reconfigure_surface(&mut self, why: &'static str) -> Option<SurfaceConfiguration> {
         let t_chain = now_millis();
+        if let Some(desk) = self.desk.as_ref() {
+            // The chain is the desk's to rebuild: the frame side says
+            // what size it paints at, the desk reconfigures between its
+            // own frames. The format is settled here all the same — the
+            // pipelines are built against it, and they live on this side
+            // of the hand-off — and it is the pin the desk was handed:
+            // the host's format while the surface offers it. (A host
+            // format the surface refuses is the warned-about world-fact;
+            // the desk falls back to the sRGB twin and its own warning
+            // says so.)
+            let px = self.pixel_size();
+            desk.resize(px.0, px.1);
+            self.chain_px = px;
+            self.surface_unconfigured = false;
+            self.surface_vsync = self.vsync;
+            if let Some(format) = self.surface_format
+                && self.format != Some(format)
+            {
+                self.linear_surface = !format.is_srgb();
+                self.hdr_frames = Self::float_target(&self.adapter).is_some();
+                self.blit_target = None;
+                self.set_up_pipelines(format);
+                self.format = Some(format);
+            }
+            if let Some(profile) = self.profile.as_mut() {
+                profile.reconfigured(now_millis() - t_chain, "present desk", why);
+            }
+            return None;
+        }
         let pixel_size = self.pixel_size();
         let configured = self.surface.as_ref().and_then(|surface| {
             // A surface and an adapter with no format in common is a fact
@@ -3653,28 +3764,39 @@ impl<P: Process> Frost<P> {
         // A chain that has never configured is asked again every frame: a
         // compositor that came back, a surface handed over before its
         // window had a size. Once one configures, the guard in
-        // `acquire_frame` opens and the frames resume on their own.
-        if self.surface_unconfigured {
+        // `acquire_frame` opens and the frames resume on their own. A
+        // desk's chain configures itself on the desk's thread; the frame
+        // side has nothing to wait for and no guard applies.
+        if self.surface_unconfigured && self.desk.is_none() {
             self.reconfigure_surface("unconfigured");
         }
         let t_acquire = now_millis();
-        let (output, reconfigure) = self.acquire_frame();
-        // A texture in hand is the surface's current output, and wgpu
-        // lets the chain be neither reconfigured nor asked again while
-        // it lives — the validation error it answers with is a panic
-        // here, in whoever's thread the frame runs in. So a suboptimal
-        // texture is put back before the chain is reconfigured, and a
-        // fresh one is taken from the chain that now matches the
-        // window; the frame is drawn with that rather than lost.
-        let mut output = output;
-        if reconfigure {
-            drop(output.take());
-            self.resize("suboptimal");
-            output = self.acquire_frame().0;
-        }
-        let Some(output) = output else {
-            return;
+        let desk_mode = self.desk.is_some();
+        let output = if desk_mode {
+            // No acquire: the frame will draw into the offscreen buffer
+            // and the desk will carry it to the display, paying the
+            // wait for admission on the desk's thread rather than here.
+            None
+        } else {
+            let (output, reconfigure) = self.acquire_frame();
+            // A texture in hand is the surface's current output, and wgpu
+            // lets the chain be neither reconfigured nor asked again while
+            // it lives — the validation error it answers with is a panic
+            // here, in whoever's thread the frame runs in. So a suboptimal
+            // texture is put back before the chain is reconfigured, and a
+            // fresh one is taken from the chain that now matches the
+            // window; the frame is drawn with that rather than lost.
+            let mut output = output;
+            if reconfigure {
+                drop(output.take());
+                self.resize("suboptimal");
+                output = self.acquire_frame().0;
+            }
+            output
         };
+        if output.is_none() && !desk_mode {
+            return;
+        }
         self.note_phase(Phase::Acquire, t_acquire);
         log::trace!("render: acquired surface texture, submitting frame");
         // The frame's processing probe: the engine's CPU time for this
@@ -3911,10 +4033,16 @@ impl<P: Process> Frost<P> {
         // `self` for the frame — the draw loop needs `&mut self` — and
         // stored back after the blit. (This runs before the pipeline
         // borrows below for the same reason: building it needs `&mut self`.)
-        let surface_view = output
-            .texture
-            .create_view(&TextureViewDescriptor::default());
-        let mut target = if buffer_px != [surface_px.0, surface_px.1] {
+        let surface_view = output.as_ref().map(|output| {
+            output
+                .texture
+                .create_view(&TextureViewDescriptor::default())
+        });
+        // A desk frame is always parked in the offscreen buffer: the desk
+        // carries it from there, so the frame side never needs the chain's
+        // texture, and the desk's own blit — the same pipeline this pass
+        // uses — writes it down at whatever size the chain ends up with.
+        let mut target = if desk_mode || buffer_px != [surface_px.0, surface_px.1] {
             // The frame was not written at the chain's size: either a fixed
             // render size drew at its own extent, or a drag is in flight and
             // it drew at the window's live one. Either way the frame is
@@ -3987,11 +4115,18 @@ impl<P: Process> Frost<P> {
         }
         let frame_area = match &target {
             Some(t) => [t.size[0], t.size[1]],
-            None => [output.texture.width(), output.texture.height()],
+            // Without a buffer there is only ever the acquired texture to
+            // draw on, and it is the chain's own size — which is what
+            // `surface_px` says. A desk frame always has its buffer.
+            None => [surface_px.0, surface_px.1],
         };
-        let view = match &target {
-            Some(t) => &t.view,
-            None => &surface_view,
+        let view = match (&target, &surface_view) {
+            (Some(t), _) => &t.view,
+            (None, Some(surface_view)) => surface_view,
+            // Neither buffer nor texture: no frame takes this path — the
+            // guard after the acquire turned frames without a texture
+            // away, and a desk frame always has its buffer.
+            (None, None) => return,
         };
         // The scene's second attachment, when the frame buffer has one. It is
         // cleared to black rather than to the frame's clear color: nothing
@@ -4459,7 +4594,10 @@ impl<P: Process> Frost<P> {
         // letterbox quad, one bilinear sample per window pixel, scaled down
         // to the content rectangle when the shapes differ (black bars from
         // the clear around it). The surface needs no clear when
-        // rendering direct.
+        // rendering direct. A desk frame takes the same stretch — but the
+        // desk performs it, onto the chain's own texture, on its own
+        // thread and on its own time.
+        let mut posted: Option<desk::DeskFrame> = None;
         if let (Some(t), Some(blit_pipeline)) = (target.as_ref(), self.blit_pipeline.as_ref()) {
             // A dozen small passes before the frame leaves for the window: the
             // emissive target in, four blurred levels out, which the stretch
@@ -4471,25 +4609,46 @@ impl<P: Process> Frost<P> {
                 0,
                 &fit_bytes(fit, t.bloom.weights, self.tone_map),
             );
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("blit pass"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &surface_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(blit_pipeline);
-            pass.set_bind_group(0, &t.bind_group, &[]);
-            pass.draw(0..6, 0..1);
+            if desk_mode {
+                // The frame is finished, and one queue orders the desk's
+                // blit after this scene: the pair that draws the stretch —
+                // this frame's pipeline, this buffer's bind group — goes
+                // to the desk and the wait for the display starts there.
+                // No slot dance: submits to one queue happen in order, so
+                // a desk that has fallen behind still presents a whole
+                // older frame, and postings it skips cost nothing the GPU
+                // has not already spent.
+                posted = Some(desk::DeskFrame {
+                    pipeline: blit_pipeline.clone(),
+                    bind_group: t.bind_group.clone(),
+                    width: t.size[0],
+                    height: t.size[1],
+                });
+            } else {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("blit pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        // The guard after the acquire turned frames without
+                        // a texture away; an inline stretch always has one.
+                        view: surface_view
+                            .as_ref()
+                            .expect("an inline stretch has its surface texture"),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(blit_pipeline);
+                pass.set_bind_group(0, &t.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
         }
         // Put the target back for the next frame — or leave `self` empty,
         // so a surface that has since resized to exactly the render size
@@ -4507,10 +4666,23 @@ impl<P: Process> Frost<P> {
         self.frame_draw_calls = draw_calls;
         self.frame_diagnostic_draw_calls = diagnostic_draws;
         self.note_phase(Phase::Submit, t_submit);
-        let t_present = now_millis();
-        self.queue.present(output);
-        self.note_phase(Phase::Present, t_present);
-        log::trace!("render: frame presented");
+        if let Some(desk) = self.desk.as_ref() {
+            // The frame is in the queue; the desk carries it to the
+            // display, and every wait left — admission, the present
+            // handoff, the retrace itself — belongs to the desk's thread,
+            // whose only job is to wait. This frame is over.
+            if let Some(frame) = posted {
+                desk.frame(frame);
+                log::trace!("render: frame posted to the present desk");
+            }
+        } else {
+            let t_present = now_millis();
+            if let Some(output) = output {
+                self.queue.present(output);
+            }
+            self.note_phase(Phase::Present, t_present);
+            log::trace!("render: frame presented");
+        }
         // A `Context::set_vsync` in this frame's process moved the user's
         // vsync request; this frame presented at the old mode, so the swap
         // chain reconfigures now — between frames — and the next frame
