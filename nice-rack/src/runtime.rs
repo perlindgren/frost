@@ -192,14 +192,19 @@ pub fn flow(cards: &[Card]) -> Result<crate::layout::Flow, String> {
         .collect::<Vec<_>>();
     crate::layout::Flow::from_lanes(&lanes)
 }
-fn arrange_flow(cards: Vec<Card>, root: crate::layout::Flow) -> Result<Vec<Card>, String> {
+/// One card's seat in the rack: the card, its stage's key (the head of the
+/// stage's first lane), its branch's head when a lane chains more than one
+/// card, and its lane's span when the lane does not run the stage's whole width.
+type Seat = (NodeId, u64, Option<u64>, Option<(u64, u64)>);
+/// The seats an expression assigns its cards, listed as the expression reads:
+/// stage by stage, left to right. This is what makes the card list a fact
+/// rather than a claim, because every consumer that walks cards in list order
+/// (the walk that acknowledges a clip, the stack that lays render meters, the
+/// canvas that lays cards out) then walks the signal in the order it actually
+/// flows.
+fn flow_seats(root: &crate::layout::Flow) -> Result<Vec<Seat>, String> {
     root.validate()?;
-    let shared = Arc::new(root.clone());
-    let mut cards = cards
-        .into_iter()
-        .map(|card| (card.id, card))
-        .collect::<BTreeMap<_, _>>();
-    let mut result = Vec::new();
+    let mut seats = Vec::new();
     for stage in root.lanes() {
         let key = stage[0].chain[0].0;
         let width = stage.iter().map(|lane| lane.end).max().unwrap_or(1);
@@ -208,16 +213,38 @@ fn arrange_flow(cards: Vec<Card>, root: crate::layout::Flow) -> Result<Vec<Card>
             let span = (lane.start != 0 || lane.end != width)
                 .then_some((lane.start as u64, lane.end as u64));
             for id in lane.chain {
-                let mut card = cards
-                    .remove(&id)
-                    .ok_or("Routing refers to a missing plugin")?;
-                card.routing = Some(shared.clone());
-                card.stage = key;
-                card.branch = branch;
-                card.span = span;
-                result.push(card);
+                seats.push((id, key, branch, span));
             }
         }
+    }
+    Ok(seats)
+}
+/// Make the card list say what the expression says: same order, same stage
+/// keys, same branches and spans. A saved file holds the rack's wiring twice
+/// — as this list and as the expression — and the two agree only because every
+/// edit on screen passes through here; a file repaired by hand is free to hold
+/// them as a contradiction, and a rack that trusted both would walk clicks in
+/// one order and run sound in the other.
+pub(crate) fn arrange_flow(
+    cards: Vec<Card>,
+    root: crate::layout::Flow,
+) -> Result<Vec<Card>, String> {
+    let seats = flow_seats(&root)?;
+    let shared = Arc::new(root);
+    let mut cards = cards
+        .into_iter()
+        .map(|card| (card.id, card))
+        .collect::<BTreeMap<_, _>>();
+    let mut result = Vec::new();
+    for (id, stage, branch, span) in seats {
+        let mut card = cards
+            .remove(&id)
+            .ok_or("Routing refers to a missing plugin")?;
+        card.routing = Some(shared.clone());
+        card.stage = stage;
+        card.branch = branch;
+        card.span = span;
+        result.push(card);
     }
     if !cards.is_empty() {
         return Err("Routing omitted a plugin".into());
@@ -2336,6 +2363,60 @@ mod tests {
             capture,
             consumer,
         )
+    }
+    #[test]
+    fn an_expression_seats_its_cards_in_signal_order() {
+        // A saved file states its rack twice — as the card list with its
+        // stage keys, and as the expression — and a file repaired outside
+        // the rack once held the two as a contradiction: the expression said
+        // Gate, Eq, Echo, Tuner, Dist, NAM while the list still walked the
+        // Tuner before the Echo. The seats are the reconciler's reading of
+        // the expression, the order every walk of the rack runs on after
+        // load; the Tuner seating after the Echo is the whole of a clip on
+        // Echo's output reaching the Tuner's stub when the operator clicks.
+        use crate::layout::Flow;
+        let root = Flow::series(
+            [19u64, 25, 11, 21, 17, 3]
+                .into_iter()
+                .map(Flow::Plugin)
+                .collect(),
+        );
+        let seats = flow_seats(&root).unwrap();
+        assert_eq!(
+            seats.iter().map(|seat| seat.0).collect::<Vec<_>>(),
+            [19u64, 25, 11, 21, 17, 3].map(NodeId).to_vec(),
+            "the list walks the signal, not the order a file happened to be written in"
+        );
+        for (id, stage, branch, span) in &seats {
+            assert_eq!(
+                (*stage, *branch, *span),
+                (id.0, None, None),
+                "a card alone in its stage keys the stage, wears no branch and spans it whole"
+            );
+        }
+        // And a shape with a real fork: the parallel pair chains its head's
+        // branch onto the stage the head keys, the lone cards beside it keep
+        // their own stage, and the walk reads branch before join.
+        let forked = Flow::series(vec![
+            Flow::Plugin(1),
+            Flow::parallel(vec![
+                Flow::series(vec![Flow::Plugin(2), Flow::Plugin(3)]),
+                Flow::Plugin(4),
+            ]),
+            Flow::Plugin(5),
+        ]);
+        let seats = flow_seats(&forked).unwrap();
+        assert_eq!(
+            seats,
+            vec![
+                (NodeId(1), 1, None, None),
+                (NodeId(2), 2, Some(2), None),
+                (NodeId(3), 2, Some(2), None),
+                (NodeId(4), 2, None, None),
+                (NodeId(5), 5, None, None),
+            ],
+            "the forked lane chains its head, and every card sits where the signal passes it"
+        );
     }
     #[test]
     fn dropping_a_runtime_does_not_wait_for_a_stalled_dsp_worker() {

@@ -2311,10 +2311,17 @@ pub fn run(
         {
             return Err("Saved routing does not match the plugin roster".into());
         }
-        let root = Arc::new(root);
-        for card in &mut cards {
-            card.routing = Some(root.clone());
-        }
+        // The expression is the rack's one true statement of its wiring; the
+        // card list and its stage keys are an older, second statement of the
+        // same fact, and the two agree only because every on-screen edit
+        // arranges the list from the expression. A file repaired outside the
+        // rack is free to hold them as a contradiction — and a rack that
+        // trusted both would walk clicks in the list's order while its sound
+        // ran the expression's, so a clip acknowledged on Echo would clear
+        // nothing on the Tuner it feeds. Arrange the list from the
+        // expression, as every edit does, so the first frame, the engine, the
+        // acknowledgement walk and the render stack all read one order.
+        cards = crate::runtime::arrange_flow(cards, root)?;
     }
     // Import an unambiguous legacy layout before the first frame, so the
     // diagram and drag targets do not switch representations after one edit.
@@ -6607,6 +6614,64 @@ mod tests {
             column += widest(stage);
         }
         targets
+    }
+    #[test]
+    fn the_walk_of_a_restored_rack_follows_its_expression() {
+        // A restored rack walks on the lanes its expression itself declares
+        // — the same projection `arrange_flow` seats the cards from, so this
+        // is the geometry the rack actually holds after loading a file whose
+        // list disagreed with it. The click is the one that failed on the
+        // operator's live rack: Echo's output stub, whose Tuner the file
+        // still listed upstream, clearing nothing downstream of itself.
+        let root = crate::layout::Flow::series(
+            [19u64, 25, 11, 21, 17, 3]
+                .into_iter()
+                .map(crate::layout::Flow::Plugin)
+                .collect(),
+        );
+        let stages = root
+            .lanes()
+            .into_iter()
+            .map(|stage| {
+                stage
+                    .into_iter()
+                    .map(|lane| GuiLane {
+                        ids: lane.chain,
+                        start: lane.start,
+                        end: lane.end,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let out = acknowledged(MeterPos::Wire(11, true), &stages);
+        for pos in [
+            MeterPos::Wire(11, true),
+            MeterPos::Wire(21, false),
+            MeterPos::Wire(21, true),
+            MeterPos::Wire(17, false),
+            MeterPos::Wire(17, true),
+            MeterPos::Wire(3, false),
+            MeterPos::Wire(3, true),
+            MeterPos::Wire(MASTER_WIRE_KEY, false),
+            MeterPos::MasterOut,
+        ] {
+            assert!(
+                out.contains(&pos),
+                "{pos:?} is downstream of the Echo's output and clears with it, whatever the file's order said"
+            );
+        }
+        for pos in [
+            MeterPos::Wire(19, false),
+            MeterPos::Wire(19, true),
+            MeterPos::Wire(25, false),
+            MeterPos::Wire(25, true),
+            MeterPos::Wire(11, false),
+        ] {
+            assert!(
+                !out.contains(&pos),
+                "{pos:?} stands upstream of the clicked wire and owes it nothing"
+            );
+        }
     }
     #[test]
     fn a_clip_reports_itself_and_everything_the_signal_reaches_after() {
