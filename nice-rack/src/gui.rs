@@ -1389,8 +1389,12 @@ enum MeterPos {
 ///   both of their meters go too;
 /// * every card in a *later* stage sees that signal, so both of their meters
 ///   go as well, and so does the rack's output meter;
-/// * a branch **beside** this one in the same stage keeps its report: the two
-///   are parallel and that clip never travelled through it;
+/// * a branch **beside** this one in the same stage keeps its report — but
+///   only while it split off *before* the clicked card's wire: a clip never
+///   travelled through a branch fed upstream of the click. A branch that
+///   takes its feed **from** the clicked wire (a card dropped above or below
+///   it, `start` at or after the column the clicked card's wire leaves) is
+///   downstream of the click like any later card, and owes both meters too;
 /// * the capture entering the rack is metered twice over — the panel meter
 ///   above the canvas and the `IN` jack's meter standing on it, one signal with
 ///   two faces — so acknowledging either clears both, and both stand before
@@ -1402,6 +1406,10 @@ fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
     let mut out = vec![from];
     let mut first_downstream = 0;
     let mut rest_of_branch: &[NodeId] = &[];
+    // The clicked card's stage and the column its wire leaves at, kept so
+    // the walk below can tell a beside branch that split off upstream (keeps
+    // its report) from one fed by the clicked wire (owes it).
+    let mut beside: Option<(usize, usize)> = None;
     match from {
         // Both input arms leave `first_downstream` at zero and the branch
         // empty, which is what makes the loops below walk the whole rack. The
@@ -1423,13 +1431,14 @@ fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
                     lane.ids
                         .iter()
                         .position(|&card| card == NodeId(id))
-                        .map(|row| (stage, &lane.ids[row + 1..]))
+                        .map(|row| (stage, row, lane))
                 })
             });
             match located {
-                Some((stage, rest)) => {
+                Some((stage, row, lane)) => {
                     first_downstream = stage + 1;
-                    rest_of_branch = rest;
+                    rest_of_branch = &lane.ids[row + 1..];
+                    beside = Some((stage, lane.start + row + 1));
                 }
                 None => first_downstream = stages.len(),
             }
@@ -1437,6 +1446,18 @@ fn acknowledged(from: MeterPos, stages: &[Vec<GuiLane>]) -> Vec<MeterPos> {
     }
     for id in rest_of_branch {
         out.extend([MeterPos::Wire(id.0, false), MeterPos::Wire(id.0, true)]);
+    }
+    // A lane whose span starts at or beyond the column the clicked card's
+    // wire leaves at takes its feed from that wire or from something after
+    // it inside the stage — the stage walk below cannot reach it, so this
+    // walk must, or the card dropped above the wire keeps a red the operator
+    // has already acknowledged downstream of its own input.
+    if let Some((stage, exit)) = beside {
+        for lane in stages[stage].iter().filter(|lane| lane.start >= exit) {
+            for id in &lane.ids {
+                out.extend([MeterPos::Wire(id.0, false), MeterPos::Wire(id.0, true)]);
+            }
+        }
     }
     for stage in &stages[first_downstream.min(stages.len())..] {
         for lane in stage {
@@ -6701,6 +6722,50 @@ mod tests {
                 MeterPos::MasterOut
             ]
         );
+    }
+    /// The shape the operator builds with *above/below a wire: parallel* —
+    /// a card sharing its stage with the wire it hangs off. `1 → [3 ∥ 5] → 7`,
+    /// where lane `[1, 3]` runs columns 0 to 2 and card `5` spans only 1 to 2:
+    /// the clip on `1`'s output wire has passed through `5` exactly as
+    /// through `3`, so acknowledging it owes `5` as much.
+    #[test]
+    fn a_card_dropped_onto_a_wire_is_downstream_of_everything_it_carries() {
+        let stages = vec![
+            vec![
+                GuiLane {
+                    ids: vec![NodeId(1), NodeId(3)],
+                    start: 0,
+                    end: 2,
+                },
+                GuiLane {
+                    ids: vec![NodeId(5)],
+                    start: 1,
+                    end: 2,
+                },
+            ],
+            vec![GuiLane {
+                ids: vec![NodeId(7)],
+                start: 0,
+                end: 1,
+            }],
+        ];
+        let out = acknowledged(MeterPos::Wire(1, false), &stages);
+        assert!(
+            out.contains(&MeterPos::Wire(5, false)) && out.contains(&MeterPos::Wire(5, true)),
+            "the card fed by the clicked wire saw the clip too, both faces"
+        );
+        assert!(out.contains(&MeterPos::Wire(3, false)), "the chain onwards");
+        assert!(out.contains(&MeterPos::Wire(7, false)), "the later stage");
+        assert!(out.contains(&MeterPos::MasterOut), "and the rack's own out");
+        // The mirror: click 3's output (column 1, wire leaves at 2) and the
+        // beside card is gone — 5's feed split off upstream of that wire, so
+        // its report stays until its own red is clicked.
+        let after = acknowledged(MeterPos::Wire(3, false), &stages);
+        assert!(
+            !after.contains(&MeterPos::Wire(5, false)) && !after.contains(&MeterPos::Wire(5, true)),
+            "a branch that split upstream keeps its report"
+        );
+        assert!(after.contains(&MeterPos::Wire(7, false)));
     }
     #[test]
     fn a_collapsed_meter_still_reports_the_clip_it_remembered() {
