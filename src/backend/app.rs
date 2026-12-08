@@ -4668,7 +4668,18 @@ impl<P: Process> Frost<P> {
         // present: the frame's own `Context` already went out without them,
         // so these values reach the next frame's, where they are the "last
         // frame's" values.
-        self.frame_processing_ms = now_millis() - t0;
+        //
+        // The processing span ends at the submit's door, not after it, because
+        // `submit` itself is a driver negotiation: whenever the swap chain
+        // falls behind the display, the driver admits the next frame only
+        // after a retrace, and that wait is display time — the same time the
+        // acquire and the present already pay at the beat. A hosted panel
+        // reports this very number as the cost of its drawing, and a wait at
+        // the driver's door was being charged to the panel as if it had drawn
+        // a frame twenty times its real cost — measured at one retrace long,
+        // landing on whichever panel's submit met the queue first, wandering
+        // from editor to editor as the queue filled and drained.
+        self.frame_processing_ms = t_submit - t0;
         self.frame_cpu_ms = self.frame_processing_ms;
         self.frame_draw_calls = draw_calls;
         self.frame_diagnostic_draw_calls = diagnostic_draws;
