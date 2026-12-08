@@ -1,6 +1,10 @@
 //! The present desk: a thread that owns one swap chain and absorbs every
 //! wait the display makes on it.
 //!
+//! The thread is the design, so the module is a native-target one: the
+//! web target compiles `desk_web.rs`, a seam stub that says plainly that
+//! no desk exists there.
+//!
 //! The physics, measured on a live rig: a panel's frames arrive on the
 //! *host's* UI thread, and any wait the chain makes is a wait that
 //! thread pays — wgpu serialises a whole device, so a wait taken by
@@ -53,18 +57,9 @@
 //! its inline present — its wait is its clock, and an experiment must
 //! earn its keep before it replaces a working one.
 
-// On the web there is no other half of the desk to build — `start` says
-// no — so everything the thread would have consumed (its messages, the
-// inbox, the chain loop, the quiesce stamp's clock) reads as never used.
-// That is the platform's shape, not rot: the frame-side half still
-// compiles, which is what keeps `app.rs`'s desk seams type-checked there.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc::channel;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
 use super::app::{SurfaceRecovery, surface_failure};
@@ -89,12 +84,10 @@ pub(crate) struct SurfaceSend(pub Surface<'static>);
 
 // SAFETY: see the type's comment — every call on the wrapped surface
 // happens on the desk thread, from construction of this value's move
-// onward, and no reference to it survives elsewhere. The web target
-// carries no such move: the desk thread exists on native targets only
-// (see `Desk::start`), where the device behind a surface is an `Rc`
-// the browser's main thread owns outright. The impl stands on the web
-// because the channel's message type names it and `send` asks for
-// `Send`; no desk — and so no message, and no move — can exist there.
+// onward, and no reference to it survives elsewhere. The module is a
+// native-target one (see `mod.rs`): the web backend's device is an `Rc`
+// the browser's main thread owns outright, and on that target there is
+// no desk, and so nothing here, to promise anything about.
 unsafe impl Send for SurfaceSend {}
 
 /// One finished frame, posted for the display.
@@ -237,7 +230,6 @@ impl Desk {
     /// submits scene work beside the desk's blits — a `wgpu::Queue`
     /// serialises submissions between threads itself, which is what lets
     /// the two ends keep one device.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn start(
         device: Device,
         queue: Queue,
@@ -271,29 +263,6 @@ impl Desk {
             lost,
             quiesce,
         }
-    }
-
-    /// The web target has no desk to start: the desk *is* a thread — the
-    /// one that owns the chain and pays every wait the display makes —
-    /// and the web backend's device is an `Rc` the browser's main thread
-    /// owns outright, which no wrapper may honestly promise across one.
-    /// Nothing on the web can ask: a desk belongs to an embedded guest,
-    /// and a guest lives inside a native host's window. This arm exists
-    /// so the web target keeps type-checking the desk's seams in
-    /// `app.rs`, where the desire for a desk is a runtime flag rather
-    /// than a platform; reaching this call at runtime would mean the
-    /// arrangement changed, and says so loudly rather than parking a
-    /// surface nobody will ever acquire.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn start(
-        device: Device,
-        queue: Queue,
-        surface: Surface<'static>,
-        size: (u32, u32),
-        config: DeskConfig,
-    ) -> Self {
-        let _ = (&device, &queue, &surface, &size, &config);
-        panic!("frost: a present desk needs a thread; the web target has none");
     }
 
     /// Whether the frame side must not submit right now, because the

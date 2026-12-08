@@ -12,6 +12,15 @@
 
 mod app;
 mod bloom;
+/// The present desk: the thread that owns one swap chain. The thread is
+/// the design, not an implementation detail — and the web target has no
+/// threads, so the desk module does not compile there at all. Its
+/// frame-side seams compile against `desk_web.rs`, the stub that says
+/// plainly that no desk exists on the web.
+#[cfg(not(target_arch = "wasm32"))]
+mod desk;
+#[cfg(target_arch = "wasm32")]
+#[path = "desk_web.rs"]
 mod desk;
 pub(crate) use app::*;
 
