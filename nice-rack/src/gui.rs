@@ -3416,7 +3416,7 @@ impl Process for RackUi {
         // refresh the blocking present paces to, queried twice a second
         // by the load meter above and settled long before any card draws.
         let frame_ms = self.ui_load.frame_budget_ms();
-        // The render meters stack along the chain, as the audio bar above
+        // The render meters stack along the chain, as the audio bar over
         // each of them already does: every card's bar carries what the
         // editors upstream have spent (green) plus its own load (amber),
         // so a plugin moved later shows the room it arrived into and the
@@ -4710,7 +4710,7 @@ impl Process for RackUi {
             && self.drag.is_none()
             && self.choosing.is_none()
             && !hit(mouse, out_gain_x, out_gain_y, GAIN_HALF_W, GAIN_HALF_H)
-            && !hit(mouse, out.x, layout.flow - 54.0, CARD_WIDTH / 2.0, 5.0)
+            && !hit(mouse, out.x, layout.flow - 58.0, CARD_WIDTH / 2.0, 9.0)
         {
             self.settings_page = true;
             self.settings_scope = card_page_scope(PageScope::Output, cfg!(windows));
@@ -4773,7 +4773,7 @@ impl Process for RackUi {
             // The rack's whole audio budget, drawn exactly like a card's
             // own bar: purple is spent before the last card ran, green
             // is that card, and hovering opens the same budget tooltip.
-            let out_timing_hover = hit(mouse, out.x, layout.flow - 50.0, CARD_WIDTH / 2.0, 9.0);
+            let out_timing_hover = hit(mouse, out.x, layout.flow - 58.0, CARD_WIDTH / 2.0, 9.0);
             if let Some(meter) = self.timing_meters.get(&NodeId(MASTER_WIRE_KEY)) {
                 meter.draw(
                     ctx,
@@ -4904,7 +4904,7 @@ impl Process for RackUi {
                 style::MUTED,
                 0.21,
             );
-            let timing_hover = hit(mouse, x, y - 50.0, CARD_WIDTH / 2.0, 9.0);
+            let timing_hover = hit(mouse, x, y - 58.0, CARD_WIDTH / 2.0, 9.0);
             if let Some(meter) = self.timing_meters.get(&card.id) {
                 meter.draw(
                     ctx,

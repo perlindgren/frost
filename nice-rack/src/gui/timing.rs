@@ -1,11 +1,12 @@
 //! One block-budget meter per rack card. Purple is time already consumed;
 //! green is this card, amber is approaching the deadline, red is over budget.
 //! Where a frame budget is being carried, a second bar stands one step
-//! above, stacking the way the DSP graph runs — green is the render work
-//! every card upstream has already spent by the time the chain reaches
-//! this one, amber is this plugin's own load, red is over budget — read
-//! against the retrace instead of the audio block. The master carries the
-//! whole chain's stack as green and the rack's own pass as amber.
+//! below the audio bar, clear of the card's face, stacking the way the
+//! DSP graph runs — green is the render work every card upstream has
+//! already spent by the time the chain reaches this one, amber is this
+//! plugin's own load, red is over budget — read against the retrace
+//! instead of the audio block. The master carries the whole chain's
+//! stack as green and the rack's own pass as amber.
 use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
@@ -33,13 +34,13 @@ pub(super) struct TimingMeter {
     pub graphed: Option<bool>,
     /// The hosted editor's own paint time, as the panel reported it to the
     /// rack's beat (`None` while no editor of this card has been poked):
-    /// the average wears the amber of the bar above this one, and the
+    /// the average wears the amber of the bar under this one, and the
     /// accumulation behind it opens here beside the audio numbers it is
     /// the GUI twin of.
     pub editor_paint: Option<crate::editors::Paint>,
     /// The render work the chain has stacked upstream of this card — the
     /// mean paints of every editor ahead of it in plan order, worn in
-    /// green on the bar above. `None` when no editor of this card has
+    /// green on the bar below. `None` when no editor of this card has
     /// been poked: an unopened editor stacks nothing and shows nothing.
     /// The master carries the whole chain's stack here and wears its own
     /// pass in amber — the card that owns the rack's output owns its cost.
@@ -136,7 +137,8 @@ impl TimingMeter {
         if self.overload > 0.0 {
             ctx.rectangle(x + width / 2.0 - 1.5, at, 1.5, 3.0, RED, 0.25);
         }
-        // The editor's meter, one bar above the audio budget's, stacking
+        // The editor's meter, one bar below the audio budget's and clear
+        // of the card's face, stacking
         // the way the DSP graph runs and speaking the audio bar's oldest
         // language: green is the render work every card upstream has
         // already spent by the time the chain reaches this one, amber is
@@ -146,7 +148,7 @@ impl TimingMeter {
         // frame. Absent while no editor of this card stands open.
         if let Some(fractions) = self.editor_fractions(frame_ms) {
             let (incoming, own) = fractions;
-            let at = at + 8.0;
+            let at = at - 8.0;
             ctx.rectangle(x, at, width / 2.0, 2.0, PANEL, 0.23);
             let over = incoming + own >= 1.0;
             let in_end = incoming.min(1.0) as f32;
