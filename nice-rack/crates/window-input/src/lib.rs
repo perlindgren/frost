@@ -223,6 +223,19 @@ fn dpi_to_scale(dpi: u32) -> f32 {
 mod tests {
     use super::centered_in_client;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_window_that_never_was_refuses_to_be_repainted() {
+        // NULL is exactly the handle `InvalidateRect` *does* forgive, in its
+        // documented "invalidate the entire screen" special case — so this
+        // false answer witnesses the `IsWindow` guard rather than the Win32
+        // call: without the guard, a stale child handle would book a
+        // screen-wide damage against no panel at all. (The frame-module
+        // witnesses' `1` is no witness here either: a live low-table system
+        // window answers true to damage.)
+        assert!(!super::repaint_now(0));
+    }
+
     #[test]
     fn client_center_is_the_origin_at_one_hundred_percent() {
         assert_eq!(
@@ -501,6 +514,56 @@ pub fn fill_plugin_child_at(frame: isize, width: u32, height: u32) -> bool {
 /// Nothing to stretch a child over where there is no child window to move.
 #[cfg(not(windows))]
 pub fn fill_plugin_child_at(_frame: isize, _width: u32, _height: u32) -> bool {
+    false
+}
+
+/// Damage `window` and paint it now, without waiting for the message queue
+/// to get around to it.
+///
+/// `InvalidateRect` marks the whole client area dirty — the same damage a
+/// click makes when it "resumes" a panel that stopped painting — and
+/// `UpdateWindow` then runs the window procedure's `WM_PAINT` *directly*,
+/// bypassing the queue-empty rule that ordinarily decides when a synthesized
+/// `WM_PAINT` gets delivered. Both are calls on the caller's thread into a
+/// window of the same thread — legal from the message loop that owns them,
+/// and the caller must be exactly that, because the paint runs inline: the
+/// panel's whole draw happens inside this call, on this thread, which is
+/// precisely what makes its duration attributable. A dirty region that
+/// already covers the window costs nothing extra: damages coalesce, and a
+/// panel mid-chain just merges this damage into the paint it had coming.
+/// False where the window could not be damaged at all — the honest answer
+/// for a window that is gone, and for every platform without these calls.
+/// The `IsWindow` guard is not ceremony: `InvalidateRect` forgives bad
+/// handles in the worst possible way, taking `NULL` as a documented special
+/// case meaning "invalidate the entire screen" and answering true on low
+/// table slots that belong to someone else's windows — a stale child handle
+/// would book a screen-sized damage and a panel's worth of time against no
+/// panel at all.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn repaint_now(window: isize) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    // SAFETY: `IsWindow` answers for any integer at all, valid or not —
+    // that is what it is for — and a window destroyed since the caller
+    // last held this handle answers false, which is the point here.
+    if unsafe { IsWindow(window) } == 0 {
+        return false;
+    }
+    // SAFETY: a live handle by the guard above; a whole-client damage with
+    // no rectangle is the documented form, and `UpdateWindow` on a clean
+    // region sends nothing at all; the caller is documented to be the
+    // thread that owns this window.
+    let damaged = unsafe { InvalidateRect(window, std::ptr::null(), 0) } != 0;
+    if damaged {
+        unsafe { UpdateWindow(window) };
+    }
+    damaged
+}
+
+/// Nothing to paint inline where the host drives no such beat.
+#[cfg(not(windows))]
+pub fn repaint_now(_window: isize) -> bool {
     false
 }
 

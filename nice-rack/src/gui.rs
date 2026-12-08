@@ -3264,7 +3264,19 @@ impl RackUi {
 }
 impl Process for RackUi {
     fn render_when_occluded(&self) -> bool {
-        false
+        // A hidden canvas normally rests: frost drops its redraws while the
+        // window is occluded, and the loop sleeps until something wakes it.
+        // On Windows that sleep would now take the hosted editors' only
+        // clock with it — their frames are separate top-level windows that
+        // can sit fully visible on another monitor while this canvas hides
+        // behind a browser, and every one of them paints from the poke at
+        // the end of a drawn frame (see `editors::Windows::poke`). So while
+        // an editor is open the beat outlives the canvas: occluded frames
+        // keep drawing, and the blocking present keeps them on the
+        // retrace's tempo rather than a spun core. Close the last editor
+        // and the canvas earns its rest back; off Windows every panel kept
+        // its own clock and a hidden canvas was always free to sleep.
+        cfg!(windows) && self.windows.editors_open()
     }
     fn native_about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         self.ui_load.poll();
@@ -3455,6 +3467,8 @@ impl Process for RackUi {
                     );
                 }
             }
+            self.timing_meters.entry(card.id).or_default().editor_paint =
+                self.windows.paint(card.id).copied();
             self.timing_meters.entry(card.id).or_default().tick(
                 sample,
                 dt,
@@ -4849,6 +4863,28 @@ impl Process for RackUi {
                         && self.gain_edit.is_none(),
                 );
             }
+            // The editor's own render time, worn just above the bar it
+            // belongs to: the host's beat measures every inline paint (see
+            // `editors::Windows::poke`), and this is the mean of them — the
+            // panel's CPU-side cost against the retrace's budget, red once
+            // it eats a third of a frame. The accumulation behind the mean,
+            // and the worst beat, open in the bar's tooltip.
+            if let Some(paint) = self.windows.paint(card.id) {
+                ctx.text(
+                    x,
+                    y - 68.0,
+                    &self.font,
+                    format!("editor {:.2} ms", paint.average_ms),
+                    11.0,
+                    500.0,
+                    if paint.average_ms > 5.5 {
+                        nice_common::knob::RED
+                    } else {
+                        style::MUTED
+                    },
+                    0.21,
+                );
+            }
             let rx = x + CARD_WIDTH / 2.0 - 14.0;
             let ry = y + 42.0;
             ctx.text(
@@ -5329,6 +5365,15 @@ impl Process for RackUi {
         if let Some(id) = self.overlay {
             self.draw_parameters(ctx, id, overlay_clicked, down);
         }
+        // The last thing a drawn frame does is hand its beat to the hosted
+        // editors, in the order the plan runs its chain: each panel paints
+        // inline here — inside its own message, on this thread — and the
+        // present frost makes after this call carries their newest pictures
+        // to the screen on this same retrace. Nobody waits: the panels'
+        // swaps issue and return, and this frame's blocking present is the
+        // only pacing anywhere in it.
+        let plan: Vec<_> = self.runtime.cards.iter().map(|card| card.id).collect();
+        self.windows.poke(&plan);
     }
 }
 

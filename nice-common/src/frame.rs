@@ -19,6 +19,15 @@
 //!   own window and a host [`hand_keys`] the focus over while it holds it,
 //!   whereupon `WM_KEYDOWN` and `WM_CHAR` arrive at the editor's own window
 //!   procedure — which is where a panel was listening all along.
+//! - *Beat*: an editor hosted by a host that paints its windows off the
+//!   display's own beat must not also run baseview's 15 ms redraw timer, or
+//!   the two clocks fight and either can starve the other. Such a host
+//!   [`host_paces`] the child window when it attaches it, and the panel
+//!   reads [`host_paced`] at the end of its draw to decide whether to ask
+//!   baseview for the next frame: the host's poke invalidates and paints
+//!   the child itself, in the host's message loop, once per displayed
+//!   frame. A host that stamps nothing (every third-party DAW) leaves the
+//!   panel its timer, exactly as before the arrangement existed.
 //!
 //! Windows keeps these agreements in window properties and thread input
 //! queues; macOS keeps the caption half in associated objects on the
@@ -73,6 +82,63 @@ pub fn claim_pacing(_window: isize) -> bool {
 
 #[cfg(not(windows))]
 pub fn paced_by_owner(_window: isize) -> bool {
+    false
+}
+
+/// The window property by which a host says "I drive this window's paint".
+///
+/// The mirror of [`claim_pacing`], and read by the opposite half: there the
+/// editor marks itself for hosts offering a forced-paint service; here the
+/// host marks the child, and the *editor* reads the mark to decide whether
+/// to keep baseview's own redraw timer alive. A window carrying no mark —
+/// every third-party window, and every Nice panel in a DAW that knows
+/// nothing of this — keeps the timer, which is the safe direction: worst
+/// case a frame is asked for that a poke would have asked for too, and the
+/// update regions coalesce into one paint.
+#[cfg(windows)]
+const BEAT: windows::core::PCWSTR = windows::core::w!("NiceHostPaced");
+
+/// Mark `window` (an HWND as an integer) as one this host will paint, and
+/// report whether the mark stuck. The host calls it when it attaches the
+/// child — before the window has drawn once, so the panel's very first
+/// frame knows whose beat it is on.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn host_paces(window: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the property is a non-null sentinel on a window of this
+    // process; the handle is never dereferenced — only its being non-null
+    // is read back by [`host_paced`].
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            BEAT,
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        )
+    }
+    .is_ok()
+}
+
+/// Whether [`host_paces`] marked `window`. A panel asks this at the end of
+/// its draw: answered true it must not ask baseview for the next frame,
+/// because the host's poke will deliver it; answered false (every foreign
+/// host, every platform without the mark) it asks on, as it always did.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn host_paced(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without the mark answers with a null handle.
+    unsafe { !GetPropW(windows::Win32::Foundation::HWND(window as *mut _), BEAT).is_invalid() }
+}
+
+#[cfg(not(windows))]
+pub fn host_paces(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn host_paced(_window: isize) -> bool {
     false
 }
 
@@ -453,5 +519,15 @@ mod tests {
         assert!(!keys_held(1));
         assert!(!hand_keys(1));
         assert!(!claim_keys(1));
+    }
+
+    #[test]
+    fn a_window_this_process_never_made_is_not_host_paced() {
+        // The beat half, same witness: an absent window carries no mark, so a
+        // host cannot put one there, and a panel asking where its next frame
+        // comes from gets the honest false — keep baseview's timer, ask for
+        // the frame the way a foreign host leaves you to.
+        assert!(!host_paced(1));
+        assert!(!host_paces(1));
     }
 }

@@ -25,6 +25,11 @@ pub(super) struct TimingMeter {
     /// meter's first tooltip line: in the device's callback, on the
     /// worker, or — with no transport open — not at all.
     pub graphed: Option<bool>,
+    /// The hosted editor's own paint time, as the rack's beat measured it
+    /// (`None` while no editor of this card has been poked): the average
+    /// wears itself on the card just above this bar, and the accumulation
+    /// behind it opens here beside the audio numbers it is the GUI twin of.
+    pub editor_paint: Option<crate::editors::Paint>,
 }
 impl TimingMeter {
     pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
@@ -110,7 +115,25 @@ impl TimingMeter {
         let half = (w / 2.0 - 16.0).min(250.0);
         let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
         let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
-        ctx.rectangle(tx, ty, half, 52.0, nice_common::style::FLOAT, 0.9);
+        // The editor's own line rides below the three audio rows, growing
+        // the box by exactly the row it adds — and every field of the
+        // ledger is here to be read: mean and worst per frame, and the
+        // accumulation the card's above-bar number averages over.
+        let paint = self.editor_paint.map(|p| {
+            let total = if p.total_ms < 1000.0 {
+                format!("{:.0} ms", p.total_ms)
+            } else if p.total_ms < 60_000.0 {
+                format!("{:.1} s", p.total_ms / 1000.0)
+            } else {
+                format!("{:.1} min", p.total_ms / 60_000.0)
+            };
+            format!(
+                "Editor paint: {:.2} ms avg · worst {:.1} ms · {total} over {} frames",
+                p.average_ms, p.peak_ms, p.frames
+            )
+        });
+        let height = 52.0 + f32::from(paint.is_some()) * 24.0;
+        ctx.rectangle(tx, ty, half, height, nice_common::style::FLOAT, 0.9);
         let rows = if self.paused {
             [
                 "PAUSED: DSP 0.0%".into(),
@@ -185,10 +208,10 @@ impl TimingMeter {
                 ),
             ]
         };
-        for (i, row) in rows.into_iter().enumerate() {
+        for (i, row) in rows.into_iter().chain(paint).enumerate() {
             ctx.text(
                 tx,
-                ty + 26.0 - i as f32 * 24.0,
+                ty + height / 2.0 - i as f32 * 24.0,
                 font,
                 row,
                 13.0,

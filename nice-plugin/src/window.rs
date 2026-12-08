@@ -46,6 +46,18 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// makes one per retrace.
     #[cfg(windows)]
     retrace_paced: bool,
+    /// Windows only: whether the host above this window has stamped it
+    /// [`nice_common::frame::host_paces`], claiming this panel's paint for
+    /// its own beat. Latched on the first `draw` that sees the mark — the
+    /// stamp can land a frame late if the panel paints before its host gets
+    /// the child in hand — and read at the end of every draw: a host-paced
+    /// panel must not ask baseview for the next frame, because the host's
+    /// poke is delivering it, and doing both is the two-clocks fight the
+    /// arrangement exists to end. A panel in a host that stamps nothing —
+    /// every third-party DAW — stays false forever and keeps asking, as it
+    /// did before the arrangement existed.
+    #[cfg(windows)]
+    host_paced: Cell<bool>,
     /// Linux only: this window's own beat, kept alive for the window's
     /// life — see [`PollClock`]. Nothing reads it; its Drop is the use,
     /// stopping the thread when the window goes.
@@ -534,8 +546,11 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         // to whoever invited the panel in, and marking that window as
         // self-pacing tells a host's paint helper to stand down while the posts
         // that were supposed to replace it land in a queue the plugin does not
-        // pump. A hosted panel therefore keeps the host's clock, and its own
-        // `draw` goes on re-arming the next frame.
+        // pump. A hosted panel therefore keeps the host's clock: the 15 ms
+        // chain it arms itself, or — in a host of the family that stamps the
+        // child [`nice_common::frame::host_paces`] — the host's own poke per
+        // displayed frame, which `draw` recognizes and asks no timer to
+        // duplicate.
         #[cfg(windows)]
         let frame_clock = if standalone {
             FrameClock::start(&window)
@@ -563,6 +578,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             frame_clock,
             #[cfg(windows)]
             retrace_paced,
+            #[cfg(windows)]
+            host_paced: Cell::new(false),
             #[cfg(all(unix, not(target_os = "macos")))]
             poll_clock,
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -838,12 +855,24 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         // needed. On Windows the frame clock re-arms when there is one (see
         // [`FrameClock`]): requesting the next frame here would queue it
         // before this one can be seen, ahead of the clock's one beat per
-        // retrace.
+        // retrace. A hosted Windows panel has a third answer: a host of the
+        // family stamps the child [`nice_common::frame::host_paces`] and
+        // delivers the next frame itself, poke by poke, so the panel asks
+        // for none — leaving the ask in would arm baseview's 15 ms timer
+        // beside the host's beat, which is the two-clocks fight the mark
+        // exists to end.
         #[cfg(not(windows))]
         self.window.request_redraw();
         #[cfg(windows)]
         if !self.retrace_paced {
-            self.window.request_redraw();
+            if !self.host_paced.get()
+                && pump_target(&self.window).is_some_and(nice_common::frame::host_paced)
+            {
+                self.host_paced.set(true);
+            }
+            if !self.host_paced.get() {
+                self.window.request_redraw();
+            }
         }
         Ok(())
     }

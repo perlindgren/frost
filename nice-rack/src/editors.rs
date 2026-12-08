@@ -82,6 +82,56 @@ fn pump_trace(line: &str) {
     let _ = line;
 }
 
+/// One hosted editor's share of the rack's beat, as the beat measured it.
+///
+/// [`Windows::poke`] paints a host-paced child inline — `UpdateWindow` runs
+/// the panel's whole draw inside the call — so the call's two clock reads
+/// bound the panel's CPU-side paint time exactly, one pair per editor per
+/// frame. `average_ms` is a frame-to-frame mean (first paint starts it,
+/// each later one pulls it a tenth of the way), which is the number worth
+/// wearing on the card; `total_ms` and `frames` are the accumulated render
+/// time behind it, and `peak_ms` the worst beat since the editor opened.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Paint {
+    pub average_ms: f64,
+    pub peak_ms: f64,
+    pub total_ms: f64,
+    pub frames: u64,
+}
+
+impl Paint {
+    /// One measured paint. Kept apart from the Win32 calls so the ledger's
+    /// arithmetic is testable without a window — or a display.
+    fn observe(&mut self, ms: f64) {
+        if self.frames == 0 {
+            self.average_ms = ms;
+        } else {
+            self.average_ms += (ms - self.average_ms) * 0.1;
+        }
+        self.peak_ms = self.peak_ms.max(ms);
+        self.total_ms += ms;
+        self.frames += 1;
+    }
+}
+
+/// The frames the beat visits, in dispatch order: the plan's own order
+/// first — a panel then always paints after every panel upstream of it, so
+/// the per-card paint times read like the chain's own timing strip, in the
+/// order the graph runs — and any open frame the plan does not name last,
+/// in id order. The plan is asked for as a slice and the open set as a map
+/// of ids so this decides without touching a window: what it may not find
+/// on the screen it finds in what the caller hands it.
+fn target_order(plan: &[NodeId], open: &std::collections::BTreeSet<NodeId>) -> Vec<NodeId> {
+    let mut order: Vec<NodeId> = plan
+        .iter()
+        .filter(|id| open.contains(id))
+        .copied()
+        .collect();
+    let taken: std::collections::BTreeSet<NodeId> = order.iter().copied().collect();
+    order.extend(open.difference(&taken).copied());
+    order
+}
+
 /// Whether the system's sizing loop holds this frame right now — the
 /// user is dragging its border or title bar at this moment. The frame's
 /// pump watches the loop's enter and exit messages, so its table is the
@@ -132,6 +182,11 @@ pub(crate) struct Windows {
     /// agreed with the plugin — but only once the sizing loop lets the frame
     /// go, which is what `settle_drags` waits for.
     settle: Vec<NodeId>,
+    /// Per-editor paint times, in card order of merit: what [`Windows::poke`]
+    /// measured the last time each host-paced panel painted inline. Entries
+    /// live exactly as long as their frames; the card wears the average and
+    /// the budget tooltip the rest.
+    paints: BTreeMap<NodeId, Paint>,
     /// The second windowing loop, up only when frost itself runs on Wayland and
     /// an editor has been asked for. A start that fails (no XWayland) is retried
     /// at the next asking rather than remembered as broken.
@@ -239,6 +294,7 @@ impl Windows {
         }
         self.settle.retain(|dragged| *dragged != id);
         self.windows.remove(&id);
+        self.paints.remove(&id);
     }
     /// Close every frame whose plugin no longer has an editor.
     ///
@@ -305,6 +361,59 @@ impl Windows {
                 }
             }
         }
+    }
+    /// Hand the display's beat to the hosted editors: damage each
+    /// host-paced child and let it paint, inline, right here.
+    ///
+    /// `plan` is the card order the DSP runs its chain in, and the visit
+    /// follows it (see `target_order`), so a panel paints after every panel
+    /// upstream of it and the per-card paint times read like the chain's own
+    /// timing strip, in the order the graph runs. A child is visited only
+    /// when it carries the mark the `open` path stamps (`host_paces`) — a
+    /// third-party child was never stamped and keeps whatever clock its own
+    /// toolkit and host make for it — and has not claimed the beat back for
+    /// itself (`paced_by_owner`), the family's standing promise that a
+    /// self-pacing editor is never painted twice in one beat.
+    ///
+    /// A stamped panel left baseview's redraw timer unarmed at its last
+    /// draw, so this call *is* its next frame: `repaint_now` runs the
+    /// panel's entire paint inside the call, on this thread, which is what
+    /// makes `paint`'s numbers each panel's own and nothing else's. The
+    /// call belongs at the end of a drawn frame, just before the present
+    /// that carries the new pictures to the screen. Off Windows no mark is
+    /// ever stamped and this walks the frames doing nothing — every panel
+    /// there kept its own clock.
+    pub fn poke(&mut self, plan: &[NodeId]) {
+        use std::time::Instant;
+        let open: std::collections::BTreeSet<NodeId> = self.windows.keys().copied().collect();
+        for id in target_order(plan, &open) {
+            let Some(Frame::Winit(window)) = self.windows.get(&id) else {
+                continue;
+            };
+            let Some(child) = rack_window_input::plugin_child(&**window) else {
+                continue;
+            };
+            if !nice_common::frame::host_paced(child) || nice_common::frame::paced_by_owner(child) {
+                continue;
+            }
+            let begun = Instant::now();
+            if rack_window_input::repaint_now(child) {
+                let ms = begun.elapsed().as_secs_f64() * 1000.0;
+                self.paints.entry(id).or_default().observe(ms);
+            }
+        }
+        self.paints.retain(|id, _| self.windows.contains_key(id));
+    }
+    /// What the beat measured for one card's editor, if that editor has
+    /// ever painted inline.
+    pub fn paint(&self, id: NodeId) -> Option<&Paint> {
+        self.paints.get(&id)
+    }
+    /// Whether the rack owes some hosted editor its beat. Only the beat's
+    /// absence should ever stop the canvas from drawing (see
+    /// `RackUi::render_when_occluded`).
+    pub fn editors_open(&self) -> bool {
+        !self.windows.is_empty()
     }
     /// Wear each plugin's own caption on the frame we built for it.
     ///
@@ -413,6 +522,7 @@ impl Windows {
         }
         self.windows.clear();
         self.pending.clear();
+        self.paints.clear();
         // Every editor this session had is gone with `close_editors` above, so
         // none of them is waiting to be told about a frame that already fell.
         self.dismissed.clear();
@@ -572,6 +682,20 @@ impl Windows {
                     "'{name}': plugin attached its editor in {} ms, {size:?} resizable {resizable}",
                     begun.elapsed().as_millis()
                 ));
+                // Claim this child's beat before it has painted once. The
+                // panel reads the mark at the end of every draw and leaves
+                // baseview's 15 ms redraw timer unarmed when it sees it, so
+                // from its very first frame the panel answers the rack's
+                // poke and no other clock — and a panel of ours in a host
+                // that stamps nothing (every third-party DAW) keeps its
+                // timer exactly as before the arrangement existed.
+                #[cfg(windows)]
+                if let Some(child) = rack_window_input::plugin_child(&*window) {
+                    let landed = nice_common::frame::host_paces(child);
+                    trace_open(&format!(
+                        "'{name}': beat claimed on child {child:#x}, landed {landed}"
+                    ));
+                }
                 window.set_resizable(resizable);
                 let _ = window.request_inner_size(api_size(&window, size));
                 window.set_visible(true);
@@ -1523,5 +1647,56 @@ mod tests {
             windows.dismissed.is_empty(),
             "a rack that is closing left an editor waiting for a session to close it"
         );
+    }
+
+    /// The beat dispatches in the order the DSP runs its chain, so a panel
+    /// paints after every panel upstream of it and the per-card times read
+    /// like the chain's own timing strip. A frame the plan does not name —
+    /// one whose card left the roster but whose frame still stands, say —
+    /// is not skipped, only put last.
+    #[test]
+    fn the_beat_follows_the_plan_and_sweeps_the_strays() {
+        use super::target_order;
+        use std::collections::BTreeSet;
+        let open: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3), NodeId(9)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            target_order(&[NodeId(3), NodeId(1), NodeId(2)], &open),
+            vec![NodeId(3), NodeId(1), NodeId(2), NodeId(9)],
+            "the plan first, in its own order, and the stray frame behind it"
+        );
+        assert_eq!(
+            target_order(&[NodeId(1), NodeId(2), NodeId(3)], &open),
+            vec![NodeId(1), NodeId(2), NodeId(3), NodeId(9)]
+        );
+        // A plan naming a card with no frame simply names nobody: every
+        // open frame is then a stray, visited in id order. An empty plan
+        // over empty frames visits nobody at all.
+        assert_eq!(
+            target_order(&[NodeId(4)], &open),
+            vec![NodeId(1), NodeId(2), NodeId(3), NodeId(9)]
+        );
+        assert_eq!(target_order(&[], &BTreeSet::new()), Vec::<NodeId>::new());
+    }
+
+    /// The ledger arithmetic on its own, with no window and no display to
+    /// wait on: the first paint *is* the average, later ones pull it a tenth
+    /// of the way, the peak and the accumulation remember every frame, and
+    /// `poke`'s clock reads are the only thing feeding any of it.
+    #[test]
+    fn the_first_paint_is_the_average_and_later_ones_pull_it_toward_themselves() {
+        use super::Paint;
+        let mut paint = Paint::default();
+        paint.observe(1.0);
+        assert_eq!(paint.frames, 1);
+        assert_eq!(paint.average_ms, 1.0, "the first paint starts the mean");
+        assert_eq!(paint.peak_ms, 1.0);
+        assert_eq!(paint.total_ms, 1.0);
+        paint.observe(3.0);
+        assert!((paint.average_ms - 1.2).abs() < 1e-12);
+        assert_eq!(paint.peak_ms, 3.0, "a worst frame is never forgotten");
+        assert_eq!(paint.total_ms, 4.0);
+        assert_eq!(paint.frames, 2);
     }
 }
