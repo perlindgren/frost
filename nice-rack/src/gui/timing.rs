@@ -1,5 +1,9 @@
 //! One block-budget meter per rack card. Purple is time already consumed;
 //! green is this card, amber is approaching the deadline, red is over budget.
+//! Where a frame budget is being carried — one editor's own paints on its
+//! card, the whole GUI's render work (every panel plus the rack's own pass)
+//! on the master — a second bar of the same language stands one step above,
+//! read against the retrace instead of the audio block.
 use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
@@ -30,6 +34,12 @@ pub(super) struct TimingMeter {
     /// wears itself on the card just above this bar, and the accumulation
     /// behind it opens here beside the audio numbers it is the GUI twin of.
     pub editor_paint: Option<crate::editors::Paint>,
+    /// The UI loop's own health line — CPU share and display-rate misses,
+    /// as the load meter words them — offered only to the master meter,
+    /// so one hover over the rack's output opens the whole GUI picture:
+    /// every panel's paints, the rack's own pass, the late frames those
+    /// costs did or did not miss, all beside the audio ledger.
+    pub gui_line: Option<String>,
 }
 impl TimingMeter {
     pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
@@ -69,6 +79,15 @@ impl TimingMeter {
     pub fn reading(&self) -> Option<f64> {
         self.live.then_some(self.value.total())
     }
+    /// The hosted editor's mean inline paint as a fraction of the frame
+    /// budget the display asked for — the number the meter above this
+    /// card's bar wears. `None` while no editor of this card has been
+    /// poked; a fraction over 1.0 is real (a panel costing more than a
+    /// whole frame) and the meter says so in red.
+    pub fn editor_fraction(&self, frame_ms: f64) -> Option<f64> {
+        self.editor_paint
+            .map(|p| p.average_ms / frame_ms.max(f64::EPSILON))
+    }
     pub fn draw(
         &self,
         ctx: &mut Context,
@@ -76,6 +95,7 @@ impl TimingMeter {
         [x, y]: [f32; 2],
         width: f32,
         details: bool,
+        frame_ms: f64,
     ) {
         use nice_common::knob::{AMBER, GREEN, MUTED, PANEL, RED};
         let at = y - 54.0;
@@ -105,6 +125,31 @@ impl TimingMeter {
         if self.overload > 0.0 {
             ctx.rectangle(x + width / 2.0 - 1.5, at, 1.5, 3.0, RED, 0.25);
         }
+        // The editor's own meter, one bar above the audio budget's: the
+        // panel's mean inline paint against the frame the display asked
+        // for, drawn in the same language — green inside budget, amber
+        // near it, red over, with the same over-budget tick — because it
+        // is the same kind of promise, just kept against the retrace
+        // instead of the audio block. Absent while no editor of this card
+        // stands open: nothing poked, nothing to promise.
+        if let Some(fraction) = self.editor_fraction(frame_ms) {
+            let at = at - 8.0;
+            ctx.rectangle(x, at, width / 2.0, 2.0, PANEL, 0.23);
+            let color = if fraction >= 1.0 {
+                RED
+            } else if fraction >= 0.85 {
+                AMBER
+            } else {
+                GREEN
+            };
+            let shown = fraction.min(1.0) as f32 * width;
+            if shown > 0.0 {
+                ctx.rectangle(left + shown / 2.0, at, shown / 2.0, 2.0, color, 0.24);
+            }
+            if fraction > 1.0 {
+                ctx.rectangle(x + width / 2.0 - 1.5, at, 1.5, 3.0, RED, 0.25);
+            }
+        }
         if !details {
             return;
         }
@@ -115,10 +160,13 @@ impl TimingMeter {
         let half = (w / 2.0 - 16.0).min(250.0);
         let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
         let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
-        // The editor's own line rides below the three audio rows, growing
-        // the box by exactly the row it adds — and every field of the
-        // ledger is here to be read: mean and worst per frame, and the
-        // accumulation the card's above-bar number averages over.
+        // The render line rides below the three audio rows, growing the
+        // box by exactly the row it adds — and every field of the ledger
+        // is here to be read: mean and worst per frame, the share of the
+        // display's frame those means eat, and the accumulation the
+        // above-bar meter averages over. "Editor" on a card, "All render"
+        // on the master: the same ledger shape, one measured over one
+        // panel's pokes and one over the whole GUI's drawn work.
         let paint = self.editor_paint.map(|p| {
             let total = if p.total_ms < 1000.0 {
                 format!("{:.0} ms", p.total_ms)
@@ -128,11 +176,15 @@ impl TimingMeter {
                 format!("{:.1} min", p.total_ms / 60_000.0)
             };
             format!(
-                "Editor paint: {:.2} ms avg · worst {:.1} ms · {total} over {} frames",
-                p.average_ms, p.peak_ms, p.frames
+                "Render paint: {:.2} ms avg · {:.0}% of frame · worst {:.1} ms · {total} over {} frames",
+                p.average_ms,
+                100.0 * p.average_ms / frame_ms.max(f64::EPSILON),
+                p.peak_ms,
+                p.frames
             )
         });
-        let height = 52.0 + f32::from(paint.is_some()) * 24.0;
+        let extra = u8::from(paint.is_some()) + u8::from(self.gui_line.is_some());
+        let height = 52.0 + f32::from(extra) * 24.0;
         ctx.rectangle(tx, ty, half, height, nice_common::style::FLOAT, 0.9);
         let rows = if self.paused {
             [
@@ -208,7 +260,12 @@ impl TimingMeter {
                 ),
             ]
         };
-        for (i, row) in rows.into_iter().chain(paint).enumerate() {
+        for (i, row) in rows
+            .into_iter()
+            .chain(paint)
+            .chain(self.gui_line.clone())
+            .enumerate()
+        {
             ctx.text(
                 tx,
                 ty + height / 2.0 - i as f32 * 24.0,

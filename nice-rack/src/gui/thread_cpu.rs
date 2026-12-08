@@ -93,6 +93,15 @@ impl UiLoad {
         self.frame_period = rate.map(|rate| Duration::from_secs_f64(1000.0 / f64::from(rate)));
         self.reset_frames();
     }
+    /// The frame budget the display actually asked for, in milliseconds:
+    /// the period of the refresh rate the blocking present paces to, which
+    /// is the budget every hosted editor's paint is measured against.
+    /// Sixty hertz stands in only until the first monitor query has landed
+    /// — which is the same first frame that draws any meter at all.
+    pub(super) fn frame_budget_ms(&self) -> f64 {
+        self.frame_period
+            .map_or(1000.0 / 60.0, |period| period.as_secs_f64() * 1000.0)
+    }
     pub(super) fn reset_frames(&mut self) {
         self.last_frame = None;
         self.late = 0;

@@ -102,7 +102,7 @@ pub(crate) struct Paint {
 impl Paint {
     /// One measured paint. Kept apart from the Win32 calls so the ledger's
     /// arithmetic is testable without a window — or a display.
-    fn observe(&mut self, ms: f64) {
+    pub(crate) fn observe(&mut self, ms: f64) {
         if self.frames == 0 {
             self.average_ms = ms;
         } else {
@@ -187,6 +187,10 @@ pub(crate) struct Windows {
     /// live exactly as long as their frames; the card wears the average and
     /// the budget tooltip the rest.
     paints: BTreeMap<NodeId, Paint>,
+    /// What the most recent [`Windows::poke`] measured across *all* the
+    /// panels it painted — one frame's editor rendering work in full,
+    /// which the rack adds to its own to wear the sum on the OUT card.
+    poked_ms: f64,
     /// The second windowing loop, up only when frost itself runs on Wayland and
     /// an editor has been asked for. A start that fails (no XWayland) is retried
     /// at the next asking rather than remembered as broken.
@@ -386,6 +390,7 @@ impl Windows {
     pub fn poke(&mut self, plan: &[NodeId]) {
         use std::time::Instant;
         let open: std::collections::BTreeSet<NodeId> = self.windows.keys().copied().collect();
+        let mut painted_ms = 0.0;
         for id in target_order(plan, &open) {
             let Some(Frame::Winit(window)) = self.windows.get(&id) else {
                 continue;
@@ -400,9 +405,17 @@ impl Windows {
             if rack_window_input::repaint_now(child) {
                 let ms = begun.elapsed().as_secs_f64() * 1000.0;
                 self.paints.entry(id).or_default().observe(ms);
+                painted_ms += ms;
             }
         }
+        self.poked_ms = painted_ms;
         self.paints.retain(|id, _| self.windows.contains_key(id));
+    }
+    /// What the most recent [`Windows::poke`] measured across all the
+    /// panels it painted — this frame's editor rendering work entire,
+    /// before the rack adds its own share on the OUT card.
+    pub fn painting(&self) -> f64 {
+        self.poked_ms
     }
     /// What the beat measured for one card's editor, if that editor has
     /// ever painted inline.
@@ -1698,5 +1711,8 @@ mod tests {
         assert_eq!(paint.peak_ms, 3.0, "a worst frame is never forgotten");
         assert_eq!(paint.total_ms, 4.0);
         assert_eq!(paint.frames, 2);
+        // The OUT card's ledger starts where the beat does: a rack with
+        // nothing open was paid nothing.
+        assert_eq!(Windows::default().painting(), 0.0);
     }
 }

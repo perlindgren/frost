@@ -180,6 +180,11 @@ struct RackUi {
     /// twice, so a leftover meter can only ever read silence.
     wire_meters: std::collections::BTreeMap<(u64, bool), WireMeter>,
     timing_meters: std::collections::BTreeMap<NodeId, TimingMeter>,
+    /// The whole GUI's render work in one ledger: each drawn frame's
+    /// panel paints (the poke's sum) added to the rack's own canvas pass
+    /// — worn by the OUT card above its audio bar as the frame budget, so
+    /// the card that owns the rack's output owns the rack's whole cost.
+    render_paint: crate::editors::Paint,
     /// Gain slider grab: `(plugin id — or `u64::MAX` for the master
     /// output — is_output, pointer height last frame)`. The drag is
     /// *relative*: each frame's pointer travel is what moves the trim, so
@@ -2305,6 +2310,7 @@ pub fn run(
         gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
         size: None,
         windows: Default::default(),
+        render_paint: Default::default(),
         overlay: None,
         parameter_scroll: 0.0,
         press_origin: None,
@@ -3363,6 +3369,25 @@ impl Process for RackUi {
         }
     }
     fn process(&mut self, ctx: &mut Context, dt: f32) {
+        // The first thing a real frame does is hand its beat to the hosted
+        // editors, in the order the plan runs its chain: each panel paints
+        // inline here — inside its own message, on this thread — and the
+        // present frost makes after this frame carries their newest
+        // pictures to the screen on the same retrace. Poking before the
+        // canvas has issued anything is deliberate, twice over: the panel
+        // is then timed before the rack's own work of this frame entered
+        // the GPU, so its measured cost is as close to its own as an
+        // inline measurement can be, and its submissions queue ahead of
+        // the canvas's instead of behind them. Nobody waits: the panels'
+        // swaps issue and return, and this frame's blocking present is the
+        // only pacing anywhere in it.
+        let plan: Vec<_> = self.runtime.cards.iter().map(|card| card.id).collect();
+        self.windows.poke(&plan);
+        // The frame's two shares of drawing, kept apart: the panels'
+        // paints are the poke's own sum, and the rack's pass is timed
+        // from here to the last drawn command at the bottom of this call.
+        let panels_ms = self.windows.painting();
+        let own_begun = std::time::Instant::now();
         self.ui_load.poll();
         if let Some(window) = ctx.window() {
             self.ui_window = Some(window.id());
@@ -3387,6 +3412,10 @@ impl Process for RackUi {
             );
         }
         self.ui_load.frame(std::time::Instant::now());
+        // The frame budget the editors' meter reads: the period of the
+        // refresh the blocking present paces to, queried twice a second
+        // by the load meter above and settled long before any card draws.
+        let frame_ms = self.ui_load.frame_budget_ms();
         self.windows.probe_shell(ctx.window());
         // Ctrl-Z and Ctrl-Shift-Z, or a click on the buttons beside the cog,
         // before anything else reads the keyboard, so a frame spent undoing is
@@ -3488,6 +3517,12 @@ impl Process for RackUi {
         master.stale = Some(stale);
         master.gaps = Some(gaps);
         master.graphed = self.runtime.graphed();
+        // The UI loop's own health, on the same hover as the audio
+        // ledger: the UI thread's CPU share and the display-rate frames
+        // the load clock says arrived late — the parts of a frame that
+        // live past every in-process clock, met by the render line's
+        // "what we spent" with the loop's "what we missed".
+        master.gui_line = Some(self.ui_load.label().to_owned());
         master.tick(self.runtime.timings.graph_sample(), dt, false);
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();
@@ -4731,6 +4766,7 @@ impl Process for RackUi {
                         && self.choosing.is_none()
                         && self.overlay.is_none()
                         && self.gain_edit.is_none(),
+                    self.ui_load.frame_budget_ms(),
                 );
             }
         }
@@ -4861,28 +4897,7 @@ impl Process for RackUi {
                         && self.choosing.is_none()
                         && self.overlay.is_none()
                         && self.gain_edit.is_none(),
-                );
-            }
-            // The editor's own render time, worn just above the bar it
-            // belongs to: the host's beat measures every inline paint (see
-            // `editors::Windows::poke`), and this is the mean of them — the
-            // panel's CPU-side cost against the retrace's budget, red once
-            // it eats a third of a frame. The accumulation behind the mean,
-            // and the worst beat, open in the bar's tooltip.
-            if let Some(paint) = self.windows.paint(card.id) {
-                ctx.text(
-                    x,
-                    y - 68.0,
-                    &self.font,
-                    format!("editor {:.2} ms", paint.average_ms),
-                    11.0,
-                    500.0,
-                    if paint.average_ms > 5.5 {
-                        nice_common::knob::RED
-                    } else {
-                        style::MUTED
-                    },
-                    0.21,
+                    frame_ms,
                 );
             }
             let rx = x + CARD_WIDTH / 2.0 - 14.0;
@@ -5365,15 +5380,20 @@ impl Process for RackUi {
         if let Some(id) = self.overlay {
             self.draw_parameters(ctx, id, overlay_clicked, down);
         }
-        // The last thing a drawn frame does is hand its beat to the hosted
-        // editors, in the order the plan runs its chain: each panel paints
-        // inline here — inside its own message, on this thread — and the
-        // present frost makes after this call carries their newest pictures
-        // to the screen on this same retrace. Nobody waits: the panels'
-        // swaps issue and return, and this frame's blocking present is the
-        // only pacing anywhere in it.
-        let plan: Vec<_> = self.runtime.cards.iter().map(|card| card.id).collect();
-        self.windows.poke(&plan);
+        // The OUT card's second meter: everything this frame drew — every
+        // poked panel and the rack's own pass — kept in one ledger whose
+        // mean the master meter wears above the rack's audio bar, against
+        // the frame the display asked for. The present still follows this
+        // call (frost's, after `process` returns) and is the one part of
+        // a frame no in-process clock can price: a GPU or display that
+        // outlasts both shares shows up in the UI loop's `Late@` misses
+        // rather than here. Fed after the draw, read by next frame's.
+        self.render_paint
+            .observe(panels_ms + own_begun.elapsed().as_secs_f64() * 1000.0);
+        self.timing_meters
+            .entry(NodeId(MASTER_WIRE_KEY))
+            .or_default()
+            .editor_paint = Some(self.render_paint);
     }
 }
 
