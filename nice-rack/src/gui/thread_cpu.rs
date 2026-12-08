@@ -5,6 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 const SAMPLE_PERIOD: Duration = Duration::from_millis(500);
+/// The fastest gap worth believing: no display retraces that fast yet, and
+/// the bursts a reconfiguring swap chain delivers (two `frame` calls inside
+/// a millisecond of each other while the chain rebuilds) are reconfigure
+/// noise, not a beat.
+const BEAT_FLOOR: Duration = Duration::from_micros(500);
 
 pub(super) struct UiLoad {
     last_poll: Option<Instant>,
@@ -14,6 +19,19 @@ pub(super) struct UiLoad {
     last_refresh_query: Option<Instant>,
     refresh_millihertz: Option<u32>,
     frame_period: Option<Duration>,
+    /// The beat the drawn frames themselves prove: no chain can deliver
+    /// frames faster than the display retraces, so the fastest gap the loop
+    /// sustains *is* the retrace — which matters where a query cannot say
+    /// it, as on Windows' dynamic refresh, which reports the panel's floor
+    /// (60 Hz) while it runs at its ceiling (120), and the winit query
+    /// faithfully hands that floor onward. A floor the frames outdraw is a
+    /// lie the frames overrule.
+    measured_period: Option<Duration>,
+    /// When the measured floor last moved — adopted down, relaxed up — so
+    /// its slow side creeps at a tenth a minute, too slow for a spell of
+    /// CPU-bound frames to pass itself off as the beat, while any honest
+    /// fast gap snaps it down the frame it lands.
+    measured_at: Option<Instant>,
     rendering: bool,
     percent: Option<f64>,
     /// Frames delivered per second, as a 0.5 s average of the real gaps
@@ -37,6 +55,8 @@ impl Default for UiLoad {
             last_refresh_query: None,
             refresh_millihertz: None,
             frame_period: None,
+            measured_period: None,
+            measured_at: None,
             rendering: true,
             percent: None,
             fps: None,
@@ -104,17 +124,65 @@ impl UiLoad {
         self.frame_period = rate.map(|rate| Duration::from_secs_f64(1000.0 / f64::from(rate)));
         self.reset_frames();
     }
+    /// The period the display actually asks the loop to keep: what the
+    /// monitor query says, corrected down by any beat the frames have
+    /// outdrawn — a query faster than the frames (a 240 Hz panel the loop
+    /// only reaches half of) is believed as-is, because its misses are
+    /// real. `None` only while neither has landed yet.
+    fn effective_period(&self) -> Option<Duration> {
+        match (self.frame_period, self.measured_period) {
+            (Some(queried), Some(measured)) => Some(queried.min(measured)),
+            (Some(queried), None) => Some(queried),
+            (None, measured) => measured,
+        }
+    }
+    /// One inter-frame gap, at `now`: the floor moves down the instant a
+    /// faster gap proves the display can be outdrawn so far, and up only
+    /// at a tenth a minute, so the beat a slower display genuinely asks
+    /// for is adopted while a slow stretch of frames charges the CPU, not
+    /// the display. Adopting never touches the late count: a beat newly
+    /// proven finer makes past honesty readable, not undone.
+    fn observe_gap(&mut self, gap: Duration, now: Instant) {
+        if gap < BEAT_FLOOR {
+            return;
+        }
+        let Some(held) = self.measured_period else {
+            self.measured_period = Some(gap);
+            self.measured_at = Some(now);
+            return;
+        };
+        let held = match self.measured_at {
+            Some(at) => {
+                let minutes = (now.duration_since(at).as_secs_f64() / 60.0).clamp(0.0, 60.0);
+                let relaxed = held.mul_f64(1.1f64.powf(minutes));
+                if minutes >= 1.0 {
+                    self.measured_at = Some(now);
+                }
+                relaxed
+            }
+            None => held,
+        };
+        if gap < held {
+            self.measured_period = Some(gap);
+            self.measured_at = Some(now);
+        } else {
+            self.measured_period = Some(held);
+        }
+    }
     /// The frame budget the display actually asked for, in milliseconds:
-    /// the period of the refresh rate the blocking present paces to, which
-    /// is the budget every hosted editor's paint is measured against.
-    /// Sixty hertz stands in only until the first monitor query has landed
-    /// — which is the same first frame that draws any meter at all.
+    /// the period of the beat the loop is kept to — the queried refresh
+    /// corrected by any faster pace the frames prove — which is the budget
+    /// every hosted editor's paint is measured against. Sixty hertz stands
+    /// in only until the first frame has been drawn against some beat at
+    /// all — which is the same first frame that draws any meter at all.
     pub(super) fn frame_budget_ms(&self) -> f64 {
-        self.frame_period
+        self.effective_period()
             .map_or(1000.0 / 60.0, |period| period.as_secs_f64() * 1000.0)
     }
     pub(super) fn reset_frames(&mut self) {
         self.last_frame = None;
+        self.measured_period = None;
+        self.measured_at = None;
         self.fps = None;
         self.shown = None;
         self.late = 0;
@@ -135,6 +203,7 @@ impl UiLoad {
             // A time-based average over the CPU sample's own 0.5 s window,
             // so the pace settles like the share beside it and one dragged
             // frame cannot swing the published number by itself.
+            self.observe_gap(gap, now);
             let gap = gap.as_secs_f64();
             let arrived = 1.0 / gap;
             let step = (gap / SAMPLE_PERIOD.as_secs_f64()).min(1.0);
@@ -142,7 +211,7 @@ impl UiLoad {
                 self.fps
                     .map_or(arrived, |held| held + step * (arrived - held)),
             );
-            if let Some(period) = self.frame_period
+            if let Some(period) = self.effective_period()
                 && gap > period.as_secs_f64() * 1.5
             {
                 // A 1.5-frame tolerance avoids treating normal pacing jitter as a
@@ -165,9 +234,16 @@ impl UiLoad {
             Some(fps) => format!("{fps:.1} fps"),
             None => "— fps".into(),
         };
-        self.label = match self.refresh_millihertz {
-            Some(rate) => {
-                let hz = format!("{:.3}", f64::from(rate) / 1000.0);
+        // The `Late@` rate is the beat the misses are counted against —
+        // the queried refresh corrected down by any faster pace the frames
+        // outdrew it with, so a display running at its ceiling while its
+        // query reports its floor is billed, and read, at its ceiling.
+        self.label = match self
+            .effective_period()
+            .map(|period| 1.0_f64 / period.as_secs_f64())
+        {
+            Some(hz) => {
+                let hz = format!("{hz:.2}");
                 format!(
                     "{cpu} · {pace} · Late@{} {}",
                     hz.trim_end_matches('0').trim_end_matches('.'),
@@ -292,7 +368,7 @@ mod refresh_tests {
         assert!(load.label().contains("Late@120 0"));
     }
     #[test]
-    fn unchanged_rate_keeps_the_count_and_unknown_rate_disables_estimation() {
+    fn unchanged_rate_keeps_the_count_and_absent_query_leaves_the_frames_to_prove_the_beat() {
         let now = Instant::now();
         let mut load = UiLoad::default();
         load.set_refresh_rate(Some(59_940));
@@ -307,9 +383,74 @@ mod refresh_tests {
             load.frame(now + Duration::from_secs(2));
             load.frame(now + Duration::from_secs(3));
             assert!(load.frame_period.is_none());
+            // With no query the frames alone carry the estimate — and a
+            // steady one-second pace has missed no slot of the beat they
+            // proved, so `late` reads honest zero against a proven `Late@1`.
             assert_eq!(load.late, 0);
-            assert!(load.label().contains("Late@? —"));
+            assert!(load.label().contains("Late@1 "), "{}", load.label());
         }
+    }
+    #[test]
+    fn frames_that_outdraw_a_lying_query_bill_it_at_the_beat_they_drew() {
+        // Windows' dynamic refresh reports a 120 Hz panel's 60 Hz floor
+        // and winit hands that floor on: the query says 60, the frames
+        // arrive at 120. The beats the query hides become billable — a
+        // gap of two true beats is one miss, where against the lying
+        // 60 Hz period the same gap would look like nothing at all.
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        load.set_refresh_rate(Some(60_000));
+        let beat = Duration::from_nanos(8_333_333);
+        load.frame(now);
+        for i in 1..=10 {
+            load.frame(now + beat * i);
+        }
+        assert_eq!(load.late, 0);
+        let effective = load.effective_period().unwrap();
+        assert!(effective < load.frame_period.unwrap());
+        load.frame(now + beat * 12);
+        assert_eq!(load.late, 1);
+        // Adoption never resets the count: the beats proven finer stay
+        // billed, and the label names the rate the misses are counted at.
+        load.frame(now + beat * 13);
+        assert_eq!(load.late, 1);
+        assert!(load.label().contains("Late@120"), "{}", load.label());
+    }
+    #[test]
+    fn a_standing_beat_rises_only_a_tenth_a_minute_never_one_slow_frame() {
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        let beat = Duration::from_nanos(10_000_000);
+        load.frame(now);
+        for i in 1..=5 {
+            load.frame(now + beat * i);
+        }
+        assert_eq!(load.measured_period, Some(beat));
+        // The display genuinely drops to half speed. Four frames of the
+        // slower beat, all inside the first minute, move the floor a
+        // hair: the estimator keeps billing them as misses rather than
+        // believing a pace halved as fast as a frame rate can fall.
+        let slow = beat * 2;
+        let dropped = now + beat * 5;
+        for k in 1..=4 {
+            load.frame(dropped + slow * k);
+        }
+        let held = load.measured_period.unwrap();
+        assert!(held > beat && held < slow, "{held:?}");
+        // Ten minutes of the slower beat and it stands: the floor has
+        // crept past it and the next gap is believed.
+        let crept = dropped + slow * 4 + Duration::from_secs(601);
+        load.frame(crept);
+        load.frame(crept + slow);
+        assert_eq!(load.measured_period, Some(slow));
+    }
+    #[test]
+    fn reconfigure_bursts_are_no_beat_at_all() {
+        let now = Instant::now();
+        let mut load = UiLoad::default();
+        load.frame(now);
+        load.frame(now + Duration::from_micros(120));
+        assert!(load.measured_period.is_none());
     }
     #[test]
     fn display_queries_are_throttled_and_monitor_change_can_reset_same_rate() {

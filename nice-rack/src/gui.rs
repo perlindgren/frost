@@ -3875,7 +3875,8 @@ impl Process for RackUi {
                     "UI CPU: this thread, including editor callbacks; 100% = one core.",
                     "0.5 s average; excludes sleeping, GPU and other threads.",
                     "fps: frames this window delivered per second, over the same 0.5 s.",
-                    "Late@Hz: estimated missed Rack frames at the reported display rate.",
+                    "Late@Hz: frames late against the beat as the frames prove it —",
+                    "a display running past its reported rate is read at the faster one.",
                     "Resets on display/rate changes; includes scheduling delays, not xruns.",
                 ];
                 let half = (w / 2.0 - 12.0).min(245.0);
@@ -3884,7 +3885,7 @@ impl Process for RackUi {
                     .map(|line| ctx.text_width(&self.font, line, 11.0, 550.0))
                     .fold(1.0_f32, f32::max);
                 let tip_size = 11.0 * ((2.0 * half - 12.0) / widest).min(1.0);
-                ctx.rectangle(0.0, gy - 63.0, half, 52.0, style::BACKDROP, 0.9);
+                ctx.rectangle(0.0, gy - 67.0, half, 56.0, style::BACKDROP, 0.9);
                 for (row, line) in lines.iter().enumerate() {
                     ctx.text(
                         0.0,
