@@ -278,8 +278,15 @@ const JUNCTION_GAP: f32 = 32.0;
 /// The line itself is 2 px wide, so without some generosity here the operator
 /// would have to be exact about a target they cannot make much wider.
 const BREAK_HALF: f32 = 5.0;
-/// Fixed visible cable break length, measured from the meter face.
-const BREAK_GAP: f32 = 4.0;
+/// Fixed visible cable break length, measured from the meter face. Three
+/// times the stub box's half-width, so a wire broken by hand shows a gap the
+/// operator can see at arm's length instead of a hairline only the stub's
+/// amber tint was reporting — a break that only whispers is how an open wire
+/// spent a whole evening mistaken for a clip that would not die. 12 is the
+/// largest this can be while the gap still stops short of a parallel stage's
+/// mixer ring: the clearance from a stub face to the ring is 26 px, of which
+/// the expanded meter's own grab line takes 4.5.
+const BREAK_GAP: f32 = 12.0;
 /// How much of a card's run is given up at an end that stands in a column more
 /// than one wire passes through. The risers of a parallel stage carry every card
 /// in it and are nobody's to break, and where a riser crosses a card's own row
