@@ -831,6 +831,14 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         self.sync_title();
         #[cfg(windows)]
         self.sync_keys();
+        // The beat's cost, measured where it is actually paid: this thread,
+        // this frame, from the first tick to the last submitted command. No
+        // outside clock can name it — a host's stop watch around a poke also
+        // swallows the wake-up of this thread and whatever wait a submit pays
+        // behind other devices' queued GPU work, which follows the plan's
+        // order rather than this panel's drawing.
+        #[cfg(windows)]
+        let frame_begun = std::time::Instant::now();
         self.frame.tick()?;
         #[cfg(all(unix, not(target_os = "macos")))]
         self.paints.set(self.paints.get() + 1);
@@ -870,7 +878,18 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
             {
                 self.host_paced.set(true);
             }
-            if !self.host_paced.get() {
+            if self.host_paced.get() {
+                // The beat answers back: the frame just painted wore its
+                // cost on the child, where the poking host will read it the
+                // moment its poke returns — synchronous, so the number is
+                // this frame's, never a stale one. A host pokes only what it
+                // stamped, so the latch is the whole filter.
+                if let Some(child) = pump_target(&self.window) {
+                    let microseconds =
+                        (frame_begun.elapsed().as_secs_f64() * 1_000_000.0).max(0.0) as u64;
+                    nice_common::frame::report_paint(child, microseconds);
+                }
+            } else {
                 self.window.request_redraw();
             }
         }
@@ -911,7 +930,23 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         {
             crate::input::forward(&mut engine.embedded, event, self.window.size().scale_factor);
         }
-        self.window.request_redraw();
+        // The same law as in `draw`: a panel a family host paces asks for
+        // no frame of its own. This line was the timer era's self-heal — the
+        // witness that kept a dying redraw chain alive while anyone was
+        // touching the panel — but under a host's beat it is that era's
+        // disease back through the side door: every mouse move over the
+        // panel re-arms baseview's 15 ms timer, and the panel then paints on
+        // that chain beside the rack's poke, a whole frame of analysis and
+        // encoding per event the host never asked for. The poke is the
+        // revival now: an event's picture rides the next beat, one retrace
+        // at most away, which is where every other frame's picture rides.
+        #[cfg(windows)]
+        let paced = self.host_paced.get();
+        #[cfg(not(windows))]
+        let paced = false;
+        if !paced {
+            self.window.request_redraw();
+        }
         EventStatus::Captured
     }
 

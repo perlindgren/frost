@@ -403,7 +403,18 @@ impl Windows {
             }
             let begun = Instant::now();
             if rack_window_input::repaint_now(child) {
-                let ms = begun.elapsed().as_secs_f64() * 1000.0;
+                // The panel's own number, kept if it gave one: only the
+                // painting thread can time a frame past the driver's queue
+                // (see `nice_common::frame::report_paint`), and this
+                // dispatch — the older, rougher number, which also carries
+                // the wake-up of the panel's thread and whatever wait the
+                // poke's submits pay behind every other device's queued
+                // work, in plan order, not in justice — stands in for a
+                // panel built before the arrangement answered nothing.
+                let ms = match nice_common::frame::last_paint(child) {
+                    Some(microseconds) => microseconds as f64 / 1000.0,
+                    None => begun.elapsed().as_secs_f64() * 1000.0,
+                };
                 self.paints.entry(id).or_default().observe(ms);
                 painted_ms += ms;
             }

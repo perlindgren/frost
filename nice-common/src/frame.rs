@@ -1,5 +1,5 @@
 //! The arrangements between a hosted editor and the frame its host built
-//! above it, all three in the shape they share: the editor marks its own
+//! above it, all of them in the shape they share: the editor marks its own
 //! child window with a window property a host of this family knows to read,
 //! and the host answers in that same mark or by acting on it. A third-party
 //! window carries no mark and keeps whatever its toolkit and host do by
@@ -28,6 +28,13 @@
 //!   the child itself, in the host's message loop, once per displayed
 //!   frame. A host that stamps nothing (every third-party DAW) leaves the
 //!   panel its timer, exactly as before the arrangement existed.
+//! - *Meter*: the same beat answers back. A poked panel times its own frame
+//!   — the one frame whose cost a host cannot time honestly from outside,
+//!   because a submit that waits on the GPU waits behind whoever submitted
+//!   last — and [`report_paint`]s the microseconds to the child via
+//!   [`last_paint`], which the host reads after its poke. A panel that
+//!   predates the arrangement answers nothing, and the host measures its
+//!   own dispatch instead: the older, rougher number.
 //!
 //! Windows keeps these agreements in window properties and thread input
 //! queues; macOS keeps the caption half in associated objects on the
@@ -140,6 +147,68 @@ pub fn host_paces(_window: isize) -> bool {
 #[cfg(not(windows))]
 pub fn host_paced(_window: isize) -> bool {
     false
+}
+
+/// The window property carrying the cost of the panel's last painted frame,
+/// in microseconds, from the panel that painted it to the host that asked.
+/// Companion to [`BEAT`], and the answer the mark earns: a host cannot time
+/// a hosted paint honestly from outside, because the poke's wall clock also
+/// swallows the wake-up of the panel's thread and, worse, whatever wait the
+/// panel's submit pays behind other devices' queued GPU work — a cost that
+/// then follows the panel's *position in the plan*, not its own drawing.
+/// Only the painting thread knows where its own frame begins and ends.
+#[cfg(windows)]
+const PAINT: windows::core::PCWSTR = windows::core::w!("NicePaintUs");
+
+/// Report from the panel's side: `window` (its child HWND as an integer)
+/// just painted a frame that cost `microseconds` of its thread. The value
+/// is worn as `microseconds + 1` — a zero-cost frame is possible at these
+/// resolutions, and a null property handle means *no report at all*, the
+/// answer a panel predating this arrangement gives.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn report_paint(window: isize, microseconds: u64) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the handle wraps an integer, never a pointer — [`last_paint`]
+    // reads the integer back and dereferences nothing. `+ 1` keeps even a
+    // zero-cost report a non-null handle.
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            PAINT,
+            Some(HANDLE(std::ptr::without_provenance_mut(
+                microseconds.saturating_add(1) as usize,
+            ))),
+        )
+    }
+    .is_ok()
+}
+
+/// What [`report_paint`] last said about `window`'s most recent frame, or
+/// `None` when no panel has reported one — a foreign window, or a plugin
+/// built before the arrangement. A host reads this right after a poke:
+/// the paint ran synchronously inside it, on the panel's thread, so a
+/// report of a fresh frame is certain for a reporting panel and the value
+/// is exactly that frame's cost.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn last_paint(window: isize) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without a report answers with a null handle, and the integer inside
+    // a reported handle is never dereferenced.
+    let handle = unsafe { GetPropW(windows::Win32::Foundation::HWND(window as *mut _), PAINT) };
+    (handle.0 as usize).checked_sub(1).map(|us| us as u64)
+}
+
+#[cfg(not(windows))]
+pub fn report_paint(_window: isize, _microseconds: u64) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn last_paint(_window: isize) -> Option<u64> {
+    None
 }
 
 /// The window property carrying a wanted caption from an editor to a host of
@@ -529,5 +598,59 @@ mod tests {
         // the frame the way a foreign host leaves you to.
         assert!(!host_paced(1));
         assert!(!host_paces(1));
+        // And the meter half answers the same way: no report, no number —
+        // the host's own dispatch timing stands in, as it did before the
+        // arrangement existed.
+        assert_eq!(last_paint(1), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_last_frame_report_survives_the_round_trip() {
+        // Properties are per-process, so a true round trip needs a window of
+        // ours. A message-only window answers: it exists fully without a
+        // desktop, which is the whole reason it was invented — and on the
+        // static class user32 registers for every process, this witness
+        // needs no class registration and no module handle of its own.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, RemovePropW, WINDOW_EX_STYLE,
+            WINDOW_STYLE,
+        };
+        #[allow(unsafe_code)] // SAFETY: one window made here, destroyed there.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("Static"),
+                windows::core::w!("Nice meter witness"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .expect("a message-only window needs no desktop");
+            let hwnd = window.0 as isize;
+            // An ordinary cost, a zero cost — which must not read as *no
+            // report* — and the answer back on a window that reports nothing.
+            assert!(report_paint(hwnd, 4211));
+            assert_eq!(last_paint(hwnd), Some(4211));
+            assert!(report_paint(hwnd, 0));
+            assert_eq!(
+                last_paint(hwnd),
+                Some(0),
+                "a frame that cost nothing still reports having cost nothing"
+            );
+            assert!(RemovePropW(window, PAINT).is_ok());
+            assert_eq!(
+                last_paint(hwnd),
+                None,
+                "and an unmarked window answers nothing"
+            );
+            let _ = DestroyWindow(window);
+        }
     }
 }
