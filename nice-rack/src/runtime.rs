@@ -14,7 +14,7 @@ use nice_common::audio_io::{DeviceStreams, Endpoints, Graph, GraphHandle};
 use nice_common::true_peak::TruePeak;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -476,6 +476,91 @@ pub(crate) fn wire_slot_key(id: u64, side: bool) -> Option<u64> {
 /// applies have to be the same three views of one number.
 pub(crate) fn linear_gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
+}
+
+/// A saved picture read through a loader: the instantiated roster, and the
+/// byte-state each card is to come back in.
+pub type Roster = (Vec<Card>, BTreeMap<NodeId, Vec<u8>>);
+/// Build the cards and byte-states a saved picture names, through `load` — the
+/// same loader every file drop and every session start uses, with the same
+/// refusals: ids that collide, a plugin that no longer carries the width its wire
+/// was cut for, a routing expression that contradicts the roster. A settings file,
+/// a preset slot, a host's state blob and an outer rack's card hold the same kind
+/// of record, so the same rules read them; only the voice of the refusal belongs
+/// to the caller, because a preset is being asked for by name and a session start
+/// is not.
+///
+/// The loader is a parameter rather than a field because *which* files may be
+/// opened is whoever holds the rack's business — a window opens what the operator
+/// drops on it, a host opens what its own sandbox permits — while what a saved
+/// roster means, and what refuses to come back, is the rack's.
+pub fn roster(
+    picture: &crate::RackPreferences,
+    load: &mut dyn FnMut(&Path) -> Result<Entry, String>,
+) -> Result<Roster, String> {
+    let mut cards: Vec<Card> = Vec::new();
+    let mut states = BTreeMap::new();
+    for saved in &picture.plugins {
+        if saved.id == 0
+            || saved.id > 1_000_000
+            || cards.iter().any(|card: &Card| card.id.0 == saved.id)
+        {
+            return Err("Invalid or duplicate saved plugin instance ID".into());
+        }
+        let entry = load(&saved.path)
+            .map_err(|e| format!("Could not restore '{}': {e}", saved.path.display()))?;
+        let mut card = Card::new(
+            NodeId(saved.id),
+            saved.path.clone(),
+            entry,
+            saved.class.clone(),
+            saved.name.clone(),
+            saved.width.and_then(Channels::new),
+        )
+        .map_err(|e| format!("Could not restore '{}': {e}", saved.path.display()))?;
+        // The width the chain was built around is a fact about this rack, and a
+        // card that cannot come back at its saved width stops the load in words.
+        if let Some(width) = saved.width
+            && card.inputs.count() != width as usize
+        {
+            return Err(format!(
+                "Could not restore '{}': {} no longer carries {width} channels on its main input",
+                saved.path.display(),
+                card.name,
+            ));
+        }
+        card.stage = saved.stage;
+        card.branch = saved.branch;
+        card.span = saved.span;
+        cards.push(card);
+        if let Some(bytes) = &saved.state {
+            states.insert(NodeId(saved.id), bytes.clone());
+        }
+    }
+    if let Some(root) = picture
+        .plugins
+        .iter()
+        .find_map(|saved| saved.routing.clone())
+    {
+        root.validate().map_err(|e| e.to_string())?;
+        let expected = cards.iter().map(|card| card.id.0).collect::<BTreeSet<_>>();
+        if root.ids().into_iter().collect::<BTreeSet<_>>() != expected {
+            return Err("Saved routing does not match the plugin roster".into());
+        }
+        cards = arrange_flow(cards, root).map_err(|e| e.to_string())?;
+    }
+    // The same one-time import of an unambiguous legacy layout that the start of
+    // a session performs: a loaded rack must arrive wearing what it will keep,
+    // not acquire it on its first edit.
+    if cards.iter().all(|card| card.routing.is_none())
+        && let Ok(root) = flow(&cards)
+    {
+        let root = Arc::new(root);
+        for card in &mut cards {
+            card.routing = Some(root.clone());
+        }
+    }
+    Ok((cards, states))
 }
 
 /// Turn a refused arrangement into the line the rack answers with. The card
@@ -2359,6 +2444,14 @@ impl Runtime {
             Err(error) => self.message = error,
         }
     }
+    /// The rack's whole picture, in the one tongue the preset file, the settings
+    /// record, the comparison's memory and a host's state blob all speak. Written
+    /// from what the rack holds right now, which is why it lives beside the
+    /// memory rather than beside the file: whoever holds a rack — a window, a
+    /// host, an outer rack — gets the same words for it, and can hand them back.
+    pub(crate) fn document_text(&self) -> String {
+        ron::to_string(&self.document_preferences()).unwrap_or_default()
+    }
     pub(crate) fn document_preferences(&self) -> crate::RackPreferences {
         // A legacy file with crossing spans can still be saved without
         // inventing a structured interpretation or panicking during autosave.
@@ -2453,6 +2546,49 @@ impl Runtime {
             reply: None,
             rollback: false,
         });
+        true
+    }
+    /// Wear a whole picture: the roster through [`Runtime::wear`], then every
+    /// value in it through the setter that owns it — because a setter is the only
+    /// place that knows all of a value's owners: the number the rack remembers,
+    /// the engine's slot it lands on, and what a resumed rack comes back wearing.
+    ///
+    /// This is what a rack does with a document that arrives from outside a
+    /// window: a preset's text, a host's state blob, an outer rack's card. A
+    /// window watching the load does its own second pass for its mirrors, which
+    /// are drawings rather than facts.
+    ///
+    /// A roster the plugins or the jacks refuse is refused outright, reason in the
+    /// message line and rack untouched: a load is never half-worn.
+    pub(crate) fn wear_picture(
+        &mut self,
+        name: Option<String>,
+        roster: Roster,
+        picture: &crate::RackPreferences,
+    ) -> bool {
+        let (cards, states) = roster;
+        if !self.wear(name, cards, states) {
+            if self.busy() {
+                self.message =
+                    "The rack is between chains — ask the load again when it settles".into();
+            }
+            return false;
+        }
+        self.set_meter_gate(picture.meter_gate_db);
+        // The rack's own two jacks, keyed the way the rack keys them: the OUT
+        // jack under the id no card can ever hold, the IN jack under the capture
+        // node's own — and now each one reaches the engine's slot too, which is
+        // what [`Runtime::restate_wires`] then carries onto every chain after.
+        self.set_trim(MASTER_WIRE_KEY, false, picture.output_gain_db);
+        self.set_trim(0, true, picture.input_gain_db);
+        for saved in &picture.plugins {
+            self.set_trim(saved.id, false, saved.gain_in);
+            self.set_trim(saved.id, true, saved.gain_out);
+            self.set_open_circuit(saved.id, false, saved.open_in);
+            self.set_open_circuit(saved.id, true, saved.open_out);
+            self.set_bypassed(saved.id, saved.bypassed);
+            self.set_paused(saved.id, saved.paused);
+        }
         true
     }
     /// Ask for the state a refused opening goes back out of. Once something has
@@ -3590,6 +3726,52 @@ mod tests {
         // makes a drag audible on the frame it happens.
         runtime.set_open_circuit(0, true, false);
         assert!(!runtime.wires.open_of(INPUT_WIRE_KEY));
+    }
+    /// A whole picture arriving from outside a window — the door a host's state
+    /// blob and an outer rack's card walk — takes the same route a preset does,
+    /// and lands the same way: roster, gate, both jacks' gains, and every value
+    /// where the sound is made. Nothing in this test has a window, a device or a
+    /// plugin file in it, which is the point: the rack has to be able to do this
+    /// alone.
+    #[test]
+    fn a_picture_worn_from_outside_a_window_arrives_whole() {
+        let mut runtime = Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        });
+        settle(&mut runtime);
+        let picture = crate::RackPreferences {
+            meter_gate_db: -42.0,
+            output_gain_db: -3.0,
+            input_gain_db: 2.5,
+            current_preset: Some("warm".into()),
+            ..Default::default()
+        };
+        let mut no_loader = |_path: &Path| -> Result<Entry, String> {
+            unreachable!("a rack whose picture names no cards loads nothing")
+        };
+        let built = roster(&picture, &mut no_loader).unwrap();
+        assert!(runtime.wear_picture(Some("warm".into()), built, &picture));
+        settle(&mut runtime);
+        assert_eq!(runtime.meter_gate(), -42.0);
+        assert_eq!(runtime.trim(MASTER_WIRE_KEY, false), Some(-3.0));
+        assert_eq!(runtime.trim(0, true), Some(2.5));
+        assert_eq!(
+            runtime.preset_name.as_deref(),
+            Some("warm"),
+            "the name a load asked for arrives with the chain it asked for"
+        );
+        assert_eq!(
+            runtime.wires.gain_of(MASTER_WIRE_KEY),
+            Some(linear_gain(-3.0)),
+            "and the chain that came up is running the picture, not just remembering it"
+        );
+        // Out through the same tongue it came in: this is the text a host keeps
+        // for the instance, and what it hands back must be the picture again.
+        assert_eq!(
+            ron::from_str::<crate::RackPreferences>(&runtime.document_text()).unwrap(),
+            picture
+        );
     }
     /// A mono rack output on the graphed road gets the same mirrored frame
     /// the worker used to push: the backends' mono fold, `(l + r) * 0.5`,

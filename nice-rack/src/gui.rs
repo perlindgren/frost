@@ -24,12 +24,6 @@ use std::{
 use timing::TimingMeter;
 
 type Loader = Box<dyn FnMut(&Path) -> Result<Entry, String>>;
-/// A saved picture read through the loader: the instantiated roster and the
-/// byte-state each card is to come back in.
-type Roster = (
-    Vec<Card>,
-    std::collections::BTreeMap<crate::routing::NodeId, Vec<u8>>,
-);
 /// A CLAP that has been picked up and is waiting to be placed: the entry it
 /// came from, the descriptors it holds, where the operator aimed, and — when
 /// the aim was one half of the empty rack's wire — the width that half's end
@@ -2674,94 +2668,10 @@ impl RackUi {
         };
         self.record(step);
     }
-    /// Build the cards and byte-states a saved picture names, through the
-    /// same loader every file drop and every session start uses, with the
-    /// same refusals: ids that collide, a plugin that no longer carries the
-    /// width its wire was cut for, a routing expression that contradicts the
-    /// roster. A settings file and a preset slot hold the same kind of
-    /// record, so the same rules read them; only the voice of the refusal is
-    /// this caller's, because a preset is being asked for by name.
-    fn build_roster(&mut self, picture: &crate::RackPreferences) -> Result<Roster, String> {
-        let mut cards: Vec<Card> = Vec::new();
-        let mut states = std::collections::BTreeMap::new();
-        for saved in &picture.plugins {
-            if saved.id == 0
-                || saved.id > 1_000_000
-                || cards.iter().any(|card: &Card| card.id.0 == saved.id)
-            {
-                return Err("Invalid or duplicate saved plugin instance ID".into());
-            }
-            let entry = (self.loader)(&saved.path)
-                .map_err(|e| format!("Could not restore '{}': {e}", saved.path.display()))?;
-            let mut card = Card::new(
-                NodeId(saved.id),
-                saved.path.clone(),
-                entry,
-                saved.class.clone(),
-                saved.name.clone(),
-                saved.width.and_then(Channels::new),
-            )
-            .map_err(|e| format!("Could not restore '{}': {e}", saved.path.display()))?;
-            // The width the chain was built around is a fact about this
-            // rack, and a card that cannot come back at its saved width
-            // stops the load in words — the same refusal the start of a
-            // session makes, read for the same reason.
-            if let Some(width) = saved.width
-                && card.inputs.count() != width as usize
-            {
-                return Err(format!(
-                    "Could not restore '{}': {} no longer carries {width} channels on its main input",
-                    saved.path.display(),
-                    card.name,
-                ));
-            }
-            card.stage = saved.stage;
-            card.branch = saved.branch;
-            card.span = saved.span;
-            cards.push(card);
-            if let Some(bytes) = &saved.state {
-                states.insert(NodeId(saved.id), bytes.clone());
-            }
-        }
-        if let Some(root) = picture
-            .plugins
-            .iter()
-            .find_map(|saved| saved.routing.clone())
-        {
-            root.validate().map_err(|e| e.to_string())?;
-            let expected = cards
-                .iter()
-                .map(|card| card.id.0)
-                .collect::<std::collections::BTreeSet<_>>();
-            if root
-                .ids()
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                != expected
-            {
-                return Err("Saved routing does not match the plugin roster".into());
-            }
-            cards = crate::runtime::arrange_flow(cards, root).map_err(|e| e.to_string())?;
-        }
-        // The same one-time import of an unambiguous legacy layout that the
-        // start of a session performs: a loaded rack must arrive wearing
-        // what it will keep, not acquire it on its first edit.
-        if cards.iter().all(|card| card.routing.is_none())
-            && let Ok(root) = crate::runtime::flow(&cards)
-        {
-            let root = Arc::new(root);
-            for card in &mut cards {
-                card.routing = Some(root.clone());
-            }
-        }
-        Ok((cards, states))
-    }
     /// Read a preset's picture and put it on the rack — the family's load,
-    /// told the rack's way. The roster comes in through [`Runtime::wear`]
-    /// with the file's byte-states as the last word, and the rest of the
-    /// picture — trims, breaks, bypasses, pauses, the gate, the jack gains —
-    /// is worn through the very setters the operator's gestures use, because
-    /// a setter is the only place that knows all of a value's owners. The
+    /// told the rack's way. The picture goes on through
+    /// [`Runtime::wear_picture`], with the file's byte-states as the last word,
+    /// and this window then repaints the meters its gestures draw from. The
     /// undo stack goes with the road travelled: the preset just worn is the
     /// new beginning, and Ctrl-Z does not walk back through a load. A
     /// picture this rack cannot wear — numbers meant for a parameter panel,
@@ -2817,9 +2727,10 @@ impl RackUi {
         };
         self.runtime.message = news;
     }
-    /// Put a read picture on the rack: the roster through [`Runtime::wear`],
-    /// every value through the setter that owns it, recording switched off
-    /// the way the history's own replay switches it. What the caller does
+    /// Put a read picture on the rack: the roster built through this window's
+    /// loader, then [`Runtime::wear_picture`] — the rack taking its own roster,
+    /// its values and the engine's slots — and finally this window repainting
+    /// what it draws from what the rack took. What the caller does
     /// afterwards — clearing the undo stack for a load, keeping it for a
     /// walk onto the other side of a comparison, the news each of them says
     /// — is the caller's contract, not this one. `name` is what the chain
@@ -2828,18 +2739,14 @@ impl RackUi {
     /// roster that cannot be built or wired leaves the rack untouched and
     /// says why.
     fn don(&mut self, name: Option<String>, picture: &crate::RackPreferences) -> bool {
-        let (cards, states) = match self.build_roster(picture) {
+        let roster = match crate::runtime::roster(picture, &mut self.loader) {
             Ok(built) => built,
             Err(error) => {
                 self.runtime.message = error;
                 return false;
             }
         };
-        if !self.runtime.wear(name, cards, states) {
-            if self.runtime.busy() {
-                self.runtime.message =
-                    "The rack is between chains — ask the load again when it settles".into();
-            }
+        if !self.runtime.wear_picture(name, roster, picture) {
             return false;
         }
         // Ids are never handed out twice, so the rack's own next number
@@ -2853,20 +2760,56 @@ impl RackUi {
                 .unwrap_or(0)
                 + 2,
         );
-        let was = std::mem::replace(&mut self.replaying, true);
-        self.runtime.set_meter_gate(picture.meter_gate_db);
-        self.set_trim(MASTER_WIRE_KEY, false, picture.output_gain_db);
-        self.set_trim(INPUT_JACK.0, true, picture.input_gain_db);
-        for saved in &picture.plugins {
-            self.set_trim(saved.id, false, saved.gain_in);
-            self.set_trim(saved.id, true, saved.gain_out);
-            self.set_open_circuit(saved.id, false, saved.open_in);
-            self.set_open_circuit(saved.id, true, saved.open_out);
-            self.set_bypass(saved.id, saved.bypassed);
-            self.set_pause(saved.id, saved.paused);
-        }
-        self.replaying = was;
+        self.refresh_mirrors(picture);
         true
+    }
+    /// Repaint the canvas' mirrors of a picture the rack has just worn on its
+    /// own: the meters take the gains and breaks the file named, a bypassed
+    /// card's stubs go quiet, a paused one's output meter starts its hold again.
+    /// These are the drawing consequences of numbers the rack took without asking
+    /// the window first — the facts themselves are the runtime's, and so is the
+    /// engine's slot table they land on. Nothing is recorded: a load is a new
+    /// beginning and a walk between two pictures is the operator's own history,
+    /// and neither is a step to undo, which is what the setters used to be told
+    /// by switching the recording off.
+    fn refresh_mirrors(&mut self, picture: &crate::RackPreferences) {
+        if let Some(wire) = self.wire_meters.get_mut(&(MASTER_WIRE_KEY, false)) {
+            wire.gain_db = picture.output_gain_db;
+        }
+        if let Some(wire) = self.wire_meters.get_mut(&(INPUT_JACK.0, true)) {
+            wire.gain_db = picture.input_gain_db;
+        }
+        self.gain_click = GainClick::default();
+        for saved in &picture.plugins {
+            for (side, (gain, open)) in [
+                (false, (saved.gain_in, saved.open_in)),
+                (true, (saved.gain_out, saved.open_out)),
+            ] {
+                if let Some(wire) = self.wire_meters.get_mut(&(saved.id, side)) {
+                    wire.gain_db = gain;
+                    wire.open_circuit = open;
+                    if saved.bypassed {
+                        wire.open = false;
+                    }
+                }
+            }
+            if saved.paused
+                && !saved.bypassed
+                && let Some(wire) = self.wire_meters.get_mut(&(saved.id, true))
+            {
+                wire.restart(now());
+            }
+            // A card a load replaced is not the card a drag or a typed number was
+            // aimed at, however faithfully the pointer still rests where it was
+            // drawn — the same cancellation `set_pause` and `set_bypass` make.
+            if self.gain_drag.is_some_and(|(card, _, _)| card == saved.id) {
+                self.gain_drag = None;
+            }
+            if self.gain_edit.is_some_and(|(card, _)| card == saved.id) {
+                self.gain_edit = None;
+                self.gain_input.set_focus(false);
+            }
+        }
     }
     /// The last thing the rack said about itself, if it has said anything:
     /// the runtime's message, which is the one place every door in this file
@@ -2882,17 +2825,12 @@ impl RackUi {
     fn said(&self) -> Option<&str> {
         (!self.runtime.message.is_empty()).then_some(self.runtime.message.as_str())
     }
-    /// Write the rack's whole picture out, in the one tongue the preset
-    /// file, the settings record and the comparison's memory all speak.
-    fn document_text(&self) -> String {
-        ron::to_string(&self.runtime.document_preferences()).unwrap_or_default()
-    }
     /// Put a remembered document back on the rack: the same door a load
-    /// walks — roster through the runtime, every value through its setter —
-    /// without the load's aftermath. The undo stack is the operator's own
-    /// work and a walk does not eat it, and the rack keeps wearing the name
-    /// it wore, because an excursion is not a rename. A picture that will
-    /// not build or wire says so, and the rack stays as it was.
+    /// walks — the roster and every value through the rack — without the load's
+    /// aftermath. The undo stack is the operator's own work and a walk does not
+    /// eat it, and the rack keeps wearing the name it wore, because an excursion
+    /// is not a rename. A picture that will not build or wire says so, and the
+    /// rack stays as it was.
     fn wear_document(&mut self, text: String) {
         match ron::from_str::<crate::RackPreferences>(&text) {
             Ok(picture) => {
@@ -2917,7 +2855,7 @@ impl RackUi {
         if self.replaying || self.compare.anchored() {
             return;
         }
-        let abandoned = self.document_text();
+        let abandoned = self.runtime.document_text();
         self.compare.replaced(
             self.runtime.preset_name.clone(),
             nice_common::presets::Payload::Text(abandoned),
@@ -5924,7 +5862,7 @@ impl Process for RackUi {
         let popup_was_open = self.saver.active();
         self.saver.remember(self.runtime.preset_name.clone());
         let document = if self.saver.active() {
-            self.document_text()
+            self.runtime.document_text()
         } else {
             String::new()
         };
@@ -5977,7 +5915,7 @@ impl Process for RackUi {
             && !popup_was_open
         {
             if space && !self.was_space {
-                let live = self.document_text();
+                let live = self.runtime.document_text();
                 if let Some(nice_common::presets::Payload::Text(home)) =
                     self.compare.toggle(self.runtime.preset_name.clone(), live)
                 {
@@ -6003,7 +5941,7 @@ impl Process for RackUi {
                 // Escape is a way back, not a way out: the current picture
                 // goes back on the rack and the memory stays for the next
                 // step, carrying whatever was edited while it was shown.
-                let live = self.document_text();
+                let live = self.runtime.document_text();
                 if let Some(nice_common::presets::Payload::Text(home)) = self.compare.escape(live) {
                     self.wear_document(home);
                 }
