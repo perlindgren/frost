@@ -342,8 +342,14 @@ mod tests {
             });
         }
         settings.preferences.plugins[0].routing = Some(layout::Flow::parallel(vec![
-            layout::Flow::Plugin(1),
-            layout::Flow::Plugin(3),
+            layout::Flow::plugin(1),
+            // One card asks for the wire feeding it to be folded, so both shapes
+            // of a plugin record ride this trip: the two fields every file has
+            // always written, and the third that only a card wearing a fold
+            // writes. The geometry rewrite below reaches the same record as a
+            // generic value, which is the reader that disagrees with the strict
+            // one about option clothes.
+            layout::Flow::Plugin { id: 3, fold: true },
         ]));
         settings.save_to(&path).unwrap();
         let (loaded, warning) = Settings::load_from(&path);
@@ -422,7 +428,13 @@ mod tests {
         // expression over two plugins, byte-states, an editor's geometry,
         // and the name the rack wears.
         let path = std::path::PathBuf::from("echo.clap");
-        let routing = layout::Flow::series(vec![layout::Flow::Plugin(1), layout::Flow::Plugin(2)]);
+        let routing = layout::Flow::series(vec![
+            layout::Flow::plugin(1),
+            // The second card wears a fold, because the shape that broke the
+            // strict reader the first time was a plugin record whose optional
+            // field was written bare, and a fold is that shape with a word in it.
+            layout::Flow::Plugin { id: 2, fold: true },
+        ]);
         let picture = RackPreferences {
             plugins: vec![
                 SavedPlugin {
@@ -491,11 +503,11 @@ mod tests {
         // whatever hand wrote one that way.
         assert_eq!(
             ron::from_str::<layout::Flow>(r#"(kind:"plugin",id:7)"#).unwrap(),
-            layout::Flow::Plugin(7)
+            layout::Flow::plugin(7)
         );
         assert_eq!(
             ron::from_str::<layout::Flow>(r#"(kind:"plugin",id:Some(7))"#).unwrap(),
-            layout::Flow::Plugin(7)
+            layout::Flow::plugin(7)
         );
     }
 

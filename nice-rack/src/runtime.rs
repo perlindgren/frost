@@ -266,7 +266,7 @@ pub(crate) fn arrange_flow(
 fn solo_seat(mut ids: impl Iterator<Item = NodeId>, moving: NodeId) -> Option<crate::layout::Flow> {
     match (ids.next(), ids.next()) {
         (Some(id), None) if id == moving => Some(crate::layout::Flow::series(vec![
-            crate::layout::Flow::Plugin(moving.0),
+            crate::layout::Flow::plugin(moving.0),
         ])),
         _ => None,
     }
@@ -379,11 +379,16 @@ impl Route {
 }
 
 /// A card that cannot sit where the rack has put it: the wire that would feed
-/// it is another width, and the rack converts only at its own two ends and
-/// where a stage splits into parallel lanes. Anywhere else a wire is a single
-/// conductor the operator can see, so the disagreement is refused rather than
-/// quietly folded away — the engine has never converted implicitly, and a
-/// card dropped into a chain is no reason to start.
+/// it is another width, and the rack converts at its own two ends, where a
+/// stage splits into parallel lanes, and where the rack's own file asks for it
+/// by a card wearing a fold ( `Flow::Plugin`'s `fold` ). Anywhere else a wire
+/// is a single conductor the operator can see, so the disagreement is refused
+/// rather than converted by nobody's decision — the engine has never converted
+/// implicitly, and a card dropped into a chain is no reason to start. What the
+/// fold does not change is that a conversion is never quiet: it is a node in
+/// the graph, a circle on the wire above it, and a word in the file the rack
+/// reloads from, so the three refusals this type is the answer to are refusals
+/// of *unasked* conversions, which is what they have always been.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WidthConflict {
     /// The card that cannot take the wire it is handed.
@@ -571,6 +576,13 @@ pub fn roster(
     Ok(Roster { cards, states })
 }
 
+/// A card's own name, for the lines an operator is told about it.
+fn name(cards: &[Card], id: NodeId) -> Option<&str> {
+    cards
+        .iter()
+        .find(|card| card.id == id)
+        .map(|card| card.name.as_str())
+}
 /// Turn a refused arrangement into the line the rack answers with. The card
 /// that cannot take its wire is named, so a refused drop says which card it
 /// was rather than reporting an anonymous routing failure. The drop asks the
@@ -580,13 +592,100 @@ pub(crate) fn refuse(
     built: Result<(RackGraph, BTreeMap<NodeId, Binding>), WidthConflict>,
     cards: &[Card],
 ) -> Result<(RackGraph, BTreeMap<NodeId, Binding>), String> {
-    built.map_err(|conflict| {
-        let name = cards
-            .iter()
-            .find(|card| card.id == conflict.card)
-            .map(|card| card.name.as_str());
-        conflict.message(name)
-    })
+    built.map_err(|conflict| conflict.message(name(cards, conflict.card)))
+}
+/// Ask the plan to wire an arrangement, and fold the wire wherever the
+/// arrangement cannot be wired without it.
+///
+/// The question is the one the drop has always asked — the same `chain` the
+/// apply asks — and the first answer is the plain one: an arrangement whose
+/// cards already match the wires reaching them is seated exactly as offered and
+/// nothing is said. A disagreement is where this differs from a refusal. The
+/// plan names the card that cannot take its wire, so the rack asks again with
+/// that card wearing a fold, which is the document's way of saying *this card
+/// drinks the wire folded to its own width*; and it asks again after that,
+/// because a card dropped between two others can put two wires out of
+/// agreement at once (Nice Gate out stereo into Nice Echo, whose mono tail then
+/// reaches a second gate that wants stereo). Each pass either satisfies the
+/// plan or adds a fold the plan itself asked for, so the loop ends with the
+/// arrangement wired or with a refusal, and never with a card in the rack that
+/// has nothing to hook to it.
+///
+/// That is the whole of it: the fold is decided by the widths, not by a guess
+/// about what the operator meant, and it is written in the same routing document
+/// that says which card follows which. An arrangement that still cannot be wired
+/// after a fold is refused in the engine's own words about the card that gave
+/// out, exactly as it was before — the fold earns its place by being asked for,
+/// which is why a rack whose cards already fit never grows one.
+///
+/// Returns the cards to seat, which are the ones handed in unless a fold had to
+/// be written, and the cards that came to wear one, in the order the plan asked.
+pub(crate) fn seat(
+    cards: Vec<Card>,
+    route: Route,
+) -> Result<(Vec<Card>, Vec<WidthConflict>), String> {
+    let mut cards = cards;
+    let mut folded = Vec::new();
+    loop {
+        match chain(&cards, route) {
+            Ok(_) => return Ok((cards, folded)),
+            Err(conflict) => {
+                // The wish is a word in the expression, so a rack whose
+                // expression cannot be read — a legacy file whose lane spans
+                // cross — is answered with the disagreement the plan named,
+                // which the operator can act on, rather than with a projection
+                // failure they never asked about.
+                let Ok(mut root) = flow(&cards) else {
+                    return Err(conflict.message(name(&cards, conflict.card)));
+                };
+                // A card the plan has just refused is in the arrangement, so a
+                // fold landing on nothing means the arrangement this has is not
+                // the arrangement the plan saw — a bug rather than a gesture to
+                // answer. And a card already wearing a fold is the plan refusing
+                // the same card twice, which no width arithmetic does: both are
+                // answered with the refusal the operator would have got before
+                // the fold existed.
+                if !root.set_fold(conflict.card.0, true) || folded.contains(&conflict) {
+                    return Err(conflict.message(name(&cards, conflict.card)));
+                }
+                folded.push(conflict);
+                cards = arrange_flow(cards, root)?;
+            }
+        }
+    }
+}
+/// The line that says a card was seated by way of a fold: the same card, the
+/// same two widths and the same order as the refusal sentence, because what the
+/// operator is being told is the same fact with a different ending.
+pub(crate) fn folded(cards: &[Card], folds: &[WidthConflict]) -> String {
+    let said = |id: NodeId| name(cards, id).unwrap_or("This card");
+    match folds {
+        [] => String::new(),
+        [one] => format!(
+            "{} takes a {} input — the rack folds the {} wire feeding it",
+            said(one.card),
+            one.wants,
+            one.wire
+        ),
+        many => {
+            // More than one at a time means a card was dropped in the middle of a
+            // chain of cards that disagree all the way along. The line names the
+            // cards it can and says how many more there are, rather than the
+            // operator counting circles to work out what the rack did.
+            let names = many
+                .iter()
+                .map(|fold| said(fold.card))
+                .take(3)
+                .collect::<Vec<_>>();
+            let extra = many.len() - names.len();
+            let who = if extra == 0 {
+                names.join(", ")
+            } else {
+                format!("{} and {extra} more", names.join(", "))
+            };
+            format!("{who} fold the wires feeding them")
+        }
+    }
 }
 
 pub fn chain(
@@ -976,11 +1075,22 @@ fn plan_flow(
         use crate::layout::Flow;
         match root {
             Flow::Empty => Ok(feed),
-            Flow::Plugin(id) => {
+            Flow::Plugin { id, fold } => {
                 let (inputs, outputs) = shapes[id];
                 let mut node = feed.0;
                 if inputs != feed.1 {
-                    if !convert {
+                    // Two ways a card comes to be fed a wire of another width, and
+                    // they are not the same act. `convert` is a *place* the rack
+                    // folds at — its own jack, or the head of a branch — where the
+                    // fold belongs to the arrangement rather than to anybody's wish.
+                    // `fold` is a card's own, written into its document by the
+                    // operator who seated it there knowing the wire was another
+                    // width: Nice Gate out stereo into Nice Echo. Either earns a
+                    // `ChannelMap` node, and so a circle on the wire; neither is
+                    // implicit, which is what this law has always been about. A card
+                    // wearing no wish and standing mid-chain is refused here exactly
+                    // as it was before this line grew.
+                    if !convert && !*fold {
                         return Err(WidthConflict {
                             card: NodeId(*id),
                             wire: feed.1,
@@ -3090,7 +3200,7 @@ mod tests {
         let root = Flow::series(
             [19u64, 25, 11, 21, 17, 3]
                 .into_iter()
-                .map(Flow::Plugin)
+                .map(Flow::plugin)
                 .collect(),
         );
         let seats = flow_seats(&root).unwrap();
@@ -3110,12 +3220,12 @@ mod tests {
         // branch onto the stage the head keys, the lone cards beside it keep
         // their own stage, and the walk reads branch before join.
         let forked = Flow::series(vec![
-            Flow::Plugin(1),
+            Flow::plugin(1),
             Flow::parallel(vec![
-                Flow::series(vec![Flow::Plugin(2), Flow::Plugin(3)]),
-                Flow::Plugin(4),
+                Flow::series(vec![Flow::plugin(2), Flow::plugin(3)]),
+                Flow::plugin(4),
             ]),
-            Flow::Plugin(5),
+            Flow::plugin(5),
         ]);
         let seats = flow_seats(&forked).unwrap();
         assert_eq!(
@@ -3307,7 +3417,7 @@ mod tests {
         // target it came from survives into the routing.
         assert_eq!(
             solo_seat([NodeId(1)].into_iter(), NodeId(1)),
-            Some(crate::layout::Flow::Plugin(1))
+            Some(crate::layout::Flow::plugin(1))
         );
         // Anything else — no cards, more than one, or a card that is not the
         // one being moved — is placed against what the rack already holds.
@@ -4821,6 +4931,160 @@ mod tests {
         }
     }
 
+    /// The same two exports, dropped in the order that cannot be wired without
+    /// a conversion: the stereo pair leaving the wide card arriving at the card
+    /// that takes one channel. Above, that arrangement is refused; here the rack
+    /// seats it, because the drop asks the plan the same question and the plan
+    /// answers with the fold it needs. Three things are on trial: the arrangement
+    /// arrives, the fold is the only thing that changed about it, and the rack's
+    /// own file says so — a fold the operator can see drawn on the wire has to be
+    /// in the text the rack reloads from, or the circle walks away from the next
+    /// launch and the card comes back refused.
+    ///
+    /// The two halves are ordered the way the refusal test above orders them: the
+    /// refused shape is the empty rack's, and the accepted half is last because it
+    /// builds a mono-input instance and the unload race documented on
+    /// [`a_dropped_plugin_is_saved_before_audio_has_ever_run`] can kill the process
+    /// after every assertion here has passed.
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_CLAP_WIDE, and NICE_RACK_TEST_CLAP_NARROW to witness the fold"]
+    #[allow(unsafe_code)]
+    fn a_card_dropped_where_the_widths_disagree_is_seated_wearing_a_fold() {
+        let Some(wide_path) = std::env::var_os("NICE_RACK_TEST_CLAP_WIDE").map(PathBuf::from)
+        else {
+            return;
+        };
+        let Some(narrow_path) = std::env::var_os("NICE_RACK_TEST_CLAP_NARROW").map(PathBuf::from)
+        else {
+            return;
+        };
+        let card = |id: NodeId, path: PathBuf, entry: Entry, name: &str| {
+            let class = entry
+                .descriptors()
+                .unwrap()
+                .first()
+                .expect("the test export contains at least one plugin")
+                .id
+                .clone();
+            Card::new(id, path, entry, class, name.into(), None).unwrap()
+        };
+        // SAFETY: explicit test opt-in to this repository's own plugin export.
+        let wide = card(
+            NodeId(2),
+            wide_path.clone(),
+            unsafe { nice_clap_host::Entry::load(&wide_path).unwrap() },
+            "Stereo card",
+        );
+        // SAFETY: explicit test opt-in to this repository's own plugin export.
+        let narrow = card(
+            NodeId(3),
+            narrow_path.clone(),
+            unsafe { nice_clap_host::Entry::load(&narrow_path).unwrap() },
+            "Mono card",
+        );
+        // The whole test is a statement about these two bundles' widths, so they
+        // are pinned rather than assumed, exactly as the refusal test pins them:
+        // a harness pointing either variable at another export would otherwise
+        // watch an arrangement that never disagreed sail through as a fold.
+        assert_eq!(
+            (wide.inputs, wide.outputs),
+            (Channels::Stereo, Channels::Stereo),
+            "NICE_RACK_TEST_CLAP_WIDE should name a stereo-in, stereo-out export, Nice Pi-Fase or Nice Gate"
+        );
+        assert_eq!(
+            (narrow.inputs, narrow.outputs),
+            (Channels::Mono, Channels::Stereo),
+            "NICE_RACK_TEST_CLAP_NARROW should name the mono-in export, Nice NAM"
+        );
+
+        let mut runtime = Runtime::new(Settings::default());
+        settle(&mut runtime);
+        let route = runtime.route();
+        let (cards, folds) =
+            crate::runtime::seat(vec![wide.clone(), narrow.clone()], route).expect("it is seated");
+        assert_eq!(
+            folds,
+            vec![WidthConflict {
+                card: narrow.id,
+                wire: Channels::Stereo,
+                wants: Channels::Mono,
+            }],
+            "the plan named the card and both widths, and the rack folded that wire"
+        );
+        // The same sentence the refusal is, with a different ending.
+        assert_eq!(
+            crate::runtime::folded(&cards, &folds),
+            "Mono card takes a mono input — the rack folds the stereo wire feeding it"
+        );
+        // The wish is on the card that asked, and nowhere else.
+        let root = flow(&cards).unwrap();
+        assert!(root.folds(narrow.id.0) && !root.folds(wide.id.0));
+
+        assert!(
+            runtime.edit(cards),
+            "the rack takes what the plan agreed to"
+        );
+        settle(&mut runtime);
+        assert_eq!(runtime.cards.len(), 2, "the arrangement arrives");
+        // The rack's own route is a mono in and a stereo out, so the graph has
+        // two circles on it: the split at the `IN` jack the wide card drinks,
+        // which was always there, and the fold between the two cards, which is
+        // what the wish bought. The tail needs none: the mono card answers with a
+        // pair, which is what the rack runs on.
+        assert_eq!(
+            runtime.junctions(),
+            Some(vec![
+                Junction {
+                    id: NodeId(u64::MAX - 1),
+                    inputs: Channels::Mono,
+                    outputs: Channels::Stereo,
+                    from: None,
+                    to: Some(NodeId(2)),
+                },
+                Junction {
+                    id: NodeId(u64::MAX - 2),
+                    inputs: Channels::Stereo,
+                    outputs: Channels::Mono,
+                    from: Some(NodeId(2)),
+                    to: Some(NodeId(3)),
+                },
+            ]),
+            "one fold, on the wire between the cards that disagree, and nothing else new"
+        );
+
+        // And the file the rack reloads from says the same thing: the word is
+        // written, it is written on the right card, and re-planning the document
+        // that was just written gives back the circles the rack is showing.
+        let text = runtime.document_text();
+        assert!(text.contains("fold:true"), "{text}");
+        let picture: crate::RackPreferences = ron::from_str(&text).unwrap();
+        let saved = picture
+            .plugins
+            .iter()
+            .find_map(|plugin| plugin.routing.clone())
+            .expect("a rack with cards writes its expression");
+        assert!(saved.folds(narrow.id.0), "the fold is in the file");
+        assert!(!saved.folds(wide.id.0), "and only on the card that asked");
+        let shapes = runtime
+            .cards
+            .iter()
+            .map(|card| (card.id.0, (card.inputs, card.outputs)))
+            .collect();
+        assert_eq!(
+            junctions(&plan_flow(&saved, &shapes, route).expect("the saved document still wires")),
+            runtime.junctions().unwrap(),
+            "the rack reloads the rack it was"
+        );
+
+        runtime.close();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime.stopped() {
+            runtime.tick();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
     /// The gain staging belongs to the arrangement, so a rack whose output
     /// wire was pulled down 6 dB comes back with that wire at −6 dB, and the
     /// operator does not rediscover their levels by ear after every launch.
@@ -5697,7 +5961,7 @@ mod structural_graph_tests {
     use super::*;
     use crate::layout::{Edit, Flow, Placement};
     fn n(id: u64) -> Flow {
-        Flow::Plugin(id)
+        Flow::plugin(id)
     }
     fn s(c: Vec<Flow>) -> Flow {
         Flow::series(c)
@@ -5827,7 +6091,7 @@ mod structural_audio_test {
     }
     #[test]
     fn nested_routing_delivers_the_expected_audio_without_cross_branch_leakage() {
-        let n = Flow::Plugin;
+        let n = Flow::plugin;
         let p = Flow::parallel;
         let s = Flow::series;
         let root = p(vec![
@@ -5868,5 +6132,220 @@ mod structural_audio_test {
             .unwrap();
         // First branch: 1 * (2 + 3) * 4 = 20; second: 5 * 6 * 7 = 210.
         assert_eq!(output, [230.0; 16]);
+    }
+}
+
+/// What the plan does with a document whose card asks for the wire feeding it to
+/// be folded. The widths decide where a fold is spent, the fold is what pays for
+/// it, and the node that follows is the converter the rack's own jacks already
+/// use: a stereo pair narrowing to their mean, a mono wire fanning to both lanes.
+/// Nothing here needs a plugin on disk, because the arithmetic is about widths.
+#[cfg(test)]
+mod width_folds {
+    use super::*;
+    use crate::layout::Flow;
+    /// A card standing as it always has: drinking whatever arrives.
+    fn card(id: u64) -> Flow {
+        Flow::plugin(id)
+    }
+    /// The same card, asking for the wire to be folded to its own input.
+    fn wearing(id: u64) -> Flow {
+        Flow::Plugin { id, fold: true }
+    }
+    fn shapes(cards: &[(u64, Channels, Channels)]) -> BTreeMap<u64, (Channels, Channels)> {
+        cards
+            .iter()
+            .map(|(id, inputs, outputs)| (*id, (*inputs, *outputs)))
+            .collect()
+    }
+    fn plan(
+        root: &Flow,
+        cards: &[(u64, Channels, Channels)],
+        ends: (Channels, Channels),
+    ) -> Result<RackGraph, WidthConflict> {
+        plan_flow(
+            root,
+            &shapes(cards),
+            Route {
+                input: ends.0,
+                output: ends.1,
+                ..Route::default()
+            },
+        )
+    }
+    fn maps(graph: &RackGraph) -> usize {
+        graph
+            .nodes
+            .values()
+            .filter(|kind| matches!(kind, NodeKind::ChannelMap { .. }))
+            .count()
+    }
+
+    /// The arrangement the rack refused for as long as it has had widths: Nice
+    /// Gate answers a stereo pair and Nice Echo wants a single channel, so the
+    /// wire between them is the whole argument. Two cards, one route, and the
+    /// only difference between the refusal and the rack is a word in the file
+    /// about the wire arriving at the second card.
+    #[test]
+    fn a_fold_lets_a_serial_chain_change_width_in_the_middle() {
+        let (mono, stereo) = (Channels::Mono, Channels::Stereo);
+        let gate = (1, stereo, stereo);
+        let echo = (2, mono, mono);
+        // The rack's own ends are the two widths these cards already agree on, so
+        // every circle in these graphs is the one between the cards.
+        let ends = (stereo, mono);
+        let plain = Flow::series(vec![card(1), card(2)]);
+        assert_eq!(
+            plan(&plain, &[gate, echo], ends).err(),
+            Some(WidthConflict {
+                card: NodeId(2),
+                wire: stereo,
+                wants: mono,
+            }),
+            "a chain nobody asked to fold is refused exactly as it always was"
+        );
+        let folded = Flow::series(vec![card(1), wearing(2)]);
+        let graph = plan(&folded, &[gate, echo], ends).expect("the wish is the whole difference");
+        assert_eq!(
+            junctions(&graph),
+            vec![Junction {
+                id: NodeId(u64::MAX - 1),
+                inputs: stereo,
+                outputs: mono,
+                from: Some(NodeId(1)),
+                to: Some(NodeId(2)),
+            }],
+            "one fold, standing on the wire between the two cards it was argued over"
+        );
+        graph.compile().expect("the folded chain is a legal graph");
+    }
+
+    /// A fold is standing room rather than a bill: the plan folds a wire that
+    /// needs it and leaves one that does not alone, so a card wearing a wish it
+    /// has no use for costs the rack nothing — no node, no circle, no sound.
+    #[test]
+    fn a_fold_nobody_needs_births_no_node_on_the_wire() {
+        let mono = Channels::Mono;
+        let plain = Flow::series(vec![card(1), card(2)]);
+        let folded = Flow::series(vec![card(1), wearing(2)]);
+        let cards = [(1, mono, mono), (2, mono, mono)];
+        let graph = plan(&folded, &cards, (mono, mono)).expect("nothing here disagrees");
+        assert_eq!(
+            maps(&graph),
+            0,
+            "a wish the widths already grant is not a node"
+        );
+        assert_eq!(
+            junctions(&graph),
+            junctions(&plan(&plain, &cards, (mono, mono)).unwrap())
+        );
+    }
+
+    /// A card dropped between two others can put two wires out of agreement at
+    /// once — stereo in, mono through, stereo out again — so a fold is a fact
+    /// about each arriving wire rather than one allowance per gesture. And the
+    /// fold buys nothing for the card behind it: folding the middle card leaves
+    /// the third refused by name, which is the difference between a conversion
+    /// the document names and a licence to convert anywhere.
+    #[test]
+    fn a_chain_needing_two_folds_gets_both_and_says_where_they_stand() {
+        let (mono, stereo) = (Channels::Mono, Channels::Stereo);
+        let cards = [(1, stereo, stereo), (2, mono, mono), (3, stereo, stereo)];
+        let both = Flow::series(vec![card(1), wearing(2), wearing(3)]);
+        let graph = plan(&both, &cards, (stereo, stereo)).expect("both wires ask, both are folded");
+        assert_eq!(
+            junctions(&graph),
+            vec![
+                Junction {
+                    id: NodeId(u64::MAX - 1),
+                    inputs: stereo,
+                    outputs: mono,
+                    from: Some(NodeId(1)),
+                    to: Some(NodeId(2)),
+                },
+                Junction {
+                    id: NodeId(u64::MAX - 2),
+                    inputs: mono,
+                    outputs: stereo,
+                    from: Some(NodeId(2)),
+                    to: Some(NodeId(3)),
+                },
+            ],
+            "one fold on each of the two wires that disagree, in the order the signal meets them"
+        );
+        graph
+            .compile()
+            .expect("the twice-folded chain is a legal graph");
+        assert_eq!(
+            plan(
+                &Flow::series(vec![card(1), wearing(2), card(3)]),
+                &cards,
+                (stereo, stereo)
+            )
+            .err(),
+            Some(WidthConflict {
+                card: NodeId(3),
+                wire: mono,
+                wants: stereo,
+            }),
+            "the second card's wish is its own"
+        );
+    }
+
+    /// At the head of a branch the arrangement already folds, because the mixer
+    /// lifts every branch to the widest tail before mixing. A card wearing a wish
+    /// there is answering a question nobody asked: the graph it compiles to is
+    /// the graph the rack wired before it was asked, node for node.
+    #[test]
+    fn a_fold_at_a_branch_head_is_the_graph_the_rack_already_wired() {
+        let (mono, stereo) = (Channels::Mono, Channels::Stereo);
+        let cards = [(1, stereo, stereo), (2, mono, mono)];
+        let plain = Flow::parallel(vec![card(1), card(2)]);
+        let folded = Flow::parallel(vec![card(1), wearing(2)]);
+        let graph =
+            plan(&folded, &cards, (stereo, stereo)).expect("two branches of any widths mix");
+        assert_eq!(
+            junctions(&graph),
+            junctions(&plan(&plain, &cards, (stereo, stereo)).unwrap()),
+            "a fold never doubles a conversion the split was always going to make"
+        );
+    }
+
+    /// The line the rack answers a folded drop with: the refusal's own sentence,
+    /// naming the same card and the same two widths, because what the operator is
+    /// being told is the same fact with a different ending. Where several wires had
+    /// to fold, the line says how many more there are rather than leave the
+    /// operator guessing which cards it means. The names themselves come from the
+    /// cards, so this walks the sentence with nobody named; the real names are
+    /// pinned by `a_card_dropped_where_the_widths_disagree_is_seated_wearing_a_fold`.
+    #[test]
+    fn a_fold_is_said_in_the_refusals_own_sentence_with_a_different_ending() {
+        let (mono, stereo) = (Channels::Mono, Channels::Stereo);
+        let fold = |card: u64, wire: Channels, wants: Channels| WidthConflict {
+            card: NodeId(card),
+            wire,
+            wants,
+        };
+        assert_eq!(crate::runtime::folded(&[], &[]), "");
+        assert_eq!(
+            crate::runtime::folded(&[], &[fold(1, stereo, mono)]),
+            "This card takes a mono input — the rack folds the stereo wire feeding it"
+        );
+        assert_eq!(
+            crate::runtime::folded(&[], &[fold(1, stereo, mono), fold(2, mono, stereo)]),
+            "This card, This card fold the wires feeding them"
+        );
+        assert_eq!(
+            crate::runtime::folded(
+                &[],
+                &[
+                    fold(1, stereo, mono),
+                    fold(2, mono, stereo),
+                    fold(3, stereo, mono),
+                    fold(4, mono, stereo)
+                ]
+            ),
+            "This card, This card, This card and 1 more fold the wires feeding them"
+        );
     }
 }

@@ -135,9 +135,16 @@ isolation or make an arbitrary third-party plugin safe.
 
 
 The first version accepts effects with one mono/stereo main bus in each direction.
-The rack input/output is stereo. Explicit channel-map nodes duplicate mono into
-stereo or average stereo into mono as required between plugin buses. No limiter
-or mixer gain normalization is inserted.
+Each of the rack's two ends takes the width the Audio settings choose for it.
+Explicit channel-map nodes duplicate mono into stereo or average stereo into mono
+as required between plugin buses, and they stand only where the rack may convert:
+at its own two jacks, at the head of a branch splitting off a wider wire, and on
+the wire a card's own record asks folded — which is what a drop that could not
+otherwise be wired now writes, and what the circle drawn on that wire is the
+answer to. Anywhere else a wire is one conductor the operator can see, so the
+disagreement is answered in words, naming the card and both widths, and the rack
+keeps the arrangement it had. No limiter or mixer gain normalization is inserted.
+See [graph-editing.md](docs/graph-editing.md), *Width folds*.
 
 ## Audio settings
 
@@ -266,23 +273,26 @@ cargo test -p nice-rack --lib -- --ignored `
   runtime::tests::a_refused_opening_keeps_the_chain_it_was_started_with
 ```
 
-Eleven rack tests stand aside, twelve where the X11 editor path builds. Eight
+Twelve rack tests stand aside, thirteen where the X11 editor path builds. Eight
 wait on that variable; two of them also open this machine's real audio devices,
 so they stay a deliberate run rather than a line in a script. One of the eight,
 `runtime::tests::a_rack_holding_a_rack_is_a_wire_the_holder_keeps`, wants the
 variable to name *this rack's* export rather than any plugin's: that one is the
 rack inside a rack, two copies of one crate in one process, reading back the
-state its holder kept as its own picture. One refuses only when
-`NICE_RACK_TEST_CLAP_WIDE` names a stereo-in, stereo-out export and
-`NICE_RACK_TEST_CLAP_NARROW` a single-input one; the bundles' `Nice Pi-Fase`
-and `Nice NAM` serve. Two more want the variable and a desktop to open windows
-on, which is a live X server where X11 is what makes one.
+state its holder kept as its own picture. Two are statements about one wide export
+and one narrow one: `NICE_RACK_TEST_CLAP_WIDE` names a stereo-in, stereo-out
+bundle and `NICE_RACK_TEST_CLAP_NARROW` a single-input one, and the repository's
+`Nice Pi-Fase` (or `Nice Gate`) and `Nice NAM` serve. Those two are the halves of
+one law — a stereo card feeding a mono one is refused mid-chain, and seated
+wearing a fold when the rack's file asks — so they are worth running together.
+Two more want the plural `NICE_RACK_TEST_CLAPS` and a desktop to open windows on,
+which is a live X server where X11 is what makes one.
 
 Nine stood aside when that census was first written, and all nine passed on the
 Linux machine this mono rework was made on, under a headless X server, the two
 device tests included. The ones that have joined since have not been run there,
 and that sentence says nothing about them. What none of the eleven are is a
-cover for the rest: the rack's other tests - 185 in the library - run in
+cover for the rest: the rack's other tests — 194 in the library — run in
 `.githooks/pre-push`, on the machine doing the pushing, as the gate has run
 them on both runners since pull request 31.
 
@@ -301,9 +311,14 @@ inserts in series; above/below creates a local fork around the targeted plugin.
 Moving a plugin closes its old position, then collapses empty and redundant
 split/join groups. The audio graph and the structural canvas use this same
 expression, including nested independent branches. Both internal drags and CLAP
-file drops use the same target resolver. See [graph-editing.md](docs/graph-editing.md)
-for the operations, normalization rules, complete worked sequence and RON
-compatibility behavior.
+file drops use the same target resolver. A drop whose card cannot take the wire
+it lands on is seated wearing a fold rather than refused: the card's record writes
+`fold: true`, the engine converts that one wire, and the caption says which card
+and both widths. The wish belongs to the card, so it travels with a drag and dies
+with a removal, and it never buys a conversion for a neighbouring card. See
+[graph-editing.md](docs/graph-editing.md)
+for the operations, normalization rules, complete worked sequence, width folds and
+RON compatibility behavior.
 
 ## Persistence boundaries
 

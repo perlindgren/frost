@@ -107,7 +107,7 @@ impl DropTargets {
 mod tests {
     use super::*;
     fn n(id: u64) -> Flow {
-        Flow::Plugin(id)
+        Flow::plugin(id)
     }
     fn s(c: Vec<Flow>) -> Flow {
         Flow::series(c)

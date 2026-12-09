@@ -8,7 +8,32 @@ use std::collections::BTreeSet;
 pub enum Flow {
     #[default]
     Empty,
-    Plugin(u64),
+    /// A plugin, and whether the wire feeding it may be folded to its own input
+    /// width.
+    ///
+    /// `fold` is a standing wish, not a node: the rack folds the arriving wire
+    /// only when that wire is another width, so a card moved somewhere it already
+    /// fits keeps the wish and pays nothing for it — no converter is born and no
+    /// circle is drawn where none is needed. The wish rides on the plugin's own
+    /// leaf for the same reason. A fold is not a thing an operator places in a
+    /// column; it is a fact about the wire arriving at this card, and every
+    /// column count, seat projection and fork-scope walk in this crate reads the
+    /// tree's leaves as cards standing in columns. A fifth shape would have been
+    /// counted as one of those: `width` and `height` would have given it a column
+    /// and stacked two cards in it, and the lane projection every drag is rebuilt
+    /// from has no word for anything that is not a card, so it would have dropped
+    /// out of that projection without a word.
+    ///
+    /// What it buys is the arrangement this crate has always refused: Nice Gate
+    /// out stereo into Nice Echo, which wants a mono wire in the middle of a
+    /// chain. `crate::runtime::plan_flow` honours the wish where a serial
+    /// neighbour's width would otherwise be refused, and the graph's
+    /// `ChannelMap` node — and so the canvas's conversion circle, which is drawn
+    /// wherever the graph has one — follows from that by itself.
+    Plugin {
+        id: u64,
+        fold: bool,
+    },
     Series(Vec<Flow>),
     Parallel(Vec<Flow>),
 }
@@ -17,13 +42,27 @@ pub enum Flow {
 impl Serialize for Flow {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut record =
-            serializer.serialize_struct("Flow", if matches!(self, Self::Empty) { 1 } else { 2 })?;
+        // The count is said up front, so it has to be worked out before any field
+        // is written: one for the nothing, two for everything as it has always
+        // been written, and three only for a plugin wearing the fold. That is the
+        // one addition this record has ever made, and it is written only when it
+        // is true — so a rack holding no folds leaves these bytes exactly as it
+        // found them, and every file written before this field existed still
+        // reads.
+        let fields = match self {
+            Self::Empty => 1,
+            Self::Plugin { fold: false, .. } => 2,
+            _ => 3,
+        };
+        let mut record = serializer.serialize_struct("Flow", fields)?;
         match self {
             Self::Empty => record.serialize_field("kind", "empty")?,
-            Self::Plugin(id) => {
+            Self::Plugin { id, fold } => {
                 record.serialize_field("kind", "plugin")?;
                 record.serialize_field("id", id)?;
+                if *fold {
+                    record.serialize_field("fold", &true)?;
+                }
             }
             Self::Series(children) => {
                 record.serialize_field("kind", "series")?;
@@ -82,23 +121,73 @@ impl<'de> Deserialize<'de> for Flow {
                 deserializer.deserialize_any(Read).map(Id)
             }
         }
+        /// Whether a plugin leaf wears a fold, read however it was written.
+        ///
+        /// Absent is the ordinary case and means no: that is what every file
+        /// written before this field holds, and what a rack with no folds writes.
+        /// The option forms are accepted for the same reason [`Id`] is — this
+        /// record reaches here through a generic `ron::Value` as often as it
+        /// reaches here straight from text, and the two readers disagree about
+        /// whether a bare value may wear option clothes.
+        #[derive(Default)]
+        struct Fold(bool);
+        impl<'de> serde::Deserialize<'de> for Fold {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Read;
+                impl<'de> serde::de::Visitor<'de> for Read {
+                    type Value = bool;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("whether this plugin folds the wire feeding it")
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, fold: bool) -> Result<bool, E> {
+                        Ok(fold)
+                    }
+                    fn visit_some<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<bool, D::Error> {
+                        bool::deserialize(deserializer)
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<bool, E> {
+                        Ok(false)
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<bool, E> {
+                        Ok(false)
+                    }
+                }
+                deserializer.deserialize_any(Read).map(Fold)
+            }
+        }
         #[derive(Deserialize)]
         struct Record {
             kind: String,
             #[serde(default)]
             id: Id,
             #[serde(default)]
+            fold: Fold,
+            #[serde(default)]
             children: Vec<Flow>,
         }
         let record = Record::deserialize(deserializer)?;
         let Id(id) = record.id;
         match record.kind.as_str() {
-            "empty" if id.is_none() && record.children.is_empty() => Ok(Self::Empty),
+            "empty" if id.is_none() && record.children.is_empty() && !record.fold.0 => {
+                Ok(Self::Empty)
+            }
             "plugin" if record.children.is_empty() => id
-                .map(Self::Plugin)
+                .map(|id| Self::Plugin {
+                    id,
+                    fold: record.fold.0,
+                })
                 .ok_or_else(|| serde::de::Error::custom("Missing plugin ID")),
-            "series" if id.is_none() => Ok(Self::series(record.children)),
-            "parallel" if id.is_none() => Ok(Self::parallel(record.children)),
+            "series" if id.is_none() && !record.fold.0 => Ok(Self::series(record.children)),
+            "parallel" if id.is_none() && !record.fold.0 => Ok(Self::parallel(record.children)),
+            // A kind this reader does not know, a fold worn by something that is
+            // not a plugin, or an ID worn by a fork: the file is refused rather
+            // than read into a shape its author did not write. Silently dropping
+            // a fold here would be the worst answer available, because the rack
+            // would come back wiring a stereo wire into a mono card and call the
+            // operator's rack broken.
             _ => Err(serde::de::Error::custom("Invalid routing expression")),
         }
     }
@@ -138,6 +227,47 @@ impl Flow {
     pub fn parallel(children: Vec<Self>) -> Self {
         Self::Parallel(children).normalized()
     }
+    /// A card standing in the expression, drinking the wire that arrives as it
+    /// arrives. This is every card a rack held before a fold could be asked for.
+    pub fn plugin(id: u64) -> Self {
+        Self::Plugin { id, fold: false }
+    }
+    /// Ask, or stop asking, for the wire arriving at `id` to be folded to that
+    /// card's own input width. Answers whether the card was in the expression at
+    /// all, which is the answer a caller that just built this tree needs: a fold
+    /// that landed on nothing is a fold that will silently never happen.
+    pub fn set_fold(&mut self, id: u64, fold: bool) -> bool {
+        match self {
+            Self::Plugin {
+                id: leaf,
+                fold: worn,
+            } => {
+                if *leaf == id {
+                    *worn = fold;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Series(children) | Self::Parallel(children) => {
+                children.iter_mut().any(|c| c.set_fold(id, fold))
+            }
+            Self::Empty => false,
+        }
+    }
+    /// Whether `id` stands in this expression wearing a fold.
+    pub fn folds(&self, id: u64) -> bool {
+        match self {
+            Self::Plugin {
+                id: leaf,
+                fold: worn,
+            } => *leaf == id && *worn,
+            Self::Series(children) | Self::Parallel(children) => {
+                children.iter().any(|c| c.folds(id))
+            }
+            Self::Empty => false,
+        }
+    }
     pub fn normalized(self) -> Self {
         let parallel = matches!(self, Self::Parallel(_));
         let children = match self {
@@ -163,7 +293,7 @@ impl Flow {
     pub fn ids(&self) -> Vec<u64> {
         match self {
             Self::Empty => Vec::new(),
-            Self::Plugin(id) => vec![*id],
+            Self::Plugin { id, .. } => vec![*id],
             Self::Series(c) | Self::Parallel(c) => c.iter().flat_map(Self::ids).collect(),
         }
     }
@@ -184,7 +314,7 @@ impl Flow {
     }
     fn erase(&mut self, id: u64) {
         match self {
-            Self::Plugin(candidate) if *candidate == id => *self = Self::Empty,
+            Self::Plugin { id: leaf, .. } if *leaf == id => *self = Self::Empty,
             Self::Series(c) | Self::Parallel(c) => {
                 for child in c {
                     child.erase(id);
@@ -209,16 +339,16 @@ impl Flow {
             }
             let old = std::mem::take(self);
             *self = if placement == Placement::BeforeFork {
-                Self::Series(vec![Self::Plugin(id), old])
+                Self::Series(vec![Self::plugin(id), old])
             } else {
-                Self::Series(vec![old, Self::Plugin(id)])
+                Self::Series(vec![old, Self::plugin(id)])
             };
             return true;
         }
         match self {
-            Self::Plugin(candidate) if *candidate == target => {
-                let old = Self::Plugin(target);
-                let new = Self::Plugin(id);
+            Self::Plugin { id: leaf, .. } if *leaf == target => {
+                let old = Self::plugin(target);
+                let new = Self::plugin(id);
                 *self = match placement {
                     Placement::Before | Placement::BeforeFork => Self::Series(vec![new, old]),
                     Placement::After | Placement::AfterFork => Self::Series(vec![old, new]),
@@ -310,16 +440,23 @@ impl Flow {
         {
             return Err("Drop target is outside its group".into());
         }
+        // The fold travels with the card here exactly as it does in `edit`; this
+        // is the same gesture answered through a fork's ring. `self` is still the
+        // tree as it was, so the wish is read before the seat is taken out.
+        let fold = moving && self.folds(id);
         if moving {
             result.erase(id);
         }
         let group = result.at_mut(&path).unwrap();
         let old = std::mem::take(group);
         *group = if placement == Placement::BeforeFork {
-            Flow::Series(vec![Flow::Plugin(id), old])
+            Flow::Series(vec![Flow::plugin(id), old])
         } else {
-            Flow::Series(vec![old, Flow::Plugin(id)])
+            Flow::Series(vec![old, Flow::plugin(id)])
         };
+        if fold {
+            result.set_fold(id, true);
+        }
         let result = result.normalized();
         result.validate()?;
         Ok(result)
@@ -353,11 +490,23 @@ impl Flow {
                 if moving && id == target {
                     return Ok(self.clone());
                 }
+                // A move carries the card, and everything the operator asked of
+                // the wire feeding it, to a new place. The fold is one of those
+                // things: it is a fact about this card's arrival, not about the
+                // column it happened to stand in, and a card dragged a few
+                // pixels away would otherwise lose a conversion the operator
+                // can see drawn on the wire. Where the new place already matches
+                // the wish is silent and pays nothing, because the plan folds
+                // only a wire that needs it.
+                let fold = if moving { self.folds(id) } else { false };
                 if moving {
                     result.erase(id);
                 }
                 if !result.insert(id, target, placement) {
                     return Err("Drop target no longer exists".into());
+                }
+                if fold {
+                    result.set_fold(id, true);
                 }
             }
             Edit::Remove { id } => {
@@ -370,7 +519,7 @@ impl Flow {
                 if self.contains(id) {
                     return Err("Plugin ID already exists".into());
                 }
-                result = Self::Series(vec![result, Self::Plugin(id)]);
+                result = Self::Series(vec![result, Self::plugin(id)]);
             }
         }
         let result = result.normalized();
@@ -398,7 +547,7 @@ impl Flow {
     pub fn width(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Plugin(_) => 1,
+            Self::Plugin { .. } => 1,
             Self::Series(c) => c.iter().map(Self::width).sum(),
             Self::Parallel(c) => c.iter().map(Self::width).max().unwrap_or(0),
         }
@@ -406,7 +555,7 @@ impl Flow {
     pub fn height(&self) -> usize {
         match self {
             Self::Empty => 1,
-            Self::Plugin(_) => 1,
+            Self::Plugin { .. } => 1,
             Self::Series(c) => c.iter().map(Self::height).max().unwrap_or(1),
             Self::Parallel(c) => c.iter().map(Self::height).sum(),
         }
@@ -416,14 +565,15 @@ impl Flow {
     pub fn lanes(&self) -> Vec<Vec<Lane>> {
         fn project(flow: &Flow, start: usize, end: usize, lanes: &mut Vec<Lane>) {
             match flow {
-                Flow::Plugin(id) => lanes.push(Lane::spanning(start, end, vec![NodeId(*id)])),
-                Flow::Series(c) if c.iter().all(|c| matches!(c, Flow::Plugin(_))) => {
-                    lanes.push(Lane::spanning(
+                Flow::Plugin { id, .. } => {
+                    lanes.push(Lane::spanning(start, end, vec![NodeId(*id)]))
+                }
+                Flow::Series(c) if c.iter().all(|c| matches!(c, Flow::Plugin { .. })) => lanes
+                    .push(Lane::spanning(
                         start,
                         end,
                         c.iter().flat_map(Flow::ids).map(NodeId).collect(),
-                    ))
-                }
+                    )),
                 Flow::Series(c) => {
                     let mut x = start;
                     for child in c {
@@ -470,7 +620,7 @@ impl Flow {
                     .map(|(i, l)| {
                         (
                             *i,
-                            Flow::series(l.chain.iter().map(|n| Flow::Plugin(n.0)).collect()),
+                            Flow::series(l.chain.iter().map(|n| Flow::plugin(n.0)).collect()),
                         )
                     })
                     .collect::<Vec<_>>();
@@ -533,7 +683,7 @@ impl Flow {
 mod tests {
     use super::*;
     fn n(id: u64) -> Flow {
-        Flow::Plugin(id)
+        Flow::plugin(id)
     }
     fn s(children: Vec<Flow>) -> Flow {
         Flow::series(children)
@@ -794,8 +944,8 @@ mod scoped_errors {
     #[test]
     fn stale_or_unrelated_ring_scopes_cannot_modify_the_document() {
         let root = Flow::series(vec![
-            Flow::parallel(vec![Flow::Plugin(1), Flow::Plugin(2)]),
-            Flow::parallel(vec![Flow::Plugin(3), Flow::Plugin(4)]),
+            Flow::parallel(vec![Flow::plugin(1), Flow::plugin(2)]),
+            Flow::parallel(vec![Flow::plugin(3), Flow::plugin(4)]),
         ]);
         let edit = Edit::Move {
             id: 4,
@@ -807,5 +957,154 @@ mod scoped_errors {
         assert!(root.edit_scoped(Edit::Remove { id: 1 }, Some(0)).is_err());
         assert_eq!(root.ids(), vec![1, 2, 3, 4]);
         assert_eq!(root.clone().normalized(), root);
+    }
+}
+
+#[cfg(test)]
+mod folds {
+    use super::*;
+    fn n(id: u64) -> Flow {
+        Flow::plugin(id)
+    }
+    /// A card asking for the wire feeding it to be folded to its own width.
+    fn f(id: u64) -> Flow {
+        Flow::Plugin { id, fold: true }
+    }
+    fn s(children: Vec<Flow>) -> Flow {
+        Flow::series(children)
+    }
+    fn p(children: Vec<Flow>) -> Flow {
+        Flow::parallel(children)
+    }
+
+    /// The reason the fold is a word about a card rather than a fifth shape:
+    /// every column count, lane projection and seat this crate derives from a
+    /// document reads its leaves as cards standing in columns, so a shape that
+    /// is not a card would either be counted as one — stacking two cards in one
+    /// column — or fall out of the projection without a word. A wish worn by a
+    /// leaf changes none of this arithmetic.
+    #[test]
+    fn a_fold_changes_the_wire_arriving_at_a_card_and_nothing_about_where_it_stands() {
+        let plain = s(vec![n(1), n(2), p(vec![n(3), n(4)])]);
+        let folded = s(vec![n(1), f(2), p(vec![n(3), n(4)])]);
+        assert_eq!(folded.width(), plain.width());
+        assert_eq!(folded.height(), plain.height());
+        assert_eq!(folded.ids(), plain.ids());
+        assert_eq!(folded.lanes(), plain.lanes());
+        assert_eq!(folded.clone().normalized(), folded);
+        // The projection a drag is rebuilt from still round-trips a document
+        // whose cards wear folds, so nothing about a fold depends on the file
+        // being the authoritative copy. It cannot say the wish, though: a rack
+        // rebuilt from lanes alone comes back wanting what its cards were
+        // always wired for, which is why the document, not the projection, is
+        // what the rack keeps.
+        assert_eq!(
+            Flow::from_lanes(&folded.lanes()).unwrap(),
+            s(vec![n(1), n(2), p(vec![n(3), n(4)])])
+        );
+    }
+
+    #[test]
+    fn a_fold_travels_with_the_card_and_stays_off_the_ones_it_never_asked_for() {
+        let root = s(vec![f(1), n(2), n(3)]);
+        let moved = root
+            .edit(Edit::Move {
+                id: 1,
+                target: 3,
+                placement: Placement::After,
+            })
+            .unwrap();
+        assert_eq!(moved, s(vec![n(2), n(3), f(1)]));
+        // The same gesture answered through a fork's ring carries it too.
+        let ring = s(vec![n(9), p(vec![s(vec![f(1), n(2)]), n(3)])]);
+        let lifted = ring
+            .edit_scoped(
+                Edit::Move {
+                    id: 1,
+                    target: 3,
+                    placement: Placement::AfterFork,
+                },
+                Some(0),
+            )
+            .unwrap();
+        assert!(lifted.folds(1), "the wish went walkabout without its card");
+        assert!(!lifted.folds(2) && !lifted.folds(3) && !lifted.folds(9));
+        // A card taken out of the rack takes its wish with it, and the cards it
+        // stood between are left exactly as they were asked to be.
+        assert_eq!(
+            root.edit(Edit::Remove { id: 1 }).unwrap(),
+            s(vec![n(2), n(3)])
+        );
+        assert_eq!(
+            ring.edit(Edit::Remove { id: 1 }).unwrap(),
+            s(vec![n(9), p(vec![n(2), n(3)])])
+        );
+    }
+
+    /// The wish is asked of a card, so only a card can be asked: a fold that
+    /// lands on nothing reports itself instead of quietly becoming a shape
+    /// nobody wrote.
+    #[test]
+    fn a_fold_is_asked_of_a_card_that_is_in_the_rack() {
+        let mut root = s(vec![n(1), n(2)]);
+        assert!(root.set_fold(2, true));
+        assert!(root.folds(2) && !root.folds(1));
+        assert!(
+            !root.set_fold(77, true),
+            "a fold on nothing is a fold that will never happen"
+        );
+        assert!(root.set_fold(2, false));
+        assert!(!root.folds(2));
+        assert!(!Flow::Empty.set_fold(1, true));
+    }
+
+    #[test]
+    fn a_fold_written_by_hand_reads_as_the_wish_it_spells() {
+        let folded = s(vec![n(1), f(2)]);
+        let text = ron::to_string(&folded).unwrap();
+        assert!(text.contains("fold:true"), "{text}");
+        assert_eq!(ron::from_str::<Flow>(&text).unwrap(), folded);
+        // The word is not written when there is nothing to ask, so every file
+        // this crate wrote before the fold exists is still exactly the file it
+        // was, and reads back as a rack nobody asked to convert anything.
+        let plain = ron::to_string(&s(vec![n(1), n(2)])).unwrap();
+        assert!(!plain.contains("fold"), "{plain}");
+        assert_eq!(ron::from_str::<Flow>(&plain).unwrap(), s(vec![n(1), n(2)]));
+        // Both readers, both spellings of a worn value: the bare `true` this
+        // crate writes, and an option around it for whatever hand wrote one.
+        for (text, asked) in [
+            (r#"(kind:"plugin",id:7,fold:true)"#, true),
+            (r#"(kind:"plugin",id:7,fold:Some(true))"#, true),
+            (r#"(kind:"plugin",id:7,fold:false)"#, false),
+            (r#"(kind:"plugin",id:7,fold:Some(false))"#, false),
+            (r#"(kind:"plugin",id:7)"#, false),
+        ] {
+            let read = ron::from_str::<Flow>(text)
+                .unwrap_or_else(|error| panic!("{text} is a shape a rack has written: {error}"));
+            assert_eq!(read.folds(7), asked, "{text}");
+            assert_eq!(
+                ron::from_str::<Flow>(&ron::to_string(&read).unwrap()).unwrap(),
+                read
+            );
+        }
+    }
+
+    /// The one failure this file's reader could have answered by deleting the
+    /// fold and carrying on: a fold worn by a fork, or by the nothing, is not a
+    /// conversion anybody asked the plan for, so the file is refused. Reading it
+    /// as a plain fork would hand the operator back a rack that wires a stereo
+    /// wire into a mono card and calls their rack broken.
+    #[test]
+    fn a_fold_worn_by_anything_that_is_not_a_card_is_refused_not_dropped() {
+        for text in [
+            r#"(kind:"series",children:[(kind:"plugin",id:1),(kind:"plugin",id:2)],fold:true)"#,
+            r#"(kind:"parallel",children:[(kind:"plugin",id:1),(kind:"plugin",id:2)],fold:true)"#,
+            r#"(kind:"empty",fold:true)"#,
+        ] {
+            assert!(
+                ron::from_str::<Flow>(text).is_err(),
+                "{text} is no shape the rack writes"
+            );
+        }
     }
 }

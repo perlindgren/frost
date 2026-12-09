@@ -34,7 +34,7 @@ impl Canvas {
     fn span(root: &Flow) -> f32 {
         match root {
             Flow::Empty => 0.0,
-            Flow::Plugin(_) => CARD_WIDTH,
+            Flow::Plugin { .. } => CARD_WIDTH,
             Flow::Series(children) => {
                 children.iter().map(Self::span).sum::<f32>()
                     + SERIAL_GAP * children.len().saturating_sub(1) as f32
@@ -156,7 +156,7 @@ impl Canvas {
         input: usize,
     ) -> (Port, Port) {
         match root {
-            Flow::Plugin(id) => {
+            Flow::Plugin { id, .. } => {
                 let (inputs, outputs) = shapes[id];
                 self.frame.slots.push(Slot {
                     id: NodeId(*id),
@@ -586,7 +586,7 @@ impl Canvas {
 mod tests {
     use super::*;
     fn n(id: u64) -> Flow {
-        Flow::Plugin(id)
+        Flow::plugin(id)
     }
     fn s(c: Vec<Flow>) -> Flow {
         Flow::series(c)
@@ -867,7 +867,7 @@ mod tests {
 mod session_tests {
     use super::*;
     fn n(id: u64) -> Flow {
-        Flow::Plugin(id)
+        Flow::plugin(id)
     }
     fn s(c: Vec<Flow>) -> Flow {
         Flow::series(c)
@@ -955,8 +955,8 @@ mod serial_drop_tests {
     #[test]
     fn both_halves_of_a_serial_wire_share_one_target_and_midpoint_bar() {
         let root = Flow::parallel(vec![
-            Flow::series(vec![Flow::Plugin(1), Flow::Plugin(2)]),
-            Flow::Plugin(3),
+            Flow::series(vec![Flow::plugin(1), Flow::plugin(2)]),
+            Flow::plugin(3),
         ]);
         let shapes = root.ids().into_iter().map(|id| (id, (1, 1))).collect();
         let canvas = Canvas::new(&root, [1800.0, 1000.0], [0.0, 0.0], &shapes, [1, 2]);
@@ -1010,7 +1010,7 @@ mod canonical_preview_tests {
     use super::*;
     #[test]
     fn adjacent_parallel_aliases_show_one_bar_halfway_between_the_branches() {
-        let root = Flow::parallel(vec![Flow::Plugin(1), Flow::Plugin(2), Flow::Plugin(3)]);
+        let root = Flow::parallel(vec![Flow::plugin(1), Flow::plugin(2), Flow::plugin(3)]);
         let shapes = root.ids().into_iter().map(|id| (id, (1, 1))).collect();
         let canvas = Canvas::new(&root, [1800.0, 1000.0], [0.0, 0.0], &shapes, [1, 2]);
         let targets = crate::layout::DropTargets::new(&root, None);
@@ -1057,7 +1057,7 @@ mod input_slot_tests {
     use super::*;
     #[test]
     fn the_input_to_first_plugin_slot_uses_the_cable_midpoint() {
-        let root = Flow::series(vec![Flow::Plugin(1), Flow::Plugin(2), Flow::Plugin(3)]);
+        let root = Flow::series(vec![Flow::plugin(1), Flow::plugin(2), Flow::plugin(3)]);
         let shapes = root.ids().into_iter().map(|id| (id, (1, 1))).collect();
         let canvas = Canvas::new(&root, [1800.0, 1000.0], [0.0, 0.0], &shapes, [1, 2]);
         let first = canvas
@@ -1097,7 +1097,7 @@ mod nested_lead_tests {
     use super::*;
     #[test]
     fn nested_forks_have_accessible_leads_in_both_directions() {
-        let n = Flow::Plugin;
+        let n = Flow::plugin;
         for mirrored in [false, true] {
             let local = Flow::parallel(vec![n(2), n(5)]);
             let middle = if mirrored {

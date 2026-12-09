@@ -2604,15 +2604,23 @@ impl RackUi {
     /// A drop and a drag both come through here, because a card moved inside
     /// the rack is a card arriving on a new wire like any other: the engine is
     /// asked what it can wire, and it is the engine that answers. Where it can
-    /// hand the cards their wires it does; where it cannot, the operator hears
-    /// its own sentence with the offending card's name in it and the rack keeps
-    /// the arrangement it already had — a refused gesture never leaves a card
-    /// sitting in the rack with nothing to hook to it.
+    /// hand the cards their wires it does; where it can hand them by folding a
+    /// wire to the width a card asks for, it seats the arrangement that way and
+    /// says so, because the fold is a node on the wire and the operator is
+    /// owed the word about a thing they can now see drawn on it; and where
+    /// neither answers, the operator hears the engine's own sentence with the
+    /// offending card's name in it and the rack keeps the arrangement it already
+    /// had — a refused gesture never leaves a card sitting in the rack with
+    /// nothing to hook to it.
     fn seat(&mut self, rack: &mut Runtime, cards: Vec<Card>) {
         let route = rack.route();
-        let wired = crate::runtime::refuse(crate::runtime::chain(&cards, route), &cards);
-        match wired {
-            Ok(_) => self.edit(rack, cards),
+        match crate::runtime::seat(cards, route) {
+            Ok((cards, folds)) => {
+                let said = crate::runtime::folded(&cards, &folds);
+                if self.edit(rack, cards) && !said.is_empty() {
+                    rack.message = said;
+                }
+            }
             Err(error) => rack.message = error,
         }
     }
@@ -2716,17 +2724,18 @@ impl RackUi {
     /// a yes is worth a step, since a step the rack refused would put something
     /// in the history that never happened — and the operator would meet it on
     /// the first Ctrl-Z, which is exactly when a history has to be true.
-    fn edit(&mut self, rack: &mut Runtime, cards: Vec<Card>) {
+    fn edit(&mut self, rack: &mut Runtime, cards: Vec<Card>) -> bool {
         self.maybe_depart(rack);
         let before = rack.cards.clone();
         if !rack.edit(cards.clone()) {
-            return;
+            return false;
         }
         let step = crate::history::RackStep::Roster {
             before,
             after: cards,
         };
         self.record(step);
+        true
     }
     /// Read a preset's picture and put it on the rack — the family's load,
     /// told the rack's way. The picture goes on through
@@ -5587,7 +5596,12 @@ impl RackUi {
                 .filter(|card| card.id != id)
                 .cloned()
                 .collect();
-            self.edit(rack, cards);
+            // The same question a drop asks, because taking a card out of a
+            // chain can put its two neighbours on the wrong widths for each
+            // other — which the rack answers by seating what the operator asked
+            // for and saying where it had to fold, rather than reporting a rack
+            // that cannot lose a card.
+            self.seat(rack, cards);
             self.drag = None;
         }
         // Cancellation wins over a release delivered in the same frame.
@@ -7346,7 +7360,7 @@ mod tests {
         let root = crate::layout::Flow::series(
             [19u64, 25, 11, 21, 17, 3]
                 .into_iter()
-                .map(crate::layout::Flow::Plugin)
+                .map(crate::layout::Flow::plugin)
                 .collect(),
         );
         let stages = root

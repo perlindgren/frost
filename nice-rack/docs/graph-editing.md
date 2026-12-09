@@ -38,8 +38,11 @@ Moving is **detach, insert, normalize**, as one transaction:
 4. Remove empty groups, unwrap one-child groups, flatten adjacent serial groups,
    and flatten directly nested parallel groups in order. Thus redundant splits
    and joins fold into a single multiway junction whenever equivalent.
-5. Validate the resulting expression and its audio widths before adopting it.
-   Failed edits leave the running document and plugin states intact.
+5. Validate the resulting expression and its audio widths before adopting it. An
+   arrangement whose widths disagree is answered by folding the wire a card needs
+   folded rather than by refusing the gesture, and the fold is written into the
+   expression with it; see *Width folds* below. Failed edits leave the running
+   document and plugin states intact.
 
 Normalization does not distribute `Series(Parallel(...), Parallel(...))` into
 independent paths: doing that would duplicate plugin instances and change sound.
@@ -98,8 +101,12 @@ RON saves the expression in the first plugin entry's optional `routing` record.
 All live cards retain the shared expression, so deleting its first instance does
 not lose routing. Plain string tags (`kind: "parallel"`, `kind: "series"`,
 `kind: "plugin"` with `id`) survive the shared settings code's RON value and
-window-geometry updates. Plugin states, paths, trims, mute/pause and editor
-geometry retain their existing format. No JSON or dependency changes are needed.
+window-geometry updates. A plugin wearing a fold adds `fold: true`; a card without
+one writes no extra field, so every file written before folds existed is byte for
+byte the file it was, and a fold worn by anything that is not a plugin is refused
+rather than read as a shape nobody wrote. Plugin states, paths, trims, mute/pause
+and editor geometry retain their existing format. No JSON or dependency changes
+are needed.
 
 Old stage/branch/span files are imported when their spans have an unambiguous
 structured interpretation. Their legacy metadata remains a compatibility
@@ -107,6 +114,38 @@ projection, not the authority after migration. Crossing spans are refused for
 structural editing rather than guessed or silently rewired. The legacy reader
 and renderer remain available for such old files, and autosave does not panic.
 The restored three-branch rack is an unambiguous import.
+
+### Width folds
+
+A card whose input width differs from the wire reaching it can still be seated:
+its plugin record carries `fold: true` beside its `id`, and that word is the whole
+of the mechanism. The audio compiler folds the arriving wire to the card's own
+input wherever the card stands in the expression, using the same channel-map node
+the rack's two jacks use — a stereo pair averaged into one channel, a single
+channel duplicated into two — so the circle the canvas draws on that wire is drawn
+because the graph has the node, never because the canvas expected one.
+
+Three rules keep it narrow:
+
+- The fold belongs to the card, not to the column. A drag carries it and a removal
+  takes it away, and a card standing where the widths already agree keeps the word
+  and grows nothing: no node, no circle, no change to the sound.
+- It buys nothing for the card behind it. Folding the second card of a chain leaves
+  a third refused by name if its own wire still disagrees, which is what separates
+  a conversion a document names from a licence to convert anywhere.
+- Where the arrangement folds anyway, the word is not written. The rack's own
+  jacks and the head of a branch convert as part of the split and the mix, so a
+  card seated there is never asked to want it.
+
+An operator is told which way a drop went: an arrangement that needed a fold is
+answered with the card's name and both widths, in the same sentence the refusal
+uses and with a different ending.
+
+The lane projection at `Flow::lanes` cannot say any of this — a lane is a span and
+a list of cards — so a rack whose expression no longer exists comes back without
+its folds, exactly as it comes back without its nested forks. That is one more
+reason the expression, and not the compatibility projection, is what the rack
+saves and reloads.
 
 New nested documents should be edited with this version of Nice Rack; an older
 binary understands only the compatibility lane projection and cannot preserve

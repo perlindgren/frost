@@ -1588,15 +1588,27 @@ mod tests {
             output: crate::routing::Channels::Stereo,
             output_rate: None,
         };
-        let (graph, bindings) = match chain(&cards, route) {
-            Ok(built) => built,
-            Err(error) => {
-                panic!(
-                    "the probe chain of {} plugins does not build: {error:?}",
-                    paths.len()
-                )
-            }
+        // Every plugin this machine names, in one serial chain, is an arrangement
+        // no rack would ever be offered on screen: this repository's own bundles
+        // disagree about width in the middle of it, since Nice Echo answers with
+        // one channel and Nice Pi-Fase wants two, and Nice NAM takes one and
+        // answers with two. So the probe asks the question a drop asks rather than
+        // the plain one, and a chain of everything seated wears the folds its
+        // widths ask for exactly as a dropped card would. What this test is
+        // measuring is the editors, and a refusal three plugins in was never its
+        // subject.
+        let (cards, folds) = match crate::runtime::seat(cards, route) {
+            Ok(seated) => seated,
+            Err(error) => panic!(
+                "the probe chain of {} plugins cannot be seated: {error}",
+                paths.len()
+            ),
         };
+        assert!(
+            !folds.iter().any(|fold| fold.card == cards[0].id),
+            "the head of a chain drinks what the rack's own jack hands it, which is a place the rack folds without being asked"
+        );
+        let (graph, bindings) = chain(&cards, route).expect("a chain the drop seated builds");
         let (session, _audio) = nice_clap_host::LiveSession::prepare(
             &graph,
             &bindings,
