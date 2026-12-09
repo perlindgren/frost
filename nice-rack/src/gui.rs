@@ -273,6 +273,13 @@ struct RackUi {
     /// who has the window beside other windows will actually see it.
     news: Option<String>,
     news_left: f32,
+    /// Whether this rack lives inside someone else's window — a DAW, or
+    /// another rack. The window's title belongs to the owner then, so the
+    /// status sentence the title bar carries for a standalone rack is drawn
+    /// instead on the rack's own canvas, under the toolbar's icon group.
+    /// The words are one sentence with two mouths: a hosted rack and a
+    /// desktop rack never disagree about what they just did.
+    hosted: bool,
 }
 /// What a *level* is drawn in: the bar of an expanded track, the `main` both
 /// master meters are drawn with — and so, through the shared widget's
@@ -282,14 +289,18 @@ struct RackUi {
 /// [`stub_color`]) and the two colours have to stay one colour: a stub that
 /// brightens is saying what its own bar would say if it were drawn.
 const LEVEL: Color = style::GREEN;
-/// What the title bar says: the rack, the preset it wears — or the word
-/// `live` while it wears its own unsaved work — a star while the undo stack
-/// holds work no save has kept, and the news of whatever just happened, for
-/// as long as it is news. The star is the undo stack's own fact rather than
-/// a feeling: the family's rule that a save is offered by work, not by mood,
-/// told where a player who keeps this window beside others will see it.
-fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
-    let mut line = format!("Nice Rack — {}", preset.unwrap_or("live"));
+/// The rack's status, in words: the preset it wears — or the word `live`
+/// while it wears its own unsaved work, or both sides' names while an A/B
+/// walk is on — a star while the undo stack holds work no save has kept,
+/// and the news of whatever just happened, for as long as it is news. The
+/// star is the undo stack's own fact rather than a feeling: the family's
+/// rule that a save is offered by work, not by mood. Where these words are
+/// spoken depends on who owns the window: a standalone rack says them in
+/// its title bar, a hosted one draws them on its own canvas under the
+/// toolbar's icon group — the same sentence either way, so a rack in a DAW
+/// and a rack on the desktop never disagree about what it just did.
+fn status_line(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
+    let mut line = preset.unwrap_or("live").to_owned();
     if dirty {
         line.push_str(" *");
     }
@@ -297,6 +308,10 @@ fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
         line.push_str(&format!(" — {news}"));
     }
     line
+}
+/// The same sentence, addressed to the window itself.
+fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
+    format!("Nice Rack — {}", status_line(preset, dirty, news))
 }
 fn hit(mouse: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     mouse.is_some_and(|p| (p[0] - x).abs() <= w && (p[1] - y).abs() <= h)
@@ -2455,6 +2470,7 @@ pub fn run(
         load_hot: false,
         news: None,
         news_left: 0.0,
+        hosted: false,
     };
     let scene = Scene::new(SceneNode {
         shape: Some(Shape::Background {
@@ -3987,7 +4003,12 @@ impl Process for RackUi {
             Some((a, b)) if self.compare.comparing() => Some(format!("{a} \u{21c4} {b}")),
             _ => self.runtime.preset_name.clone(),
         };
-        if let Some(window) = ctx.window() {
+        // Only the standalone owns its window, and only its owner gets a
+        // title. A hosted rack says the same words on its own canvas,
+        // under the icon group — see the frame's end.
+        if !self.hosted
+            && let Some(window) = ctx.window()
+        {
             window.set_title(&caption(
                 worn.as_deref(),
                 self.history.can_undo(),
@@ -5891,6 +5912,34 @@ impl Process for RackUi {
         // its byte-states and its gains, every one of them part of the
         // document. Only a flow in progress needs it written out; a frame
         // that draws no dropdown has no use for a serialised rack.
+        // The hosted rack's caption: no title bar of its own, so the same
+        // sentence the title bar carries is drawn here, under the toolbar's
+        // icon group and right-aligned to the cog that anchors it — the
+        // group's own readout, amber while there is news and quietly inked
+        // the rest of the time. Drawn before the saver's chrome, so a
+        // dropdown outranks it like everything else.
+        if self.hosted {
+            let words = status_line(
+                worn.as_deref(),
+                self.history.can_undo(),
+                self.news.as_deref(),
+            );
+            let wide = ctx.text_width(&self.font, &words, 14.0, 500.0);
+            ctx.text(
+                gx + 9.0 - wide / 2.0,
+                gy - 26.0,
+                &self.font,
+                &words,
+                14.0,
+                500.0,
+                if self.news.is_some() {
+                    style::AMBER
+                } else {
+                    style::LIVE
+                },
+                0.2,
+            );
+        }
         // Whether a flow stood when the frame began: the Enter that commits
         // a typed name closes its flow mid-frame, and a comparison must not
         // read that same Enter as a settle — one press, one decision.
@@ -6206,6 +6255,21 @@ mod tests {
         assert_eq!(
             caption(None, true, Some("Loaded the default picture")),
             "Nice Rack — live * — Loaded the default picture"
+        );
+        // And the hosted rack draws the very same sentence without the
+        // address on the front: one mouthful, two mouths — the title bar's
+        // and the canvas's — must never disagree about what the rack did.
+        assert_eq!(status_line(None, false, None), "live");
+        assert_eq!(
+            status_line(Some("warm ⇄ live"), true, Some("Saved preset warm")),
+            "warm ⇄ live * — Saved preset warm"
+        );
+        assert_eq!(
+            caption(Some("warm"), true, Some("Loaded preset warm")),
+            format!(
+                "Nice Rack — {}",
+                status_line(Some("warm"), true, Some("Loaded preset warm"))
+            )
         );
     }
 
