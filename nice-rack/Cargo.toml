@@ -6,6 +6,13 @@ license.workspace = true
 publish = false
 description = "Foundation for a frost CLAP/VST3 rack host"
 
+# The same crate is the rack's own application library and a CLAP/VST3 plugin, so
+# the linker is asked for both: `lib` for the standalone binary and the tests, which
+# use the rack the way a window does, and `cdylib` for the two entry points a host
+# looks up by name (see `src/body.rs`).
+[lib]
+crate-type = ["cdylib", "lib"]
+
 [features]
 default = []
 # Compiles the drag pump's `NICE_TRACE` diagnostics (see `src/editors.rs`).
@@ -25,6 +32,15 @@ serde = { version = "1", features = ["derive"] }
 ron = "=0.12.2"
 
 nice-clap-host = { path = "../nice-clap-host" }
+# The framework this rack's own body is written against — the same one every plugin
+# this rack can host is written against. `vst3` for the second entry point a host can
+# look up, and `assert_process_allocs` because a rack's `process` hands blocks to
+# other people's plugins and has no business allocating while it does. The `editor`
+# feature waits for the day this crate's canvas can be drawn inside a host's window.
+nice-plug = { version = "0.4.2", default-features = false, features = [
+    "vst3",
+    "assert_process_allocs",
+] }
 frost = { path = ".." }
 crossbeam = "0.8"
 

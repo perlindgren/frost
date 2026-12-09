@@ -2271,6 +2271,7 @@ dependencies = [
  "frost",
  "nice-clap-host",
  "nice-common",
+ "nice-plug",
  "nice-rack-engine",
  "rack-window-input",
  "ron",

@@ -1,0 +1,577 @@
+//! The rack as somebody else's plugin.
+//!
+//! Everything else in this crate is a rack that owns its own transport: it asks
+//! for devices, it opens them on a thread of its own, and its clock is the
+//! driver's. This file is the other arrangement — [`Clock::Hosted`][crate::runtime]
+//! in the runtime's words — where a host hands the rack its blocks and the rack
+//! has no devices to ask for anything.
+//!
+//! Three things follow from that, and they are the whole of what this file does.
+//!
+//! **The caller's block is the clock.** `process` drives the chain over the
+//! frames it was handed and nothing else: no stream, no rate of its own, no
+//! thread. The chain itself is not here — the runtime built it and put it on a
+//! [door][`GraphHandle`] this body made once, at instantiation, and cloned for
+//! the audio thread. That clone is why the door outlives every chain: a host
+//! cannot be handed a new one each time the operator drops a card, so what comes
+//! and goes is what stands behind it, and an empty door answers as silence, which
+//! is what a rack between chains has always sounded like.
+//!
+//! **The rack stays on one thread.** A live plugin instance belongs to the thread
+//! that made it, and the rack's chains are made of nothing else: they are built
+//! there, their plugins are serviced there, and their instances die there. For the
+//! standalone that is the window's thread; here it is whatever thread the host
+//! calls itself the main thread, which is where [`Main`] was made and where every
+//! call in this file except `process` arrives. `process` is the one call that does
+//! not, and it touches only the door and this file's own atomics — a chain's own
+//! handover is a lock held for one block from either side, which is the same
+//! arrangement a driver's callback has always had with a graphed rack.
+//!
+//! **Somebody has to pump, and it is not the audio thread.** Building a chain,
+//! servicing the plugins inside it and answering a stop is main-thread work, and
+//! a rack with no window has no frame loop to do it in. So the body asks: each
+//! block it leaves a mark saying the rack has business to attend to and asks the
+//! host to come back to the main thread, and the host's answer is where
+//! [`Runtime::tick`] runs. With no audio and no editor open there is no pump — a
+//! host that neither plays nor shows anything has no chain to be disappointed in.
+//!
+//! The document a host keeps for an instance is the rack's own picture, written in
+//! the one tongue the preset file and the settings record speak: whatever the
+//! operator set with the mouse is in there, and it comes back through the same
+//! doors a preset is worn through. What a card's plugin was doing at the time comes
+//! back with it, because the byte-states are in the picture too.
+//!
+//! No editor here yet: the rack's canvas owns a runtime of its own (the `RackUi` in
+//! `gui.rs`), and a panel standing inside a plugin cannot own a second one. Until that
+//! changes, this body's window is `()`, and a hosted rack is honest about being
+//! something you drive from the rack that hosts it.
+
+use crate::{
+    Settings,
+    runtime::{self, Runtime},
+};
+use nice_clap_host::Entry;
+use nice_common::audio_io::GraphHandle;
+use nice_plug::prelude::*;
+use std::{
+    cell::RefCell,
+    num::NonZeroU32,
+    path::Path,
+    rc::Rc,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, ThreadId},
+};
+
+/// The rack's business, and the one thread it belongs to.
+///
+/// The rack holds other plugins' live instances, and those belong to the thread
+/// that made them: not as a preference but as an ABI rule, which is why
+/// [`nice_clap_host::LiveSession`] is not `Send` and neither is
+/// [`Runtime`]. A host, though, has to be able to move the struct it was handed —
+/// that is what `Plugin: Send` asks. This type is where the two facts are
+/// reconciled, and what it promises is the rack's own discipline stated out loud:
+/// the business is *built, used and dropped* on one thread, and the parts that
+/// have to cross to the audio thread are not in here at all — they are the door
+/// and the atomics, both of which are `Send` and `Sync` on their own.
+///
+/// The promise is enforced rather than assumed: [`Main::hold`] is the only way out
+/// of this type, and it declines on a thread it did not make this on. A clone of
+/// the same handle can be given to an editor or captured by a task, and every one
+/// of them answers to the same thread — the one the host instantiated this on,
+/// which nice-plug itself records as the main thread and asserts against.
+pub(crate) struct Main {
+    made_on: ThreadId,
+    rack: Rc<RefCell<Runtime>>,
+}
+#[allow(unsafe_code)] // SAFETY: this is the rack's own threading discipline, above:
+// one thread owns the value for its whole life, and `hold` is the only door into it
+// and refuses every other thread. What `Send` buys here is that a host may move the
+// plugin struct it was handed; moving a value nobody can read from the destination
+// hands it nothing. Dropping it is the one act `hold` cannot gate, and CLAP puts
+// `destroy` — nice-plug's last reference, asserted to be the only one — on the same
+// main thread as instantiation, which is the same assumption nice-plug's own
+// `main_thread_id` makes. A host that broke that promise would leak nothing and
+// crash nothing here; it would break the same promise for every plugin it hosts.
+unsafe impl Send for Main {}
+
+impl Clone for Main {
+    /// Another handle on the same rack, answering to the same thread.
+    fn clone(&self) -> Self {
+        Self {
+            made_on: self.made_on,
+            rack: self.rack.clone(),
+        }
+    }
+}
+
+impl Main {
+    fn new(runtime: Runtime) -> Self {
+        Self {
+            made_on: thread::current().id(),
+            rack: Rc::new(RefCell::new(runtime)),
+        }
+    }
+    /// The rack, for as long as `look` runs, or `None` when this is not the thread
+    /// the rack belongs to. Every caller of this is a lifecycle call or a main-thread
+    /// callback; the one nice-plug call that is neither — `process` — never asks, and
+    /// if it did it would get `None` rather than a plugin instance on the wrong
+    /// thread. A rack that answers `None` at a lifecycle call says so in the words
+    /// that call already has for refusing.
+    fn hold<R>(&self, look: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
+        if thread::current().id() != self.made_on {
+            return None;
+        }
+        // Two handles, one rack: the borrow is taken for the length of `look` alone,
+        // and nothing in this crate calls back into the host from inside it, so two
+        // live borrows would mean this file had grown a nest it never advertised.
+        // Declining that is worth more than the panic would be worth to whoever has
+        // to find it in a host's log.
+        let mut rack = self.rack.try_borrow_mut().ok()?;
+        Some(look(&mut rack))
+    }
+}
+
+/// The parameters a host can see, which for a rack is not many: every control the
+/// rack has lives on its canvas, where it has to say what it is wired to, and none
+/// of them is a number a host could automate without meaning. What a host does get
+/// is the rack's own document, and the name it is wearing.
+#[derive(Params)]
+pub struct RackParams {
+    /// The rack's whole picture — its cards, their routing and byte-states, its
+    /// trims, breaks, bypasses, pauses, its gate, its two ends — as RON.
+    ///
+    /// It is a persistent field rather than a parameter because it is not
+    /// automation: no host turns it, and it is not something a panel draws a knob
+    /// for. It is the reason a rack that was saved with three plugins, the second
+    /// one's tone knob where the operator left it, and a cable pulled out of the
+    /// third, comes back that way in a session ten months later — and the same
+    /// text the preset file and the settings record hold, so there is one picture
+    /// of a rack rather than one per road it travels by.
+    #[persist = "document"]
+    pub document: RwLock<String>,
+    /// The preset the rack is wearing, for the host's own preset list and caption.
+    /// The family's rule applies to it as it does everywhere else: it changes at a
+    /// save or a load and at nothing else, so an edit never renames a rack.
+    #[persist = "current_preset"]
+    pub current_preset: RwLock<Option<String>>,
+}
+
+impl Default for RackParams {
+    fn default() -> Self {
+        Self {
+            document: RwLock::new(String::new()),
+            current_preset: RwLock::new(None),
+        }
+    }
+}
+
+impl RackParams {
+    /// Write down what the rack is, at the moment the host might ask. Called after
+    /// every step that could change the answer, because a host saves at its own
+    /// convenience and a state that was a chain behind the sound is a state that
+    /// silently undoes an edit.
+    fn remember(&self, rack: &Runtime) {
+        let text = rack.document_text();
+        if let Ok(mut document) = self.document.write() {
+            *document = text;
+        }
+        if let Ok(mut preset) = self.current_preset.write() {
+            *preset = rack.preset_name.clone();
+        }
+    }
+    /// What the host kept for this instance, if it kept anything. An empty string is
+    /// a rack nobody has saved, which is the same thing as no state at all.
+    fn document(&self) -> String {
+        self.document
+            .read()
+            .map(|document| document.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The rack, wearing a plugin's face.
+pub struct RackPlugin {
+    params: Arc<RackParams>,
+    /// The door this instance made, and the only thing its caller's thread ever
+    /// touches. Cloned into the runtime at [`Runtime::hosted_on`], cloned into the
+    /// main-thread task below: every clone opens the same slot, and a chain swapped
+    /// on one thread is the chain the next block runs.
+    line: GraphHandle,
+    /// The rack itself, on the thread that made it.
+    rack: Main,
+    /// A pump asked for and not yet served, so a host that calls forty times a
+    /// second is asked to come back to the main thread once per pump rather than
+    /// forty times, and the rack's news is not overwritten before the first
+    /// listener hears it.
+    pumping: Arc<AtomicBool>,
+    /// Whether this instance is inside the caller's audio call, which is the first
+    /// question the pump asks before it works.
+    ///
+    /// A host's main thread and its audio thread are normally different threads, and a
+    /// pump asked for from a block is served on the former. But a request to come back
+    /// to the main thread has only one possible meaning on a host that plays its blocks
+    /// from the very thread that made this plugin: *here, now*. nice-plug is right to
+    /// answer it that way, and a rack that accepted the answer literally would do its
+    /// serialising and its card-servicing inside the call that carries its own sound.
+    /// So the pump looks here first: in the middle of a block there is no pump, the
+    /// mark goes back down, and the rack asks again next block. A host that only ever
+    /// plays from its main thread therefore gets an audible rack whose errands wait for
+    /// a beat of their own — a slower rack, which is the most a guest is allowed to be.
+    playing: Arc<AtomicBool>,
+}
+
+impl Default for RackPlugin {
+    /// A rack with no cards, which is a straight wire, at the rate a rack with no
+    /// caller-named rate is built at. The host's `activate` names the rate and hands
+    /// over whatever document the session kept, and both of those are edits.
+    fn default() -> Self {
+        let line = GraphHandle::borrowed();
+        let params: Arc<RackParams> = Arc::default();
+        let runtime = Runtime::hosted_on(Settings::default(), line.clone());
+        // A rack knows what it is from the moment it is made, so its picture is
+        // written down before anybody asks for it. The alternative is a state that
+        // starts as an empty string and only becomes the rack's own picture after the
+        // first block has been played — and a host that saves an instance the operator
+        // added and never looked at would be keeping nothing, which is how a session
+        // loses a rack the operator had every right to expect in it.
+        params.remember(&runtime);
+        Self {
+            params,
+            rack: Main::new(runtime),
+            line,
+            pumping: Arc::new(AtomicBool::new(false)),
+            playing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// The span of one of the caller's audio calls, marked so the pump can see it.
+///
+/// Cleared on the way out however the call ends, including by a chain that panicked:
+/// the door's own `drive` swallows panics before they reach here, but a rack that left
+/// the mark up after one would be a rack whose pump is refused for the rest of the
+/// session. See [`RackPlugin::playing`].
+struct Inside(Arc<AtomicBool>);
+
+impl Inside {
+    /// Raise the mark and keep it raised until this is dropped.
+    fn new(playing: &Arc<AtomicBool>) -> Self {
+        playing.store(true, Ordering::Release);
+        Self(playing.clone())
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Bring the rack to rest at whatever it was asked to do last: a hosted rack's
+/// open answers itself, on this thread, so a bounded handful of beats is the whole
+/// of the wait — there is no driver to be slow, and no thread to join.
+///
+/// The bound is not a judgement about how long an open may take; it is the
+/// refusal to spin inside a host's lifecycle call. A rack still busy when the
+/// bound runs out says so in its own message line, and the next pump picks up
+/// where this one left off.
+fn settle(rack: &mut Runtime) {
+    for _ in 0..32 {
+        if !rack.busy() {
+            break;
+        }
+        rack.tick();
+    }
+}
+
+/// Open the CLAP a card's record names.
+///
+/// # Safety
+/// Same boundary as the standalone's `main`, which is where this line of trust has
+/// always been drawn: handing a path to [`Entry::load`] selects native code for this
+/// process to execute, and no path or descriptor proves anything about it — the
+/// operator has to trust the plugin and its CLAP contract. Standalone, that trust
+/// is the act of dropping a file on the rack. Hosted, it is the act of loading a
+/// rack whose session the host kept: the cards in that document are ones somebody
+/// placed, in a rack somebody saved, and a rack that could not reopen them would be
+/// a rack that loses the operator's work the first time it is saved.
+#[allow(unsafe_code)] // SAFETY: stated on `open_entry`, which is the rack's one
+// executable trust boundary as a plugin.
+fn open_entry(path: &Path) -> Result<Entry, String> {
+    unsafe { Entry::load(path) }
+}
+
+impl Plugin for RackPlugin {
+    const NAME: &'static str = "Nice Rack";
+    const VENDOR: &'static str = "frost developers";
+    const URL: &'static str = "https://github.com/perlindgren/frost";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    /// Two in, two out, and one layout.
+    ///
+    /// The alternative — asking the rack's two cards what widths they were set to and
+    /// advertising those per instance — is not available in the shape hosts use: a
+    /// plugin's layout list is a property of the *class*, answered without touching
+    /// the instance, so a rack's own widths could not be in it without one entry per
+    /// combination the operator might have saved. And it would be the wrong promise
+    /// anyway. The width of a rack's end is a wish, and the caller's frames are the
+    /// fact ([`crate::Width`]): a rack that asked for one channel and is handed two
+    /// takes the left, a rack that asked for two and is handed one makes both hands
+    /// of it. That selection is the rack's work at its own jack, where the meter and
+    /// the trim are, which is exactly why it is not something to hoist into a port
+    /// list the host picks from before the rack is asked anything.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
+        main_input_channels: NonZeroU32::new(2),
+        main_output_channels: NonZeroU32::new(2),
+        ..AudioIOLayout::const_default()
+    }];
+
+    type Editor = ();
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn task_executor(&mut self) -> TaskExecutor<Self> {
+        // Everything this closure needs has to be captured: the host's answer hands
+        // back the task and nothing else, not the plugin it was made from. The mark
+        // goes down before the work, so a rack that has more to do afterwards can ask
+        // again — and a pump that died with the mark up would leave the rack standing
+        // at a door nobody drives, with no way to ask for anything.
+        let rack = self.rack.clone();
+        let params = self.params.clone();
+        let pumping = self.pumping.clone();
+        let playing = self.playing.clone();
+        Box::new(move |()| {
+            pumping.store(false, Ordering::Release);
+            // See `RackPlugin::playing`: this closure may be running inside the
+            // caller's own `process` call, on a host that plays from the thread it
+            // made the plugin on. The mark is already down, so the block that asked
+            // will ask again, and this one goes on carrying sound instead.
+            if playing.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = rack.hold(|runtime| {
+                runtime.tick();
+                params.remember(runtime);
+            });
+        })
+    }
+
+    fn activate(
+        &mut self,
+        _layout: &AudioIOLayout,
+        config: &BufferConfig,
+        context: &mut impl ActivateContext<Self>,
+    ) -> bool {
+        // A host restores state before it activates, so this is the first moment the
+        // document this instance was saved with can be read — and the last moment
+        // before there is a chain that would have to come down to change it.
+        let rate = config.sample_rate;
+        let held = self.rack.hold(|rack| {
+            // The rack's own first open, queued when it was made at a rate nobody
+            // had named. Coming to rest here is not tidiness: `apply` refuses an ask
+            // while the rack is between chains, and this is the one ask that must not
+            // be refused.
+            settle(rack);
+            let picture = if self.params.document().is_empty() {
+                None
+            } else {
+                match ron::from_str::<crate::RackPreferences>(&self.params.document()) {
+                    Ok(picture) => Some(picture),
+                    // A state that is not this rack's picture — a parameter panel's
+                    // list of numbers, a file hand-edited past parsing, another
+                    // plugin's blob that a host moved here — is refused as a load
+                    // refuses it: the rack starts as itself and says why, rather than
+                    // half-wearing a picture.
+                    Err(error) => {
+                        rack.message = format!("That state was not this rack's picture ({error})");
+                        return None;
+                    }
+                }
+            };
+            // Widths and rate first, so the chain the picture asks for is built at
+            // the rate it will run at rather than twice — once at a guessed rate and
+            // again at the real one.
+            let settings = Settings {
+                preferences: picture.as_ref().cloned().unwrap_or_default(),
+                sample_rate: Some(rate),
+                output_sample_rate: Some(rate),
+                ..Default::default()
+            };
+            if let Err(error) = rack.apply(settings) {
+                rack.message = error;
+                return None;
+            }
+            settle(rack);
+            if let Some(picture) = picture {
+                let mut load = |path: &Path| -> Result<Entry, String> { open_entry(path) };
+                let roster = match runtime::roster(&picture, &mut load) {
+                    Ok(roster) => roster,
+                    // Refused outright, exactly as a named load is: a rack that came
+                    // up with four of its six cards is a rack the operator cannot
+                    // trust, and the words say which card refused to come back.
+                    Err(error) => {
+                        rack.message = error;
+                        return None;
+                    }
+                };
+                if !rack.wear_picture(picture.current_preset.clone(), roster, &picture) {
+                    return None;
+                }
+                settle(rack);
+            }
+            self.params.remember(rack);
+            Some(rack.chain_latency())
+        });
+        // `hold` answers twice: whether the rack could be reached at all, and what
+        // it said once it was. Both refusals mean the same thing to a host — this
+        // plugin did not come up — and the rack's own sentence, written above, is
+        // where the reason is.
+        match held.flatten() {
+            Some(latency) => {
+                context.set_latency_samples(u32::try_from(latency).unwrap_or(u32::MAX));
+                true
+            }
+            // Nothing is wired up, and a host that is told so can say so. The rack's
+            // own sentence is already written by the time we get here: the host's
+            // browser shows the plugin's name, not its message line, so the reason
+            // goes where the operator reads it — into the standalone's title bar, into
+            // a hosted rack's canvas, and here back to the host.
+            None => false,
+        }
+    }
+
+    fn deactivate(&mut self) {
+        // The caller has stopped asking for sound, so the chain comes down and stays
+        // down: the rack keeps what its plugins are — their parameters and byte-states,
+        // which the document carries — and gives back the live instances, the running
+        // chain and the door. `Runtime::stop_line` is the same coming-down a roster
+        // edit has always done, chosen because a hosted rack's caller has by
+        // definition stopped calling: nothing is driving the slot, so the rack drives
+        // the block that answers the stop itself, over nothing.
+        //
+        // A rack that is merely between chains keeps none of this: a host that
+        // deactivates and activates again — the way a host does when the operator
+        // changes the block size — gets its chain back up at `activate`, which is where
+        // every hosted rack's chain is built.
+        let _ = self.rack.hold(|rack| {
+            rack.stop_line();
+            settle(rack);
+            self.params.remember(rack);
+        });
+    }
+
+    fn reset(&mut self) {
+        // Nothing to rest: a rack's chain does not depend on the transport, and the
+        // plugins inside it have their own reset, which the rack's own start has
+        // never asked for. A host may also call this on its audio thread, where the
+        // rack is not reachable at all.
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        _aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        // Every path below drives the chain, and a chain that is not there — between
+        // chains, after a stop, after a death — writes silence over the whole span.
+        // That is the door's promise, not this loop's, which is why there is no
+        // `if` for it here and no unwritten output a host could ever play.
+        let _inside = Inside::new(&self.playing);
+        let mut input = [[0.0f32; crate::runtime::BLOCK]; 2];
+        let mut output = [[0.0f32; crate::runtime::BLOCK]; 2];
+        for (_, block) in buffer.iter_blocks(crate::runtime::BLOCK) {
+            let frames = block.samples();
+            for (channel, hand) in input.iter_mut().enumerate() {
+                // A caller with one hand only is answered the way the rack answers a
+                // one-channel wire: the same signal in both hands, rather than a
+                // silent right that every card downstream would have to know about.
+                let source = block
+                    .get(channel)
+                    .or_else(|| channel.checked_sub(1).and_then(|_| block.get(0)));
+                match source {
+                    Some(source) => hand[..frames].copy_from_slice(&source[..frames]),
+                    // A caller that hands no audio at all — a note-only buffer — is
+                    // answered silence, not the block before this one.
+                    None => hand[..frames].fill(0.0),
+                }
+            }
+            // Two hands of one array, borrowed at once: the door takes both outputs
+            // in one call, and two mutable borrows of the same array in one
+            // expression are exactly what the borrow checker should refuse.
+            let (left, right) = output.split_at_mut(1);
+            self.line.drive(
+                &input[0][..frames],
+                &input[1][..frames],
+                &mut left[0][..frames],
+                &mut right[0][..frames],
+            );
+            for (channel, hand) in block.into_iter().enumerate().take(2) {
+                hand[..frames].copy_from_slice(&output[channel][..frames]);
+            }
+        }
+        self.ask(context);
+        ProcessStatus::Normal
+    }
+}
+
+impl RackPlugin {
+    /// Ask the host to come back to its main thread, once, if the rack has business
+    /// it has not already asked for a chance at.
+    ///
+    /// This is the only way a hosted rack gets a main-thread beat with no window
+    /// open: the wrapper's `on_main_thread` is a one-shot answer to one request, not
+    /// a timer, and nothing fires at all unless somebody asks. `process` is the one
+    /// call that runs regularly and can still ask, and the mark is what keeps a host
+    /// playing at a hundred blocks a second from being asked a hundred times a
+    /// second — one request per pump, and the pump clears the mark before it works so
+    /// the next ask is allowed as soon as this one has been served.
+    fn ask(&mut self, context: &mut impl ProcessContext<Self>) {
+        if !self.pumping.swap(true, Ordering::AcqRel) {
+            context.execute_gui(());
+        }
+    }
+}
+
+impl ClapPlugin for RackPlugin {
+    const CLAP_ID: &'static str = "com.frost.nice-rack";
+    const CLAP_DESCRIPTION: Option<&'static str> = Some(
+        "A rack of CLAP plugins — a chain of cards, trims and meters — as a plugin \
+         itself; independent and unaffiliated",
+    );
+    const CLAP_MANUAL_URL: Option<&'static str> =
+        Some("https://github.com/perlindgren/frost/blob/main/README.md");
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    /// A rack is neither an effect nor an instrument: it is whatever is in it, wired
+    /// together. `instrument` and `audio-effect` are both true of a rack with cards
+    /// in it and both unremarkable about one, so the pair is said plainly and the
+    /// mixer's own word says what the box does with several things at once.
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Instrument,
+        ClapFeature::Analyzer,
+    ];
+}
+
+impl Vst3Plugin for RackPlugin {
+    /// Sixteen bytes, exactly, and different from every other member's: two plugins
+    /// claiming one class id is a host that loads the wrong one.
+    const VST3_CLASS_ID: [u8; 16] = *b"FrostNiceRack001";
+    /// The rack's own word for itself, in the tongue a VST3 host files plugins by.
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[
+        Vst3SubCategory::Fx,
+        Vst3SubCategory::Instrument,
+        Vst3SubCategory::Tools,
+    ];
+}
+
+nice_export_clap!(RackPlugin);
+nice_export_vst3!(RackPlugin);

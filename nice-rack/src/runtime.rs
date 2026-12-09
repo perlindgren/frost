@@ -23,7 +23,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BLOCK: usize = 1024;
+/// How many frames the engine's buffers are cut for, and therefore the most the
+/// rack will ever hand a chain in one call. A caller with longer blocks is split
+/// up by [`crate::body`] rather than refused: the engine's `PreparedRack` answers
+/// a block longer than this with an error, and a chain that comes down because its
+/// caller is normally organised is a worse answer than a loop.
+pub(crate) const BLOCK: usize = 1024;
 #[derive(Clone)]
 pub struct Card {
     /// Shared authoritative routing, retained across roster edits and undo.
@@ -478,9 +483,12 @@ pub(crate) fn linear_gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
-/// A saved picture read through a loader: the instantiated roster, and the
-/// byte-state each card is to come back in.
-pub type Roster = (Vec<Card>, BTreeMap<NodeId, Vec<u8>>);
+/// A saved picture read through a loader: the cards it names, instantiated, and the
+/// byte-state each of them is to come back in.
+pub struct Roster {
+    pub cards: Vec<Card>,
+    pub states: BTreeMap<NodeId, Vec<u8>>,
+}
 /// Build the cards and byte-states a saved picture names, through `load` — the
 /// same loader every file drop and every session start uses, with the same
 /// refusals: ids that collide, a plugin that no longer carries the width its wire
@@ -560,7 +568,7 @@ pub fn roster(
             card.routing = Some(root.clone());
         }
     }
-    Ok((cards, states))
+    Ok(Roster { cards, states })
 }
 
 /// Turn a refused arrangement into the line the rack answers with. The card
@@ -1239,6 +1247,20 @@ pub struct Runtime {
     /// these streams are a worker-path pair, and `worker`/`idle` above own
     /// everything worth owning.
     graph: Option<GraphHandle>,
+    /// The door a caller brought for this rack to stand at, for as long as that
+    /// caller exists. [`Runtime::hosted_on`] is the only way to have one.
+    ///
+    /// A rack that opens its own transport makes a fresh slot for every open and
+    /// lets it go with the open, which is right when the rack is the one deciding
+    /// when to open: the door belongs to the arrangement behind it. A rack inside a
+    /// plugin has no such say — its caller's `process` has already been handed a
+    /// clone of the door, on the host's audio thread, before the first chain was
+    /// ever built, and that clone cannot be taken back between blocks. So the door
+    /// outlives every chain, and what comes and goes is what stands behind it:
+    /// the `graph` field above still says whether the rack currently owes a
+    /// chain, and an empty door answers a drive as silence, which is what a rack
+    /// between chains has always sounded like.
+    line: Option<GraphHandle>,
     /// Whether a chain is on that slot. The graphed answer to "a worker
     /// owns the rings": a roster edit waits for the chain to come down —
     /// the same request, the same acknowledgement, only the callback gives
@@ -1331,7 +1353,21 @@ impl Runtime {
     /// device — and nothing here writes a settings file, because a hosted rack's
     /// document belongs to whoever is holding it.
     pub fn hosted(settings: Settings) -> Self {
-        Self::built(settings, Clock::Hosted)
+        Self::hosted_on(settings, GraphHandle::borrowed())
+    }
+    /// A hosted rack standing at a door its caller made.
+    ///
+    /// This is the shape a plugin needs. Whoever is holding the rack clones the
+    /// handle it brings once, at the start, and drives that clone from its
+    /// `process` for as long as the instance lives — a host's audio thread cannot
+    /// be handed a new door every time the operator drops a card, and it cannot be
+    /// told the old one is gone. Everything else about the arrangement is
+    /// [`Runtime::hosted`]'s, including the answer to a stop, which the rack still
+    /// gives itself on a thread its caller is not driving.
+    pub fn hosted_on(settings: Settings, line: GraphHandle) -> Self {
+        let mut runtime = Self::built(settings, Clock::Hosted);
+        runtime.line = Some(line);
+        runtime
     }
     fn built(settings: Settings, clock: Clock) -> Self {
         let mut runtime = Self {
@@ -1408,6 +1444,7 @@ impl Runtime {
             io: None,
             idle: None,
             graph: None,
+            line: None,
             graph_running: false,
             live_settings: None,
             action: None,
@@ -1430,6 +1467,14 @@ impl Runtime {
             rollback: false,
         });
         runtime
+    }
+    /// What the chain in play delays its caller by, in frames: the number a host
+    /// delay-compensates against. Zero while no chain is up, which is the truth
+    /// for a rack that is only a wire, and for one between chains.
+    pub fn chain_latency(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.latency_samples())
     }
     pub fn audio_running(&self) -> bool {
         match self.clock {
@@ -1676,7 +1721,10 @@ impl Runtime {
         // The line goes with the chain. What is left of it is a lock and two
         // flags, and a rack that owes nobody a chain owes nobody a door either:
         // `stopped` is what a caller that has stood down gets to ask, and the
-        // next `apply` will make a fresh line the way the first one was made.
+        // next `apply` will ask for a line again. A rack that was put at a door of
+        // its caller's making is the exception it looks like: `line` keeps that one
+        // alive, so the next chain stands behind the same door the caller is still
+        // driving, which is the only door that caller can be given.
         drop(self.graph.take());
         if let Some(session) = &mut self.session {
             let _ = session.service();
@@ -1988,7 +2036,10 @@ impl Runtime {
                 drop(self.graph.take());
                 self.live_settings = None;
                 let _ = sender.send(Ok(Opened::Borrowed {
-                    handle: GraphHandle::borrowed(),
+                    // The door this rack was put at, if it was put at one; a rack
+                    // that was only ever asked to be hosted makes its own, and
+                    // that door is the one `line()` hands out.
+                    handle: self.line.clone().unwrap_or_else(GraphHandle::borrowed),
                     settings: action.settings.clone(),
                 }));
                 self.message = "Building the chain…".into();
@@ -2566,7 +2617,7 @@ impl Runtime {
         roster: Roster,
         picture: &crate::RackPreferences,
     ) -> bool {
-        let (cards, states) = roster;
+        let Roster { cards, states } = roster;
         if !self.wear(name, cards, states) {
             if self.busy() {
                 self.message =
@@ -3625,6 +3676,64 @@ mod tests {
             "a rack that owes nobody a chain owes nobody a door either"
         );
     }
+    /// A rack put at a door its caller made comes down and back up behind *that*
+    /// door. This is the arrangement a host's `deactivate` and `activate` pair asks
+    /// of a rack that compiles as a plugin: the caller's `process` holds the clone it
+    /// was handed once, before there was a chain, and no later chain can be introduced
+    /// to it any other way. A rack that opened its own transport has no such promise to
+    /// keep — it makes a slot per open and lets it go with the open — which is why the
+    /// test is made through [`Runtime::hosted_on`] rather than through the plain
+    /// hosted rack above.
+    #[test]
+    fn a_rack_at_its_callers_door_comes_back_up_behind_the_same_door() {
+        let door = GraphHandle::borrowed();
+        let settings = Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        };
+        let mut runtime = Runtime::hosted_on(settings.clone(), door.clone());
+        settle(&mut runtime);
+        let (mut out_left, mut out_right) = ([0.0f32; 2], [0.0f32; 2]);
+        assert!(
+            door.drive(&[0.5, 0.5], &[0.0, 0.0], &mut out_left, &mut out_right),
+            "the caller's own handle reaches the chain"
+        );
+        assert_eq!(out_left, [0.5, 0.5]);
+        // The caller has stopped asking for sound, so the rack comes down: no chain,
+        // nothing running, and the door it was put at holding nothing.
+        runtime.stop_line();
+        settle(&mut runtime);
+        assert!(runtime.stopped());
+        assert!(
+            !door.drive(&[0.5, 0.5], &[0.0, 0.0], &mut out_left, &mut out_right),
+            "an empty door answers that it ran no chain"
+        );
+        assert_eq!(
+            out_left,
+            [0.0, 0.0],
+            "and writes silence over the frames it did not run, so a caller plays nothing rather than whatever was in its buffers"
+        );
+        // The same caller asks for sound again, and the rack has no second door to put
+        // the new chain behind — nor needs one.
+        assert!(runtime.apply(settings).is_ok());
+        settle(&mut runtime);
+        assert!(runtime.audio_running());
+        assert!(
+            door.drive(&[0.25, 0.25], &[0.0, 0.0], &mut out_left, &mut out_right),
+            "the handle the caller never stopped holding carries this chain too"
+        );
+        assert_eq!(out_left, [0.25, 0.25]);
+        assert!(
+            runtime
+                .line()
+                .expect("a rack with a chain up still hands its caller a door")
+                .drive(&[0.125, 0.125], &[0.0, 0.0], &mut out_left, &mut out_right),
+            "and the door the rack hands out is the caller's: a fresh one would be an \
+             empty slot, answering that it ran nothing"
+        );
+        assert_eq!(out_left, [0.125, 0.125]);
+    }
+
     /// An edit lands on a hosted rack whose caller is not playing, on the beat
     /// it was asked for. A device-backed chain in the same position — asked to
     /// stop, with no callback in sight — has to be waited out for three seconds
