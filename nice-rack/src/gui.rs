@@ -24,6 +24,12 @@ use std::{
 use timing::TimingMeter;
 
 type Loader = Box<dyn FnMut(&Path) -> Result<Entry, String>>;
+/// A saved picture read through the loader: the instantiated roster and the
+/// byte-state each card is to come back in.
+type Roster = (
+    Vec<Card>,
+    std::collections::BTreeMap<crate::routing::NodeId, Vec<u8>>,
+);
 /// A CLAP that has been picked up and is waiting to be placed: the entry it
 /// came from, the descriptors it holds, where the operator aimed, and — when
 /// the aim was one half of the empty rack's wire — the width that half's end
@@ -246,6 +252,19 @@ struct RackUi {
     /// it, because a step moves audio and only a frame may stop it.
     history_pending: nice_common::chord::Chords,
     replay_pointer: nice_common::chord::ReplayPointer,
+    /// The rack's pair of preset icons and the dropdowns behind them: the
+    /// same flow every panel in this family runs, with one difference —
+    /// this panel's picture is not a list of numbers but the rack's whole
+    /// document, a roster, a routing and byte-states, kept in the file as
+    /// one `Text` payload (see `nice_common::presets`).
+    saver: nice_common::presets::Saver,
+    save_hot: bool,
+    load_hot: bool,
+    /// What just happened, for as long as it is news: the sentence the
+    /// status line carries is carried to the title bar too, where a player
+    /// who has the window beside other windows will actually see it.
+    news: Option<String>,
+    news_left: f32,
 }
 /// What a *level* is drawn in: the bar of an expanded track, the `main` both
 /// master meters are drawn with — and so, through the shared widget's
@@ -255,6 +274,22 @@ struct RackUi {
 /// [`stub_color`]) and the two colours have to stay one colour: a stub that
 /// brightens is saying what its own bar would say if it were drawn.
 const LEVEL: Color = style::GREEN;
+/// What the title bar says: the rack, the preset it wears — or the word
+/// `live` while it wears its own unsaved work — a star while the undo stack
+/// holds work no save has kept, and the news of whatever just happened, for
+/// as long as it is news. The star is the undo stack's own fact rather than
+/// a feeling: the family's rule that a save is offered by work, not by mood,
+/// told where a player who keeps this window beside others will see it.
+fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
+    let mut line = format!("Nice Rack — {}", preset.unwrap_or("live"));
+    if dirty {
+        line.push_str(" *");
+    }
+    if let Some(news) = news {
+        line.push_str(&format!(" — {news}"));
+    }
+    line
+}
 fn hit(mouse: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     mouse.is_some_and(|p| (p[0] - x).abs() <= w && (p[1] - y).abs() <= h)
 }
@@ -2405,6 +2440,11 @@ pub fn run(
         history_chord: Default::default(),
         history_pending: Default::default(),
         replay_pointer: Default::default(),
+        saver: nice_common::presets::Saver::new("nice-rack-presets.ron"),
+        save_hot: false,
+        load_hot: false,
+        news: None,
+        news_left: 0.0,
     };
     let scene = Scene::new(SceneNode {
         shape: Some(Shape::Background {
@@ -2625,6 +2665,196 @@ impl RackUi {
         };
         self.record(step);
     }
+    /// Say what just happened, where the window itself can say it: the
+    /// caption carries it for a few seconds — as long as it is news — and
+    /// then the title bar is just the rack and its preset again.
+    fn set_news(&mut self, text: String) {
+        self.news = Some(text);
+        self.news_left = 4.0;
+    }
+    /// Build the cards and byte-states a saved picture names, through the
+    /// same loader every file drop and every session start uses, with the
+    /// same refusals: ids that collide, a plugin that no longer carries the
+    /// width its wire was cut for, a routing expression that contradicts the
+    /// roster. A settings file and a preset slot hold the same kind of
+    /// record, so the same rules read them; only the voice of the refusal is
+    /// this caller's, because a preset is being asked for by name.
+    fn build_roster(&mut self, picture: &crate::RackPreferences) -> Result<Roster, String> {
+        let mut cards: Vec<Card> = Vec::new();
+        let mut states = std::collections::BTreeMap::new();
+        for saved in &picture.plugins {
+            if saved.id == 0
+                || saved.id > 1_000_000
+                || cards.iter().any(|card: &Card| card.id.0 == saved.id)
+            {
+                return Err("Invalid or duplicate saved plugin instance ID".into());
+            }
+            let entry = (self.loader)(&saved.path)
+                .map_err(|e| format!("Could not restore '{}': {e}", saved.path.display()))?;
+            let mut card = Card::new(
+                NodeId(saved.id),
+                saved.path.clone(),
+                entry,
+                saved.class.clone(),
+                saved.name.clone(),
+                saved.width.and_then(Channels::new),
+            )
+            .map_err(|e| format!("Could not restore '{}': {e}", saved.path.display()))?;
+            // The width the chain was built around is a fact about this
+            // rack, and a card that cannot come back at its saved width
+            // stops the load in words — the same refusal the start of a
+            // session makes, read for the same reason.
+            if let Some(width) = saved.width
+                && card.inputs.count() != width as usize
+            {
+                return Err(format!(
+                    "Could not restore '{}': {} no longer carries {width} channels on its main input",
+                    saved.path.display(),
+                    card.name,
+                ));
+            }
+            card.stage = saved.stage;
+            card.branch = saved.branch;
+            card.span = saved.span;
+            cards.push(card);
+            if let Some(bytes) = &saved.state {
+                states.insert(NodeId(saved.id), bytes.clone());
+            }
+        }
+        if let Some(root) = picture
+            .plugins
+            .iter()
+            .find_map(|saved| saved.routing.clone())
+        {
+            root.validate().map_err(|e| e.to_string())?;
+            let expected = cards
+                .iter()
+                .map(|card| card.id.0)
+                .collect::<std::collections::BTreeSet<_>>();
+            if root
+                .ids()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                != expected
+            {
+                return Err("Saved routing does not match the plugin roster".into());
+            }
+            cards = crate::runtime::arrange_flow(cards, root).map_err(|e| e.to_string())?;
+        }
+        // The same one-time import of an unambiguous legacy layout that the
+        // start of a session performs: a loaded rack must arrive wearing
+        // what it will keep, not acquire it on its first edit.
+        if cards.iter().all(|card| card.routing.is_none())
+            && let Ok(root) = crate::runtime::flow(&cards)
+        {
+            let root = Arc::new(root);
+            for card in &mut cards {
+                card.routing = Some(root.clone());
+            }
+        }
+        Ok((cards, states))
+    }
+    /// Read a preset's picture and put it on the rack — the family's load,
+    /// told the rack's way. The roster comes in through [`Runtime::wear`]
+    /// with the file's byte-states as the last word, and the rest of the
+    /// picture — trims, breaks, bypasses, pauses, the gate, the jack gains —
+    /// is worn through the very setters the operator's gestures use, because
+    /// a setter is the only place that knows all of a value's owners. The
+    /// undo stack goes with the road travelled: the preset just worn is the
+    /// new beginning, and Ctrl-Z does not walk back through a load. A
+    /// picture this rack cannot wear — numbers meant for a parameter panel,
+    /// or a document it cannot parse — answers as the load list's `Default`
+    /// row does, because a reset is the only honest thing left to apply; a
+    /// roster the plugins or the jacks refuse is refused outright, with the
+    /// reason in the message line and the rack untouched. A load is never
+    /// half-worn.
+    fn wear_preset(&mut self, name: Option<String>, payload: nice_common::presets::Payload) {
+        use nice_common::presets::Payload;
+        // Whether the picture arrives in a tongue this rack can wear at
+        // all: a slot saved by a parameter panel is not this rack's picture
+        // wearing different clothes, and a name it carries is not this
+        // rack's name either — a picture it cannot wear is worn as the
+        // factory state, under the factory's own word.
+        let readable = matches!(&payload, Payload::Text(_));
+        let picture = match payload {
+            Payload::Text(text) => {
+                ron::from_str::<crate::RackPreferences>(&text).map_err(|e| e.to_string())
+            }
+            Payload::Values(values) if values.is_empty() => Ok(Default::default()),
+            // A parameter snapshot is a picture in a tongue this rack does
+            // not speak. Wearing the factory state is what the `Default`
+            // row means wherever a panel meets a payload it cannot read.
+            Payload::Values(_) => Ok(Default::default()),
+        };
+        let picture = match picture {
+            Ok(picture) => picture,
+            Err(error) => {
+                self.runtime.message = format!("Could not read that preset: {error}");
+                return;
+            }
+        };
+        let (cards, states) = match self.build_roster(&picture) {
+            Ok(built) => built,
+            Err(error) => {
+                self.runtime.message = error;
+                return;
+            }
+        };
+        // The name is chosen before the door, not after: the `Default` row
+        // arrives nameless, and so does any picture in a tongue this rack
+        // does not speak, and both leave wearing the module's word for the
+        // factory state, the way every panel's does.
+        let stored = name
+            .clone()
+            .filter(|_| readable)
+            .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
+        if !self.runtime.wear(Some(stored), cards, states) {
+            if self.runtime.busy() {
+                self.runtime.message =
+                    "The rack is between chains — ask the load again when it settles".into();
+            }
+            return;
+        }
+        // Ids are never handed out twice, so the rack's own next number must
+        // stand clear of everything the file named, too.
+        self.next_id = self.next_id.max(
+            picture
+                .plugins
+                .iter()
+                .map(|saved| saved.id)
+                .max()
+                .unwrap_or(0)
+                + 2,
+        );
+        // The rest of the picture, worn through the family's own doors —
+        // recording switched off, because this is a picture arriving, not
+        // work worth undoing, and the stack is cleared wholesale below
+        // anyway.
+        let was = std::mem::replace(&mut self.replaying, true);
+        self.runtime.set_meter_gate(picture.meter_gate_db);
+        self.set_trim(MASTER_WIRE_KEY, false, picture.output_gain_db);
+        self.set_trim(INPUT_JACK.0, true, picture.input_gain_db);
+        for saved in &picture.plugins {
+            self.set_trim(saved.id, false, saved.gain_in);
+            self.set_trim(saved.id, true, saved.gain_out);
+            self.set_open_circuit(saved.id, false, saved.open_in);
+            self.set_open_circuit(saved.id, true, saved.open_out);
+            self.set_bypass(saved.id, saved.bypassed);
+            self.set_pause(saved.id, saved.paused);
+        }
+        self.replaying = was;
+        self.history = Default::default();
+        let news = match (&name, readable) {
+            (Some(name), true) => format!("Loaded preset {name}"),
+            // The name row reads `Default` by then, so what the news adds is
+            // what that word turns out to mean here: a rack with nothing on
+            // it and every trim at rest — whether the row said so or the
+            // picture simply was not this rack's to wear.
+            _ => "Loaded the default picture".to_owned(),
+        };
+        self.runtime.message = news.clone();
+        self.set_news(news);
+    }
     /// Run one step one way. Every value is written through the same setter the
     /// operator's own gesture used, for two reasons: a setter is the only place
     /// that knows all of a value's owners — the meter that draws it, the rack's
@@ -2744,6 +2974,13 @@ impl RackUi {
     /// handed back untouched, so every other key reader in the rack sees
     /// exactly the frost state it saw before.
     fn note_history_key(&mut self, key: &winit::event::KeyEvent) {
+        // A preset list or name field owns the keyboard outright while it
+        // stands: Ctrl-Z typed into a half-named preset is the field's own
+        // editing chord, not the rack's — and the family rule says the
+        // history keeps its hands off the keys that belong to a flow.
+        if self.saver.active() {
+            return;
+        }
         let winit::keyboard::PhysicalKey::Code(code) = key.physical_key else {
             return;
         };
@@ -3666,8 +3903,21 @@ impl Process for RackUi {
                 drop.captured = true;
             }
         }
+        // The caption is rebuilt every frame from three facts — the preset
+        // the rack wears, whether the undo stack holds work, and what just
+        // happened — because all three can change without any notice to
+        // give, and a title bar that is only updated when someone thinks of
+        // it is a title bar that lies.
+        self.news_left = (self.news_left - dt).max(0.0);
+        if self.news_left == 0.0 {
+            self.news = None;
+        }
         if let Some(window) = ctx.window() {
-            window.set_title("Nice Rack");
+            window.set_title(&caption(
+                self.runtime.preset_name.as_deref(),
+                self.history.can_undo(),
+                self.news.as_deref(),
+            ));
         }
         if ctx.close_requested() {
             self.runtime.close();
@@ -3704,7 +3954,11 @@ impl Process for RackUi {
         // lifecycle below commits or drops the draft — and the rack
         // never also selects or drags something underneath the field.
         let editor_open = self.gain_edit.is_some() && self.overlay.is_none();
-        let clicked = press && self.overlay.is_none() && !editor_open;
+        // While a preset list or the name field stands, the canvas hears no
+        // clicks: the press that dismisses a dropdown is not also a press on
+        // the card the dropdown happens to cover. The saver's own flow reads
+        // the raw `press` where it draws, last, above everything.
+        let clicked = press && self.overlay.is_none() && !editor_open && !self.saver.active();
         // The right button is the rack's other hand, and it is tracked on its
         // own so that breaking a wire neither selects a card nor disturbs a
         // drag in progress: left-drag still moves cards and still nothing else,
@@ -3996,8 +4250,25 @@ impl Process for RackUi {
                 }
             }
         }
-        nice_common::presets::draw_pending(ctx, &self.icons, &arrows);
         arrows.draw(ctx, &self.icons, &self.history, mouse);
+        // The two preset icons that stand with the arrows answer here, and
+        // are drawn by the saver's own chrome pass at the frame's end: the
+        // disk dims to an empty ink while the undo stack holds nothing worth
+        // keeping — a save that could only say "nothing has changed" is a
+        // message, not a button — and a press on either is taken before
+        // anything under the icon can answer.
+        self.save_hot = mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
+        self.load_hot = mouse.is_some_and(|at| nice_common::presets::Saver::load_hit(&arrows, at));
+        if clicked
+            && self.choosing.is_none()
+            && let Some(at) = mouse
+        {
+            if nice_common::presets::Saver::save_hit(&arrows, at) {
+                self.saver.open();
+            } else if nice_common::presets::Saver::load_hit(&arrows, at) {
+                self.saver.open_load();
+            }
+        }
         if clicked
             && self.choosing.is_none()
             && let Some(at) = mouse
@@ -4046,7 +4317,7 @@ impl Process for RackUi {
         )
         .map(|c| c.frame)
         .unwrap_or_else(|| geometry(&groups, w, h, self.scroll, self.vertical));
-        if self.drag.is_none() && self.overlay.is_none() {
+        if self.drag.is_none() && self.overlay.is_none() && !self.saver.active() {
             if previous.max_vertical > 0.0
                 && !ctx.key_down(frost::KeyCode::ShiftLeft)
                 && !ctx.key_down(frost::KeyCode::ShiftRight)
@@ -5535,6 +5806,53 @@ impl Process for RackUi {
         // outlasts every share here shows up as missed retraces in the
         // `Late@` row of the OUT card's tooltip. Fed after the draw, read
         // by next frame's head bar.
+        // The preset icons and whatever dropdown stands behind them draw
+        // last, above the whole rack: a popup that loses a click to a card
+        // is a card moved by accident, and the name field is a popup too.
+        // The panel's half of the family's flow: it feeds the saver what is
+        // current, and what the file holds when a list is open — the whole
+        // rack serialised is the rack's picture, its roster, its routing,
+        // its byte-states and its gains, every one of them part of the
+        // document. Only a flow in progress needs it written out; a frame
+        // that draws no dropdown has no use for a serialised rack.
+        self.saver.remember(self.runtime.preset_name.clone());
+        let document = if self.saver.active() {
+            ron::to_string(&self.runtime.document_preferences()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let outcome = self.saver.chrome(
+            ctx,
+            &self.font,
+            &self.icons,
+            [w, h],
+            fit,
+            &arrows,
+            self.history.can_undo(),
+            self.save_hot,
+            self.load_hot,
+            press,
+            dt,
+            move || nice_common::presets::Payload::Text(document),
+        );
+        match outcome {
+            Some(nice_common::presets::Outcome::Saved { name }) => {
+                // The contract, discharged by the rack: the picture is kept,
+                // and the road to it is behind the player — the stack clears
+                // and the name arrives together, the two halves of "this is
+                // the picture now", and they move as one or not at all. A
+                // save needs no chain: it kept what was already running.
+                self.runtime.preset_name = Some(name.clone());
+                self.history = Default::default();
+                let news = format!("Saved preset {name}");
+                self.runtime.message = news.clone();
+                self.set_news(news);
+            }
+            Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
+                self.wear_preset(name, payload);
+            }
+            None => {}
+        }
         self.render_paint
             .observe(own_begun.elapsed().as_secs_f64() * 1000.0);
     }
@@ -5739,6 +6057,26 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn the_title_bar_says_which_preset_and_whether_it_is_kept() {
+        // The caption is the only place a rack speaks to a player who is
+        // not looking at it, and it says three true things: what it wears —
+        // or `live` while it wears its own unsaved work — whether anything
+        // is unkept, which is a fact about the undo stack rather than a
+        // mood, and what just happened, for as long as it is still news.
+        assert_eq!(caption(None, false, None), "Nice Rack — live");
+        assert_eq!(caption(Some("warm"), false, None), "Nice Rack — warm");
+        assert_eq!(
+            caption(Some("warm"), true, None),
+            "Nice Rack — warm *",
+            "work no save has kept is marked, in the family's one way"
+        );
+        assert_eq!(
+            caption(None, true, Some("Loaded the default picture")),
+            "Nice Rack — live * — Loaded the default picture"
+        );
+    }
+
     #[test]
     fn a_tapped_control_z_is_read_once_and_shift_turns_it_into_redo() {
         use crate::history::Direction;

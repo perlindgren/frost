@@ -19,6 +19,10 @@ rack-window-input = { path = "crates/window-input" }
 nice-common = { path = "../nice-common", features = ["ui", "audio-io", "asio-host"] }
 nice-rack-engine = { path = "../nice-rack-engine" }
 serde = { version = "1", features = ["derive"] }
+# A preset's picture is this rack's document written out as RON — the same
+# tongue the settings file and the shared preset collection speak, so the
+# same version the family pins is the version this crate reads.
+ron = "=0.12.2"
 
 nice-clap-host = { path = "../nice-clap-host" }
 frost = { path = ".." }

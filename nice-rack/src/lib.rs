@@ -41,6 +41,18 @@ pub struct RackPreferences {
     /// before the input stage existed names none, which is 0 dB — the gain
     /// such a rack was already running.
     pub input_gain_db: f32,
+    /// The preset this rack last wore, by name. `None` is a rack that is its
+    /// own work — never saved, or steered by undo past anything saved.
+    ///
+    /// The name rides with the record for the family's reason: it is the one
+    /// fact about a preset that no plugin parameter and no card holds, so
+    /// wherever this rack's record goes — the settings file today, a host's
+    /// state blob tomorrow — the name goes with it. And the family's rule
+    /// applies to it: the name changes at a save or a load, and at nothing
+    /// else. An edit does not rename the rack, and neither does an undo;
+    /// the rack keeps wearing the name of the preset it was last told to
+    /// wear until it is told to wear another.
+    pub current_preset: Option<String>,
 }
 
 /// Written by hand rather than derived, so the one preference that does not
@@ -55,6 +67,7 @@ impl Default for RackPreferences {
             meter_gate_db: METER_GATE_DEFAULT_DB,
             output_gain_db: 0.0,
             input_gain_db: 0.0,
+            current_preset: None,
         }
     }
 }
@@ -265,6 +278,43 @@ mod tests {
             Settings::load_from(&path).0.preferences,
             settings.preferences
         );
+    }
+
+    #[test]
+    fn a_preset_document_survives_the_trip_through_the_text() {
+        // A rack's preset is this same record written out as one text slot
+        // of the family's shared collection — the autosave's format and the
+        // preset's picture are one thing on purpose, so the trip through
+        // the text must be lossless: byte-states, routing keys, the
+        // switches left thrown, and the name the rack wears included.
+        let picture = RackPreferences {
+            plugins: vec![SavedPlugin {
+                routing: None,
+                id: 3,
+                stage: 1,
+                branch: Some(1),
+                span: Some((0, 2)),
+                width: Some(1),
+                path: std::path::PathBuf::from("echo.clap"),
+                class: "audio-effect".into(),
+                name: "Echo".into(),
+                state: Some(vec![7, 6, 5]),
+                editor: None,
+                gain_in: -1.5,
+                gain_out: 2.0,
+                open_in: false,
+                open_out: true,
+                bypassed: true,
+                paused: false,
+            }],
+            meter_gate_db: -48.0,
+            output_gain_db: -3.0,
+            input_gain_db: 1.5,
+            current_preset: Some("warm".into()),
+        };
+        let text = ron::to_string(&picture).expect("the document can be written");
+        let back: RackPreferences = ron::from_str(&text).expect("the document can be read");
+        assert_eq!(picture, back);
     }
 
     #[test]

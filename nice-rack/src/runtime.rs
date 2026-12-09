@@ -1017,6 +1017,38 @@ pub struct Runtime {
     /// remembered the same way: the GUI reads and writes this copy every frame
     /// and [`Runtime::persist_document`] is the only thing that puts it in a file.
     meter_gate_db: f32,
+    /// The preset the rack last wore, by name — see [`crate::RackPreferences`].
+    /// The GUI writes it at a save and at a load, and at nothing else;
+    /// [`Runtime::document_preferences`] carries it into every file, so the
+    /// name a player saved under is the name the next opening reads back.
+    pub(crate) preset_name: Option<String>,
+    /// The byte-states of a load the rack has begun, waiting for the moment
+    /// the build site takes them.
+    ///
+    /// They wait rather than going into `states` at once because of what a
+    /// roster edit does on its way down: the chain being stopped is asked
+    /// what its plugins hold *now*, and that answer is extended into
+    /// `states`. A preset written into the map before that capture would be
+    /// overwritten by the live rack it is replacing — the load would apply
+    /// the picture the player was leaving, which is the whole thing a load
+    /// must not do. Held aside, they are the last word instead of the first:
+    /// the build takes these bytes and no others, and the instances the
+    /// stopped chain offers for reuse are refused for this one build, because
+    /// a load is a load and the plugins it names come back as the file saved
+    /// them, not as the live rack left them.
+    preset_states: Option<BTreeMap<NodeId, Vec<u8>>>,
+    /// The name a begun load will leave on the title bar, kept until the
+    /// chain it asked for actually arrives: a load the audio refuses is a
+    /// load that did not happen, and the rack keeps the name it wore before
+    /// it was attempted. `None` outer is no load waiting; `Some(None)` is
+    /// the load list's `Default` row, which names itself by the module's
+    /// word and not by a slot.
+    pending_preset: Option<Option<String>>,
+    /// The byte-states a begun load replaced, kept for the same reason: if
+    /// the chain refuses to come up and the rack goes back to the roster it
+    /// had, it goes back to what those plugins were holding too, rather than
+    /// to the preset's bytes half-applied to a roster that never arrived.
+    pre_load_states: Option<BTreeMap<NodeId, Vec<u8>>>,
     worker: Option<JoinHandle<Endpoints>>,
     stopping: Option<JoinHandle<()>>,
     io: Option<DeviceStreams>,
@@ -1176,6 +1208,10 @@ impl Runtime {
                 .map(|saved| saved.id)
                 .collect(),
             meter_gate_db: remembered_gate(settings.preferences.meter_gate_db),
+            preset_name: settings.preferences.current_preset.clone(),
+            preset_states: None,
+            pending_preset: None,
+            pre_load_states: None,
             persistence_path: None,
             worker: None,
             stopping: None,
@@ -1379,7 +1415,16 @@ impl Runtime {
     /// of those plugins, which is exactly the lot worth carrying.
     fn park(&mut self) {
         if let Some(session) = self.session.take() {
-            self.retired = Some(session);
+            // A load on its way does not want this chain's instances: the
+            // preset names byte-states for every plugin it carries, and the
+            // build refuses a carried instance for exactly that reason.
+            // Parking them anyway would hold plugins no chain adopts until
+            // some later edit dropped them.
+            if self.preset_states.is_some() {
+                drop(session);
+            } else {
+                self.retired = Some(session);
+            }
         }
     }
     pub fn tick(&mut self) {
@@ -1724,20 +1769,34 @@ impl Runtime {
             });
         if let Some(result) = result {
             let opening = self.opening.take().unwrap();
+            // The word of a load, if one is waiting, is the last word: what
+            // the stopped chain reported of its plugins is replaced rather
+            // than allowed to outrank the file, and the instances that chain
+            // offered are refused for this one build — the plugins a preset
+            // names come back as the file saved them, which is what `park`
+            // already guessed when it let the coming-down chain go.
+            let load = self.preset_states.is_some();
+            let states = match self.preset_states.take() {
+                Some(file) => {
+                    self.pre_load_states = Some(std::mem::replace(&mut self.states, file.clone()));
+                    file
+                }
+                None => self.states.clone(),
+            };
+            let retired = if load {
+                drop(self.retired.take());
+                None
+            } else {
+                self.retired.take()
+            };
             let prepared = result.and_then(|opened| {
                 let Some((io, line, resolved)) = opened else {
                     // Retain inactive instances for controls even with audio off.
                     let route = Route::of(&opening.action.settings);
                     let (graph, bindings) =
                         refuse(chain(&opening.action.cards, route), &opening.action.cards)?;
-                    let (session, mut audio) = LiveSession::reusing(
-                        self.retired.take(),
-                        &graph,
-                        &bindings,
-                        48000.0,
-                        BLOCK,
-                        &self.states,
-                    )?;
+                    let (session, mut audio) =
+                        LiveSession::reusing(retired, &graph, &bindings, 48000.0, BLOCK, &states)?;
                     session.request_stop();
                     self.stopping = Some(std::thread::spawn(move || {
                         let _ = audio.process(&[], &mut [], 0);
@@ -1749,29 +1808,23 @@ impl Runtime {
                 let route = Route::of(&resolved);
                 let (graph, bindings) =
                     refuse(chain(&opening.action.cards, route), &opening.action.cards)?;
-                let (session, mut audio) = match LiveSession::reusing(
-                    self.retired.take(),
-                    &graph,
-                    &bindings,
-                    rate,
-                    BLOCK,
-                    &self.states,
-                ) {
-                    Ok(built) => built,
-                    // The transport is not what failed. Handing it back rather
-                    // than letting it go here is the same release the rack
-                    // avoids everywhere else, and the rollback two lines below
-                    // is about to ask for those devices again.
-                    Err(error) => {
-                        self.io = Some(io);
-                        match line {
-                            Line::Rings(endpoints) => self.idle = Some(endpoints),
-                            Line::Graph(handle) => self.graph = Some(handle),
+                let (session, mut audio) =
+                    match LiveSession::reusing(retired, &graph, &bindings, rate, BLOCK, &states) {
+                        Ok(built) => built,
+                        // The transport is not what failed. Handing it back rather
+                        // than letting it go here is the same release the rack
+                        // avoids everywhere else, and the rollback two lines below
+                        // is about to ask for those devices again.
+                        Err(error) => {
+                            self.io = Some(io);
+                            match line {
+                                Line::Rings(endpoints) => self.idle = Some(endpoints),
+                                Line::Graph(handle) => self.graph = Some(handle),
+                            }
+                            self.live_settings = Some(resolved);
+                            return Err(error);
                         }
-                        self.live_settings = Some(resolved);
-                        return Err(error);
-                    }
-                };
+                    };
                 // Register the wire meters before the plan crosses to the DSP
                 // thread. The attach resets the table, which is safe here
                 // because `park` joined the previous worker earlier in this
@@ -1812,6 +1865,16 @@ impl Runtime {
                     self.applied = opening.action.settings;
                     self.cards = opening.action.cards;
                     self.retreat = None;
+                    if let Some(name) = self.pending_preset.take() {
+                        // The chain a load asked for is running: the name it
+                        // was saved under becomes the rack's, and the bytes
+                        // it began with stay the rack's memory — what the
+                        // plugins report from their blocks will re-extend
+                        // them, as they always do, from the picture the
+                        // preset put there.
+                        self.preset_name = name;
+                        self.pre_load_states = None;
+                    }
                     self.states
                         .retain(|id, _| self.cards.iter().any(|card| card.id == *id));
                     self.message = if self.io.is_some() {
@@ -1829,6 +1892,17 @@ impl Runtime {
                     }
                 }
                 Err(error) => {
+                    // A load whose chain never came up did not happen: the
+                    // name stays unwritten, and the byte-states the file
+                    // replaced come back, so the roster this rack rolls
+                    // back to is restored with what its plugins actually
+                    // held rather than a preset half-applied to cards that
+                    // never arrived.
+                    if self.pending_preset.take().is_some()
+                        && let Some(before) = self.pre_load_states.take()
+                    {
+                        self.states = before;
+                    }
                     self.message = error.clone();
                     self.diagnostic = Some(error.clone());
                     if let Some(reply) = opening.action.reply {
@@ -1969,7 +2043,7 @@ impl Runtime {
             Err(error) => self.message = error,
         }
     }
-    fn document_preferences(&self) -> crate::RackPreferences {
+    pub(crate) fn document_preferences(&self) -> crate::RackPreferences {
         // A legacy file with crossing spans can still be saved without
         // inventing a structured interpretation or panicking during autosave.
         let routing = flow(&self.cards).ok();
@@ -2012,7 +2086,53 @@ impl Runtime {
             meter_gate_db: self.meter_gate_db,
             output_gain_db: self.trim(u64::MAX, false).unwrap_or_default(),
             input_gain_db: self.trim(0, true).unwrap_or_default(),
+            current_preset: self.preset_name.clone(),
         }
+    }
+    /// Wear a preset: the same roster door [`Runtime::edit`] walks through —
+    /// refused while the engine is busy or the roster cannot be wired — with
+    /// one difference the name on `states` makes. The byte-states ride with
+    /// the roster rather than being written into the rack's memory first,
+    /// because the chain coming down will report what its plugins hold *now*,
+    /// and that report must not become the preset's picture; the build takes
+    /// `states` as the last word instead, and the instances of the chain
+    /// being replaced are not carried forward for this one build. `name` is
+    /// what the title bar will read once the chain arrives — the load list's
+    /// word for the `Default` row included — and it waits for that arrival
+    /// like everything else about the load. Returns whether the rack took
+    /// the roster, for the same reason [`Runtime::edit`] answers: a load the
+    /// rack refused must not leave its name anywhere.
+    pub(crate) fn wear(
+        &mut self,
+        name: Option<String>,
+        cards: Vec<Card>,
+        states: BTreeMap<NodeId, Vec<u8>>,
+    ) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let cards = match flow(&cards).and_then(|root| arrange_flow(cards, root)) {
+            Ok(cards) => cards,
+            Err(error) => {
+                self.message = error;
+                return false;
+            }
+        };
+        if let Err(error) = refuse(chain(&cards, self.route()), &cards) {
+            self.message = error;
+            return false;
+        }
+        self.preset_states = Some(states);
+        self.pending_preset = Some(name);
+        self.halted = false;
+        self.retries = 0;
+        self.begin(Action {
+            settings: self.applied.clone(),
+            cards,
+            reply: None,
+            rollback: false,
+        });
+        true
     }
     /// Ask for the state a refused opening goes back out of. Once something has
     /// been applied there is a state worth going back to, and that is what gets
@@ -2447,6 +2567,34 @@ mod tests {
         release.send(()).unwrap();
         owner.join().unwrap();
         assert!(responsive, "Runtime::drop waited for the DSP worker");
+    }
+    #[test]
+    fn a_worn_preset_waits_for_its_chain_before_it_renames_the_rack() {
+        let mut runtime = Runtime::new(Settings::default());
+        runtime.action = None;
+        // The default picture: an empty roster, no byte-states. Even this
+        // may not rename the rack until the chain it asked for arrives — a
+        // load the audio refuses is a load that did not happen, and the
+        // title bar has no way of knowing which one is coming.
+        assert!(runtime.wear(Some("warm".into()), Vec::new(), BTreeMap::new()));
+        assert!(runtime.action.is_some(), "the roster went through the door");
+        assert_eq!(
+            runtime.preset_name, None,
+            "a load still on its way has no name yet"
+        );
+        assert_eq!(runtime.pending_preset, Some(Some("warm".into())));
+        assert_eq!(runtime.preset_states, Some(BTreeMap::new()));
+        // And while a load is on its way, a second is refused as busy like
+        // any roster edit is — and must not leave its name queued behind
+        // the first, or the arriving chain would rename the rack to what
+        // the operator asked for last rather than the one the chain is for.
+        assert!(!runtime.wear(Some("cold".into()), Vec::new(), BTreeMap::new()));
+        assert_eq!(
+            runtime.pending_preset,
+            Some(Some("warm".into())),
+            "the refused load took nothing with it"
+        );
+        assert_eq!(runtime.preset_states, Some(BTreeMap::new()));
     }
     #[test]
     fn audio_off_retirement_keeps_configuration_busy_and_prevents_early_close() {
