@@ -114,6 +114,80 @@ impl GraphHandle {
         };
         (slot, finished, panicked, handle)
     }
+    /// The same slot, with no transport behind it — for a chain whose caller is
+    /// not a device. A rack running inside a host has a callback already: the
+    /// host's `process`, which promises the driver's rules of its own caller,
+    /// so the chain needs no stream, no rate handed to it and no clock of its
+    /// own. It needs only somewhere to rest between the calls, and the same
+    /// handover a graphed rack has always had: a lock held for one block, from
+    /// either side, and silence out of an empty slot.
+    pub fn borrowed() -> Self {
+        // The handle holds its own clone of each half, so the copies `new`
+        // returns are simply what the transport would have kept.
+        let (_slot, _finished, _panicked, handle) = Self::new();
+        handle
+    }
+    /// Run the chain over a caller's frames, the way a transport's callback runs
+    /// it over the device's. Every path out of here — a slot at rest, a chain
+    /// that has already answered its stop, a chain that died mid-block — still
+    /// writes the whole span, as silence: a caller that found nothing written
+    /// back would play its own buffers instead. `true` says the chain spoke.
+    ///
+    /// A device-backed handle answers the same way, and that is safe rather
+    /// than merely allowed: the transport's callback holds this same lock only
+    /// while it is inside the chain, so a drive from elsewhere steals one block
+    /// from the driver and breaks nothing. It is still the caller's clock this
+    /// runs on, and a host that stops calling stops the chain.
+    pub fn drive(
+        &self,
+        left: &[f32],
+        right: &[f32],
+        out_left: &mut [f32],
+        out_right: &mut [f32],
+    ) -> bool {
+        let frames = left
+            .len()
+            .min(right.len())
+            .min(out_left.len())
+            .min(out_right.len());
+        out_left[..frames].fill(0.0);
+        out_right[..frames].fill(0.0);
+        if self.finished.load(Ordering::Acquire) {
+            return false;
+        }
+        // Poison read through, exactly as `Pull` and `install` and `reclaim`
+        // read it: a slot where a chain died is a slot to put the next one on.
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(graph) = slot.as_mut() else {
+            return false;
+        };
+        // The caller's thread is a driver's thread by promise, so a panic gets
+        // the same answer the driver's gets: silence out, the chain down, and
+        // `panicked` raised for the owner to say which word it was.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.process(
+                &left[..frames],
+                &right[..frames],
+                &mut out_left[..frames],
+                &mut out_right[..frames],
+            )
+        }));
+        match ran {
+            Ok(true) => true,
+            Ok(false) => {
+                self.finished.store(true, Ordering::Release);
+                false
+            }
+            Err(_) => {
+                self.panicked.store(true, Ordering::Release);
+                self.finished.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
     /// Put a chain on the transport — including over an empty slot, which is
     /// how a freshly opened transport waits: silence out, until a chain
     /// arrives. Clearing the stop flags is deliberate: a handle that carried
@@ -1431,6 +1505,98 @@ mod tests {
             heard: Arc::new(Mutex::new(Vec::new())),
         }));
         io.process(2);
+        assert!(!handle.finished());
+    }
+
+    /// A slot with no transport: the same chain, run by a caller instead of a
+    /// driver. Nothing here opens a device or a thread, so what is being tested
+    /// is the handover alone — a chain that arrives, speaks on the caller's
+    /// frames, comes back out, and leaves silence where it stood.
+    #[test]
+    fn a_borrowed_slot_runs_a_chain_and_hands_it_back() {
+        let handle = GraphHandle::borrowed();
+        // An empty slot is not an error, it is the state a transport opens in:
+        // the caller's buffers come back as silence, never as their own
+        // contents, which is what a rack inside a host would otherwise play.
+        let mut out_l = [7.0; 4];
+        let mut out_r = [9.0; 4];
+        assert!(!handle.drive(&[1.0; 4], &[2.0; 4], &mut out_l, &mut out_r));
+        assert_eq!(out_l, [0.0; 4]);
+        assert_eq!(out_r, [0.0; 4]);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: false,
+            heard: heard.clone(),
+        }));
+        let mut out_l = [0.0; 4];
+        let mut out_r = [0.0; 4];
+        assert!(handle.drive(
+            &[1.0, 2.0, 3.0, 4.0],
+            &[10.0, 20.0, 30.0, 40.0],
+            &mut out_l,
+            &mut out_r
+        ));
+        assert_eq!(out_l, [1.0, 2.0, 3.0, 4.0]);
+        // The offset one is the fixture's mark that this block really went
+        // through the chain rather than past it.
+        assert_eq!(out_r, [11.0, 21.0, 31.0, 41.0]);
+        assert_eq!(*heard.lock().unwrap(), [1.0, 2.0, 3.0, 4.0]);
+        // Reclaiming is the owner's way back: the chain lands on this thread,
+        // and the slot rests again.
+        assert!(handle.reclaim().is_some());
+        let mut out_l = [7.0; 2];
+        let mut out_r = [9.0; 2];
+        assert!(!handle.drive(&[0.0; 2], &[0.0; 2], &mut out_l, &mut out_r));
+        assert_eq!(out_l, [0.0; 2]);
+    }
+
+    /// A borrowed chain answers a stop and a death exactly as a chain inside a
+    /// driver does, because the caller of a rack's chain has the same standing
+    /// as the driver: the flags rise, the panic does not travel, and the next
+    /// install opens the door again.
+    #[test]
+    fn a_borrowed_slot_answers_stop_and_death_as_a_driver_would() {
+        let handle = GraphHandle::borrowed();
+        handle.install(Box::new(Echo {
+            stopped: true,
+            panics: false,
+            heard: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut out_l = [0.0; 2];
+        let mut out_r = [0.0; 2];
+        assert!(
+            !handle.drive(&[1.0, 2.0], &[1.0, 2.0], &mut out_l, &mut out_r),
+            "the chain said it was done"
+        );
+        assert!(handle.finished());
+        assert!(!handle.panicked());
+        // Finished is a resting state, not a call to run again: the next block
+        // is silence whether or not the caller keeps asking.
+        let mut out_l = [7.0; 2];
+        let mut out_r = [7.0; 2];
+        assert!(!handle.drive(&[1.0, 2.0], &[1.0, 2.0], &mut out_l, &mut out_r));
+        assert_eq!(out_l, [0.0; 2]);
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: true,
+            heard: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut out_l = [7.0; 2];
+        let mut out_r = [7.0; 2];
+        assert!(!handle.drive(&[1.0, 2.0], &[1.0, 2.0], &mut out_l, &mut out_r));
+        assert_eq!(out_l, [0.0; 2], "a dead chain's block is silence");
+        assert!(handle.panicked());
+        // Poison read through: the owner is entitled to put a new chain where
+        // an old one died, on the same handle.
+        handle.install(Box::new(Echo {
+            stopped: false,
+            panics: false,
+            heard: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut out_l = [0.0; 2];
+        let mut out_r = [0.0; 2];
+        assert!(handle.drive(&[1.0, 2.0], &[1.0, 2.0], &mut out_l, &mut out_r));
         assert!(!handle.finished());
     }
 }
