@@ -268,17 +268,13 @@ struct RackUi {
     was_space: bool,
     save_hot: bool,
     load_hot: bool,
-    /// What just happened, for as long as it is news: the sentence the
-    /// status line carries is carried to the title bar too, where a player
-    /// who has the window beside other windows will actually see it.
-    news: Option<String>,
-    news_left: f32,
     /// Whether this rack lives inside someone else's window — a DAW, or
     /// another rack. The window's title belongs to the owner then, so the
     /// status sentence the title bar carries for a standalone rack is drawn
     /// instead on the rack's own canvas, under the toolbar's icon group.
-    /// The words are one sentence with two mouths: a hosted rack and a
-    /// desktop rack never disagree about what they just did.
+    /// The words are one sentence with two mouths, and `hosted` is which
+    /// mouth speaks: a hosted rack and a desktop rack never disagree about
+    /// what they just did, and neither says it twice.
     hosted: bool,
 }
 /// What a *level* is drawn in: the bar of an expanded track, the `main` both
@@ -291,14 +287,18 @@ struct RackUi {
 const LEVEL: Color = style::GREEN;
 /// The rack's status, in words: the preset it wears — or the word `live`
 /// while it wears its own unsaved work, or both sides' names while an A/B
-/// walk is on — a star while the undo stack holds work no save has kept,
-/// and the news of whatever just happened, for as long as it is news. The
-/// star is the undo stack's own fact rather than a feeling: the family's
-/// rule that a save is offered by work, not by mood. Where these words are
-/// spoken depends on who owns the window: a standalone rack says them in
-/// its title bar, a hosted one draws them on its own canvas under the
-/// toolbar's icon group — the same sentence either way, so a rack in a DAW
-/// and a rack on the desktop never disagree about what it just did.
+/// walk is on — a star while the undo stack holds work no save has kept, and
+/// the last thing the rack said about itself. The star is the undo stack's
+/// own fact rather than a feeling: the family's rule that a save is offered
+/// by work, not by mood. The last fact is the runtime's message, which every
+/// door in the rack already writes and each stage overwrites, so the standing
+/// words are the last true statement rather than news that goes stale.
+///
+/// Which mouth speaks them depends on who owns the window: a standalone rack
+/// says them in its title bar, a hosted one draws them on its own canvas
+/// under the toolbar's icon group. One sentence, said once — and the same
+/// sentence either way, so a rack in a DAW and a rack on the desktop never
+/// disagree about what they just did, and neither says it twice.
 fn status_line(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
     let mut line = preset.unwrap_or("live").to_owned();
     if dirty {
@@ -2468,8 +2468,6 @@ pub fn run(
         was_space: false,
         save_hot: false,
         load_hot: false,
-        news: None,
-        news_left: 0.0,
         hosted: false,
     };
     let scene = Scene::new(SceneNode {
@@ -2694,13 +2692,6 @@ impl RackUi {
         };
         self.record(step);
     }
-    /// Say what just happened, where the window itself can say it: the
-    /// caption carries it for a few seconds — as long as it is news — and
-    /// then the title bar is just the rack and its preset again.
-    fn set_news(&mut self, text: String) {
-        self.news = Some(text);
-        self.news_left = 4.0;
-    }
     /// Build the cards and byte-states a saved picture names, through the
     /// same loader every file drop and every session start uses, with the
     /// same refusals: ids that collide, a plugin that no longer carries the
@@ -2842,8 +2833,7 @@ impl RackUi {
             // picture simply was not this rack's to wear.
             _ => "Loaded the default picture".to_owned(),
         };
-        self.runtime.message = news.clone();
-        self.set_news(news);
+        self.runtime.message = news;
     }
     /// Put a read picture on the rack: the roster through [`Runtime::wear`],
     /// every value through the setter that owns it, recording switched off
@@ -2895,6 +2885,20 @@ impl RackUi {
         }
         self.replaying = was;
         true
+    }
+    /// The last thing the rack said about itself, if it has said anything:
+    /// the runtime's message, which is the one place every door in this file
+    /// and in the runtime writes its fact — a load refused, a chain stopping,
+    /// a chain built, a preset kept. Each stage overwrites the last, so what
+    /// stands is the last true statement rather than news going stale, and
+    /// the caption and the canvas line read it from here rather than keeping
+    /// a copy that could fall behind the rack it describes.
+    ///
+    /// Read at each mouth rather than once per frame: the frame is still
+    /// writing messages by the time it draws, and the mouth that speaks last
+    /// owes the listener the newest word.
+    fn said(&self) -> Option<&str> {
+        (!self.runtime.message.is_empty()).then_some(self.runtime.message.as_str())
     }
     /// Write the rack's whole picture out, in the one tongue the preset
     /// file, the settings record and the comparison's memory all speak.
@@ -3988,14 +3992,10 @@ impl Process for RackUi {
             }
         }
         // The caption is rebuilt every frame from three facts — the preset
-        // the rack wears, whether the undo stack holds work, and what just
-        // happened — because all three can change without any notice to
-        // give, and a title bar that is only updated when someone thinks of
-        // it is a title bar that lies.
-        self.news_left = (self.news_left - dt).max(0.0);
-        if self.news_left == 0.0 {
-            self.news = None;
-        }
+        // the rack wears, whether the undo stack holds work, and what the
+        // rack last said — because all three can change without any notice
+        // to give, and a title bar that is only updated when someone thinks
+        // of it is a title bar that lies.
         // While a walk is underway the caption names both sides, the way
         // every panel's status line does: a player should see what the
         // space bar is standing between.
@@ -4003,16 +4003,23 @@ impl Process for RackUi {
             Some((a, b)) if self.compare.comparing() => Some(format!("{a} \u{21c4} {b}")),
             _ => self.runtime.preset_name.clone(),
         };
+        // The last fact comes from [`RackUi::said`], where the rack keeps it,
+        // and a clock on those words would be a lie: the reason a load
+        // failed is not a secret four seconds later, and a title bar that
+        // dropped it while it was still true would disagree with the rack it
+        // describes.
+        //
         // Only the standalone owns its window, and only its owner gets a
-        // title. A hosted rack says the same words on its own canvas,
-        // under the icon group — see the frame's end.
+        // title. A hosted rack says the same words on its own canvas, under
+        // the icon group — see the frame's end. One sentence, said once: the
+        // mouth is chosen here, and never both.
         if !self.hosted
             && let Some(window) = ctx.window()
         {
             window.set_title(&caption(
                 worn.as_deref(),
                 self.history.can_undo(),
-                self.news.as_deref(),
+                self.said(),
             ));
         }
         if ctx.close_requested() {
@@ -5847,20 +5854,15 @@ impl Process for RackUi {
                 0.2,
             );
         }
-        let columns = (w / 9.0).max(20.0) as usize;
-        let characters = self.runtime.message.chars().collect::<Vec<_>>();
-        for (line, chunk) in characters.chunks(columns).take(3).enumerate() {
-            ctx.text(
-                0.0,
-                -h / 2.0 + 112.0 + line as f32 * 18.0,
-                &self.font,
-                chunk.iter().collect::<String>(),
-                14.0,
-                500.0,
-                style::AMBER,
-                0.2,
-            );
-        }
+        // What the rack has to say about itself is drawn nowhere here. The
+        // words are the caption's — the preset, the star, the last fact —
+        // and this rack's own pass already speaks them: in the title bar for
+        // a standalone rack, on the canvas under the icon group for a hosted
+        // one (see `hosted`). This file used to draw the runtime's message
+        // here as well, in three amber lines at the foot, and a player who
+        // read both mouths got the same fact twice, once in each tense: the
+        // title bar's copy had a four second clock and this one did not. One
+        // sentence, said once.
         if self.choosing.is_some() {
             let choices = self.choosing.as_ref().unwrap();
             let items = choices
@@ -5912,27 +5914,32 @@ impl Process for RackUi {
         // its byte-states and its gains, every one of them part of the
         // document. Only a flow in progress needs it written out; a frame
         // that draws no dropdown has no use for a serialised rack.
-        // The hosted rack's caption: no title bar of its own, so the same
-        // sentence the title bar carries is drawn here, under the toolbar's
-        // icon group and right-aligned to the cog that anchors it — the
-        // group's own readout, amber while there is news and quietly inked
-        // the rest of the time. Drawn before the saver's chrome, so a
-        // dropdown outranks it like everything else.
+        // The hosted rack's mouth: no title bar of its own, so the very
+        // sentence the title bar carries is drawn here instead, under the
+        // toolbar's icon group and right-aligned to the cog that anchors it
+        // — the group's own readout, amber while a fact stands and quietly
+        // inked before the rack has said anything. One line, scaled to fit
+        // rather than cut, the way the frame's load label is; and drawn
+        // before the saver's chrome, so a dropdown outranks it like
+        // everything else.
         if self.hosted {
-            let words = status_line(
-                worn.as_deref(),
-                self.history.can_undo(),
-                self.news.as_deref(),
-            );
-            let wide = ctx.text_width(&self.font, &words, 14.0, 500.0);
+            let words = status_line(worn.as_deref(), self.history.can_undo(), self.said());
+            let asked = 14.0;
+            let measured = ctx.text_width(&self.font, &words, asked, 500.0);
+            let band = (w - 24.0).max(40.0);
+            let (ink, wide) = if measured > band {
+                (asked * band / measured, band)
+            } else {
+                (asked, measured)
+            };
             ctx.text(
                 gx + 9.0 - wide / 2.0,
                 gy - 26.0,
                 &self.font,
                 &words,
-                14.0,
+                ink,
                 500.0,
-                if self.news.is_some() {
+                if self.said().is_some() {
                     style::AMBER
                 } else {
                     style::LIVE
@@ -5974,8 +5981,7 @@ impl Process for RackUi {
                 self.runtime.preset_name = Some(name.clone());
                 self.history = Default::default();
                 let news = format!("Saved preset {name}");
-                self.runtime.message = news.clone();
-                self.set_news(news);
+                self.runtime.message = news;
             }
             Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
                 self.wear_preset(name, payload);
@@ -6020,8 +6026,7 @@ impl Process for RackUi {
                         // news says no more than it.
                         None => "Kept the current picture".to_owned(),
                     };
-                    self.runtime.message = news.clone();
-                    self.set_news(news);
+                    self.runtime.message = news;
                 }
             } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
                 // Escape is a way back, not a way out: the current picture
