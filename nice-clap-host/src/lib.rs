@@ -36,6 +36,18 @@ struct Signals {
 }
 #[derive(Clone, Default)]
 struct Callbacks(Arc<Signals>);
+impl Callbacks {
+    /// Whether this instance asked to be visited on the main thread, clearing the ask.
+    ///
+    /// Several asks before a visit answer as one, which is safe rather than lossy: the
+    /// visit is nice-plug's `on_main_thread`, and that function pops its task queue
+    /// until it is empty (`wrapper/clap/wrapper.rs:2388`). The drain is also what makes
+    /// a caller that keeps one ask outstanding at a time safe to do so — nice-rack's
+    /// body is that caller, and its task cannot be stranded by the collapse.
+    fn took_request(&self) -> bool {
+        self.0.callback.swap(false, Ordering::AcqRel)
+    }
+}
 impl<'a> SharedHandler<'a> for Callbacks {
     fn request_callback(&self) {
         self.0.callback.store(true, Ordering::Release);
@@ -47,6 +59,27 @@ impl<'a> SharedHandler<'a> for Callbacks {
         self.0.process.store(true, Ordering::Release);
     }
 }
+/// Not the main-thread promise. In clack this trait is the host's own data for a live
+/// instance, and its only hook is `initialized`; this host keeps nothing from the
+/// moment of instantiation, which is what the empty impl says. The name invites the
+/// reading that CLAP's "come back to the main thread" lives here — it does not, and no
+/// amount of filling this out would serve a plugin that asks: CLAP's `main-thread`
+/// host extension has no binding in clack 0.2.0's `clack-extensions` at all, and
+/// nice-plug never asks for it. It posts to a queue and rings the bell below.
+///
+/// That bell is the core `request_callback` a few lines above: it raises
+/// `Signals::callback`, and the instance's owner answers the flag by visiting the
+/// plugin's main-thread entry (`pump`, in this file, run from `Owner::service` inside
+/// `LiveSession::service`). What one visit covers is spelled out at
+/// [`Callbacks::took_request`]. A plugin that asks again *during* its own visit does
+/// not queue at all — nice-plug runs that inline (`wrapper/clap/wrapper.rs:358`) — so
+/// the inline path is a plugin's own doing, not something this loop can hold back.
+///
+/// This round trip is the road a hosted rack's chain is built on, witnessed end to end
+/// by `nice-rack`'s `rack_clap` milestone test: the first block is silence and the
+/// chain arrives after a `service`. A rack that is itself holding cards rings this same
+/// bell one level down — its runtime calls `service` on its own session every tick, so
+/// a card inside a hosted rack is answered by the rack that holds it.
 impl<'a> MainThreadHandler<'a> for Callbacks {}
 impl HostLatencyImpl for Callbacks {
     fn changed(&self) {
@@ -476,8 +509,8 @@ impl Entry {
 }
 
 fn pump(instance: &mut PluginInstance<Host>, signals: &Callbacks) {
-    // Bound reentrant requests so one plugin cannot monopolize the main thread.
-    if signals.0.callback.swap(false, Ordering::AcqRel) {
+    // One visit per service, however many asks came in: see `Callbacks::took_request`.
+    if signals.took_request() {
         instance.call_on_main_thread_callback();
     }
 }
@@ -517,6 +550,34 @@ mod tests {
         assert!(!callbacks.0.callback.load(Ordering::Acquire));
         assert!(callbacks.0.restart.load(Ordering::Acquire));
         assert!(callbacks.0.process.load(Ordering::Acquire));
+    }
+
+    /// Asks pile up, visits do not, and the pile is not left behind.
+    ///
+    /// `pump` visits the plugin once per `service` in which anything was asked, so a
+    /// plugin that asked three times while the rack was being edited gets one visit.
+    /// That is only fair if the visit covers all three, and it does: the visit is
+    /// nice-plug's `on_main_thread`, which pops its task queue until empty
+    /// (`wrapper/clap/wrapper.rs:2388`). This test is the half of that fact the flag
+    /// itself owns — three asks answer as one visit, and after the visit nothing is owed
+    /// until somebody asks again — because the collapse is invisible from the outside:
+    /// a host that instead visited once per ask would sound the same here and burn the
+    /// main thread instead, and a `swap` changed to a plain load would never stop
+    /// visiting. Both are visible only against this expectation.
+    #[test]
+    fn three_asks_before_a_service_are_one_visit() {
+        let callbacks = Callbacks::default();
+        assert!(!callbacks.took_request(), "nobody asked");
+        callbacks.request_callback();
+        callbacks.request_callback();
+        callbacks.request_callback();
+        assert!(callbacks.took_request(), "the visit this service owes");
+        assert!(
+            !callbacks.took_request(),
+            "the two further asks were covered by that visit, since the visit drains"
+        );
+        callbacks.request_callback();
+        assert!(callbacks.took_request(), "and a new ask is a new visit");
     }
 }
 
