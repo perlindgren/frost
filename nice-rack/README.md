@@ -239,15 +239,23 @@ cargo test -p nice-rack --lib -- --ignored `
   runtime::tests::a_refused_opening_keeps_the_chain_it_was_started_with
 ```
 
-Nine rack tests stand aside. Six wait on that variable — two of them also open
-this machine's real audio devices, so they stay a deliberate run rather than a
-line in a script, and one wants a live X server besides. One refuses only when
+Eleven rack tests stand aside, twelve where the X11 editor path builds. Eight
+wait on that variable; two of them also open this machine's real audio devices,
+so they stay a deliberate run rather than a line in a script. One of the eight,
+`runtime::tests::a_rack_holding_a_rack_is_a_wire_the_holder_keeps`, wants the
+variable to name *this rack's* export rather than any plugin's: that one is the
+rack inside a rack, two copies of one crate in one process, reading back the
+state its holder kept as its own picture. One refuses only when
 `NICE_RACK_TEST_CLAP_WIDE` names a stereo-in, stereo-out export and
 `NICE_RACK_TEST_CLAP_NARROW` a single-input one; the bundles' `Nice Pi-Fase`
-and `Nice NAM` serve. Two more want a live X server and nothing else. All
-nine passed on the Linux machine this mono rework was made on, under a
-headless X server, the two device tests included. What the nine are not is a
-cover for the rest: the rack's seventy-five other tests now run by name in
+and `Nice NAM` serve. Two more want the variable and a desktop to open windows
+on, which is a live X server where X11 is what makes one.
+
+Nine stood aside when that census was first written, and all nine passed on the
+Linux machine this mono rework was made on, under a headless X server, the two
+device tests included. The ones that have joined since have not been run there,
+and that sentence says nothing about them. What none of the eleven are is a
+cover for the rest: the rack's other tests — 178 in the library — run in
 `.githooks/pre-push`, on the machine doing the pushing, as the gate has run
 them on both runners since pull request 31.
 

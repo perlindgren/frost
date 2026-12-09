@@ -3734,6 +3734,178 @@ mod tests {
         assert_eq!(out_left, [0.125, 0.125]);
     }
 
+    /// The operator's own experiment, run before this file could help or stop it:
+    /// `Nice Rack.clap` dropped onto a rack's canvas, so the rack doing the holding is
+    /// a `Runtime` and not a test harness.
+    ///
+    /// Two copies of one crate run in this process to make that picture: the `Runtime`
+    /// this binary was compiled with, and the one living inside the library it loads.
+    /// That is what a rack hosting a rack does. The inner instance's chain is not, and
+    /// cannot be, the outer's; what the outer has instead of reach is the state the
+    /// inner one hands it, which is the second half of this test — and today it is the
+    /// only thing a nested rack can be told at all, since it has no editor and no
+    /// parameters and so no door an operator can knock on.
+    ///
+    /// Measured rather than assumed, because it is not what I expected: the inner rack
+    /// answered the *first* block as a wire. Its chain went up during the outer rack's
+    /// build, which is main-thread work, so nice-plug could answer the request on the
+    /// spot — a nested rack is ready on its caller's first block rather than silent for
+    /// one. The mid-session pump this leaves unexercised is pinned one level up, in
+    /// `tests/rack_clap.rs`, where the first block *is* silence and a chain arrives only
+    /// after the host has been asked back to its main thread.
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_CLAP naming this repository's own built nice-rack export"]
+    #[allow(unsafe_code)]
+    fn a_rack_holding_a_rack_is_a_wire_the_holder_keeps() {
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP")
+                .expect("Set NICE_RACK_TEST_CLAP to the rack's own CLAP export"),
+        );
+        // SAFETY: explicit test opt-in, and the named file is meant to be this
+        // repository's own build of this rack.
+        let entry =
+            unsafe { nice_clap_host::Entry::load(&path) }.expect("the named CLAP should load");
+        let class = entry
+            .descriptors()
+            .unwrap()
+            .iter()
+            .find(|plugin| plugin.id == "com.frost.nice-rack")
+            .expect("the named export should be the rack itself")
+            .id
+            .clone();
+        let card = |instance: nice_clap_host::Entry| {
+            Card::new(
+                NodeId(1),
+                path.clone(),
+                instance,
+                class.clone(),
+                "Nice Rack".into(),
+                None,
+            )
+            .expect("the rack should agree to be a card")
+        };
+        let hosted = || Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        };
+
+        let door = GraphHandle::borrowed();
+        let mut outer = Runtime::hosted_on(hosted(), door.clone());
+        settle(&mut outer);
+        assert!(outer.wear(None, vec![card(entry.clone())], BTreeMap::new()));
+        settle(&mut outer);
+        assert!(outer.audio_running(), "{}", outer.message);
+        assert_eq!(outer.cards.len(), 1, "the outer rack wears the inner one");
+
+        // Blocks on a thread of their own, as a host plays them, and this thread
+        // attending to the outer rack — which is the whole arrangement seen from the
+        // inside: this thread is the inner rack's host's host, and the only one it has.
+        let mut heard = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut rounds = 0;
+        while rounds < 32 && !heard.0.iter().all(|&sample| sample == 0.5) {
+            let line = door.clone();
+            heard = std::thread::scope(|beat| {
+                let player = beat.spawn(move || {
+                    let played = [0.5f32; BLOCK];
+                    let also = [-0.25f32; BLOCK];
+                    let mut left = [0.0f32; BLOCK];
+                    let mut right = [0.0f32; BLOCK];
+                    assert!(
+                        line.drive(&played, &also, &mut left, &mut right),
+                        "the caller's door reaches the chain the outer rack built"
+                    );
+                    (left, right)
+                });
+                player.join().expect("the thread that played the block")
+            });
+            outer.tick();
+            rounds += 1;
+        }
+        // Both jacks' law, applied twice: the outer rack is asked for one channel and
+        // takes the left hand, the inner one is asked for one and takes the left hand it
+        // was given, and the pair comes back out of two mouths that both wanted two.
+        assert!(
+            heard.0.iter().all(|&sample| sample == 0.5)
+                && heard.1.iter().all(|&sample| sample == 0.5),
+            "the rack inside the rack was still saying nothing after {rounds} rounds: {:?}",
+            heard.0.first()
+        );
+
+        // What the outer rack keeps for this card is the inner rack's own picture, which
+        // is the entire reason the picture was moved out of the window: the outer rack
+        // holds bytes it cannot read, and the next inner instance reads them as a rack.
+        // And this is the assertion that keeps the wire above from proving nothing: a rack
+        // with no cards in it is a wire too. A state save walks the chain's live instances
+        // and asks each what it is, so an outer rack that had built nothing would answer
+        // with an empty map rather than with somebody's picture.
+        let saved = outer
+            .session
+            .as_mut()
+            .expect("a rack with a chain up is holding its session")
+            .save_states()
+            .expect("the inner rack should answer a host that asks what it is");
+        let held = String::from_utf8_lossy(
+            saved
+                .get(&NodeId(1))
+                .expect("the card the outer rack wears should be the one it saves"),
+        );
+        assert!(held.contains("\"document\""), "{held}");
+        assert!(
+            held.contains("(plugins:[]"),
+            "the nested rack loaded nothing of its own, which is the only reason this \
+             picture ends at two: a hosted rack that went hunting for a file would be a \
+             plugin reading somebody's working directory, and a rack card reading the \
+             rack's own preset file would be a rack containing itself forever: {held}"
+        );
+
+        // And the bytes are a road, not a receipt: the same card worn by a second rack,
+        // given what the first one said it was, is the same wire.
+        let second = GraphHandle::borrowed();
+        let mut again = Runtime::hosted_on(hosted(), second.clone());
+        settle(&mut again);
+        assert!(again.wear(None, vec![card(entry)], saved));
+        settle(&mut again);
+        let mut restored = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for _ in 0..32 {
+            let line = second.clone();
+            restored = std::thread::scope(|beat| {
+                let player = beat.spawn(move || {
+                    let played = [0.5f32; BLOCK];
+                    let also = [-0.25f32; BLOCK];
+                    let mut left = [0.0f32; BLOCK];
+                    let mut right = [0.0f32; BLOCK];
+                    line.drive(&played, &also, &mut left, &mut right);
+                    (left, right)
+                });
+                player.join().expect("the thread that played the block")
+            });
+            again.tick();
+            if restored.0.iter().all(|&sample| sample == 0.5) {
+                break;
+            }
+        }
+        assert!(
+            restored.0.iter().all(|&sample| sample == 0.5)
+                && restored.1.iter().all(|&sample| sample == 0.5),
+            "the rack that came back from the bytes its holder kept should be the same \
+             rack: {:?}",
+            restored.0.first()
+        );
+
+        // Both come down, and the second level with them: the outer rack's chain is
+        // what holds the inner instance, so an outer that stopped and left one behind
+        // would be a rack leaking a plugin nobody can reach any more.
+        for rack in [&mut outer, &mut again] {
+            rack.close();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !rack.stopped() {
+                rack.tick();
+                assert!(Instant::now() < deadline, "{}", rack.message);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// An edit lands on a hosted rack whose caller is not playing, on the beat
     /// it was asked for. A device-backed chain in the same position — asked to
     /// stop, with no callback in sight — has to be waited out for three seconds
