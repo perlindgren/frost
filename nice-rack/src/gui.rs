@@ -5,9 +5,9 @@ mod timing;
 use crate::{
     Settings,
     layout::{Side, Target},
-    routing::audio::{MASTER_WIRE_KEY, card_wire_key},
+    routing::audio::MASTER_WIRE_KEY,
     routing::{Channels, NodeId},
-    runtime::{Card, Junction, Runtime},
+    runtime::{Card, Junction, Runtime, wire_slot_key},
 };
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_clap_host::{Descriptor, Entry};
@@ -855,19 +855,6 @@ fn gain_center(x: f32, y: f32, side: bool) -> [f32; 2] {
         [x + sx, y - GAIN_CORNER_Y]
     } else {
         [x - sx, y + GAIN_CORNER_Y]
-    }
-}
-/// The key under which the engine registers one meter's wire slot,
-/// shared by every place the GUI talks to `WireLevels`. A plugin card
-/// owns two slots, one per side (`card_wire_key`); the rack's own
-/// output jack — the meter keyed `(u64::MAX, false)` on the canvas —
-/// owns the single master slot. The card ids the GUI hands out are far
-/// below the engine's bound, so no card can reach the master key.
-fn wire_slot_key(id: u64, side: bool) -> Option<u64> {
-    if id == MASTER_WIRE_KEY {
-        Some(MASTER_WIRE_KEY)
-    } else {
-        card_wire_key(id, side)
     }
 }
 /// The card's shape line (`stereo → stereo`), centred in the space the
@@ -2593,10 +2580,10 @@ impl RackUi {
         if let Some(wire) = self.wire_meters.get_mut(&(id, side)) {
             wire.gain_db = gain_db;
         }
+        // The rack owns the number and the engine's slot it lands on; the
+        // canvas keeps only its own mirror, which is what the white line and the
+        // typed number are drawn from.
         self.runtime.set_trim(id, side, gain_db);
-        if let Some(key) = wire_slot_key(id, side) {
-            self.runtime.wires.set_gain(key, 10f32.powf(gain_db / 20.0));
-        }
         let step = crate::history::RackStep::Trim {
             name: self.owner_name(id),
             id,
@@ -2606,13 +2593,11 @@ impl RackUi {
         };
         self.record(step);
     }
-    /// Open or close one wire, written to the same three places a trim is
-    /// written to: the rack's meter, which draws the amber stub and the gap in
-    /// the wire; the rack's record, which is what a resumed rack opens with; and
-    /// the engine's slot table, which is what actually stops the audio. The
-    /// meter may be missing — a wire whose card has left the canvas keeps its
-    /// entry, so in practice it is there — but nothing here depends on it, for
-    /// the same reason `set_trim` does not.
+    /// Open or close one wire. The canvas' mirror is what draws the amber stub
+    /// and the gap in the wire; the rack's record and the engine's slot table are
+    /// both written by [`Runtime::set_open_circuit`], which is what actually
+    /// stops the audio and what a chain rebuilt five minutes from now will be
+    /// restated from.
     ///
     /// A break is not a trim at zero: the meter on the source side of the break
     /// keeps measuring what arrives at it, so a card that is switched off still
@@ -2625,9 +2610,6 @@ impl RackUi {
             wire.open_circuit = open;
         }
         self.runtime.set_open_circuit(id, side, open);
-        if let Some(key) = wire_slot_key(id, side) {
-            self.runtime.wires.set_open(key, open);
-        }
         let step = crate::history::RackStep::Circuit {
             name: self.owner_name(id),
             id,
@@ -5733,22 +5715,11 @@ impl Process for RackUi {
             // meter decays to silence on its own. Nothing prunes the entry,
             // and nothing draws it either: its id is never handed out again.
             let key = wire_slot_key(*id, *side);
-            // Re-state the trim every tick: a wire registered while audio
-            // was stopped comes up at unity, and this re-claim is what
-            // keeps the audible gain where the white line shows it.
-            if let Some(key) = key {
-                self.runtime
-                    .wires
-                    .set_gain(key, 10f32.powf(wire.gain_db / 20.0));
-                // And the switch, for the same reason: a wire registered while
-                // audio was stopped comes back closed, and a rack that was
-                // saved with a cable out of it has to go quiet again where it
-                // was quiet, whether or not the engine happened to be running
-                // when it was switched. The master rides this same loop: the
-                // jack's break lives only for the session, but while it is
-                // open the audio side has to keep seeing it.
-                self.runtime.wires.set_open(key, wire.open_circuit);
-            }
+            // This loop only listens. Re-stating trims and switches used to ride
+            // every frame it drew, because a wire registered while audio was
+            // stopped comes up at unity and something had to re-claim it. The
+            // rack does that at the build now — the same promise, and one a rack
+            // with no window can keep too.
             // The engine publishes both meter lanes for every wire; a
             // mono wire simply publishes silence on its second, and a
             // wider one has already been folded into two lanes by the
@@ -6229,6 +6200,7 @@ fn draw_details(ctx: &mut Context, font: &Arc<[u8]>, card: &Card) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing::audio::card_wire_key;
     /// Fixture lanes spanning the whole stage — the shape the rack drew
     /// before a lane owned its own span. The stage runs as wide as its
     /// longest lane, so every lane reaches from split to merge exactly

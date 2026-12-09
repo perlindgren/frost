@@ -2,7 +2,10 @@
 mod retirement;
 use crate::{
     Settings,
-    routing::{Channels, Connection, NodeId, NodeKind, RackGraph},
+    routing::{
+        Channels, Connection, NodeId, NodeKind, RackGraph,
+        audio::{MASTER_WIRE_KEY, card_wire_key},
+    },
 };
 use crossbeam::channel::{Receiver, Sender, bounded};
 use nice_clap_host::{Binding, Entry, LiveAudio, LiveSession, LiveStatus};
@@ -453,6 +456,26 @@ pub fn junctions(graph: &RackGraph) -> Vec<Junction> {
             .unwrap_or_default()
     });
     found
+}
+
+/// The key under which the engine registers one wire's meter, trim and switch,
+/// shared by every place the rack talks to its own wire table — the setters, the
+/// build, and the canvas. A card owns two slots, one per side, next to each
+/// other; the capture node's output side (id `0`, the IN jack) and the rack's
+/// output jack — the master slot — are the two keys no card can hold, because
+/// the card ids the rack hands out stop far below the engine's bound.
+pub(crate) fn wire_slot_key(id: u64, side: bool) -> Option<u64> {
+    if id == MASTER_WIRE_KEY {
+        Some(MASTER_WIRE_KEY)
+    } else {
+        card_wire_key(id, side)
+    }
+}
+/// The gain a trim of `db` decodes to. One spelling of the dB law, because the
+/// white line on a meter, the number a preset saves and the gain the engine
+/// applies have to be the same three views of one number.
+pub(crate) fn linear_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
 }
 
 /// Turn a refused arrangement into the line the rack answers with. The card
@@ -2078,6 +2101,7 @@ impl Runtime {
                     self.wires.set_bypassed(card.id, self.bypassed(card.id.0));
                     self.wires.set_paused(card.id, self.paused(card.id.0));
                 }
+                self.restate_wires(&opening.action.cards);
                 audio.attach_processing_times(self.timings.clone(), rate);
                 match line {
                     Line::Rings(endpoints) => {
@@ -2208,18 +2232,24 @@ impl Runtime {
     pub(crate) fn trim(&self, id: u64, side: bool) -> Option<f32> {
         self.trims.get(&(id, side)).copied()
     }
-    /// Take ownership of a wire's trim. Every way a trim changes in the GUI —
-    /// a drag, a typed number, a value arriving from a saved file — goes
-    /// through the one place that writes the meter and the engine, and that
-    /// place calls this, so [`Runtime::persist_document`] needs to know nothing about
-    /// where a trim came from. A non-finite number is refused rather than
-    /// remembered: the engine already declines to apply one, and a `NaN`
-    /// written into the settings file would come back as a file the rack
-    /// cannot read.
+    /// Take ownership of a wire's trim — and write it where the sound is made.
+    /// Every way a trim moves goes through here: a drag, a click, a typed
+    /// number, a value arriving from a saved file or from an undo, and
+    /// [`Runtime::persist_document`] needs to know nothing about which one it
+    /// was. A non-finite number is refused rather than remembered: the engine
+    /// already declines to apply one, and a `NaN` written into the settings file
+    /// would come back as a file the rack cannot read.
     pub(crate) fn set_trim(&mut self, id: u64, side: bool, gain_db: f32) {
-        if gain_db.is_finite() {
-            self.trims
-                .insert((id, side), gain_db.clamp(-crate::TRIM_DB, crate::TRIM_DB));
+        if !gain_db.is_finite() {
+            return;
+        }
+        let gain_db = gain_db.clamp(-crate::TRIM_DB, crate::TRIM_DB);
+        self.trims.insert((id, side), gain_db);
+        // The engine's slot rides with the number, the way a pause's and a
+        // bypass's do: the drag is audible on the frame it happens, and a chain
+        // built later picks the same number up from [`Runtime::restate_wires`].
+        if let Some(key) = wire_slot_key(id, side) {
+            self.wires.set_gain(key, linear_gain(gain_db));
         }
     }
     /// Whether the rack remembers this wire as an open circuit. `false` means it
@@ -2234,12 +2264,49 @@ impl Runtime {
     /// undo are others — and [`Runtime::persist_document`] should not have to care which
     /// one moved it. Closing a wire takes its entry out again rather than
     /// recording a `false`, so the set stays a list of the cables actually
-    /// broken and a rack with nothing broken saves out as one.
+    /// broken and a rack with nothing broken saves out as one. The engine's slot
+    /// rides with it, as [`Runtime::set_trim`]'s does.
     pub(crate) fn set_open_circuit(&mut self, id: u64, side: bool, open: bool) {
         if open {
             self.open_circuits.insert((id, side));
         } else {
             self.open_circuits.remove(&(id, side));
+        }
+        if let Some(key) = wire_slot_key(id, side) {
+            self.wires.set_open(key, open);
+        }
+    }
+    /// Re-state the rack's whole gain staging on the engine's wire table: every
+    /// trim it holds and every cable it holds out, at the keys they are
+    /// registered under.
+    ///
+    /// The table comes back reset with each new chain — [`LiveAudio::attach_wire_levels`]
+    /// hands over a fresh set of slots, which is why a trim set while audio was
+    /// stopped used to need saying again — so this belongs at the build, beside
+    /// the bypasses and pauses that are restated there for the same reason. And
+    /// it belongs to the rack rather than to a window re-claiming its meters
+    /// every frame: a rack inside a host has no window, and the same ears.
+    ///
+    /// The rack's own two jacks ride the same table as its cards — the capture
+    /// node's output side carries the IN jack's trim, the master slot the OUT
+    /// jack's — so a rack that was saved with the input down and a cable out
+    /// comes back sounding saved, whoever asked for the chain.
+    fn restate_wires(&self, cards: &[Card]) {
+        for (id, side) in cards
+            .iter()
+            .flat_map(|card| [(card.id.0, false), (card.id.0, true)])
+            .chain([(0, true), (MASTER_WIRE_KEY, false)])
+        {
+            let Some(key) = wire_slot_key(id, side) else {
+                continue;
+            };
+            // A wire the rack holds no number for is a wire at unity, which is
+            // what its slot was born at; a break is a bool, so it is always
+            // worth saying, and saying `false` to a closed cable is the truth.
+            if let Some(db) = self.trim(id, side) {
+                self.wires.set_gain(key, linear_gain(db));
+            }
+            self.wires.set_open(key, self.open_circuit(id, side));
         }
     }
     /// The level a minimised meter has to reach to be drawn in colour, in dB.
@@ -2718,6 +2785,7 @@ impl Graph for GraphedDsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing::audio::INPUT_WIRE_KEY;
     fn endpoints() -> (
         Endpoints,
         rtrb::Producer<[f32; 2]>,
@@ -3481,6 +3549,47 @@ mod tests {
             runtime.document_preferences().input_width,
             Some(crate::Width::Stereo)
         );
+    }
+    /// A chain comes up wearing the rack's own gain staging, with no window
+    /// open to tell it to. Until now the canvas re-stated every trim and every
+    /// break on every frame it drew, which is an arrangement a rack inside a
+    /// host does not have: the saved input gain and the cable somebody pulled
+    /// would simply have been absent, quietly, for whoever hosted it.
+    #[test]
+    fn a_chain_comes_up_wearing_the_racks_own_gain_staging() {
+        let mut runtime = Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        });
+        // Set before any chain exists, which is the state a saved rack is in
+        // when its window opens: the numbers are the rack's, the slots are not.
+        runtime.set_trim(MASTER_WIRE_KEY, false, -6.0);
+        runtime.set_trim(0, true, 3.0);
+        runtime.set_open_circuit(0, true, true);
+        assert!(
+            runtime.wires.gain_of(INPUT_WIRE_KEY).is_none(),
+            "a rack with no chain has no wires to write to"
+        );
+        settle(&mut runtime);
+        assert!(runtime.audio_running());
+        assert_eq!(
+            runtime.wires.gain_of(MASTER_WIRE_KEY),
+            Some(linear_gain(-6.0)),
+            "the OUT jack's trim is on the chain that just went out"
+        );
+        assert_eq!(
+            runtime.wires.gain_of(INPUT_WIRE_KEY),
+            Some(linear_gain(3.0)),
+            "and so is the IN jack's"
+        );
+        assert!(
+            runtime.wires.open_of(INPUT_WIRE_KEY),
+            "a cable the rack holds out is still out after the chain is rebuilt"
+        );
+        // A live table is reached by the same setter on the spot, which is what
+        // makes a drag audible on the frame it happens.
+        runtime.set_open_circuit(0, true, false);
+        assert!(!runtime.wires.open_of(INPUT_WIRE_KEY));
     }
     /// A mono rack output on the graphed road gets the same mirrored frame
     /// the worker used to push: the backends' mono fold, `(l + r) * 0.5`,
