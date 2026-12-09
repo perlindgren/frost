@@ -174,6 +174,13 @@ fn a_control_chord_is_not_typing() {
 /// A naming field keeps the punctuation a file name holds — including the
 /// `+` and `-` a polled alphabet locked out — and declines what would turn
 /// a name into a path. Its letters follow the layout: `å` is a letter.
+///
+/// The space between the `+` and the `å` is the name's own — two words is the
+/// commonest preset name there is. Note what this harness cannot test: it
+/// hands the field the characters directly, so a backend that never heard the
+/// space bar would leave this test green. The windowed door that turns the
+/// press into that character is pinned over it, in
+/// `backend::app::a_press_types_its_character_and_the_space_bar_types_one_too`.
 #[test]
 fn a_name_field_keeps_what_a_file_name_holds() {
     let mut input = TextInput::default();

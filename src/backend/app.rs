@@ -1701,14 +1701,11 @@ impl<P: Process> ApplicationHandler for Frost<P> {
                     }
                     // Record what a press typed so shortcuts can follow the
                     // character of the user's layout instead of the
-                    // US-anchored physical position: the Swedish `+` key,
-                    // for one, reports the physical code of the US `-` key.
-                    // Only the first character of the press is kept —
-                    // shortcuts are single characters, and dead-key or IME
-                    // sequences start with the one the keycap shows.
+                    // US-anchored physical position. See [`typed_char`] for
+                    // what counts as a typed character, which is where the
+                    // space bar's fight with this door is told.
                     if event.state == ElementState::Pressed
-                        && let winit::keyboard::Key::Character(text) = &event.logical_key
-                        && let Some(ch) = text.chars().next()
+                        && let Some(ch) = typed_char(&event.logical_key)
                     {
                         self.typed.push((code, ch));
                     }
@@ -1974,6 +1971,38 @@ const DRAG_QUIET_MS: f64 = 250.0;
 /// be weighed on its own: `winit` hands out one dummy id and no other.
 fn drag_is_ours<Id: PartialEq>(moved: Option<(Id, f64)>, window_id: Id, now: f64) -> bool {
     moved.is_some_and(|(moved, at)| moved == window_id && now - at <= DRAG_QUIET_MS)
+}
+
+/// The character a key press typed: what a text field inserts, and what
+/// [`Context::char_down`] and [`Context::chars_held`] answer from.
+///
+/// Reading the typed character rather than polling a fixed alphabet is how a
+/// field follows the user's keyboard: the Swedish `+` reports the physical
+/// position of the US `-`, and `å` has no US position to report, so only the
+/// character a press typed can name either of them. winit spells those
+/// presses `Key::Character`.
+///
+/// The space bar is the one printable key it does not. winit carries the DOM
+/// key values, where the space bar's name is `Space` and its character is a
+/// separate fact, so on Windows the press arrives as `Key::Named(Space)` with
+/// no text attached — and a door that reads only spelled characters never
+/// hears it. That is not a theoretical gap: `char_down(' ')` has always been
+/// false in a windowed frost app, so no panel in this family could name a
+/// preset `Classic Rock`, one user found out at the naming field. So the
+/// named space is answered with the character it types — which is what every
+/// host's own text event already hands (see [`App::note_key_char`], where a
+/// DAW's baseview reports space as `" "`), and what the platforms whose key
+/// tables spell it out hand directly.
+///
+/// Only the first character of a press is kept: shortcuts are single
+/// characters, and a dead-key or IME sequence starts with the one the keycap
+/// shows.
+fn typed_char(key: &winit::keyboard::Key) -> Option<char> {
+    match key {
+        winit::keyboard::Key::Character(text) => text.chars().next(),
+        winit::keyboard::Key::Named(NamedKey::Space) => Some(' '),
+        _ => None,
+    }
 }
 
 /// How long a window's size must hold still before the engine corrects the
@@ -4996,5 +5025,48 @@ mod tests {
         assert!(!drag_is_ours(Some((EDITOR, 1_000.0)), RACK, 1_016.0));
         // And a window that has never reported a move at all is never judged.
         assert!(!drag_is_ours(None::<(u64, f64)>, RACK, 1_016.0));
+    }
+
+    /// The character each press types, as the door in front of the text
+    /// fields reads it.
+    ///
+    /// The fields' own tests feed themselves a keyboard — held keys and the
+    /// character each typed — and so they can only test what the engine
+    /// claims to have heard. That is how a space bar went missing from every
+    /// naming field in this family while those tests stayed green: the harness
+    /// handed the field a `(' ', Space)` the windowed backend never produced,
+    /// because winit reports the space bar as a *named* key on Windows. This
+    /// is the half of the seam nobody was holding.
+    #[test]
+    fn a_press_types_its_character_and_the_space_bar_types_one_too() {
+        use winit::keyboard::Key;
+        // Spelled characters pass straight through, layout and all.
+        assert_eq!(typed_char(&Key::Character("+".into())), Some('+'));
+        assert_eq!(typed_char(&Key::Character("å".into())), Some('å'));
+        assert_eq!(typed_char(&Key::Character("ab".into())), Some('a'));
+        // The named space types the space character, which is the only thing
+        // a field can insert: `accepts(InputKind::Name, ' ')` is already true,
+        // and a name's two words have to meet somewhere.
+        assert_eq!(typed_char(&Key::Named(NamedKey::Space)), Some(' '));
+        // The rest of the named keys command rather than type. A field that
+        // inserted these would hold a name nobody could have typed: Enter is
+        // the commit, Escape the way out, Tab the next widget.
+        for key in [
+            NamedKey::Enter,
+            NamedKey::Escape,
+            NamedKey::Tab,
+            NamedKey::Backspace,
+            NamedKey::ArrowLeft,
+        ] {
+            assert_eq!(typed_char(&Key::Named(key)), None, "{key:?} types nothing");
+        }
+        assert_eq!(
+            typed_char(&Key::Unidentified(winit::keyboard::NativeKey::Unidentified)),
+            None
+        );
+        // A dead key is a keypress waiting for its second half: the accent
+        // alone types nothing, and the composed character arrives on the next
+        // press as a spelled one.
+        assert_eq!(typed_char(&Key::Dead(Some('\u{301}'))), None);
     }
 }
