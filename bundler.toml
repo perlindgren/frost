@@ -28,3 +28,16 @@ name = "Nice Eq"
 
 [nice-gate]
 name = "Nice Gate"
+
+# The rack carries the display name like everyone else, and the same one the
+# plugin says of itself in `src/body.rs` (`Plugin::NAME`): a bundle named one
+# thing and a browser listing another is a host with two entries for one plugin.
+# Its bundle is the one a *host* is pointed at, which the other members are too —
+# `nice-rack-standalone`, the application, is a different package with no entry
+# here and gets its own release directory from `cargo xtask package-standalone`.
+# Having an entry here does not put the rack's bundle in a release archive:
+# `package-release` rewrites this package to the application and drops it from the
+# plugin list (`nice-tuner/xtask/src/release.rs`), so `Nice Rack.clap` is built
+# locally — by the rack's own tests, and by anyone who wants a rack inside a rack.
+[nice-rack]
+name = "Nice Rack"

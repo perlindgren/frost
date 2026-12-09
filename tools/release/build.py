@@ -121,9 +121,9 @@ def main():
         else:
             continue
         count += 1
-    # Eight plugins in two formats, plus nine standalone executables.
-    if count != 25:
-        raise RuntimeError(f'Expected 25 native binaries, inspected {count}')
+    # Nine plugins in two formats, plus ten standalone executables.
+    if count != 28:
+        raise RuntimeError(f'Expected 28 native binaries, inspected {count}')
     print('\n'.join(report), flush=True)
     check_windows_binaries(windows_binaries)
     archive = output / f'frost-nice-{target}.tar.gz'

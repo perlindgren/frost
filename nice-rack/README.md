@@ -3,8 +3,10 @@
 For the integrated Windows/Baseview changes and macOS/Windows test commands, see
 [the migration notes](../docs/rack-baseview-migration.md).
 
-A standalone frost application for an in-process CLAP audio-effects chain. The
-GUI flows left to right through serial stages, with parallel branches stacked
+An in-process CLAP audio-effects chain, in two bodies. The application is a
+standalone frost window for it; the same crate also builds one CLAP and one VST3
+that *are* a chain, so a DAW or another rack loads a rack the way it loads an echo.
+The GUI flows left to right through serial stages, with parallel branches stacked
 vertically. VST3 hosting remains a future step.
 
 ## Run
@@ -12,6 +14,20 @@ vertically. VST3 hosting remains a future step.
 ```sh
 cargo run -p nice-rack-standalone --release
 ```
+
+The chain as a plugin of its own takes the bundler, like every other member:
+
+```sh
+cargo xtask bundle nice-rack --release
+```
+
+That yields `target/bundled/Nice Rack.clap` and `Nice Rack.vst3` from the `cdylib`
+this crate builds beside its library. `tests/rack_clap.rs` loads that bundle by
+path: it asks which layouts the rack advertises, plays blocks on a worker thread
+while the main thread pumps, and checks that an empty rack is a wire the host can
+hear, that a chain comes back down when the host stops, and that the state a host
+keeps is the rack's own picture, worn again by the next instance. The bundle opens
+no editor yet, for the reason at the top of [src/body.rs](src/body.rs).
 
 This branch continues the in-process baseline. The macOS threading measurements
 and isolation limitations are recorded in
@@ -168,8 +184,10 @@ requiring timer/FD host extensions need further integration. Native editor
 placement still needs desktop verification.
 
 Separate rack document files, instruments/MIDI and sidechains remain future work.
-The shared hosting adapter can be reused by a future rack plugin, but this build
-only wires editor-window events through the standalone frost event loop.
+The shared hosting adapter is reused by the rack's own plugin body (`src/body.rs`),
+which runs a chain of cards on the host's clock; what it does not do is open the
+canvas, so editor-window events still arrive only through the standalone frost
+event loop.
 
 ## Shutdown and recovery
 

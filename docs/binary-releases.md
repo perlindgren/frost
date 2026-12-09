@@ -1,6 +1,6 @@
 # Nice binary downloads
 
-Each platform archive contains eight CLAP plugins, eight VST3 plugins, nine standalone
+Each platform archive contains nine CLAP plugins, nine VST3 plugins, ten standalone
 executables (including Nice Rack), and the accompanying licence and attribution
 files. NAM models and cabinet impulse responses are not included. The games are
 not part of these downloads. No Rust installation is needed to use the binaries.
@@ -36,6 +36,9 @@ archive utility that supports `.tar.gz` also works. Keep the supplied notices.
 Copy bundles from `plugins/` into your host's CLAP/VST3 search locations and ask
 the host to rescan. Run the desired executable in `standalone/` for standalone
 use. Nice Rack hosts CLAP plugins; select the extracted CLAP bundles in the rack.
+The rack's own bundle is not in `plugins/`: the release takes the rack as an
+application, so a rack inside a rack means building `Nice Rack.clap` with
+`cargo xtask bundle nice-rack --release` and dropping that in the rack's window.
 Configure your input/output devices in each standalone application's settings.
 
 On macOS these are executable files, not Finder `.app` bundles. They can be

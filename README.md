@@ -79,7 +79,7 @@ Several at once takes `-p` per package, there being no `all`:
 RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo xtask bundle \
   -p nice-tuner -p nice-nam -p nice-wah -p nice-phase \
   -p nice-pi-face -p nice-echo \
-  -p nice-dist -p nice-eq -p nice-gate --release
+  -p nice-dist -p nice-eq -p nice-gate -p nice-rack --release
 ```
 
 Bundles land in `target/bundled/` under the display name from
@@ -159,6 +159,19 @@ its own code generation with it. It also wants no plugin path and no scan
 directory, because cards arrive by drag and drop — drop a `Nice Echo.clap` out of
 `target/bundled/` onto the window. [nice-rack/README.md](nice-rack/README.md) is
 about the view, the routing and the editors.
+
+The chain is a plugin as well, which is how a rack comes to carry a rack:
+
+```powershell
+$env:RUSTFLAGS="-Ctarget-cpu=x86-64-v3"; cargo xtask bundle nice-rack --release
+```
+
+That is `target/bundled/Nice Rack.clap` and `Nice Rack.vst3`, the files a DAW — or
+another rack — is pointed at. A fresh instance is the empty rack, straight through,
+and wears back the chain its host saved with it. Its window is empty until the
+canvas can borrow a runtime from a host instead of owning one, so a hosted rack is
+edited from the outside and heard from the inside. Release archives carry the rack
+as an application only, as [docs/binary-releases.md](docs/binary-releases.md) says.
 
 ## Repository hooks
 
