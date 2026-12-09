@@ -480,6 +480,7 @@ impl Canvas {
     pub fn paint(
         &self,
         ui: &mut RackUi,
+        rack: &mut Runtime,
         ctx: &mut Context,
         input: PaintInput,
         marks: &[WidthMark],
@@ -511,12 +512,12 @@ impl Canvas {
                     .flatten()
             });
             if let Some((id, side)) = owner {
-                ui.toggle_wire(id.0, side);
+                ui.toggle_wire(rack, id.0, side);
             }
         }
-        let mut gaps = self.gaps(|id, side| ui.wire_open(id, side));
+        let mut gaps = self.gaps(|id, side| ui.wire_open(&*rack, id, side));
         for slot in &self.frame.slots {
-            if ui.runtime.bypassed(slot.id.0) {
+            if rack.bypassed(slot.id.0) {
                 gaps.push(WireGap {
                     start: wire_box_x(slot.x, false),
                     end: slot.x - CARD_WIDTH / 2.0,
@@ -554,7 +555,7 @@ impl Canvas {
             }
         }
         for slot in &self.frame.slots {
-            if ui.runtime.bypassed(slot.id.0) {
+            if rack.bypassed(slot.id.0) {
                 continue;
             }
             for side in [false, true] {
@@ -566,7 +567,7 @@ impl Canvas {
                         .entry(key)
                         .or_insert_with(|| new_wire_meter(0.0, now()));
                     meter.open = !meter.open;
-                    ui.acknowledge_clip(MeterPos::Wire(slot.id.0, side));
+                    ui.acknowledge_clip(rack, MeterPos::Wire(slot.id.0, side));
                 }
                 ctx.rectangle(
                     x,

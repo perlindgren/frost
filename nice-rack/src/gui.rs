@@ -139,7 +139,15 @@ struct RackUi {
     /// `FROST_PROFILE` names: the editor windows live in the idle hook, which
     /// is outside the frame frost times.
     host_profile: Option<host_profile::HostProfile>,
-    runtime: Runtime,
+    /// The rack, held the way a plugin body holds it: one rack, one thread, and a
+    /// frame that has to *ask* for it. This used to be a `Runtime` owned outright,
+    /// which was true as long as the canvas was the only thing that ever had one.
+    /// It is not the only thing now — a rack standing inside a host keeps its rack
+    /// in the body that was instantiated there — and the two cannot own one between
+    /// them. So the canvas holds a handle and opens a [`Main::frame`] when it wants
+    /// to walk the cards, and a frame that cannot have the rack draws nothing and
+    /// waits for the next beat. Which frames those are is stated on each hook.
+    rack: crate::body::Main,
     loader: Loader,
     font: Arc<[u8]>,
     icons: Arc<[u8]>,
@@ -2404,7 +2412,7 @@ pub fn run(
         ui_occluded: false,
         drop_cache: None,
         host_profile: host_profile::HostProfile::from_env(),
-        runtime,
+        rack: crate::body::Main::new(runtime),
         loader: Box::new(loader),
         font,
         icons,
@@ -2479,7 +2487,12 @@ pub fn run(
 impl RackUi {
     /// Compute semantic equivalence only when the graph or dragged ID changes;
     /// pointer movement and scrolling reuse the cached target identities.
-    fn canonical_drop(&mut self, target: Option<Target>, moving: Option<NodeId>) -> Option<Target> {
+    fn canonical_drop(
+        &mut self,
+        rack: &mut Runtime,
+        target: Option<Target>,
+        moving: Option<NodeId>,
+    ) -> Option<Target> {
         let target = target?;
         // A rack end is not a card, so there is no roster to judge it
         // against: the empty rack's wire has exactly one answer and it is the
@@ -2487,7 +2500,7 @@ impl RackUi {
         if target.card == INPUT_JACK || target.card.0 == MASTER_WIRE_KEY {
             return Some(target);
         }
-        let root = crate::runtime::flow(&self.runtime.cards).ok()?;
+        let root = crate::runtime::flow(&rack.cards).ok()?;
         let moving = moving.map(|id| id.0);
         if self
             .drop_cache
@@ -2503,9 +2516,9 @@ impl RackUi {
         }
         self.drop_cache.as_ref()?.targets.canonical(target)
     }
-    fn add(&mut self, choosing: Choosing, index: usize) {
-        if self.runtime.cards.len() >= 64 {
-            self.runtime.message = "The first rack version supports at most 64 plugins".into();
+    fn add(&mut self, rack: &mut Runtime, choosing: Choosing, index: usize) {
+        if rack.cards.len() >= 64 {
+            rack.message = "The first rack version supports at most 64 plugins".into();
             return;
         }
         let descriptor = &choosing.descriptors[index];
@@ -2525,18 +2538,18 @@ impl RackUi {
                 // down to a mono lane wearing mono.
                 self.next_id += 2;
                 let id = card.id;
-                let mut cards = self.runtime.cards.clone();
+                let mut cards = rack.cards.clone();
                 cards.push(card);
                 let seated = match choosing.placement {
                     Some(target) => crate::runtime::arrange(cards, id, target),
                     None => Ok(cards),
                 };
                 match seated {
-                    Ok(cards) => self.seat(cards),
-                    Err(error) => self.runtime.message = error,
+                    Ok(cards) => self.seat(rack, cards),
+                    Err(error) => rack.message = error,
                 }
             }
-            Err(error) => self.runtime.message = error,
+            Err(error) => rack.message = error,
         }
     }
     /// Puts an arrangement in the rack once the graph has agreed to run it.
@@ -2547,12 +2560,12 @@ impl RackUi {
     /// its own sentence with the offending card's name in it and the rack keeps
     /// the arrangement it already had — a refused gesture never leaves a card
     /// sitting in the rack with nothing to hook to it.
-    fn seat(&mut self, cards: Vec<Card>) {
-        let route = self.runtime.route();
+    fn seat(&mut self, rack: &mut Runtime, cards: Vec<Card>) {
+        let route = rack.route();
         let wired = crate::runtime::refuse(crate::runtime::chain(&cards, route), &cards);
         match wired {
-            Ok(_) => self.edit(cards),
-            Err(error) => self.runtime.message = error,
+            Ok(_) => self.edit(rack, cards),
+            Err(error) => rack.message = error,
         }
     }
     /// Writes a wire's trim wherever that trim lives: the meter's own copy,
@@ -2564,22 +2577,22 @@ impl RackUi {
     /// readout shows a single value and this is what makes it true. The dB→linear
     /// conversion is the one the tick loop uses, so the two paths can never
     /// drift apart.
-    fn set_trim(&mut self, id: u64, side: bool, gain_db: f32) {
-        self.maybe_depart();
+    fn set_trim(&mut self, rack: &mut Runtime, id: u64, side: bool, gain_db: f32) {
+        self.maybe_depart(rack);
         // Read first, then write: a step is the pair, and the value being
         // replaced is the half that no longer exists by the time the write is
         // done. A trim the rack never held for this wire starts at unity,
         // which is what the meter is born at and what the saved rack says.
-        let from = self.runtime.trim(id, side).unwrap_or_default();
+        let from = rack.trim(id, side).unwrap_or_default();
         if let Some(wire) = self.wire_meters.get_mut(&(id, side)) {
             wire.gain_db = gain_db;
         }
         // The rack owns the number and the engine's slot it lands on; the
         // canvas keeps only its own mirror, which is what the white line and the
         // typed number are drawn from.
-        self.runtime.set_trim(id, side, gain_db);
+        rack.set_trim(id, side, gain_db);
         let step = crate::history::RackStep::Trim {
-            name: self.owner_name(id),
+            name: self.owner_name(rack, id),
             id,
             side,
             from,
@@ -2597,15 +2610,15 @@ impl RackUi {
     /// keeps measuring what arrives at it, so a card that is switched off still
     /// reads as alive, which is the whole difference between a wire that is
     /// unplugged and an amplifier that is turned down.
-    fn set_open_circuit(&mut self, id: u64, side: bool, open: bool) {
-        self.maybe_depart();
-        let from = self.runtime.open_circuit(id, side);
+    fn set_open_circuit(&mut self, rack: &mut Runtime, id: u64, side: bool, open: bool) {
+        self.maybe_depart(rack);
+        let from = rack.open_circuit(id, side);
         if let Some(wire) = self.wire_meters.get_mut(&(id, side)) {
             wire.open_circuit = open;
         }
-        self.runtime.set_open_circuit(id, side, open);
+        rack.set_open_circuit(id, side, open);
         let step = crate::history::RackStep::Circuit {
-            name: self.owner_name(id),
+            name: self.owner_name(rack, id),
             id,
             side,
             from,
@@ -2634,15 +2647,14 @@ impl RackUi {
     /// in the trim and switch maps, and its wire's step keeps the name of
     /// whatever the rack can still see, so the line the history shows is never
     /// empty even when it has to be vague.
-    fn owner_name(&self, id: u64) -> String {
+    fn owner_name(&self, rack: &Runtime, id: u64) -> String {
         if id == MASTER_WIRE_KEY {
             return "Output".into();
         }
         if id == INPUT_JACK.0 {
             return "Input".into();
         }
-        self.runtime
-            .cards
+        rack.cards
             .iter()
             .find(|card| card.id.0 == id)
             .map(|card| short(&card.name, 20))
@@ -2656,10 +2668,10 @@ impl RackUi {
     /// a yes is worth a step, since a step the rack refused would put something
     /// in the history that never happened — and the operator would meet it on
     /// the first Ctrl-Z, which is exactly when a history has to be true.
-    fn edit(&mut self, cards: Vec<Card>) {
-        self.maybe_depart();
-        let before = self.runtime.cards.clone();
-        if !self.runtime.edit(cards.clone()) {
+    fn edit(&mut self, rack: &mut Runtime, cards: Vec<Card>) {
+        self.maybe_depart(rack);
+        let before = rack.cards.clone();
+        if !rack.edit(cards.clone()) {
             return;
         }
         let step = crate::history::RackStep::Roster {
@@ -2680,7 +2692,12 @@ impl RackUi {
     /// roster the plugins or the jacks refuse is refused outright, with the
     /// reason in the message line and the rack untouched. A load is never
     /// half-worn.
-    fn wear_preset(&mut self, name: Option<String>, payload: nice_common::presets::Payload) {
+    fn wear_preset(
+        &mut self,
+        rack: &mut Runtime,
+        name: Option<String>,
+        payload: nice_common::presets::Payload,
+    ) {
         use nice_common::presets::Payload;
         // Whether the picture arrives in a tongue this rack can wear at
         // all: a slot saved by a parameter panel is not this rack's picture
@@ -2701,7 +2718,7 @@ impl RackUi {
         let picture = match picture {
             Ok(picture) => picture,
             Err(error) => {
-                self.runtime.message = format!("Could not read that preset: {error}");
+                rack.message = format!("Could not read that preset: {error}");
                 return;
             }
         };
@@ -2713,7 +2730,7 @@ impl RackUi {
             .clone()
             .filter(|_| readable)
             .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
-        if !self.don(Some(stored), &picture) {
+        if !self.don(rack, Some(stored), &picture) {
             return;
         }
         self.history = Default::default();
@@ -2725,7 +2742,7 @@ impl RackUi {
             // picture simply was not this rack's to wear.
             _ => "Loaded the default picture".to_owned(),
         };
-        self.runtime.message = news;
+        rack.message = news;
     }
     /// Put a read picture on the rack: the roster built through this window's
     /// loader, then [`Runtime::wear_picture`] — the rack taking its own roster,
@@ -2738,15 +2755,20 @@ impl RackUi {
     /// worn when this is only the rack stepping between two pictures. A
     /// roster that cannot be built or wired leaves the rack untouched and
     /// says why.
-    fn don(&mut self, name: Option<String>, picture: &crate::RackPreferences) -> bool {
+    fn don(
+        &mut self,
+        rack: &mut Runtime,
+        name: Option<String>,
+        picture: &crate::RackPreferences,
+    ) -> bool {
         let roster = match crate::runtime::roster(picture, &mut self.loader) {
             Ok(built) => built,
             Err(error) => {
-                self.runtime.message = error;
+                rack.message = error;
                 return false;
             }
         };
-        if !self.runtime.wear_picture(name, roster, picture) {
+        if !rack.wear_picture(name, roster, picture) {
             return false;
         }
         // Ids are never handed out twice, so the rack's own next number
@@ -2822,8 +2844,12 @@ impl RackUi {
     /// Read at each mouth rather than once per frame: the frame is still
     /// writing messages by the time it draws, and the mouth that speaks last
     /// owes the listener the newest word.
-    fn said(&self) -> Option<&str> {
-        (!self.runtime.message.is_empty()).then_some(self.runtime.message.as_str())
+    ///
+    /// This is the rack's own word, not the canvas's: it reads the runtime and nothing
+    /// else, which is why it is asked of the rack rather than of the frame that happens
+    /// to be looking.
+    fn said(rack: &Runtime) -> Option<&str> {
+        (!rack.message.is_empty()).then_some(rack.message.as_str())
     }
     /// Put a remembered document back on the rack: the same door a load
     /// walks — the roster and every value through the rack — without the load's
@@ -2831,14 +2857,14 @@ impl RackUi {
     /// eat it, and the rack keeps wearing the name it wore, because an excursion
     /// is not a rename. A picture that will not build or wire says so, and the
     /// rack stays as it was.
-    fn wear_document(&mut self, text: String) {
+    fn wear_document(&mut self, rack: &mut Runtime, text: String) {
         match ron::from_str::<crate::RackPreferences>(&text) {
             Ok(picture) => {
-                let worn = self.runtime.preset_name.clone();
-                self.don(worn, &picture);
+                let worn = rack.preset_name.clone();
+                self.don(rack, worn, &picture);
             }
             Err(error) => {
-                self.runtime.message = format!("Could not read that picture: {error}");
+                rack.message = format!("Could not read that picture: {error}");
             }
         }
     }
@@ -2851,13 +2877,13 @@ impl RackUi {
     /// that picture, which the comparison keeps on its own side of the
     /// step. Every gesture door calls this before it writes; the replay
     /// flag answers for the doors a load or the history walks through.
-    fn maybe_depart(&mut self) {
+    fn maybe_depart(&mut self, rack: &mut Runtime) {
         if self.replaying || self.compare.anchored() {
             return;
         }
-        let abandoned = self.runtime.document_text();
+        let abandoned = rack.document_text();
         self.compare.replaced(
-            self.runtime.preset_name.clone(),
+            rack.preset_name.clone(),
             nice_common::presets::Payload::Text(abandoned),
         );
     }
@@ -2871,6 +2897,7 @@ impl RackUi {
     /// a trim or a switch always lands.
     fn replay(
         &mut self,
+        rack: &mut Runtime,
         step: &crate::history::RackStep,
         direction: crate::history::Direction,
     ) -> bool {
@@ -2878,7 +2905,7 @@ impl RackUi {
         // Recording is off for the whole of this: see `record`.
         let was = std::mem::replace(&mut self.replaying, true);
         let taken = match step {
-            crate::history::RackStep::Roster { before, after } => self.runtime.edit(
+            crate::history::RackStep::Roster { before, after } => rack.edit(
                 match direction {
                     Direction::Undo => before,
                     Direction::Redo => after,
@@ -2889,6 +2916,7 @@ impl RackUi {
                 id, side, from, to, ..
             } => {
                 self.set_trim(
+                    rack,
                     *id,
                     *side,
                     match direction {
@@ -2902,6 +2930,7 @@ impl RackUi {
                 id, side, from, to, ..
             } => {
                 self.set_open_circuit(
+                    rack,
                     *id,
                     *side,
                     match direction {
@@ -2913,6 +2942,7 @@ impl RackUi {
             }
             crate::history::RackStep::Bypass { id, from, to, .. } => {
                 self.set_bypass(
+                    rack,
                     *id,
                     match direction {
                         Direction::Undo => *from,
@@ -2923,6 +2953,7 @@ impl RackUi {
             }
             crate::history::RackStep::Pause { id, from, to, .. } => {
                 self.set_pause(
+                    rack,
                     *id,
                     match direction {
                         Direction::Undo => *from,
@@ -3008,7 +3039,7 @@ impl RackUi {
     /// ordinary undo of a text field and must stay that way — the settings
     /// page, the plugin picker, and a card mid-drag, which is itself a roster
     /// edit in progress and would undo the wrong thing.
-    fn apply_history(&mut self, direction: crate::history::Direction) {
+    fn apply_history(&mut self, rack: &mut Runtime, direction: crate::history::Direction) {
         if self.gain_input.focused()
             || self.settings_page
             || self.choosing.is_some()
@@ -3028,17 +3059,17 @@ impl RackUi {
         if empty {
             // The rack says so instead of saying nothing, because the operator
             // pressed a key and is entitled to know whether it was heard.
-            self.runtime.message = match direction {
+            rack.message = match direction {
                 Direction::Undo => "Nothing left to undo".into(),
                 Direction::Redo => "Nothing to redo".into(),
             };
             return;
         }
-        if self.runtime.busy() {
+        if rack.busy() {
             // The engine is still stopping, rebuilding or starting from the
             // last edit, and `Runtime::edit` would drop this one on the floor.
             // Saying so beats looking as though the keystroke was lost.
-            self.runtime.message = "The rack is still settling — try that again".into();
+            rack.message = "The rack is still settling — try that again".into();
             return;
         }
         let step = match direction {
@@ -3050,39 +3081,39 @@ impl RackUi {
         };
         let step = step.clone();
         let label = step.label();
-        if !self.replay(&step, direction) {
+        if !self.replay(rack, &step, direction) {
             // The rack said no and said why; the step stays where it was,
             // because nothing moved.
             return;
         }
         self.history.commit(direction);
-        self.runtime.message = format!("{} — {label}", direction.word());
+        rack.message = format!("{} — {label}", direction.word());
     }
     /// Whether the switch on one wire stands open. The meter is asked rather
     /// than the record, because the meter is what the gap and the amber stub are
     /// drawn from: the two have to agree on the same frame, and a wire on the
     /// canvas has had its meter since the frame its card appeared.
-    fn wire_open(&self, id: u64, side: bool) -> bool {
-        !self.runtime.bypassed(id)
+    fn wire_open(&self, rack: &Runtime, id: u64, side: bool) -> bool {
+        !rack.bypassed(id)
             && self
                 .wire_meters
                 .get(&(id, side))
                 .is_some_and(|wire| wire.open_circuit)
     }
-    fn toggle_pause(&mut self, id: u64) {
-        let paused = !self.runtime.paused(id);
-        self.set_pause(id, paused);
+    fn toggle_pause(&mut self, rack: &mut Runtime, id: u64) {
+        let paused = !rack.paused(id);
+        self.set_pause(rack, id, paused);
     }
     /// Pause or resume one card, and write the change to the history. The
     /// toggle is the operator's gesture and this is the act, which is what
     /// lets an undo arrive at the same place a click does: pausing the card
     /// that is already paused is not a thing that happened, and both paths
     /// know that here rather than in two places.
-    fn set_pause(&mut self, id: u64, paused: bool) {
-        self.maybe_depart();
+    fn set_pause(&mut self, rack: &mut Runtime, id: u64, paused: bool) {
+        self.maybe_depart(rack);
         self.gain_click = GainClick::default();
-        let was = self.runtime.paused(id);
-        self.runtime.set_paused(id, paused);
+        let was = rack.paused(id);
+        rack.set_paused(id, paused);
         if self.gain_drag.is_some_and(|(card, _, _)| card == id) {
             self.gain_drag = None;
         }
@@ -3091,13 +3122,13 @@ impl RackUi {
             self.gain_input.set_focus(false);
         }
         if paused
-            && !self.runtime.bypassed(id)
+            && !rack.bypassed(id)
             && let Some(meter) = self.wire_meters.get_mut(&(id, true))
         {
             meter.restart(now());
         }
-        self.runtime.message = if paused {
-            if self.runtime.bypassed(id) {
+        rack.message = if paused {
+            if rack.bypassed(id) {
                 "Plugin paused; dry bypass remains active"
             } else {
                 "Plugin paused: output muted"
@@ -3107,24 +3138,24 @@ impl RackUi {
         }
         .into();
         let step = crate::history::RackStep::Pause {
-            name: self.owner_name(id),
+            name: self.owner_name(rack, id),
             id,
             from: was,
             to: paused,
         };
         self.record(step);
     }
-    fn toggle_bypass(&mut self, id: u64) {
-        let bypassed = !self.runtime.bypassed(id);
-        self.set_bypass(id, bypassed);
+    fn toggle_bypass(&mut self, rack: &mut Runtime, id: u64) {
+        let bypassed = !rack.bypassed(id);
+        self.set_bypass(rack, id, bypassed);
     }
     /// Bypass or restore one card, and write the change to the history. See
     /// `set_pause` for why the toggle and the act are two functions.
-    fn set_bypass(&mut self, id: u64, bypassed: bool) {
-        self.maybe_depart();
+    fn set_bypass(&mut self, rack: &mut Runtime, id: u64, bypassed: bool) {
+        self.maybe_depart(rack);
         self.gain_click = GainClick::default();
-        let was = self.runtime.bypassed(id);
-        self.runtime.set_bypassed(id, bypassed);
+        let was = rack.bypassed(id);
+        rack.set_bypassed(id, bypassed);
         if bypassed {
             for side in [false, true] {
                 if let Some(meter) = self.wire_meters.get_mut(&(id, side)) {
@@ -3139,14 +3170,14 @@ impl RackUi {
                 self.gain_input.set_focus(false);
             }
         }
-        self.runtime.message = if bypassed {
+        rack.message = if bypassed {
             "Card bypassed: unity dry signal"
         } else {
             "Card enabled"
         }
         .into();
         let step = crate::history::RackStep::Bypass {
-            name: self.owner_name(id),
+            name: self.owner_name(rack, id),
             id,
             from: was,
             to: bypassed,
@@ -3158,13 +3189,13 @@ impl RackUi {
     /// connector between two meters, a card's own short run, the head feed from
     /// `IN`, the run into `OUT`, the stub box — so they cannot answer with
     /// different words, or worse, different states.
-    fn toggle_wire(&mut self, id: u64, side: bool) {
-        let open = !self.wire_open(id, side);
-        self.set_open_circuit(id, side, open);
+    fn toggle_wire(&mut self, rack: &mut Runtime, id: u64, side: bool) {
+        let open = !self.wire_open(rack, id, side);
+        self.set_open_circuit(rack, id, side, open);
         // The master's run into `OUT` names itself: no card stands behind
         // it, and the words say what falls silent.
         if id == MASTER_WIRE_KEY {
-            self.runtime.message = if open {
+            rack.message = if open {
                 "Output wire is open — the rack falls silent".into()
             } else {
                 "Output wire is closed again — sound reaches the jack".into()
@@ -3174,12 +3205,12 @@ impl RackUi {
         // Named by the card it hangs on, since that is what an operator is
         // looking at when they reach for a wire. A card that has just been
         // removed leaves the line alone: there is nothing left to point at.
-        let Some(card) = self.runtime.cards.iter().find(|card| card.id.0 == id) else {
+        let Some(card) = rack.cards.iter().find(|card| card.id.0 == id) else {
             return;
         };
         let name = short(&card.name, 20);
         let side = if side { "output" } else { "input" };
-        self.runtime.message = if open {
+        rack.message = if open {
             format!("{name} {side} wire is open — nothing passes it")
         } else {
             format!("{name} {side} wire is closed again")
@@ -3201,8 +3232,8 @@ impl RackUi {
     /// point on the chain now says *this report is retired from here on*;
     /// what it cannot retire is the signal — a clip that is still live
     /// re-latches every meter the click cleared, immediately and honestly.
-    fn acknowledge_clip(&mut self, clicked: MeterPos) {
-        let covered = acknowledged(clicked, &groups(&self.runtime.cards));
+    fn acknowledge_clip(&mut self, rack: &mut Runtime, clicked: MeterPos) {
+        let covered = acknowledged(clicked, &groups(&rack.cards));
         for pos in covered {
             match pos {
                 MeterPos::MasterIn => self.input.clear_clip(),
@@ -3224,8 +3255,8 @@ impl RackUi {
     /// card for — a meter outliving its card — reads as whichever end that
     /// stub hangs off, which only ever keeps a gone meter's last lanes
     /// decaying in the right shape.
-    fn wire_lanes(&self, id: u64, side: bool) -> usize {
-        let route = self.runtime.route();
+    fn wire_lanes(&self, rack: &Runtime, id: u64, side: bool) -> usize {
+        let route = rack.route();
         if id == MASTER_WIRE_KEY {
             return route.output.count().clamp(1, 2);
         }
@@ -3234,22 +3265,18 @@ impl RackUi {
         if id == INPUT_JACK.0 {
             return route.input.count().clamp(1, 2);
         }
-        self.runtime
-            .cards
-            .iter()
-            .find(|card| card.id.0 == id)
-            .map_or_else(
-                || {
-                    if side { route.output } else { route.input }
-                        .count()
-                        .clamp(1, 2)
-                },
-                |card| {
-                    if side { card.outputs } else { card.inputs }
-                        .count()
-                        .clamp(1, 2)
-                },
-            )
+        rack.cards.iter().find(|card| card.id.0 == id).map_or_else(
+            || {
+                if side { route.output } else { route.input }
+                    .count()
+                    .clamp(1, 2)
+            },
+            |card| {
+                if side { card.outputs } else { card.inputs }
+                    .count()
+                    .clamp(1, 2)
+            },
+        )
     }
     /// The corner readout and the vertical meter of one wire slot, drawn at
     /// pre-computed geometry: `track` is the meter column's centre and
@@ -3259,6 +3286,7 @@ impl RackUi {
     #[allow(clippy::too_many_arguments)]
     fn paint_wire_meter(
         &mut self,
+        rack: &mut Runtime,
         ctx: &mut Context,
         dt: f32,
         mouse: Option<[f32; 2]>,
@@ -3282,8 +3310,7 @@ impl RackUi {
         // applying, which is the same number.
         let wire = self.wire_meters.get(&(id, side));
         let key = wire_slot_key(id, side);
-        let (gain_db, clip) =
-            corner_reading(wire, key.and_then(|key| self.runtime.wires.gain_of(key)));
+        let (gain_db, clip) = corner_reading(wire, key.and_then(|key| rack.wires.gain_of(key)));
         let open = wire.is_some_and(|meter| meter.open);
         // Only an open meter draws a track, and an open meter always
         // has an entry, so the defaults below are never read; −120 dB is
@@ -3292,7 +3319,7 @@ impl RackUi {
         // channel, the way its wiring draws two lines — so what is
         // carried down is the pair of lane readings, not one folded
         // number.
-        let lanes = self.wire_lanes(id, side);
+        let lanes = self.wire_lanes(rack, id, side);
         let lane_readings: [(f32, f32, bool); 2] =
             wire.map_or([(-120.0, -120.0, false); 2], |meter| {
                 std::array::from_fn(|lane: usize| {
@@ -3447,11 +3474,11 @@ impl RackUi {
                     // wanted.
                     match parse_gain(&draft) {
                         Some(db) => {
-                            self.set_trim(id, side, db);
+                            self.set_trim(rack, id, side, db);
                             self.gain_edit = None;
                             self.gain_input.set_focus(false);
                         }
-                        None => self.runtime.message = "Type a dB number".to_string(),
+                        None => rack.message = "Type a dB number".to_string(),
                     }
                 }
             }
@@ -3489,7 +3516,7 @@ impl RackUi {
             // deliberately not: it is where the operator goes to look
             // at the trim, and the clip should still be there when
             // they arrive.
-            self.acknowledge_clip(MeterPos::Wire(id, side));
+            self.acknowledge_clip(rack, MeterPos::Wire(id, side));
         }
         let hovered = dragging || hit(mouse, track[0], track[1], 4.5, TRACK_HALF);
         // The vertical meter carries the card's full height and
@@ -3604,21 +3631,27 @@ impl Process for RackUi {
     }
     fn native_about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
         self.ui_load.poll();
-        let t_service = host_profile::millis();
-        self.windows.service(event_loop, &mut self.runtime);
-        let t_capture = host_profile::millis();
-        self.windows.capture(&mut self.runtime);
-        let t_tick = host_profile::millis();
-        self.runtime.tick();
-        let t_end = host_profile::millis();
-        if let Some(profile) = self.host_profile.as_mut() {
-            profile.note(host_profile::SERVICE, t_capture - t_service, t_end);
-            profile.note(host_profile::CAPTURE, t_tick - t_capture, t_end);
-            profile.note(host_profile::TICK, t_end - t_tick, t_end);
-        }
-        if self.runtime.closing && self.runtime.stopped() {
-            event_loop.exit();
-        }
+        // The rack's own business — the card editors' messages, the byte-states the
+        // operator is changing in them, the chain this rack is being asked to build —
+        // runs on the beat before the loop sleeps, which is where it has always run:
+        // outside the frame frost times, so none of it is charged to a drawing.
+        self.on_beat(|ui, rack| {
+            let t_service = host_profile::millis();
+            ui.windows.service(event_loop, rack);
+            let t_capture = host_profile::millis();
+            ui.windows.capture(rack);
+            let t_tick = host_profile::millis();
+            rack.tick();
+            let t_end = host_profile::millis();
+            if let Some(profile) = ui.host_profile.as_mut() {
+                profile.note(host_profile::SERVICE, t_capture - t_service, t_end);
+                profile.note(host_profile::CAPTURE, t_tick - t_capture, t_end);
+                profile.note(host_profile::TICK, t_end - t_tick, t_end);
+            }
+            if rack.closing && rack.stopped() {
+                event_loop.exit();
+            }
+        });
     }
     fn native_window_event(
         &mut self,
@@ -3633,7 +3666,13 @@ impl Process for RackUi {
             self.ui_load.rendering(!*occluded);
         }
         let t_event = host_profile::millis();
-        let handled = self.windows.event(id, event, &mut self.runtime);
+        // A card editor's message names the card, and answering it means reading and
+        // writing that plugin through the rack. A beat that cannot have the rack
+        // answers nothing: the message stays where the window manager keeps it, and
+        // the next one arrives with a beat of its own.
+        let handled = self
+            .on_beat(|ui, rack| ui.windows.event(id, event, rack))
+            .unwrap_or(false);
         if let Some(profile) = self.host_profile.as_mut() {
             profile.note(
                 host_profile::EVENT,
@@ -3652,7 +3691,7 @@ impl Process for RackUi {
         }
         if matches!(event, winit::event::WindowEvent::CloseRequested) {
             // Shutdown must also complete while hidden, without a draw frame.
-            self.runtime.close();
+            self.on_beat(|_, rack| rack.close());
             return true;
         }
         if matches!(event, winit::event::WindowEvent::Focused(false)) {
@@ -3683,10 +3722,48 @@ impl Process for RackUi {
                 captured: false,
             });
         } else {
-            self.runtime.message = "Too many queued files; drop them in smaller groups".into();
+            // The refusal is the rack's sentence to say, so it waits for the rack;
+            // the files themselves are already queued and will be read by whichever
+            // frame next has the rack to walk.
+            self.on_beat(|_, rack| {
+                rack.message = "Too many queued files; drop them in smaller groups".into();
+            });
         }
     }
     fn process(&mut self, ctx: &mut Context, dt: f32) {
+        // A frame is drawn with the rack or not at all. Everything a frame draws reads
+        // cards, wires, meters and trims, so a frame that could not have the rack would
+        // paint a rack it has no right to describe; it draws nothing and frost asks
+        // again. That is a standing offer, not a wait: the beat that comes back is the
+        // one the window is already on, and a rack whose body is mid-`flush` is a rack
+        // this canvas will catch on the next beat.
+        self.on_beat(|ui, rack| ui.draw_frame(rack, ctx, dt));
+    }
+}
+
+impl RackUi {
+    /// The rack for the length of one beat — a frame, an idle poll, a landed file —
+    /// handed to `run` together with this canvas.
+    ///
+    /// The handle is cloned before it is opened, and that is the whole trick of the
+    /// seam: the borrow answers to the clone, so `run` gets `&mut self` and `&mut
+    /// Runtime` at the same time, which is what a frame needs and what a `RefCell`
+    /// standing *inside* `RackUi` could never both lend and keep. One rack is behind
+    /// every clone of the handle, and [`Main::frame`] is the door that says whether
+    /// this beat is free.
+    ///
+    /// `None` means the rack was held by something else when the beat came round —
+    /// only ever the plugin body taking a lifecycle call, on this same thread. Every
+    /// caller here is a hook frost or the driver offers again, so declining is a
+    /// skipped beat rather than a lost edit; nothing is queued that does not arrive
+    /// twice.
+    fn on_beat<R>(&mut self, run: impl FnOnce(&mut Self, &mut Runtime) -> R) -> Option<R> {
+        let handle = self.rack.clone();
+        let mut rack = handle.frame()?;
+        Some(run(self, &mut rack))
+    }
+
+    fn draw_frame(&mut self, rack: &mut Runtime, ctx: &mut Context, dt: f32) {
         // The first thing a real frame does is hand its beat to the hosted
         // editors, in the order the plan runs its chain: each panel paints
         // inline here — inside its own message, on this thread — and the
@@ -3699,7 +3776,7 @@ impl Process for RackUi {
         // the canvas's instead of behind them. Nobody waits: the panels'
         // swaps issue and return, and this frame's blocking present is the
         // only pacing anywhere in it.
-        let plan: Vec<_> = self.runtime.cards.iter().map(|card| card.id).collect();
+        let plan: Vec<_> = rack.cards.iter().map(|card| card.id).collect();
         self.windows.poke(&plan);
         // The rack's own share of the frame's drawing, timed from here to
         // the last drawn command at the bottom of this call — the amber
@@ -3753,7 +3830,7 @@ impl Process for RackUi {
         let head = self.timing_meters.entry(INPUT_JACK).or_default();
         head.editor_paint = Some(self.render_paint);
         head.editor_incoming = Some(0.0);
-        for card in &self.runtime.cards {
+        for card in &rack.cards {
             if let Some(meter) = self.timing_meters.get_mut(&card.id) {
                 meter.editor_incoming = Some(stacked);
                 if let Some(paint) = meter.editor_paint {
@@ -3778,10 +3855,10 @@ impl Process for RackUi {
             || self.mark_drag.is_some()
         {
             self.history_pending.clear();
-        } else if !self.runtime.busy()
+        } else if !rack.busy()
             && let Some(direction) = self.history_pending.take()
         {
-            self.apply_history(direction);
+            self.apply_history(rack, direction);
         }
         // Every wire the rack carries gets its meter here, before anything is
         // drawn, so a clip shows up on a stub nobody has ever clicked. A wire
@@ -3794,26 +3871,23 @@ impl Process for RackUi {
             // `0` and the output keyed `u64::MAX` get their meters here
             // too, born knowing the saved trim like any card wire knows
             // its own.
-            self.runtime
-                .cards
+            rack.cards
                 .iter()
                 .map(|card| card.id.0)
                 .chain(std::iter::once(INPUT_JACK.0))
                 .chain(std::iter::once(MASTER_WIRE_KEY)),
-            |id, side| self.runtime.trim(id, side),
-            |key| self.runtime.wires.gain_of(key),
-            |id, side| self.runtime.open_circuit(id, side),
+            |id, side| rack.trim(id, side),
+            |key| rack.wires.gain_of(key),
+            |id, side| rack.open_circuit(id, side),
             now(),
         );
         self.timing_meters.retain(|id, _| {
-            id.0 == MASTER_WIRE_KEY || self.runtime.cards.iter().any(|card| card.id == *id)
+            id.0 == MASTER_WIRE_KEY || rack.cards.iter().any(|card| card.id == *id)
         });
-        for card in &self.runtime.cards {
-            let bypassed = self.runtime.bypassed(card.id.0);
-            self.runtime.wires.set_bypassed(card.id, bypassed);
-            self.runtime
-                .wires
-                .set_paused(card.id, self.runtime.paused(card.id.0));
+        for card in &rack.cards {
+            let bypassed = rack.bypassed(card.id.0);
+            rack.wires.set_bypassed(card.id, bypassed);
+            rack.wires.set_paused(card.id, rack.paused(card.id.0));
             if bypassed {
                 for side in [false, true] {
                     if let Some(meter) = self.wire_meters.get_mut(&(card.id.0, side)) {
@@ -3821,9 +3895,8 @@ impl Process for RackUi {
                     }
                 }
             }
-            self.timing_meters.entry(card.id).or_default().summary =
-                self.runtime.timings.summary(card.id);
-            let sample = self.runtime.timings.sample(card.id);
+            self.timing_meters.entry(card.id).or_default().summary = rack.timings.summary(card.id);
+            let sample = rack.timings.sample(card.id);
             if std::env::var_os("NICE_EDITOR_TRACE").is_some()
                 && sample.is_some_and(|t| t.total() >= 1.0)
             {
@@ -3847,11 +3920,10 @@ impl Process for RackUi {
             }
             self.timing_meters.entry(card.id).or_default().editor_paint =
                 self.windows.paint(card.id);
-            self.timing_meters.entry(card.id).or_default().tick(
-                sample,
-                dt,
-                self.runtime.paused(card.id.0),
-            );
+            self.timing_meters
+                .entry(card.id)
+                .or_default()
+                .tick(sample, dt, rack.paused(card.id.0));
         }
         // The `IN` card wears a DSP bar as its own, fed by the head card's
         // incoming: the block's own clock says how long it spent delivering
@@ -3859,10 +3931,9 @@ impl Process for RackUi {
         // first card in the list, which the load-time arrange and every edit
         // since have kept equal to the order the signal flows in.
         let head_load = input_load(
-            self.runtime
-                .cards
+            rack.cards
                 .first()
-                .and_then(|head| self.runtime.timings.sample(head.id)),
+                .and_then(|head| rack.timings.sample(head.id)),
         );
         self.timing_meters
             .entry(INPUT_JACK)
@@ -3874,13 +3945,13 @@ impl Process for RackUi {
             .timing_meters
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default();
-        master.summary = self.runtime.timings.graph_summary();
-        let (overflows, dropouts, stale, gaps) = self.runtime.transport_faults();
+        master.summary = rack.timings.graph_summary();
+        let (overflows, dropouts, stale, gaps) = rack.transport_faults();
         master.overflows = Some(overflows);
         master.dropouts = Some(dropouts);
         master.stale = Some(stale);
         master.gaps = Some(gaps);
-        master.graphed = self.runtime.graphed();
+        master.graphed = rack.graphed();
         // The UI loop's own health, on the same hover as the audio
         // ledger: the UI thread's CPU share, the pace its frames actually
         // arrived at, and the display-rate frames the load clock says
@@ -3888,7 +3959,7 @@ impl Process for RackUi {
         // in-process clock, met by the render line's "what we spent" with
         // the loop's "what we missed".
         master.gui_line = Some(self.ui_load.label().to_owned());
-        master.tick(self.runtime.timings.graph_sample(), dt, false);
+        master.tick(rack.timings.graph_sample(), dt, false);
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();
         // A file drag in from the shell produces no cursor events on X11 — the
@@ -3921,7 +3992,7 @@ impl Process for RackUi {
         // space bar is standing between.
         let worn = match self.compare.sides() {
             Some((a, b)) if self.compare.comparing() => Some(format!("{a} \u{21c4} {b}")),
-            _ => self.runtime.preset_name.clone(),
+            _ => rack.preset_name.clone(),
         };
         // The last fact comes from [`RackUi::said`], where the rack keeps it,
         // and a clock on those words would be a lie: the reason a load
@@ -3939,13 +4010,13 @@ impl Process for RackUi {
             window.set_title(&caption(
                 worn.as_deref(),
                 self.history.can_undo(),
-                self.said(),
+                Self::said(rack),
             ));
         }
         if ctx.close_requested() {
-            self.runtime.close();
+            rack.close();
         }
-        if self.runtime.closing && self.runtime.stopped() {
+        if rack.closing && rack.stopped() {
             ctx.exit();
             return;
         }
@@ -3959,7 +4030,7 @@ impl Process for RackUi {
                 height: h,
             };
             if let Err(error) = Settings::save_window(geometry) {
-                self.runtime.message = error;
+                rack.message = error;
             }
         }
         let down = self
@@ -3998,16 +4069,14 @@ impl Process for RackUi {
         if self.settings_page {
             let saved = Settings::load().0;
             let panel = self.settings.get_or_insert_with(|| {
-                let mut panel =
-                    AudioPanel::new(saved.clone(), self.runtime.applied.clone(), saved, false);
+                let mut panel = AudioPanel::new(saved.clone(), rack.applied.clone(), saved, false);
                 panel.scope = self.settings_scope;
                 panel.refresh();
                 panel
             });
-            panel.applied = if !self.runtime.busy()
-                && !self.runtime.audio_running()
-                && self
-                    .runtime
+            panel.applied = if !rack.busy()
+                && !rack.audio_running()
+                && rack
                     .applied
                     .backend
                     .as_deref()
@@ -4015,7 +4084,7 @@ impl Process for RackUi {
             {
                 Settings::default()
             } else {
-                self.runtime.applied.clone()
+                rack.applied.clone()
             };
             // The panel shows the transport's live block size whenever the
             // draft agrees with what is applied on JACK; the standalone
@@ -4025,10 +4094,9 @@ impl Process for RackUi {
             // the server's own period (`buffer_pref`) instead, which made a
             // successfully applied request look like it had reverted to the
             // JACK server's frames on the next look.
-            panel.live_frames = self
-                .runtime
+            panel.live_frames = rack
                 .audio_running()
-                .then_some(self.runtime.applied.period_size)
+                .then_some(rack.applied.period_size)
                 .flatten();
             // One rack preference rides below the audio block: the level a
             // minimised meter has to reach before it is drawn in colour. Its
@@ -4036,7 +4104,7 @@ impl Process for RackUi {
             // the page titles the default row with the raw it is the default
             // for — a unit written into an option would be painted over on
             // that one row. The unit belongs to the label instead.
-            let gate = self.runtime.meter_gate();
+            let gate = rack.meter_gate();
             let extras = vec![nice_common::ui::ExtraRow {
                 label: "Meter gate (dB)".into(),
                 options: crate::METER_GATES
@@ -4050,7 +4118,7 @@ impl Process for RackUi {
                 current: (gate != crate::METER_GATE_DEFAULT_DB)
                     .then(|| crate::meter_gate_text(gate)),
             }];
-            let runtime = &mut self.runtime;
+            let runtime = &mut *rack;
             let event = panel.process(
                 ctx,
                 &self.font,
@@ -4076,7 +4144,7 @@ impl Process for RackUi {
                     .as_deref()
                     .and_then(|text| text.parse::<f32>().ok())
                     .unwrap_or(crate::METER_GATE_DEFAULT_DB);
-                self.runtime.set_meter_gate(gate);
+                rack.set_meter_gate(gate);
             }
             if matches!(event, Some(Event::Back | Event::Applied)) {
                 self.settings_page = false;
@@ -4084,20 +4152,14 @@ impl Process for RackUi {
             }
             return;
         }
-        if !self.runtime.busy()
+        if !rack.busy()
             && self.overlay.is_none()
             && self.choosing.is_none()
             && let Some(Dropped { path, point, .. }) = self.drops.pop_front()
         {
-            let groups = groups(&self.runtime.cards);
-            let canvas = structured_canvas(
-                &self.runtime.cards,
-                w,
-                h,
-                self.scroll,
-                self.vertical,
-                self.runtime.route(),
-            );
+            let groups = groups(&rack.cards);
+            let canvas =
+                structured_canvas(&rack.cards, w, h, self.scroll, self.vertical, rack.route());
             let geometry = canvas
                 .as_ref()
                 .map(|c| c.frame.clone())
@@ -4110,8 +4172,8 @@ impl Process for RackUi {
             // at a wire is answered with that wire's width, so the runs are
             // built with the jacks they hand out — every card's own output,
             // and the rack's `IN` handing out what its input carries.
-            let route = self.runtime.route();
-            let jacks = hands_out(&self.runtime.cards, route.input);
+            let route = rack.route();
+            let jacks = hands_out(&rack.cards, route.input);
             let drop_runs = canvas
                 .as_ref()
                 .map(|c| c.run_targets(None))
@@ -4128,7 +4190,7 @@ impl Process for RackUi {
                 geometry.bottom,
                 w,
             );
-            let placement = self.canonical_drop(placement, None);
+            let placement = self.canonical_drop(rack, placement, None);
             // The aim carries a promise about width that has to be kept: the
             // wire a card is aimed at carries one, whether or not a conversion
             // circle stands on it and splits it into halves of different
@@ -4136,7 +4198,7 @@ impl Process for RackUi {
             // because a plugin's own widths are not readable until its file has
             // been loaded — which is the next line of this block, and the first
             // moment the promise can be checked against anything.
-            let marks = match self.runtime.junctions() {
+            let marks = match rack.junctions() {
                 Some(found) => canvas
                     .as_ref()
                     .map(|c| c.marks(&found))
@@ -4165,11 +4227,12 @@ impl Process for RackUi {
                 .extension()
                 .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("clap"))
             {
-                self.runtime.message = "Drop a CLAP file or .clap bundle".into();
+                rack.message = "Drop a CLAP file or .clap bundle".into();
             } else {
                 match (self.loader)(&path) {
                     Ok(entry) => match entry.descriptors() {
                         Ok(descriptors) if descriptors.len() == 1 => self.add(
+                            rack,
                             Choosing {
                                 entry,
                                 path,
@@ -4180,7 +4243,7 @@ impl Process for RackUi {
                             0,
                         ),
                         Ok(descriptors) if descriptors.is_empty() => {
-                            self.runtime.message = "This CLAP entry contains no plugins".into()
+                            rack.message = "This CLAP entry contains no plugins".into()
                         }
                         Ok(descriptors) => {
                             self.choosing = Some(Choosing {
@@ -4191,9 +4254,9 @@ impl Process for RackUi {
                                 want,
                             })
                         }
-                        Err(error) => self.runtime.message = error,
+                        Err(error) => rack.message = error,
                     },
-                    Err(error) => self.runtime.message = error,
+                    Err(error) => rack.message = error,
                 }
             }
         }
@@ -4325,22 +4388,16 @@ impl Process for RackUi {
             self.gain_input.set_focus(false);
             return;
         }
-        let groups = groups(&self.runtime.cards);
-        let content_width = crate::runtime::flow(&self.runtime.cards).map_or_else(
+        let groups = groups(&rack.cards);
+        let content_width = crate::runtime::flow(&rack.cards).map_or_else(
             |_| (groups.iter().map(|g| stage_width(g)).sum::<usize>() + 2) as f32 * COLUMN_STEP,
             |root| flow_canvas::Canvas::content_width(&root),
         );
         let max_scroll = (content_width + 320.0 - w).max(0.0);
-        let previous = structured_canvas(
-            &self.runtime.cards,
-            w,
-            h,
-            self.scroll,
-            self.vertical,
-            self.runtime.route(),
-        )
-        .map(|c| c.frame)
-        .unwrap_or_else(|| geometry(&groups, w, h, self.scroll, self.vertical));
+        let previous =
+            structured_canvas(&rack.cards, w, h, self.scroll, self.vertical, rack.route())
+                .map(|c| c.frame)
+                .unwrap_or_else(|| geometry(&groups, w, h, self.scroll, self.vertical));
         if self.drag.is_none() && self.overlay.is_none() && !self.saver.active() {
             if previous.max_vertical > 0.0
                 && !ctx.key_down(frost::KeyCode::ShiftLeft)
@@ -4376,14 +4433,7 @@ impl Process for RackUi {
                 .clamp(0.0, previous.max_vertical);
         }
         self.scroll = self.scroll.clamp(0.0, max_scroll);
-        let canvas = structured_canvas(
-            &self.runtime.cards,
-            w,
-            h,
-            self.scroll,
-            self.vertical,
-            self.runtime.route(),
-        );
+        let canvas = structured_canvas(&rack.cards, w, h, self.scroll, self.vertical, rack.route());
         let layout = canvas
             .as_ref()
             .map(|c| c.frame.clone())
@@ -4393,7 +4443,7 @@ impl Process for RackUi {
         // wide the wire into the first card and out of the last one is
         // drawn. Everything between the two cards keeps the width the card
         // beside it has, which is the engine's own rule for the graph.
-        let route = self.runtime.route();
+        let route = rack.route();
         let bypass_target = if broke && self.drag.is_none() && self.gain_drag.is_none() {
             layout
                 .slots
@@ -4401,7 +4451,7 @@ impl Process for RackUi {
                 .filter(|slot| visible(slot, layout.top, layout.bottom, w))
                 .find(|slot| {
                     [false, true].into_iter().any(|side| {
-                        let expanded = !self.runtime.bypassed(slot.id.0)
+                        let expanded = !rack.bypassed(slot.id.0)
                             && self
                                 .wire_meters
                                 .get(&(slot.id.0, side))
@@ -4414,7 +4464,7 @@ impl Process for RackUi {
             None
         };
         if let Some(id) = bypass_target {
-            self.toggle_bypass(id);
+            self.toggle_bypass(rack, id);
         }
 
         let pause_target = if broke
@@ -4434,14 +4484,14 @@ impl Process for RackUi {
             None
         };
         if let Some(id) = pause_target {
-            self.toggle_pause(id);
+            self.toggle_pause(rack, id);
         }
         // The width conversions the engine wired for the cards as they stand,
         // seated on the wires that carry them. Worked out before any wire is
         // drawn or broken: a circle stands on a wire, so a right-click has to
         // be able to choose between the two, and the same frame that finds
         // the break has to know whether a circle is in the way.
-        let marks = match self.runtime.junctions() {
+        let marks = match rack.junctions() {
             Some(found) => canvas
                 .as_ref()
                 .map(|c| c.marks(&found))
@@ -4515,8 +4565,8 @@ impl Process for RackUi {
                         .iter()
                         .filter(|slot| {
                             visible(slot, layout.top, layout.bottom, w)
-                                && !self.runtime.paused(slot.id.0)
-                                && !self.runtime.bypassed(slot.id.0)
+                                && !rack.paused(slot.id.0)
+                                && !rack.bypassed(slot.id.0)
                         })
                         .find_map(|slot| {
                             [false, true]
@@ -4553,7 +4603,7 @@ impl Process for RackUi {
             None
         };
         if let Some((id, side)) = gain_reset {
-            self.set_trim(id, side, 0.0);
+            self.set_trim(rack, id, side, 0.0);
             self.gain_edit = None;
             self.gain_input.set_focus(false);
         }
@@ -4647,7 +4697,7 @@ impl Process for RackUi {
         let wire = style::WIRE;
         // One gate for the whole rack, read once a frame: every stub box on
         // every wire is measured against the same number.
-        let gate = self.runtime.meter_gate();
+        let gate = rack.meter_gate();
         // The capture meter reads the source before its outgoing switch.
         let in_stub = wire_box_x(layout.input.x, true);
         let input_key = (INPUT_JACK.0, true);
@@ -4662,9 +4712,8 @@ impl Process for RackUi {
             // swallowed in some state where it is not.
             let meter = self.wire_meters.entry(input_key).or_insert_with(|| {
                 let gain_db = remembered_trim(
-                    self.runtime.trim(INPUT_JACK.0, true),
-                    wire_slot_key(INPUT_JACK.0, true)
-                        .and_then(|key| self.runtime.wires.gain_of(key)),
+                    rack.trim(INPUT_JACK.0, true),
+                    wire_slot_key(INPUT_JACK.0, true).and_then(|key| rack.wires.gain_of(key)),
                 );
                 WireMeter {
                     open_circuit: false,
@@ -4672,7 +4721,7 @@ impl Process for RackUi {
                 }
             });
             meter.open = !meter.open;
-            self.acknowledge_clip(MeterPos::Wire(INPUT_JACK.0, true));
+            self.acknowledge_clip(rack, MeterPos::Wire(INPUT_JACK.0, true));
         }
         if in_visible {
             wire_segment(
@@ -4725,10 +4774,11 @@ impl Process for RackUi {
                 && out_visible
                 && out_hover;
             if master_face {
-                self.toggle_wire(MASTER_WIRE_KEY, false);
+                self.toggle_wire(rack, MASTER_WIRE_KEY, false);
             }
             canvas.paint(
                 self,
+                rack,
                 ctx,
                 flow_canvas::PaintInput {
                     mouse,
@@ -4766,11 +4816,11 @@ impl Process for RackUi {
                 && pause_target.is_none()
                 && wire_hit(mouse, in_stub, input_end, layout.flow, in_stub);
             if input_wire_toggled {
-                self.toggle_wire(INPUT_JACK.0, true);
+                self.toggle_wire(rack, INPUT_JACK.0, true);
             }
             // Consume this click before the destination card inspects its lead.
             let broke = broke && !input_wire_toggled;
-            let gaps = wire_gaps(&groups, &layout, |id, side| self.wire_open(id, side));
+            let gaps = wire_gaps(&groups, &layout, |id, side| self.wire_open(rack, id, side));
             for (index, group) in groups.iter().enumerate() {
                 let stage_slots = layout
                     .slots
@@ -4863,7 +4913,7 @@ impl Process for RackUi {
                                     layout.flow + drop.signum() * RING_CLEAR,
                                     row(head.y),
                                     wire,
-                                    self.wire_lanes(head.id.0, false),
+                                    self.wire_lanes(rack, head.id.0, false),
                                 );
                             }
                             let climb = row(tail.y) - layout.flow;
@@ -4874,7 +4924,7 @@ impl Process for RackUi {
                                     row(tail.y),
                                     layout.flow + climb.signum() * RING_CLEAR,
                                     wire,
-                                    self.wire_lanes(tail.id.0, true),
+                                    self.wire_lanes(rack, tail.id.0, true),
                                 );
                             }
                         }
@@ -4914,7 +4964,7 @@ impl Process for RackUi {
                         } else {
                             tail_ring
                         };
-                        if self.runtime.bypassed(slot.id.0) {
+                        if rack.bypassed(slot.id.0) {
                             let gap = stage_slots
                                 .iter()
                                 .filter(|other| other.y > slot.y)
@@ -4956,7 +5006,7 @@ impl Process for RackUi {
                             // never sits over a stub box, so nothing else
                             // loses its click to it.
                             && !on_mark
-                            && !self.runtime.bypassed(slot.id.0)
+                            && !rack.bypassed(slot.id.0)
                             && wire_hit(mouse, from, to, slot.y, bx)
                             {
                                 // The wire as a whole is the target, not just its box:
@@ -4965,10 +5015,10 @@ impl Process for RackUi {
                                 // is the right hand's only job, so it takes no card and
                                 // starts no drag, and it leaves an expanded meter
                                 // expanded — a meter that is open can still be broken.
-                                self.toggle_wire(slot.id.0, side);
+                                self.toggle_wire(rack, slot.id.0, side);
                             }
                             if clicked
-                                && !self.runtime.bypassed(slot.id.0)
+                                && !rack.bypassed(slot.id.0)
                                 && self.choosing.is_none()
                                 && hit(mouse, bx, slot.y, STUB_HALF, STUB_TALL)
                             {
@@ -4983,12 +5033,12 @@ impl Process for RackUi {
                                 // remembered open.
                                 let meter = self.wire_meters.entry(key).or_insert_with(|| {
                                     let gain_db = remembered_trim(
-                                        self.runtime.trim(slot.id.0, side),
+                                        rack.trim(slot.id.0, side),
                                         wire_slot_key(slot.id.0, side)
-                                            .and_then(|key| self.runtime.wires.gain_of(key)),
+                                            .and_then(|key| rack.wires.gain_of(key)),
                                     );
                                     WireMeter {
-                                        open_circuit: self.runtime.open_circuit(slot.id.0, side),
+                                        open_circuit: rack.open_circuit(slot.id.0, side),
                                         ..new_wire_meter(gain_db, now())
                                     }
                                 });
@@ -4997,7 +5047,7 @@ impl Process for RackUi {
                                 // "yes, I saw it": a red meter here, and every
                                 // meter the clipped signal reached after it, go
                                 // back to their resting colours.
-                                self.acknowledge_clip(MeterPos::Wire(slot.id.0, side));
+                                self.acknowledge_clip(rack, MeterPos::Wire(slot.id.0, side));
                             }
                             // This card's own row: in from the column feeding its chain
                             // to the card's edge, and out from the edge to the column its
@@ -5006,9 +5056,9 @@ impl Process for RackUi {
                             // one long connector between two meters is the trunk above,
                             // which runs on the flow line — the very row a solo card sits
                             // on.
-                            let bypassed = self.runtime.bypassed(slot.id.0);
+                            let bypassed = rack.bypassed(slot.id.0);
                             let (inner, outer) = card_lead(x, side, lead_in, lead_out, bypassed);
-                            let lanes = self.wire_lanes(slot.id.0, side);
+                            let lanes = self.wire_lanes(rack, slot.id.0, side);
                             for (from, to, width) in
                                 width_runs(inner, outer, lanes, slot.y, &marks, &self.mark_offsets)
                             {
@@ -5034,7 +5084,7 @@ impl Process for RackUi {
                 incoming = stage
                     .iter()
                     .filter_map(|branch| branch.last())
-                    .map(|tail| self.wire_lanes(tail.id.0, true))
+                    .map(|tail| self.wire_lanes(rack, tail.id.0, true))
                     .max()
                     .unwrap_or_else(|| route.output.count().clamp(1, 2));
                 // The next trunk hands over to the ring too: it starts where
@@ -5067,7 +5117,7 @@ impl Process for RackUi {
             && !on_mark
             && ((out_visible && out_hover) || wire_hit(mouse, mfrom, mto, layout.flow, out_stub))
             {
-                self.toggle_wire(MASTER_WIRE_KEY, false);
+                self.toggle_wire(rack, MASTER_WIRE_KEY, false);
             }
             let out_head = out.x - CARD_WIDTH / 2.0;
             for (from, to, lanes) in width_runs(
@@ -5227,8 +5277,8 @@ impl Process for RackUi {
             // swallowed in some state where it is not.
             let meter = self.wire_meters.entry(master_key).or_insert_with(|| {
                 let gain_db = remembered_trim(
-                    self.runtime.trim(MASTER_WIRE_KEY, false),
-                    self.runtime.wires.gain_of(MASTER_WIRE_KEY),
+                    rack.trim(MASTER_WIRE_KEY, false),
+                    rack.wires.gain_of(MASTER_WIRE_KEY),
                 );
                 WireMeter {
                     open_circuit: false,
@@ -5236,7 +5286,7 @@ impl Process for RackUi {
                 }
             });
             meter.open = !meter.open;
-            self.acknowledge_clip(MeterPos::Wire(MASTER_WIRE_KEY, false));
+            self.acknowledge_clip(rack, MeterPos::Wire(MASTER_WIRE_KEY, false));
         }
         ctx.rectangle(
             out_stub,
@@ -5260,8 +5310,8 @@ impl Process for RackUi {
             && self.gain_drag.is_none()
             && layout.slots.iter().any(|slot| {
                 visible(slot, layout.top, layout.bottom, w)
-                    && !self.runtime.bypassed(slot.id.0)
-                    && !self.runtime.paused(slot.id.0)
+                    && !rack.bypassed(slot.id.0)
+                    && !rack.paused(slot.id.0)
                     && [false, true].into_iter().any(|side| {
                         let [gx, gy] = gain_center(slot.x, slot.y, side);
                         hit(mouse, gx, gy, GAIN_HALF_W, GAIN_HALF_H)
@@ -5272,16 +5322,11 @@ impl Process for RackUi {
             if !visible(slot, layout.top, layout.bottom, w) {
                 continue;
             }
-            let card = self
-                .runtime
-                .cards
-                .iter()
-                .find(|card| card.id == slot.id)
-                .unwrap();
+            let card = rack.cards.iter().find(|card| card.id == slot.id).unwrap();
             let x = slot.x;
             let y = slot.y;
             let hover = hit(mouse, x, y, CARD_WIDTH / 2.0, 56.0);
-            let paused = self.runtime.paused(card.id.0);
+            let paused = rack.paused(card.id.0);
             ctx.rectangle(
                 x,
                 y,
@@ -5353,7 +5398,7 @@ impl Process for RackUi {
                 style::DELETE_INK,
                 0.22,
             );
-            if !self.runtime.busy() && self.choosing.is_none() && !readout_press {
+            if !rack.busy() && self.choosing.is_none() && !readout_press {
                 if clicked && hit(mouse, rx, ry, 12.0, 12.0) {
                     remove = Some(card.id);
                 } else if clicked && hover {
@@ -5375,7 +5420,7 @@ impl Process for RackUi {
                 draw_details(ctx, &self.font, card);
             }
         }
-        if self.runtime.cards.is_empty() {
+        if rack.cards.is_empty() {
             ctx.text(
                 0.0,
                 layout.flow - 90.0,
@@ -5388,14 +5433,13 @@ impl Process for RackUi {
             );
         }
         if let Some(id) = remove {
-            let cards = self
-                .runtime
+            let cards = rack
                 .cards
                 .iter()
                 .filter(|card| card.id != id)
                 .cloned()
                 .collect();
-            self.edit(cards);
+            self.edit(rack, cards);
             self.drag = None;
         }
         // Cancellation wins over a release delivered in the same frame.
@@ -5412,8 +5456,7 @@ impl Process for RackUi {
             && !self.moved
             && let Some(id) = self.drag.take()
         {
-            if self
-                .runtime
+            if rack
                 .session
                 .as_mut()
                 .is_some_and(|s| s.editor_supported(id))
@@ -5434,7 +5477,7 @@ impl Process for RackUi {
                 .as_ref()
                 .map(|c| c.fork_targets(self.drag))
                 .unwrap_or_else(|| fork_marks(&groups, &layout.slots, layout.flow, self.drag));
-            let jacks = hands_out(&self.runtime.cards, self.runtime.route().input);
+            let jacks = hands_out(&rack.cards, rack.route().input);
             let runs = canvas
                 .as_ref()
                 .map(|c| c.run_targets(self.drag))
@@ -5451,7 +5494,7 @@ impl Process for RackUi {
                 layout.bottom,
                 w,
             );
-            let target = self.canonical_drop(target, self.drag);
+            let target = self.canonical_drop(rack, target, self.drag);
             if let Some(target) = target {
                 // A drop can be aimed at a rack end as well as at a card,
                 // and the ends stand outside `slots`: that is where the
@@ -5537,15 +5580,15 @@ impl Process for RackUi {
                     // onto the stereo pair and wears the pair; one that knows
                     // only the bus it came with stays where it stands, answered
                     // by the engine's own refusal rather than by a rule of thumb.
-                    let mut cards = self.runtime.cards.clone();
+                    let mut cards = rack.cards.clone();
                     if let Some((width, _)) = aimed
                         && let Some(moving) = cards.iter_mut().find(|card| card.id == id)
                     {
                         moving.take_width(width);
                     }
                     match crate::runtime::arrange(cards, id, target) {
-                        Ok(cards) => self.seat(cards),
-                        Err(error) => self.runtime.message = error,
+                        Ok(cards) => self.seat(rack, cards),
+                        Err(error) => rack.message = error,
                     }
                     self.drag = None;
                 }
@@ -5557,9 +5600,9 @@ impl Process for RackUi {
             }
         }
         let time = now();
-        let input = f32::from_bits(self.runtime.levels.input.load(Ordering::Relaxed));
-        let output = f32::from_bits(self.runtime.levels.output.load(Ordering::Relaxed));
-        let fresh = time.saturating_sub(self.runtime.levels.updated.load(Ordering::Acquire)) < 250;
+        let input = f32::from_bits(rack.levels.input.load(Ordering::Relaxed));
+        let output = f32::from_bits(rack.levels.output.load(Ordering::Relaxed));
+        let fresh = time.saturating_sub(rack.levels.updated.load(Ordering::Acquire)) < 250;
         let db = |sample: f32| {
             if fresh && sample > 1e-7 {
                 20.0 * sample.log10()
@@ -5567,8 +5610,8 @@ impl Process for RackUi {
                 -120.0
             }
         };
-        let input_peak = f32::from_bits(self.runtime.levels.input_peak.load(Ordering::Relaxed));
-        let output_peak = f32::from_bits(self.runtime.levels.output_peak.load(Ordering::Relaxed));
+        let input_peak = f32::from_bits(rack.levels.input_peak.load(Ordering::Relaxed));
+        let output_peak = f32::from_bits(rack.levels.output_peak.load(Ordering::Relaxed));
         self.input.tick(db(input), db(input_peak), time);
         self.output.tick(db(output), db(output_peak), time);
         // Dragging an open meter with the left button trims its gain
@@ -5588,7 +5631,7 @@ impl Process for RackUi {
                     .get(&(id, side))
                     .map(|wire| gain_drag_delta(my - last_y, wire.gain_db))
             {
-                self.set_trim(id, side, db);
+                self.set_trim(rack, id, side, db);
                 self.gain_drag = Some((id, side, my));
             } else {
                 self.gain_drag = None;
@@ -5639,7 +5682,7 @@ impl Process for RackUi {
                 if !inside {
                     let draft = self.gain_input.buffer().to_string();
                     if let Some(db) = parse_gain(&draft) {
-                        self.set_trim(id, side, db);
+                        self.set_trim(rack, id, side, db);
                     }
                     self.gain_edit = None;
                     self.gain_input.set_focus(false);
@@ -5663,9 +5706,9 @@ impl Process for RackUi {
             // wider one has already been folded into two lanes by the
             // engine, so two ticks per wire is all the rack ever does.
             let lanes = key
-                .and_then(|key| self.runtime.wires.sample_lanes(key))
+                .and_then(|key| rack.wires.sample_lanes(key))
                 .unwrap_or_default();
-            if *side && self.runtime.paused(*id) && !self.runtime.bypassed(*id) {
+            if *side && rack.paused(*id) && !rack.bypassed(*id) {
                 wire.restart(time);
             } else {
                 for (lane, meter) in wire.peaks.iter_mut().enumerate() {
@@ -5674,15 +5717,16 @@ impl Process for RackUi {
             }
         }
         for slot in &layout.slots {
-            if self.runtime.bypassed(slot.id.0) || !visible(slot, layout.top, layout.bottom, w) {
+            if rack.bypassed(slot.id.0) || !visible(slot, layout.top, layout.bottom, w) {
                 continue;
             }
             for side in [false, true] {
                 // The readout stands on every card the rack draws and is
                 // drawn by the rack alone: entry or not, expanded or
                 // collapsed, and whatever plugin the card happens to hold.
-                let paused = self.runtime.paused(slot.id.0);
+                let paused = rack.paused(slot.id.0);
                 self.paint_wire_meter(
+                    rack,
                     ctx,
                     dt,
                     mouse,
@@ -5703,6 +5747,7 @@ impl Process for RackUi {
         // on its stub.
         if out_visible {
             self.paint_wire_meter(
+                rack,
                 ctx,
                 dt,
                 mouse,
@@ -5720,6 +5765,7 @@ impl Process for RackUi {
         // rack — same meter, same trim gestures, no switch behind it.
         if in_visible {
             self.paint_wire_meter(
+                rack,
                 ctx,
                 dt,
                 mouse,
@@ -5746,10 +5792,10 @@ impl Process for RackUi {
         // acknowledging it clears the rack end to end, and the output one is
         // last, so it clears nothing but itself.
         if clicked && over_input {
-            self.acknowledge_clip(MeterPos::MasterIn);
+            self.acknowledge_clip(rack, MeterPos::MasterIn);
         }
         if clicked && over_output {
-            self.acknowledge_clip(MeterPos::MasterOut);
+            self.acknowledge_clip(rack, MeterPos::MasterOut);
         }
         for (x, label) in [(-w / 4.0, "INPUT"), (w / 4.0, "OUTPUT")] {
             ctx.text(
@@ -5797,13 +5843,13 @@ impl Process for RackUi {
             );
             if let Some(index) = response.picked {
                 let choosing = self.choosing.take().unwrap();
-                self.add(choosing, index);
+                self.add(rack, choosing, index);
             } else if ctx.key_down(frost::KeyCode::Escape) || (clicked && !response.consumed) {
                 self.choosing = None;
             }
         }
         if let Some(id) = self.overlay {
-            self.draw_parameters(ctx, id, overlay_clicked, down);
+            self.draw_parameters(rack, ctx, id, overlay_clicked, down);
         }
         // The rack's own pass, timed from just after the pokes to the last
         // drawn command here — the cost the `IN` card wears in amber as
@@ -5832,7 +5878,7 @@ impl Process for RackUi {
         // before the saver's chrome, so a dropdown outranks it like
         // everything else.
         if self.hosted {
-            let words = status_line(worn.as_deref(), self.history.can_undo(), self.said());
+            let words = status_line(worn.as_deref(), self.history.can_undo(), Self::said(rack));
             let asked = 14.0;
             let measured = ctx.text_width(&self.font, &words, asked, 500.0);
             let band = (w - 24.0).max(40.0);
@@ -5848,7 +5894,7 @@ impl Process for RackUi {
                 &words,
                 ink,
                 500.0,
-                if self.said().is_some() {
+                if Self::said(rack).is_some() {
                     style::AMBER
                 } else {
                     style::LIVE
@@ -5860,9 +5906,9 @@ impl Process for RackUi {
         // a typed name closes its flow mid-frame, and a comparison must not
         // read that same Enter as a settle — one press, one decision.
         let popup_was_open = self.saver.active();
-        self.saver.remember(self.runtime.preset_name.clone());
+        self.saver.remember(rack.preset_name.clone());
         let document = if self.saver.active() {
-            self.runtime.document_text()
+            rack.document_text()
         } else {
             String::new()
         };
@@ -5887,13 +5933,13 @@ impl Process for RackUi {
                 // and the name arrives together, the two halves of "this is
                 // the picture now", and they move as one or not at all. A
                 // save needs no chain: it kept what was already running.
-                self.runtime.preset_name = Some(name.clone());
+                rack.preset_name = Some(name.clone());
                 self.history = Default::default();
                 let news = format!("Saved preset {name}");
-                self.runtime.message = news;
+                rack.message = news;
             }
             Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
-                self.wear_preset(name, payload);
+                self.wear_preset(rack, name, payload);
             }
             None => {}
         }
@@ -5915,18 +5961,18 @@ impl Process for RackUi {
             && !popup_was_open
         {
             if space && !self.was_space {
-                let live = self.runtime.document_text();
+                let live = rack.document_text();
                 if let Some(nice_common::presets::Payload::Text(home)) =
-                    self.compare.toggle(self.runtime.preset_name.clone(), live)
+                    self.compare.toggle(rack.preset_name.clone(), live)
                 {
-                    self.wear_document(home);
+                    self.wear_document(rack, home);
                 }
             } else if ctx.key_down(frost::KeyCode::Enter) && self.compare.comparing() {
                 // Enter on a remembered picture: it becomes the current
                 // one, under its own name, and the comparison settles —
                 // the load's contract, discharged the load's way.
                 if let Some(name) = self.compare.commit() {
-                    self.runtime.preset_name = name.clone();
+                    rack.preset_name = name.clone();
                     self.history = Default::default();
                     let news = match name {
                         Some(name) => format!("Selected preset {name}"),
@@ -5935,15 +5981,15 @@ impl Process for RackUi {
                         // news says no more than it.
                         None => "Kept the current picture".to_owned(),
                     };
-                    self.runtime.message = news;
+                    rack.message = news;
                 }
             } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
                 // Escape is a way back, not a way out: the current picture
                 // goes back on the rack and the memory stays for the next
                 // step, carrying whatever was edited while it was shown.
-                let live = self.runtime.document_text();
+                let live = rack.document_text();
                 if let Some(nice_common::presets::Payload::Text(home)) = self.compare.escape(live) {
-                    self.wear_document(home);
+                    self.wear_document(rack, home);
                 }
             }
         }
@@ -5954,7 +6000,14 @@ impl Process for RackUi {
 }
 
 impl RackUi {
-    fn draw_parameters(&mut self, ctx: &mut Context, id: NodeId, clicked: bool, down: bool) {
+    fn draw_parameters(
+        &mut self,
+        rack: &mut Runtime,
+        ctx: &mut Context,
+        id: NodeId,
+        clicked: bool,
+        down: bool,
+    ) {
         let (w, h) = ctx.size();
         ctx.rectangle(
             0.0,
@@ -5967,8 +6020,7 @@ impl RackUi {
             },
             0.7,
         );
-        let name = self
-            .runtime
+        let name = rack
             .cards
             .iter()
             .find(|c| c.id == id)
@@ -6005,11 +6057,10 @@ impl RackUi {
                 ))
         {
             self.overlay = None;
-            self.runtime.persist_document();
+            rack.persist_document();
             return;
         }
-        let parameters = self
-            .runtime
+        let parameters = rack
             .session
             .as_mut()
             .map(|s| s.parameters(id))
@@ -6085,10 +6136,10 @@ impl RackUi {
                 let value = param.min
                     + (((mx - x + half) / (2.0 * half)).clamp(0.0, 1.0) as f64)
                         * (param.max - param.min);
-                if let Some(session) = &mut self.runtime.session
+                if let Some(session) = &mut rack.session
                     && let Err(error) = session.set_parameter(id, param.id, value)
                 {
-                    self.runtime.message = error;
+                    rack.message = error;
                 }
             }
         }
@@ -6096,7 +6147,7 @@ impl RackUi {
             0.0,
             -h / 2.0 + 28.0,
             &self.font,
-            short(&self.runtime.message, 85),
+            short(&rack.message, 85),
             14.0,
             500.0,
             style::AMBER,

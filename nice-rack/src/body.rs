@@ -108,7 +108,7 @@ impl Clone for Main {
 }
 
 impl Main {
-    fn new(runtime: Runtime) -> Self {
+    pub(crate) fn new(runtime: Runtime) -> Self {
         Self {
             made_on: thread::current().id(),
             rack: Rc::new(RefCell::new(runtime)),
@@ -120,7 +120,7 @@ impl Main {
     /// if it did it would get `None` rather than a plugin instance on the wrong
     /// thread. A rack that answers `None` at a lifecycle call says so in the words
     /// that call already has for refusing.
-    fn hold<R>(&self, look: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
+    pub(crate) fn hold<R>(&self, look: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
         if thread::current().id() != self.made_on {
             return None;
         }
@@ -131,6 +131,31 @@ impl Main {
         // to find it in a host's log.
         let mut rack = self.rack.try_borrow_mut().ok()?;
         Some(look(&mut rack))
+    }
+    /// The rack, for a whole frame, or `None` if it is not this thread's or somebody
+    /// else is already inside it.
+    ///
+    /// This is the canvas's door rather than [`Main::hold`]'s closure, because a frame
+    /// is not one look: it walks the cards, paints the wires, reads a meter and maybe
+    /// wears a preset, and all of that has to see one rack rather than re-acquire it
+    /// forty times. What is bought is that the borrow is *checked* rather than assumed,
+    /// in both directions. A frame that cannot have the rack skips its drawing and asks
+    /// for another frame; a lifecycle call that arrives during a frame declines with the
+    /// sentence it already has for refusing. Neither can panic, which is the difference
+    /// between this and a `borrow_mut()` — and a panic here would land on the thread a
+    /// host was calling from, not on one this rack made.
+    ///
+    /// The two doors cannot both be open in the flow this crate controls: the host's
+    /// calls and the window's frames are both main-thread work, so they take turns on
+    /// one thread, and a declined frame means either a re-entrant host or a frame
+    /// started from inside a lifecycle call. Both are the host's arrangement, and the
+    /// rack's answer to an arrangement it cannot serve is to say so and wait for the
+    /// next beat — a slower rack, which is the most a guest is allowed to be.
+    pub(crate) fn frame(&self) -> Option<std::cell::RefMut<'_, Runtime>> {
+        if thread::current().id() != self.made_on {
+            return None;
+        }
+        self.rack.try_borrow_mut().ok()
     }
 }
 
@@ -610,6 +635,51 @@ mod tests {
             (true, 0),
             "a rack a host made owns no record and holds no cards"
         );
+    }
+
+    /// One rack, two doors, and neither can take a second borrow.
+    ///
+    /// The canvas opens [`Main::frame`] for a beat; the host's calls open
+    /// [`Main::hold`]. Both are checked, in both directions, and what they do when the
+    /// door is busy is *decline* — the alternative is a panic, and a panic from a frame
+    /// or a lifecycle call lands on a thread this rack did not make. The third case is
+    /// the latch that has been here all along: a handle that reaches another thread
+    /// finds no rack at all, which is what keeps the plugin instances inside a chain
+    /// on the thread that made them.
+    #[test]
+    fn a_busy_rack_declines_and_neither_door_takes_two_borrows() {
+        let rack = Main::new(Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        }));
+        // A frame holds it: the host's call declines...
+        let beat = rack.frame().expect("nobody is standing in the way");
+        assert!(
+            rack.hold(|_| ()).is_none(),
+            "a lifecycle call that arrives during a frame says so rather than \
+             taking a second borrow"
+        );
+        // ...and so does a second frame, which is the same promise from the other side.
+        assert!(
+            rack.frame().is_none(),
+            "a frame does not stack on the frame already drawing"
+        );
+        drop(beat);
+        // Released, both doors work again — so the declines above were the borrow,
+        // not a latch that had quietly latched shut.
+        assert_eq!(rack.hold(|_| 7), Some(7));
+        drop(rack.frame().expect("the beat after a released one"));
+        // And a handle on a thread the rack never met gets nothing at all.
+        let other = rack.clone();
+        let declined = std::thread::spawn(move || other.frame().is_none())
+            .join()
+            .expect("the thread answered");
+        assert!(declined, "a frame on a stranger's thread paints no rack");
+        let other = rack.clone();
+        let declined = std::thread::spawn(move || other.hold(|_| ()).is_none())
+            .join()
+            .expect("the thread answered");
+        assert!(declined, "nor does a lifecycle call on one");
     }
 }
 
