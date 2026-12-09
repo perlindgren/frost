@@ -143,6 +143,23 @@ side of the route — the capture or the playback — and leaves the application
 own rows to the cog. On Windows a card opens the whole panel instead, because
 the two halves are not two decisions there: see the next paragraph.
 
+Two different things sit behind that cog, and only one of them belongs to the rack.
+The rows the shared page brings are the machine's audio: the driver, the devices,
+the channels, the rates and the buffers a stream is opened with. Below them ride
+the rows the rack contributes — the meter gate, and the widths of the rack's two
+ends when it is hosted — which are settings of the rack's own document and travel
+in its file rather than in the machine's.
+
+A rack standing inside a host does not own the machine's audio: the driver is
+whatever the host is, the devices are the host's, and so are the rate and the
+block. Every settings click there opens `PageScope::Preferences` instead — the
+rack's own rows, no device rows, and no Apply button, which would ask for a stream
+this page has no rows to describe. That page is where a hosted rack's `IN` and `OUT`
+widths are chosen, and `Route::of_hosted` is the only place those two fields are
+read; a rack that opened devices is asked for neither width, because one capture
+channel is a fact about a capture device and the playback width is how many channels
+its chosen route carries.
+
 Which transports exist is the platform's, and the panel's backend row is where
 that shows. On Windows the row offers `ASIO` and `no audio (dummy)` and nothing
 else, and what Apply opens is `nice_common::asio_io`: one ASIO driver carrying
@@ -255,7 +272,7 @@ Nine stood aside when that census was first written, and all nine passed on the
 Linux machine this mono rework was made on, under a headless X server, the two
 device tests included. The ones that have joined since have not been run there,
 and that sentence says nothing about them. What none of the eleven are is a
-cover for the rest: the rack's other tests — 181 in the library — run in
+cover for the rest: the rack's other tests - 183 in the library - run in
 `.githooks/pre-push`, on the machine doing the pushing, as the gate has run
 them on both runners since pull request 31.
 

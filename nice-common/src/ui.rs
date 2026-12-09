@@ -48,6 +48,20 @@ const AUDIO_ROWS: [(&str, Field); 12] = [
 /// the route — the capture it is fed from, the playback it hands back — so
 /// each opens its own half of the same page, and the application's own
 /// settings control still opens the whole of it.
+///
+/// The four shapes sort into two kinds, and what separates them is who owns the
+/// audio. [`PageScope::All`], [`PageScope::Input`] and [`PageScope::Output`] are
+/// the machine's rows: the driver, the devices, the rates and the buffers a
+/// `Settings` opens a stream with. [`PageScope::Preferences`] is an
+/// application's own rows and nothing else. A panel standing inside a host does
+/// not own the machine's audio — the driver is whatever the host is, the devices
+/// are the host's, and the rate and block are the host's — so every one of the
+/// first kind is a row it could only show as a guess, above an Apply that would
+/// open a stream nobody asked for. The panels that carry no rows of their own
+/// take the plain route and draw no settings control when hosted. A panel that
+/// does carry some, because its rows are settings of its document rather than of
+/// the box it happens to run on, opens `Preferences`: the half its operator still
+/// owns, and the only half worth a click.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PageScope {
     /// Every row, as the page has always shown them.
@@ -57,6 +71,9 @@ pub enum PageScope {
     Input,
     /// The playback side alone.
     Output,
+    /// The application's rows alone, for a page whose caller owns the audio: see
+    /// the enum's note on which rows a hosted panel can answer for.
+    Preferences,
 }
 
 impl PageScope {
@@ -85,7 +102,19 @@ impl PageScope {
                     | Field::OutputBuffer
                     | Field::OutputRate
             ),
+            // Not one of them. This page has no device to speak of: see
+            // [`PageScope::Preferences`].
+            Self::Preferences => false,
         }
+    }
+
+    /// Whether the machine's audio is this page's to change, which is what its
+    /// Apply button means. A page with no device rows has nothing an Apply could
+    /// act on — its rows are the application's own, and an application writes
+    /// those when they are picked — so the button would offer an act the page
+    /// cannot perform, on an audio stream the page may not even own.
+    pub fn owns_audio(self) -> bool {
+        self != Self::Preferences
     }
 }
 
@@ -361,11 +390,12 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             }
         }
         let audio = rows.len();
-        // Application rows belong to the whole page: a card's page is about
-        // one of the device's two sides, not about the application. The
-        // indices stay the real `extras` indices on the whole page, which is
-        // the only page that can show them.
-        if self.scope == PageScope::All {
+        // Application rows belong to a page that speaks for the whole rack: a
+        // card's page is about one of the device's two sides, not about the
+        // application. A preferences page is application and no device at all,
+        // so these are the whole of it. The indices stay the real `extras`
+        // indices on both pages, which is what a caller answers a pick by.
+        if matches!(self.scope, PageScope::All | PageScope::Preferences) {
             rows.extend(
                 self.extras
                     .iter()
@@ -1013,17 +1043,22 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
         let scoped = self.scope != PageScope::All;
         let reset =
             !scoped && !self.is_applying() && point_in(mouse, 0.0, by, 65.0 * fit, 15.0 * fit);
-        let apply = dirty && point_in(mouse, ax, by, aw, 15.0 * fit);
-        let mut buttons = vec![
-            (
-                -w / 2.0 + 90.0 * fit,
-                65.0 * fit,
-                "BACK",
-                !self.is_applying(),
-                back,
-            ),
-            (ax, aw, "APPLY", dirty, apply),
-        ];
+        let apply = self.scope.owns_audio() && dirty && point_in(mouse, ax, by, aw, 15.0 * fit);
+        let mut buttons = vec![(
+            -w / 2.0 + 90.0 * fit,
+            65.0 * fit,
+            "BACK",
+            !self.is_applying(),
+            back,
+        )];
+        // APPLY belongs to the machine's audio: it validates the rows above and
+        // asks for a stream. A page that shows none of those rows has nothing for
+        // it to act on, and its own rows are written where they are picked — so
+        // the button is not drawn dim, it is not drawn, as Reset is not on a page
+        // that cannot vouch for the whole file.
+        if self.scope.owns_audio() {
+            buttons.push((ax, aw, "APPLY", dirty, apply));
+        }
         if !scoped {
             buttons.insert(1, (0.0, 65.0 * fit, "RESET", !self.is_applying(), reset));
         }
@@ -1816,6 +1851,42 @@ mod tests {
         let (rows, audio) = p.page_rows();
         assert_eq!((audio, rows.len()), (7, 7));
         assert!(!rows.iter().any(|(_, f)| matches!(f, Field::Extra(_))));
+    }
+    /// A panel standing inside a host has no device to speak for, so its page is
+    /// its own rows and nothing else — and no button that could ask for a stream.
+    ///
+    /// This is the half of the cog that survives hosting, and it is the reason the
+    /// shape exists in the shared page rather than in one panel: nine panels open
+    /// this page, eight of them have no rows of their own and so draw no settings
+    /// control at all when hosted, and the one that does carry rows would otherwise
+    /// have had to invent a second page that the other eight would have to learn
+    /// about the first time they grew a row.
+    #[test]
+    fn a_preferences_page_shows_the_apps_rows_and_asks_for_no_audio() {
+        let mut p = panel();
+        p.draft.backend = Some("asio".into());
+        p.extras.push(ExtraRow {
+            label: "Capture width".into(),
+            options: vec![("Default".into(), String::new())],
+            default: "Default".into(),
+            current: None,
+        });
+        // The same page, scoped: not the driver, not a device, not a rate, not a
+        // buffer — not even the two ASIO copy rows the output half keeps.
+        p.scope = PageScope::Preferences;
+        let (rows, audio) = p.page_rows();
+        assert_eq!(audio, 0, "no row of the machine's audio is on this page");
+        assert_eq!(
+            rows,
+            vec![("Capture width".into(), Field::Extra(0))],
+            "what is left is what the application owns"
+        );
+        // And the answer a caller asks before opening the page, which is the whole
+        // rule in one word: this page may not touch the audio.
+        assert!(!p.scope.owns_audio());
+        for owns in [PageScope::All, PageScope::Input, PageScope::Output] {
+            assert!(owns.owns_audio(), "{owns:?} shows device rows");
+        }
     }
 }
 

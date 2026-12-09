@@ -2461,6 +2461,43 @@ impl Runtime {
             self.meter_gate_db = db;
         }
     }
+    /// Ask for the widths of the rack's two ends and have the chain rewired for them.
+    ///
+    /// A question only a rack whose caller is a host is asked, and only of the
+    /// settings page: a rack that opens devices takes both ends from the machine it
+    /// was pointed at — one capture channel is a fact about a device, and the
+    /// playback width is how many channels the chosen route carries — and
+    /// [`Route::of_hosted`] is where the two fields are read at all. A page for a
+    /// rack with a device therefore shows neither row: it would offer back a choice
+    /// the machine has already made and the wires have already answered for.
+    ///
+    /// The ask goes through the same door every settings change goes through, with
+    /// only the two widths moved, and that door is why nothing here knows how to
+    /// rebuild a chain: it stops what is running, refuses an arrangement the wires
+    /// cannot honour — a card that has been fed a mono wire does not become stereo
+    /// because the rack's `IN` jack widened — and keeps the configuration the rack
+    /// was running when it refused. So the ends an operator asked for are never left
+    /// written down beside a chain that is not walking them, which is the one way
+    /// this rack could have drawn wires its audio was not making. `message` carries
+    /// which way it went, for the caption and for a hosted rack's own line.
+    pub(crate) fn set_ends(
+        &mut self,
+        input: Option<crate::Width>,
+        output: Option<crate::Width>,
+    ) -> Result<(), String> {
+        let mut settings = self.applied.clone();
+        settings.preferences.input_width = input;
+        settings.preferences.output_width = output;
+        if settings.preferences.input_width == self.applied.preferences.input_width
+            && settings.preferences.output_width == self.applied.preferences.output_width
+        {
+            // The ends the rack already has. A page's row can be picked without
+            // being changed, and a rack that stopped its chain to be told what it
+            // already knew would make a click on a row cost a gap in the audio.
+            return Ok(());
+        }
+        self.apply(settings).map(|_| ())
+    }
     pub(crate) fn persist(&mut self) {
         if self.action.is_some() || self.opening.is_some() || self.persistence_path.is_none() {
             return;
@@ -4059,6 +4096,71 @@ mod tests {
             runtime.document_preferences().input_width,
             Some(crate::Width::Stereo)
         );
+    }
+
+    /// The two ends a hosted rack is wired for are its operator's to name, from the
+    /// same page the meter's colour is named on — and an ask that cannot be wired is
+    /// answered without a half-written rack left behind.
+    ///
+    /// The wide ask is already proven elsewhere: a stereo `IN` carries both hands a
+    /// caller gives it. What is proven here is the door a row on that page arrives
+    /// at, because the row is the only way the choice has ever reached a rack. A
+    /// hosted rack's ends come from its document and nowhere else, so before this
+    /// the two fields were written by tests and read by nothing a person could
+    /// reach: a rack inside a host was a mono-in, stereo-out rack, by rule.
+    #[test]
+    fn a_hosted_rack_is_asked_for_its_two_ends_and_a_second_ask_cannot_jump_the_queue() {
+        let mut runtime = Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        });
+        settle(&mut runtime);
+        assert_eq!(
+            (runtime.route().input, runtime.route().output),
+            (Channels::Mono, Channels::Stereo),
+            "a document that never chose its ends is wired as every rack always was"
+        );
+        // Both ends in one ask, which is how a row answers: the chain is wired as a
+        // pair, so a page that sent one end alone would have to know the other.
+        runtime
+            .set_ends(Some(crate::Width::Stereo), Some(crate::Width::Mono))
+            .expect("a rack with nothing running can be rewired");
+        // An ask that arrives while that one is being answered is refused. The rack
+        // does not queue a second rewiring behind the first: the ends it will be
+        // wired for are decided by whichever ask it took, and the row says so.
+        assert!(
+            runtime
+                .set_ends(Some(crate::Width::Mono), Some(crate::Width::Stereo))
+                .is_err(),
+            "the second ask is refused rather than queued behind the first"
+        );
+        settle(&mut runtime);
+        assert!(runtime.audio_running(), "{}", runtime.message);
+        assert_eq!(
+            (runtime.route().input, runtime.route().output),
+            (Channels::Stereo, Channels::Mono),
+            "and the ask the rack took is the one it was wired for, not the last one asked"
+        );
+        assert_eq!(
+            (
+                runtime.document_preferences().input_width,
+                runtime.document_preferences().output_width
+            ),
+            (Some(crate::Width::Stereo), Some(crate::Width::Mono)),
+            "and they travel with the document they were chosen in"
+        );
+        // Asking for the ends the rack already has is not a reason to stop a chain.
+        // A row picked without being changed is an ordinary click, and an ordinary
+        // click does not cost the operator a gap in the audio.
+        let before = runtime.applied.clone();
+        runtime
+            .set_ends(Some(crate::Width::Stereo), Some(crate::Width::Mono))
+            .expect("the same answer is always allowed");
+        assert!(
+            !runtime.busy(),
+            "and the rack did not go away to work it out"
+        );
+        assert_eq!(runtime.applied, before);
     }
     /// A chain comes up wearing the rack's own gain staging, with no window
     /// open to tell it to. Until now the canvas re-stated every trim and every

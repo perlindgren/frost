@@ -2851,6 +2851,28 @@ impl RackUi {
     fn said(rack: &Runtime) -> Option<&str> {
         (!rack.message.is_empty()).then_some(rack.message.as_str())
     }
+
+    /// Which page a settings click opens.
+    ///
+    /// A rack that owns its audio opens the page it was asked for: the whole of it
+    /// from the cog, one side of it from an endpoint card, because a capture device
+    /// and a playback device are two questions and an operator may want to answer
+    /// only the one in front of them.
+    ///
+    /// A rack standing inside a host has one page, and it is not about a device. The
+    /// driver is whatever the host happens to be, the devices are the host's, the
+    /// rate and the block are the host's — so every row of the machine's half would
+    /// be a guess, sitting above a button that could open a stream nobody asked for.
+    /// Every settings click therefore lands on the rack's own rows, which is no
+    /// country at all: the two ends of a hosted rack's chain are chosen nowhere
+    /// else, and the meter's colour is chosen here too.
+    fn page_for(&self, half: PageScope) -> PageScope {
+        if self.hosted {
+            PageScope::Preferences
+        } else {
+            half
+        }
+    }
     /// Put a remembered document back on the rack: the same door a load
     /// walks — the roster and every value through the rack — without the load's
     /// aftermath. The undo stack is the operator's own work and a walk does not
@@ -3613,6 +3635,68 @@ impl RackUi {
         }
     }
 }
+/// The rows a rack puts below the shared audio block: the settings of its own
+/// document, in the order the operator meets them.
+///
+/// The gate is on every page. It is the rack's picture rather than its wiring — a
+/// meter stub's colour threshold — so a rack with a device and a rack inside a host
+/// both own the choice, and the row has been here since the page did.
+///
+/// The two widths are on a hosted page only, and that is not a shortcut: they are
+/// the two ends of the chain, and where a rack gets its ends from depends on who
+/// opened the stream. [`crate::runtime::Route::of_hosted`] reads these two fields,
+/// which makes them the hosted rack's choice to make — a rack inside a host has no
+/// device to answer for either end, and today has no way to say otherwise except by
+/// editing its file. A rack that opened devices has them answered twice over: one
+/// capture channel is a fact about a capture device, and the playback width is how
+/// many channels the chosen route carries. Offering those rows to such a rack would
+/// be offering the machine its own answers back, with a chain rebuild behind them.
+fn extra_rows(rack: &Runtime, hosted: bool) -> Vec<nice_common::ui::ExtraRow> {
+    // The gate's options are labelled with the numbers they stand for, because
+    // the page titles the default row with the raw it is the default for — a unit
+    // written into an option would be painted over on that one row. The unit
+    // belongs to the label instead.
+    let gate = rack.meter_gate();
+    let mut rows = vec![nice_common::ui::ExtraRow {
+        label: "Meter gate (dB)".into(),
+        options: crate::METER_GATES
+            .iter()
+            .map(|db| {
+                let text = crate::meter_gate_text(*db);
+                (text.clone(), text)
+            })
+            .collect(),
+        default: crate::meter_gate_text(crate::METER_GATE_DEFAULT_DB),
+        current: (gate != crate::METER_GATE_DEFAULT_DB).then(|| crate::meter_gate_text(gate)),
+    }];
+    if hosted {
+        let ends = &rack.applied.preferences;
+        rows.push(width_row("Capture width", ends.input_width));
+        rows.push(width_row("Playback width", ends.output_width));
+    }
+    rows
+}
+
+/// One end of the rack, as a row: the width it is wired at now, or the row's own
+/// default when the document never chose one.
+///
+/// The default entry is the unspoken state rather than a width, which is how a rack
+/// picked up before this choice existed, or one whose operator never touched the
+/// row, keeps the ends it has always been wired for — and picking `Default` back
+/// again un-says the choice instead of pinning mono and stereo down as values the
+/// file has to carry.
+fn width_row(label: &str, width: Option<crate::Width>) -> nice_common::ui::ExtraRow {
+    nice_common::ui::ExtraRow {
+        label: label.into(),
+        options: ["Default", "Mono", "Stereo"]
+            .iter()
+            .map(|word| (word.to_string(), word.to_string()))
+            .collect(),
+        default: "Default".into(),
+        current: width.map(|width| crate::width_text(width).to_string()),
+    }
+}
+
 impl Process for RackUi {
     fn render_when_occluded(&self) -> bool {
         // A hidden canvas normally rests: frost drops its redraws while the
@@ -4067,7 +4151,18 @@ impl RackUi {
             && self.choosing.is_none();
         self.pressed_right = right_down;
         if self.settings_page {
-            let saved = Settings::load().0;
+            // The page's draft, and its record of what the machine's audio is. A
+            // rack that opened devices reads this machine's file, because that file
+            // is where its last choice was written down. A hosted rack answers with
+            // nothing of the sort: the file in the working directory belongs to
+            // whoever stood here last, and the page it is handed has no device rows
+            // on it — so naming a driver and two devices in its draft would be
+            // painting an audio stream this rack neither owns nor could open.
+            let saved = if self.hosted {
+                Settings::default()
+            } else {
+                Settings::load().0
+            };
             let panel = self.settings.get_or_insert_with(|| {
                 let mut panel = AudioPanel::new(saved.clone(), rack.applied.clone(), saved, false);
                 panel.scope = self.settings_scope;
@@ -4098,26 +4193,9 @@ impl RackUi {
                 .audio_running()
                 .then_some(rack.applied.period_size)
                 .flatten();
-            // One rack preference rides below the audio block: the level a
-            // minimised meter has to reach before it is drawn in colour. Its
-            // options are labelled with the numbers they stand for, because
-            // the page titles the default row with the raw it is the default
-            // for — a unit written into an option would be painted over on
-            // that one row. The unit belongs to the label instead.
-            let gate = rack.meter_gate();
-            let extras = vec![nice_common::ui::ExtraRow {
-                label: "Meter gate (dB)".into(),
-                options: crate::METER_GATES
-                    .iter()
-                    .map(|db| {
-                        let text = crate::meter_gate_text(*db);
-                        (text.clone(), text)
-                    })
-                    .collect(),
-                default: crate::meter_gate_text(crate::METER_GATE_DEFAULT_DB),
-                current: (gate != crate::METER_GATE_DEFAULT_DB)
-                    .then(|| crate::meter_gate_text(gate)),
-            }];
+            // The rack's own settings, below the audio block. Which rows they are
+            // depends on who owns the audio: see [`extra_rows`].
+            let extras = extra_rows(rack, self.hosted);
             let runtime = &mut *rack;
             let event = panel.process(
                 ctx,
@@ -4133,18 +4211,40 @@ impl RackUi {
                 !runtime.busy(),
                 |settings| runtime.apply(settings),
             );
-            // The gate is the only extra on this page, so the row it reports
-            // an index for is that one. A pick of the default arrives as no
-            // value at all — the page keeps a setting at its default unspoken
-            // — and that is how a rack picked up at -12 finds its way back to
-            // -60. Anything unparseable is refused by the runtime, which
-            // leaves the gate exactly where it was.
-            if let Some(Event::ExtraPicked(0, raw)) = &event {
-                let gate = raw
-                    .as_deref()
-                    .and_then(|text| text.parse::<f32>().ok())
-                    .unwrap_or(crate::METER_GATE_DEFAULT_DB);
-                rack.set_meter_gate(gate);
+            // The rows below the audio block, answered by their index in the order
+            // [`extra_rows`] lays them out. A pick of a row's default arrives as no
+            // value at all — the page keeps an unset setting unspoken — which is how
+            // a rack picked up at -12 finds its way back to -60, and how an end gets
+            // back to the width it has always been wired at. Anything unparseable is
+            // refused by the runtime, which leaves the setting where it was.
+            if let Some(Event::ExtraPicked(index, raw)) = &event {
+                match *index {
+                    0 => {
+                        let gate = raw
+                            .as_deref()
+                            .and_then(|text| text.parse::<f32>().ok())
+                            .unwrap_or(crate::METER_GATE_DEFAULT_DB);
+                        rack.set_meter_gate(gate);
+                    }
+                    // The two ends, and one rewiring for either: the ask carries the
+                    // width that did not change as well, because the chain is wired
+                    // as a pair of ends and not one at a time.
+                    1 | 2 => {
+                        let asked = raw.as_deref().and_then(crate::width_of);
+                        let preferences = &rack.applied.preferences;
+                        let (input, output) = match *index {
+                            1 => (asked, preferences.output_width),
+                            _ => (preferences.input_width, asked),
+                        };
+                        // A rack that cannot wire the ends it was asked for says so
+                        // in the rack's own voice, which is the caption's and, when
+                        // there is no caption to write on, the canvas line's.
+                        if let Err(why) = rack.set_ends(input, output) {
+                            rack.message = why;
+                        }
+                    }
+                    _ => {}
+                }
             }
             if matches!(event, Some(Event::Back | Event::Applied)) {
                 self.settings_page = false;
@@ -4379,7 +4479,7 @@ impl RackUi {
         );
         if clicked && cog && self.choosing.is_none() {
             self.settings_page = true;
-            self.settings_scope = PageScope::All;
+            self.settings_scope = self.page_for(PageScope::All);
             self.settings = None;
             self.drag = None;
             // The settings page takes the whole window; an open dB
@@ -4677,7 +4777,7 @@ impl RackUi {
             && !in_timing_hover
         {
             self.settings_page = true;
-            self.settings_scope = card_page_scope(PageScope::Input, cfg!(windows));
+            self.settings_scope = self.page_for(card_page_scope(PageScope::Input, cfg!(windows)));
             self.settings = None;
             // As with the cog: the page takes the whole window, so an open
             // dB editor would have no card corner left to draw in.
@@ -5185,7 +5285,7 @@ impl RackUi {
             && !hit(mouse, out.x, layout.flow - 58.0, CARD_WIDTH / 2.0, 9.0)
         {
             self.settings_page = true;
-            self.settings_scope = card_page_scope(PageScope::Output, cfg!(windows));
+            self.settings_scope = self.page_for(card_page_scope(PageScope::Output, cfg!(windows)));
             self.settings = None;
             self.gain_edit = None;
             self.gain_input.set_focus(false);
@@ -8930,5 +9030,80 @@ mod card_page_tests {
         for side in [PageScope::Input, PageScope::Output] {
             assert_eq!(card_page_scope(side, true), PageScope::All);
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_page_tests {
+    use super::{Runtime, extra_rows};
+    use crate::{Settings, Width, width_of, width_text};
+
+    /// The rows a rack puts under the audio block, and who may be asked for what.
+    ///
+    /// The gate belongs on every page: a meter stub's colour is the rack's own
+    /// picture, whoever is carrying its audio. The two widths belong on a hosted
+    /// page and on no other, which is a rule this rack had no mouth for until now.
+    /// `Route::of_hosted` is the one place the two fields are read, so a rack that
+    /// opened devices had both ends answered by the machine twice over — one capture
+    /// channel is a fact about a capture device — and a rack inside a host had them
+    /// answered by nobody at all. With no row to ask, the rack in the host was a
+    /// mono-in, stereo-out rack by rule, its ends writable only by somebody
+    /// remembering to edit a file.
+    #[test]
+    fn a_hosted_page_offers_the_two_ends_and_a_page_with_a_device_does_not() {
+        let rack = Runtime::hosted(Settings::default());
+        let rows = |hosted: bool| -> Vec<(String, Option<String>)> {
+            extra_rows(&rack, hosted)
+                .into_iter()
+                .map(|row| (row.label, row.current))
+                .collect()
+        };
+        assert_eq!(
+            rows(false),
+            [("Meter gate (dB)".to_string(), None)],
+            "no row on a rack that owns a device asks it to re-choose an end"
+        );
+        assert_eq!(
+            rows(true),
+            [
+                ("Meter gate (dB)".to_string(), None),
+                ("Capture width".to_string(), None),
+                ("Playback width".to_string(), None),
+            ],
+            "and the hosted page asks, with both ends unspoken: a rack that never \
+             chose is wired one channel in and two out, and the row says that rather \
+             than writing a width into a document that never named one"
+        );
+        // The row's own words: the default entry is the unspoken state, and the two
+        // others are the words a hand-edited file can hold, so the page and the file
+        // are one door rather than two that can fall out of step.
+        let capture = &extra_rows(&rack, true)[1];
+        assert_eq!(capture.default, "Default");
+        assert_eq!(
+            capture
+                .options
+                .iter()
+                .map(|(_, raw)| raw.as_str())
+                .collect::<Vec<_>>(),
+            ["Default", "Mono", "Stereo"]
+        );
+        for (word, width) in [("Mono", Some(Width::Mono)), ("Stereo", Some(Width::Stereo))] {
+            assert_eq!(width_of(word), width);
+            assert_eq!(
+                width.map(width_text).map(str::to_string),
+                Some(word.to_string())
+            );
+        }
+        assert_eq!(
+            width_of("Default"),
+            None,
+            "the row's default is not a width"
+        );
+        assert_eq!(
+            width_of("octopus"),
+            None,
+            "nor is a word this rack has never used, which is the honest answer \
+             rather than a guess at a channel count"
+        );
     }
 }

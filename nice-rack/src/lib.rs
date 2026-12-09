@@ -242,6 +242,30 @@ pub const METER_GATES: [f32; 10] = [
 pub fn meter_gate_text(db: f32) -> String {
     format!("{db:.0}")
 }
+/// The word a width is written with, on the settings page's row and in a file
+/// edited by hand: the same two words in both places, so the value a dropdown
+/// carries is one a person can write into a rack's document and get back.
+///
+/// Only a spoken width has a word. An end nobody chose has none — the row's
+/// default entry, and the state [`RackPreferences::ends`] answers for with what
+/// every rack has been wired since before the choice existed.
+pub fn width_text(width: Width) -> &'static str {
+    match width {
+        Width::Mono => "Mono",
+        Width::Stereo => "Stereo",
+    }
+}
+/// The other direction: the words [`width_text`] writes, and nothing else. A page
+/// picks the default entry without saying a value at all, so an empty or unknown
+/// word is not a width — which is also the honest answer for a word this rack has
+/// never used, rather than a guess at a channel count.
+pub fn width_of(text: &str) -> Option<Width> {
+    match text {
+        "Mono" => Some(Width::Mono),
+        "Stereo" => Some(Width::Stereo),
+        _ => None,
+    }
+}
 /// Physical screen position and logical editor content size. Optional position
 /// accommodates platforms which do not expose top-level placement (Wayland).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
