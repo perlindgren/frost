@@ -318,6 +318,85 @@ mod tests {
     }
 
     #[test]
+    fn a_routing_document_reads_straight_from_the_text() {
+        // The settings file arrives through a generic `ron::Value`, whose
+        // reader is lenient about options; a preset's document is parsed
+        // straight from its text, and that reader is not. `Flow`'s record
+        // writes its plugin ID bare (`id:1`) and reads it back optionally —
+        // fine through the lenient path, an `Expected option` error
+        // straight from the text, as a user's first preset load found. The
+        // document a preset holds must read under either reader, so this
+        // walks the strict one with the shape that broke: a routing
+        // expression over two plugins, byte-states, an editor's geometry,
+        // and the name the rack wears.
+        let path = std::path::PathBuf::from("echo.clap");
+        let routing = layout::Flow::series(vec![layout::Flow::Plugin(1), layout::Flow::Plugin(2)]);
+        let picture = RackPreferences {
+            plugins: vec![
+                SavedPlugin {
+                    routing: Some(routing),
+                    id: 1,
+                    stage: 0,
+                    branch: None,
+                    span: None,
+                    width: Some(2),
+                    path: path.clone(),
+                    class: "audio-effect".into(),
+                    name: "Echo".into(),
+                    state: Some(vec![0; 64]),
+                    editor: None,
+                    gain_in: 0.0,
+                    gain_out: 0.0,
+                    open_in: false,
+                    open_out: false,
+                    bypassed: false,
+                    paused: false,
+                },
+                SavedPlugin {
+                    routing: None,
+                    id: 2,
+                    stage: 1,
+                    branch: None,
+                    span: None,
+                    width: Some(2),
+                    path,
+                    class: "audio-effect".into(),
+                    name: "Tuner".into(),
+                    state: Some(vec![0; 64]),
+                    editor: Some(EditorGeometry {
+                        position: Some([100, 200]),
+                        size: [400, 300],
+                    }),
+                    gain_in: 0.0,
+                    gain_out: 0.0,
+                    open_in: false,
+                    open_out: false,
+                    bypassed: false,
+                    paused: false,
+                },
+            ],
+            meter_gate_db: -60.0,
+            output_gain_db: 0.0,
+            input_gain_db: 0.0,
+            current_preset: Some("warm".into()),
+        };
+        let text = ron::to_string(&picture).unwrap();
+        let back: RackPreferences = ron::from_str(&text).unwrap();
+        assert_eq!(picture, back);
+        // Both shapes of the ID, read straight from text: the bare number
+        // the serializer has always written, and an option around it for
+        // whatever hand wrote one that way.
+        assert_eq!(
+            ron::from_str::<layout::Flow>(r#"(kind:"plugin",id:7)"#).unwrap(),
+            layout::Flow::Plugin(7)
+        );
+        assert_eq!(
+            ron::from_str::<layout::Flow>(r#"(kind:"plugin",id:Some(7))"#).unwrap(),
+            layout::Flow::Plugin(7)
+        );
+    }
+
+    #[test]
     fn a_settings_file_from_before_the_meter_gate_opens_at_sixty_below() {
         // Same trick as the file above: the interesting part is the line that
         // is not there. A rack saved before stubs had a gate has to open

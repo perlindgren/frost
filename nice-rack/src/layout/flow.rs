@@ -39,23 +39,66 @@ impl Serialize for Flow {
 }
 impl<'de> Deserialize<'de> for Flow {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The `id` of a plugin record, read however it was written.
+        ///
+        /// The serializer above writes the ID as a plain number — it is a
+        /// fact about a plugin, not an optional one — but this record reads
+        /// it as optional, because a series carries none. Read as a plain
+        /// `Option<u64>` that mismatch is invisible in the settings file,
+        /// which arrives through a generic `ron::Value` whose reader is
+        /// lenient about options, and fatal when the same bytes are read by
+        /// a parser going straight from text: that one demands an option
+        /// wear option clothes and calls a bare `1` an `Expected option`
+        /// error. A preset's document is such text. So this accepts the
+        /// number, an option around the number, and the nothing that is
+        /// not written at all — the shapes every writer of this record has
+        /// ever produced, under whichever reader arrives.
+        #[derive(Default)]
+        struct Id(Option<u64>);
+        impl<'de> serde::Deserialize<'de> for Id {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Read;
+                impl<'de> serde::de::Visitor<'de> for Read {
+                    type Value = Option<u64>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a plugin ID, or nothing")
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, id: u64) -> Result<Self::Value, E> {
+                        Ok(Some(id))
+                    }
+                    fn visit_some<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Self::Value, D::Error> {
+                        u64::deserialize(deserializer).map(Some)
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                }
+                deserializer.deserialize_any(Read).map(Id)
+            }
+        }
         #[derive(Deserialize)]
         struct Record {
             kind: String,
             #[serde(default)]
-            id: Option<u64>,
+            id: Id,
             #[serde(default)]
             children: Vec<Flow>,
         }
         let record = Record::deserialize(deserializer)?;
+        let Id(id) = record.id;
         match record.kind.as_str() {
-            "empty" if record.id.is_none() && record.children.is_empty() => Ok(Self::Empty),
-            "plugin" if record.children.is_empty() => record
-                .id
+            "empty" if id.is_none() && record.children.is_empty() => Ok(Self::Empty),
+            "plugin" if record.children.is_empty() => id
                 .map(Self::Plugin)
                 .ok_or_else(|| serde::de::Error::custom("Missing plugin ID")),
-            "series" if record.id.is_none() => Ok(Self::series(record.children)),
-            "parallel" if record.id.is_none() => Ok(Self::parallel(record.children)),
+            "series" if id.is_none() => Ok(Self::series(record.children)),
+            "parallel" if id.is_none() => Ok(Self::parallel(record.children)),
             _ => Err(serde::de::Error::custom("Invalid routing expression")),
         }
     }
