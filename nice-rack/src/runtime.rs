@@ -1145,6 +1145,11 @@ fn same_devices(one: &Settings, other: &Settings) -> bool {
         && one.input_latency == other.input_latency
         && one.input_channel == other.input_channel
 }
+/// Where a rack's picture goes when it is being held by somebody else.
+///
+/// The one shape is the one the file gets: [`crate::RackPreferences`], the whole
+/// document, because a partial picture is how a saved rack comes back missing a cable.
+pub(crate) type Document = std::sync::Arc<dyn Fn(&crate::RackPreferences) + Send + Sync>;
 pub struct Runtime {
     pub cards: Vec<Card>,
     pub applied: Settings,
@@ -1169,6 +1174,19 @@ pub struct Runtime {
     pub(crate) editor_geometry: BTreeMap<NodeId, crate::EditorGeometry>,
     persistence: crate::persistence::Persistence,
     pub(crate) persistence_path: Option<PathBuf>,
+    /// Where the rack's picture goes when its holder is keeping it: a host's state
+    /// blob, or nothing.
+    ///
+    /// A rack that owns its record writes `persistence_path` and leaves this `None`.
+    /// A rack standing in a host has no record — see [`Runtime::hosted`] — so without
+    /// a door here, an operator's edit on the rack's panel inside a DAW would live
+    /// only in that rack and be gone when the session was saved. This is the door the
+    /// same moment goes out of either way: see [`Runtime::persist_document`].
+    ///
+    /// `Send + Sync` because the sink belongs to whoever made the rack — a plugin's
+    /// own parameter mirror — and not to the thread this rack's cards live on. It is
+    /// called from this thread only, which is the one [`crate::body::Main`] admits.
+    pub(crate) host: Option<Document>,
     /// The gain staging the rack remembers: every wire's trim in dB, keyed
     /// `(card id, is output)`. The GUI holds the copy the operator drags and
     /// types; this is the copy the rack keeps, written by [`Runtime::set_trim`]
@@ -1438,6 +1456,7 @@ impl Runtime {
             pending_preset: None,
             pre_load_states: None,
             persistence_path: None,
+            host: None,
             clock,
             worker: None,
             stopping: None,
@@ -2499,10 +2518,18 @@ impl Runtime {
         self.apply(settings).map(|_| ())
     }
     pub(crate) fn persist(&mut self) {
-        if self.action.is_some() || self.opening.is_some() || self.persistence_path.is_none() {
+        if self.action.is_some() || self.opening.is_some() {
             return;
         }
-        self.persistence.attempted();
+        // With neither door open there is nothing this could accomplish, and the
+        // capture below is not free: it walks every card and asks the plugins that
+        // reported a change to write their bytes out.
+        if self.persistence_path.is_none() && self.host.is_none() {
+            return;
+        }
+        if self.persistence_path.is_some() {
+            self.persistence.attempted();
+        }
         if let Some(session) = &mut self.session {
             // New instances start dirty; subsequent capture is driven by
             // state/parameter notifications, never by elapsed time alone.
@@ -2518,18 +2545,37 @@ impl Runtime {
     }
     /// Geometry, routing and rack controls save cached plugin bytes, without
     /// entering unrelated plugin state callbacks from window-event handling.
+    /// The document leaves the rack, by whichever door its holder opened.
+    ///
+    /// A rack with a record writes it, and a rack whose caller is a host hands the
+    /// same picture to [`Runtime::host`] — which is how an edit made on a panel inside
+    /// a DAW reaches the session that gets saved. One call to `document_preferences`
+    /// feeds both, because a rack that wrote one and not the other would hold two
+    /// pictures of itself, and the file is the one an operator would trust.
+    ///
+    /// The caller's door is a serialization of the same struct the file gets, once per
+    /// edit; the standalone's `host` is `None`, so that cost is paid only by a rack
+    /// somebody is holding, on the click that asked for it.
     pub(crate) fn persist_document(&mut self) {
         if self.action.is_some() || self.opening.is_some() {
             return;
         }
-        let Some(path) = self.persistence_path.clone() else {
+        if self.persistence_path.is_none() && self.host.is_none() {
             return;
-        };
+        }
         let preferences = self.document_preferences();
-        match self.persistence.save(&path, &preferences) {
-            Ok(true) => self.applied.preferences = preferences,
-            Ok(false) => {}
-            Err(error) => self.message = error,
+        // The caller first and by reference: the branch below moves the picture into
+        // `applied` when the file took it, and a rack that had told its caller about
+        // a state the disk refused would have said something that is not true.
+        if let Some(host) = &self.host {
+            host(&preferences);
+        }
+        if let Some(path) = self.persistence_path.clone() {
+            match self.persistence.save(&path, &preferences) {
+                Ok(true) => self.applied.preferences = preferences,
+                Ok(false) => {}
+                Err(error) => self.message = error,
+            }
         }
     }
     /// The rack's whole picture, in the one tongue the preset file, the settings
@@ -5529,6 +5575,68 @@ mod tests {
         assert!(runtime.action.is_none());
         assert!(runtime.retry.is_none());
         assert_eq!(runtime.message, "Device sample rate changed");
+    }
+    /// The reason a rack's panel inside a host is worth building at all: an
+    /// operator's edit has to reach the session the host saves, and the one
+    /// picture of a rack is the promise this crate has always kept — the preset
+    /// file, the settings record and a host's state blob are the same words.
+    /// Two mouths feeding from one call is the whole design, so the test is
+    /// whether the two copies are ever allowed to disagree.
+    #[test]
+    fn a_hosted_rack_hands_its_caller_the_picture_its_file_would_have_got() {
+        let mut rack = Runtime::hosted(Settings::default());
+        let heard: Arc<Mutex<Option<String>>> = Arc::default();
+        let listener = Arc::clone(&heard);
+        rack.host = Some(Arc::new(move |picture: &crate::RackPreferences| {
+            *listener.lock().unwrap() = Some(ron::to_string(picture).unwrap_or_default());
+        }) as crate::runtime::Document);
+        settle(&mut rack);
+        // An edit with no plugins in it: a name is the cheapest thing two
+        // pictures of a rack can disagree about, and a rack that told its
+        // caller only where the cables are would fail here rather than in a
+        // session a year from now.
+        rack.preset_name = Some("Live set".into());
+        rack.persist_document();
+        let heard = heard.lock().unwrap().clone().expect("the caller was told");
+        assert_eq!(
+            heard,
+            rack.document_text(),
+            "one picture of a rack: what the caller keeps is what the file would hold"
+        );
+        assert!(
+            heard.contains("Live set"),
+            "and it is the picture the edit just made, not the one from before it: {heard}"
+        );
+    }
+    /// The same door, seen from the side that keeps it shut. A rack with an
+    /// errand standing is mid-way between two pictures of itself — the first
+    /// chain is not up, the settings it will run under are not applied — and a
+    /// caller that was handed one of those would keep a rack its operator never
+    /// saw. The desktop rack's file has always been spared a half picture for
+    /// this reason; a host is a caller like any other.
+    #[test]
+    fn a_rack_still_building_itself_hands_its_caller_no_half_picture() {
+        let mut rack = Runtime::hosted(Settings::default());
+        let heard: Arc<Mutex<Option<String>>> = Arc::default();
+        let listener = Arc::clone(&heard);
+        rack.host = Some(Arc::new(move |picture: &crate::RackPreferences| {
+            *listener.lock().unwrap() = Some(ron::to_string(picture).unwrap_or_default());
+        }) as crate::runtime::Document);
+        assert!(
+            rack.busy(),
+            "a rack born at the bench has one errand standing: its first chain"
+        );
+        rack.persist_document();
+        assert!(
+            heard.lock().unwrap().is_none(),
+            "and a picture still under construction is not a picture to hand over"
+        );
+        settle(&mut rack);
+        rack.persist_document();
+        assert!(
+            heard.lock().unwrap().is_some(),
+            "once the rack has come to rest, the very same call is heard"
+        );
     }
 }
 

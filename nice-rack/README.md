@@ -26,8 +26,18 @@ this crate builds beside its library. `tests/rack_clap.rs` loads that bundle by
 path: it asks which layouts the rack advertises, plays blocks on a worker thread
 while the main thread pumps, and checks that an empty rack is a wire the host can
 hear, that a chain comes back down when the host stops, and that the state a host
-keeps is the rack's own picture, worn again by the next instance. The bundle opens
-no editor yet, for the reason at the top of [src/body.rs](src/body.rs).
+keeps is the rack's own picture, worn again by the next instance.
+
+Asked for a panel, the bundle opens this crate's own canvas — the arrangement under
+*Main view* below — drawn inside the window the host lends, resizeable either way
+because the rack has never claimed a size below which it stops working. A hosted
+rack speaks on that canvas rather than in a title bar it does not own, and every
+edit made there reaches the state the host saves. Two things a desktop rack does
+have no equivalent here, both because the message loop belongs to the caller: a
+card's own editor window has no handle to hang from and no idle beat to service, so
+a click opens the parameter overlay and says why; and an OS file drop has no path
+into an embedded window yet, so a hosted rack arranges the cards its session
+brought and cannot gain one.
 
 This branch continues the in-process baseline. The macOS threading measurements
 and isolation limitations are recorded in
@@ -272,7 +282,7 @@ Nine stood aside when that census was first written, and all nine passed on the
 Linux machine this mono rework was made on, under a headless X server, the two
 device tests included. The ones that have joined since have not been run there,
 and that sentence says nothing about them. What none of the eleven are is a
-cover for the rest: the rack's other tests - 183 in the library - run in
+cover for the rest: the rack's other tests - 185 in the library - run in
 `.githooks/pre-push`, on the machine doing the pushing, as the gate has run
 them on both runners since pull request 31.
 

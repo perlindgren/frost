@@ -2272,6 +2272,7 @@ dependencies = [
  "nice-clap-host",
  "nice-common",
  "nice-plug",
+ "nice-plugin",
  "nice-rack-engine",
  "rack-window-input",
  "ron",

@@ -35,12 +35,18 @@ nice-clap-host = { path = "../nice-clap-host" }
 # The framework this rack's own body is written against — the same one every plugin
 # this rack can host is written against. `vst3` for the second entry point a host can
 # look up, and `assert_process_allocs` because a rack's `process` hands blocks to
-# other people's plugins and has no business allocating while it does. The `editor`
-# feature waits for the day this crate's canvas can be drawn inside a host's window.
+# other people's plugins and has no business allocating while it does. `editor` is the
+# half that lets the rack's canvas be drawn inside a host's window: `Editor`,
+# `WindowState`, and the parent handle a card's own editor would one day hang from.
 nice-plug = { version = "0.4.2", default-features = false, features = [
+    "editor",
     "vst3",
     "assert_process_allocs",
 ] }
+# The adaptation every nice-* panel hands a host: `Editor<U>` owns the baseview window
+# and the resize negotiation with the host, and the rack's canvas is the `U` — so a
+# host that opens a Nice Rack panel gets the arrangement it gets everywhere else.
+nice-plugin = { path = "../nice-plugin" }
 frost = { path = ".." }
 crossbeam = "0.8"
 

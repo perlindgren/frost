@@ -129,7 +129,14 @@ struct DropCache {
     moving: Option<u64>,
     targets: crate::layout::DropTargets,
 }
-struct RackUi {
+/// The rack's canvas.
+///
+/// `pub` because it rides out through [`crate::body::RackEditor`], which is the
+/// `Plugin::Editor` a host names: nice-plugin's panel is `Editor<U>` for the panel's
+/// own `U`, and an associated type of a public plugin cannot be built from a private
+/// one. The module it lives in stays private, so nothing outside this crate can say
+/// the name — only hold the panel it is inside.
+pub struct RackUi {
     ui_load: thread_cpu::UiLoad,
     ui_window: Option<winit::window::WindowId>,
     ui_monitor: Option<winit::monitor::MonitorHandle>,
@@ -2305,6 +2312,104 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+/// The canvas, from the rack it draws.
+///
+/// Both doors fill the same fields. What differs is where the rack came from and
+/// whether anything above this canvas will speak for it: `run` builds a runtime out
+/// of this machine's settings file and owns the window, so the window's caption is
+/// the rack's mouth. A rack standing in a host is handed the rack its body already
+/// made — its roster came from the host's state or from a card dropped on this
+/// canvas — and there is no caption of ours to write on, which is what `hosted` is
+/// the switch for. See [`RackUi::hosted`] for what the two mouths do differently.
+pub(crate) fn canvas(
+    rack: crate::body::Main,
+    next_id: u64,
+    loader: Loader,
+    hosted: bool,
+) -> RackUi {
+    let font: Arc<[u8]> =
+        Arc::from(include_bytes!("../../assets/fonts/FiraCode-VariableFont_wght.ttf").as_slice());
+    let icons = nice_common::fonts::icon_font();
+    RackUi {
+        ui_load: Default::default(),
+        ui_window: None,
+        ui_monitor: None,
+        ui_occluded: false,
+        drop_cache: None,
+        host_profile: host_profile::HostProfile::from_env(),
+        rack,
+        loader,
+        font,
+        icons,
+        settings: None,
+        settings_page: false,
+        settings_scope: PageScope::All,
+        pressed: false,
+        pressed_right: false,
+        drag: None,
+        scroll: 0.0,
+        drops: VecDeque::new(),
+        external_drag: false,
+        vertical: 0.0,
+        choosing: None,
+        dropdown_scroll: 0.0,
+        dropdown_drag: false,
+        next_id,
+        input: PeakMeter::latching(now()),
+        output: PeakMeter::latching(now()),
+        wire_meters: Default::default(),
+        timing_meters: Default::default(),
+        gain_drag: None,
+        gain_edit: None,
+        gain_click: GainClick::default(),
+        gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
+        size: None,
+        windows: Default::default(),
+        render_paint: Default::default(),
+        overlay: None,
+        parameter_scroll: 0.0,
+        press_origin: None,
+        moved: false,
+        mark_drag: None,
+        mark_offsets: Default::default(),
+        history: Default::default(),
+        replaying: false,
+        history_chord: Default::default(),
+        history_pending: Default::default(),
+        replay_pointer: Default::default(),
+        saver: nice_common::presets::Saver::new("nice-rack-presets.ron"),
+        compare: Default::default(),
+        was_space: false,
+        save_hot: false,
+        load_hot: false,
+        hosted,
+    }
+}
+
+/// The canvas size a rack opens on when nothing has said otherwise.
+///
+/// Both doors start here, and it is a canvas size rather than a window frame: a rack
+/// standing in a host is offered this rectangle for its panel, and must not inherit
+/// the size this machine's window happened to be dragged to last — that number
+/// belongs to whoever owns the frame, and a rack in a DAW is being handed a rectangle
+/// to draw cards in, not somebody's old desktop position.
+pub(crate) const START_SIZE: [u32; 2] = [1040, 580];
+
+/// The picture behind every control: a backdrop the cards are painted onto.
+///
+/// A function rather than a line inside `run` because a host is handed the scene
+/// before the panel exists — nice-plugin builds the window around the two together —
+/// and a rack in a host must open on the same backdrop the standalone opens on, not
+/// on one invented for it.
+pub(crate) fn backdrop() -> Scene {
+    Scene::new(SceneNode {
+        shape: Some(Shape::Background {
+            color: style::BACKDROP,
+        }),
+        ..Default::default()
+    })
+}
+
 pub fn run(
     mut loader: impl FnMut(&Path) -> Result<Entry, String> + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2312,7 +2417,7 @@ pub fn run(
     let size = settings
         .window
         .map(|window| [window.width as u32, window.height as u32])
-        .unwrap_or([1040, 580]);
+        .unwrap_or(START_SIZE);
     let mut cards = Vec::new();
     let mut states = std::collections::BTreeMap::new();
     let mut next_id = 1;
@@ -2402,71 +2507,14 @@ pub fn run(
     if let Some(warning) = warning {
         runtime.message = warning;
     }
-    let font: Arc<[u8]> =
-        Arc::from(include_bytes!("../../assets/fonts/FiraCode-VariableFont_wght.ttf").as_slice());
-    let icons = nice_common::fonts::icon_font();
-    let ui = RackUi {
-        ui_load: Default::default(),
-        ui_window: None,
-        ui_monitor: None,
-        ui_occluded: false,
-        drop_cache: None,
-        host_profile: host_profile::HostProfile::from_env(),
-        rack: crate::body::Main::new(runtime),
-        loader: Box::new(loader),
-        font,
-        icons,
-        settings: None,
-        settings_page: false,
-        settings_scope: PageScope::All,
-        pressed: false,
-        pressed_right: false,
-        drag: None,
-        scroll: 0.0,
-        drops: VecDeque::new(),
-        external_drag: false,
-        vertical: 0.0,
-        choosing: None,
-        dropdown_scroll: 0.0,
-        dropdown_drag: false,
+    let ui = canvas(
+        crate::body::Main::new(runtime),
         next_id,
-        input: PeakMeter::latching(now()),
-        output: PeakMeter::latching(now()),
-        wire_meters: Default::default(),
-        timing_meters: Default::default(),
-        gain_drag: None,
-        gain_edit: None,
-        gain_click: GainClick::default(),
-        gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
-        size: None,
-        windows: Default::default(),
-        render_paint: Default::default(),
-        overlay: None,
-        parameter_scroll: 0.0,
-        press_origin: None,
-        moved: false,
-        mark_drag: None,
-        mark_offsets: Default::default(),
-        history: Default::default(),
-        replaying: false,
-        history_chord: Default::default(),
-        history_pending: Default::default(),
-        replay_pointer: Default::default(),
-        saver: nice_common::presets::Saver::new("nice-rack-presets.ron"),
-        compare: Default::default(),
-        was_space: false,
-        save_hot: false,
-        load_hot: false,
-        hosted: false,
-    };
-    let scene = Scene::new(SceneNode {
-        shape: Some(Shape::Background {
-            color: style::BACKDROP,
-        }),
-        ..Default::default()
-    });
+        Box::new(loader),
+        false,
+    );
     frost::run_configured(
-        scene,
+        backdrop(),
         ui,
         frost::Config {
             // The default depth, after trying `frame_latency: 1` for
@@ -5561,7 +5609,32 @@ impl RackUi {
                 .as_mut()
                 .is_some_and(|s| s.editor_supported(id))
             {
-                self.windows.open(id);
+                if self.hosted {
+                    // A card's editor is a window, and this rack does not own the
+                    // window it is drawn in. Two things are missing and neither is a
+                    // detail: the handle a CLAP editor hangs from is the host's frame
+                    // rather than a loop this process runs, and the pass that builds,
+                    // services and closes this rack's editor windows is
+                    // `Windows::service`, driven by the standalone's idle beat. To
+                    // queue the request would be a click that never answers, so this
+                    // answers it in the one direction that has no window in it: the
+                    // parameter overlay, which is drawn here, on the canvas this rack
+                    // does own, and which is where the standalone sends a plugin that
+                    // has no editor at all. A hosted rack's cards do have editors -
+                    // that is the difference - so the sentence says what was not
+                    // opened as well as what was.
+                    self.overlay = Some(id);
+                    self.parameter_scroll = 0.0;
+                    rack.message = format!(
+                        "{} - its own window needs a window of ours: its parameters are here",
+                        rack.cards
+                            .iter()
+                            .find(|card| card.id == id)
+                            .map_or_else(|| "That card".to_string(), |card| card.name.clone())
+                    );
+                } else {
+                    self.windows.open(id);
+                }
             } else {
                 self.overlay = Some(id);
                 self.parameter_scroll = 0.0;
@@ -6092,6 +6165,21 @@ impl RackUi {
                     self.wear_document(rack, home);
                 }
             }
+        }
+        if self.hosted {
+            // A rack standing in a host has no idle beat. The hook that gives the
+            // standalone one — `native_about_to_wait`, where the card editors are
+            // serviced and `tick` runs — is a winit hook, and a rack drawn inside
+            // somebody else's window has no winit loop to ask. So the panel's frames
+            // are this rack's only steady heartbeat, and without one here a rack whose
+            // transport is stopped would sit with a chain build half-finished and a
+            // card's byte-states uncollected, waiting on a caller that is calling
+            // nothing. The same door the idle beat walks, with the same throttle
+            // inside it: the picture leaves the rack every two seconds at most, not
+            // every frame. And at the end of the frame rather than the start, because
+            // that is the standing relation between a beat and a drawing: what the next
+            // frame shows is what this one's work produced.
+            rack.tick();
         }
         self.was_space = space;
         self.render_paint

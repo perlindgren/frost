@@ -34,6 +34,9 @@
 //! host to come back to the main thread, and the host's answer is where
 //! [`Runtime::tick`] runs. With no audio and no editor open there is no pump — a
 //! host that neither plays nor shows anything has no chain to be disappointed in.
+//! An open panel is the second heartbeat, and for a rack whose transport is
+//! standing still it is the only one: its frames run the same `tick`, which is
+//! where a stopped rack finishes a chain it was asked to build.
 //!
 //! The document a host keeps for an instance is the rack's own picture, written in
 //! the one tongue the preset file and the settings record speak: whatever the
@@ -41,10 +44,24 @@
 //! doors a preset is worn through. What a card's plugin was doing at the time comes
 //! back with it, because the byte-states are in the picture too.
 //!
-//! No editor here yet: the rack's canvas owns a runtime of its own (the `RackUi` in
-//! `gui.rs`), and a panel standing inside a plugin cannot own a second one. Until that
-//! changes, this body's window is `()`, and a hosted rack is honest about being
-//! something you drive from the rack that hosts it.
+//! The panel is the rack's own canvas — the same `RackUi` an operator drags cables
+//! in on the desktop, standing on the [`Main`] this file made instead of owning a
+//! runtime of its own, which is the one thing that used to put a panel outside this
+//! file. [`RackWindow`] is what the caller and this rack say to each other about
+//! size and scale, because a panel in a host is drawn inside a window somebody
+//! else owns; and that is why the rack's status sentence moves onto the canvas here
+//! rather than into a caption, which is not ours to write on. See
+//! [`crate::gui::RackUi::hosted`].
+//!
+//! Two things the desktop rack does, this panel does not, and they are one fact
+//! seen twice: this process does not own the loop. A card's own editor window has
+//! no handle of ours to hang from and no idle beat to service it, so a click on a
+//! card opens the parameter overlay instead and says why; and an OS file drop has
+//! no path into an embedded window yet, so a hosted rack arranges the cards its
+//! session brought and cannot gain one. Everything else the canvas does — cables,
+//! trims, breaks, bypasses, pauses, the meter gate, the two ends, undo, A/B — it
+//! does here too, and every one of those edits reaches the state the host saves
+//! through `Runtime::host`.
 
 use crate::{
     Settings,
@@ -96,6 +113,14 @@ pub(crate) struct Main {
 // `main_thread_id` makes. A host that broke that promise would leak nothing and
 // crash nothing here; it would break the same promise for every plugin it hosts.
 unsafe impl Send for Main {}
+#[allow(unsafe_code)] // SAFETY: `Sync` is about what a *shared* `&Main` can do, and from
+// a shared handle there is exactly one thing to do — open `frame` or `hold` — and both
+// compare the calling thread against the thread this rack was made on and decline rather
+// than reach in. So a thread handed a shared handle gets a `None`, not somebody else's
+// cards. The same ground `Send` above stands on, which is why the two are stated here
+// together: what the two traits let a host do is move and share a handle, and neither
+// act gets any closer to the plugins inside than a `None` does.
+unsafe impl Sync for Main {}
 
 impl Clone for Main {
     /// Another handle on the same rack, answering to the same thread.
@@ -199,12 +224,18 @@ impl RackParams {
     /// convenience and a state that was a chain behind the sound is a state that
     /// silently undoes an edit.
     fn remember(&self, rack: &Runtime) {
-        let text = rack.document_text();
+        self.remember_picture(&rack.document_preferences());
+    }
+    /// Write down a picture the rack has just handed over, which is the same act seen
+    /// from the other side of [`Runtime::host`]: the rack does not know who is keeping
+    /// it, and this mirror does not know who wrote the picture.
+    fn remember_picture(&self, picture: &crate::RackPreferences) {
+        let text = ron::to_string(picture).unwrap_or_default();
         if let Ok(mut document) = self.document.write() {
             *document = text;
         }
         if let Ok(mut preset) = self.current_preset.write() {
-            *preset = rack.preset_name.clone();
+            *preset = picture.current_preset.clone();
         }
     }
     /// What the host kept for this instance, if it kept anything. An empty string is
@@ -227,6 +258,11 @@ pub struct RackPlugin {
     line: GraphHandle,
     /// The rack itself, on the thread that made it.
     rack: Main,
+    /// What the caller was told about this instance's panel, and what it answered.
+    /// One per instance rather than one per opening, so a host that closes a panel and
+    /// opens it again two minutes later gets the rectangle it gave the first time,
+    /// which is the size the operator left.
+    window: Arc<RackWindow>,
     /// A pump asked for and not yet served, so a host that calls forty times a
     /// second is asked to come back to the main thread once per pump rather than
     /// forty times, and the rack's news is not overwritten before the first
@@ -255,7 +291,7 @@ impl Default for RackPlugin {
     fn default() -> Self {
         let line = GraphHandle::borrowed();
         let params: Arc<RackParams> = Arc::default();
-        let runtime = Runtime::hosted_on(Settings::default(), line.clone());
+        let mut runtime = Runtime::hosted_on(Settings::default(), line.clone());
         // A rack knows what it is from the moment it is made, so its picture is
         // written down before anybody asks for it. The alternative is a state that
         // starts as an empty string and only becomes the rack's own picture after the
@@ -263,9 +299,23 @@ impl Default for RackPlugin {
         // added and never looked at would be keeping nothing, which is how a session
         // loses a rack the operator had every right to expect in it.
         params.remember(&runtime);
+        // Every later edit leaves by this door. The canvas is not here — it is a
+        // window the operator may never open — but every change it makes goes out of
+        // `Runtime::persist_document`, and this is that moment's other mouth: without
+        // it, an operator's edit on a rack's panel inside a host would live in the
+        // running rack and be gone from the session the host saves. A rack that owns
+        // its record leaves the door shut (`gui::run` never sets it) and writes its
+        // file, as it has always done.
+        let mirror = {
+            let params = Arc::clone(&params);
+            Arc::new(move |picture: &crate::RackPreferences| params.remember_picture(picture))
+                as crate::runtime::Document
+        };
+        runtime.host = Some(mirror);
         Self {
             params,
             rack: Main::new(runtime),
+            window: Arc::default(),
             line,
             pumping: Arc::new(AtomicBool::new(false)),
             playing: Arc::new(AtomicBool::new(false)),
@@ -329,6 +379,142 @@ fn open_entry(path: &Path) -> Result<Entry, String> {
     unsafe { Entry::load(path) }
 }
 
+/// The rack's panel, in the shape a host is handed one: the rack's own canvas, in a
+/// window the caller owns.
+pub type RackEditor = nice_plugin::Editor<crate::gui::RackUi>;
+
+/// What a host may do with a rack's panel: resize it either way, keep no ratio.
+///
+/// The rack's face is a canvas rather than a fixed design — the standalone is resized
+/// freely every day, the cards are laid out for the width they are handed and the
+/// roster scrolls when it is wider than the window — so there is no aspect for a host
+/// to preserve, and no size below which this rack claims it stops working. That last
+/// part is written as an absence on purpose. Eight panels here carry a `MIN_SIZE`
+/// worked out from a design they scale to fit; the rack has never had one, and where
+/// its toolbar stops fitting its own icons is a question nobody has asked its layout
+/// yet. An invented floor would be a rule wearing a constant's clothes.
+const PANEL_HINT: nice_plug::editor::ResizeHint = nice_plug::editor::ResizeHint {
+    can_resize: true,
+    can_resize_horizontally: true,
+    can_resize_vertically: true,
+    preserve_aspect_ratio: false,
+    aspect_ratio_width: 0,
+    aspect_ratio_height: 0,
+    size_constraints: nice_plug::editor::SizeConstraints::Logical {
+        min_size: None,
+        max_size: None,
+    },
+};
+
+/// What the rack says about a window it does not own, and what the caller says back.
+struct RackWindow {
+    /// The rectangle the panel is showing, as the caller last described it.
+    logical: crossbeam::atomic::AtomicCell<nice_plug::editor::dpi::LogicalSize<f32>>,
+    /// The scale of whatever screen that rectangle is on, which for a hosted panel is
+    /// not a screen this process chose.
+    scale: crossbeam::atomic::AtomicCell<f64>,
+    /// Whether a panel is standing: the difference between a rack somebody is looking
+    /// at and a rack that is only making sound.
+    open: AtomicBool,
+}
+
+impl Default for RackWindow {
+    /// The size both doors open on, at the scale nobody has stated yet.
+    ///
+    /// [`crate::gui::START_SIZE`] is the standalone's own starting size, and it is
+    /// offered here because it is a canvas size and not a window frame: what a rack
+    /// needs to draw its cards in does not change because a host is holding it. This
+    /// rack's saved window geometry — the rectangle `gui::run` honours for its own
+    /// window, position and all — is deliberately *not* offered. That record belongs
+    /// to a window this process owns; a rack in a host is being handed somewhere to
+    /// draw, not given back somebody's old desktop position.
+    fn default() -> Self {
+        Self {
+            logical: crossbeam::atomic::AtomicCell::new(nice_plug::editor::dpi::LogicalSize::new(
+                crate::gui::START_SIZE[0] as f32,
+                crate::gui::START_SIZE[1] as f32,
+            )),
+            // One, until the first `resized` says better: the scale of a window that
+            // does not exist yet is not a fact this process can look up, and every
+            // panel here starts the same way for the same reason.
+            scale: crossbeam::atomic::AtomicCell::new(1.0),
+            open: AtomicBool::new(false),
+        }
+    }
+}
+
+impl nice_plugin::WindowState for RackWindow {
+    fn logical_size(&self) -> nice_plug::editor::dpi::LogicalSize<f32> {
+        self.logical.load()
+    }
+    fn scale_factor(&self) -> f64 {
+        self.scale.load()
+    }
+    fn resized(&self, size: nice_plugin::WindowSize) {
+        self.logical.store(size.logical.cast());
+        self.scale.store(size.scale_factor);
+    }
+    fn set_open(&self, value: bool) {
+        self.open.store(value, Ordering::Release);
+    }
+}
+
+/// The panel a host opens, standing on the rack this instance made.
+///
+/// The closure is the shape every nice-\* panel hands nice-plugin, which is the point:
+/// a host that opens a panel gets one built the same way wherever it came from. What a
+/// rack's closure has to carry is the handle rather than a parameter mirror and a cell
+/// per control, because a rack's state is its rack — its cards, its wires, its two
+/// ends — and the canvas reads that through [`Main::frame`], the same door its own
+/// frames use.
+fn panel(rack: Main, window: Arc<RackWindow>) -> RackEditor {
+    nice_plugin::Editor::new(
+        window,
+        nice_plugin::WindowConfig {
+            title: "Nice Rack",
+            // The absence from [`PANEL_HINT`], said in the one place a number is
+            // required: not a size this rack would choose, a floor it does not claim.
+            min_size: nice_plug::editor::dpi::LogicalSize::new(0.0, 0.0),
+            resize_hint: PANEL_HINT,
+        },
+        move |_context, _chords| {
+            // The host's `GuiContext` is not kept, and that is a decision: the other
+            // panels take it in order to ask the host to flush a *parameter*, and a
+            // rack's canvas has no parameter to flush — every control on it has to say
+            // what it is wired to, which is why `RackParams` carries two persistent
+            // fields and not one automatable number. The picture leaves by
+            // [`Runtime::host`] instead, at the moment it changes.
+            //
+            // The window's undo box is declined for the same kind of reason: this
+            // rack's history is of whole documents, and a box the host's Ctrl-Z rings
+            // would have the host's undo reaching for card moves it never made. The
+            // canvas's own undo and redo buttons work in both doors.
+            //
+            // The next free card id is read from the rack, because a roster that came
+            // back in a host's state blob has spent numbers this closure never saw,
+            // and a canvas that handed out a worn one would seat two cards under one
+            // id. A rack that refuses this thread gets `1` — and such a canvas
+            // declines every beat it is offered, so it draws a backdrop and cannot
+            // reach the cards to add to them. The alternative to declining is a panic
+            // on a thread this rack did not make, which is the one thing a rack inside
+            // a host may never be.
+            let next_id = rack
+                .hold(|rack| {
+                    rack.cards
+                        .iter()
+                        .map(|card| card.id.0 + 2)
+                        .max()
+                        .unwrap_or(1)
+                })
+                .unwrap_or(1);
+            (
+                crate::gui::backdrop(),
+                crate::gui::canvas(rack.clone(), next_id, Box::new(open_entry), true),
+            )
+        },
+    )
+}
+
 impl Plugin for RackPlugin {
     const NAME: &'static str = "Nice Rack";
     const VENDOR: &'static str = "frost developers";
@@ -355,12 +541,25 @@ impl Plugin for RackPlugin {
         ..AudioIOLayout::const_default()
     }];
 
-    type Editor = ();
+    type Editor = RackEditor;
     type SysExMessage = ();
     type BackgroundTask = ();
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    /// The rack's panel, on request. A host asking for one is not a host asking for
+    /// sound: this returns a window and changes nothing about the rack it shows, so a
+    /// DAW that opens every instance's UI on load gets eleven canvases, one per rack,
+    /// and eleven racks still doing exactly what they were doing.
+    ///
+    /// The window is not *ours* — nice-plugin builds it, parents it to whatever handle
+    /// the host passed, and negotiates its size through [`RackWindow`] — which is why
+    /// the rack's caption stays shut while it is open and the rack's status sentence is
+    /// drawn on the canvas instead. See [`crate::gui::RackUi::hosted`].
+    fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        Some(panel(self.rack.clone(), Arc::clone(&self.window)))
     }
 
     fn task_executor(&mut self) -> TaskExecutor<Self> {
