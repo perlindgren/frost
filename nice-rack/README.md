@@ -255,7 +255,7 @@ Nine stood aside when that census was first written, and all nine passed on the
 Linux machine this mono rework was made on, under a headless X server, the two
 device tests included. The ones that have joined since have not been run there,
 and that sentence says nothing about them. What none of the eleven are is a
-cover for the rest: the rack's other tests — 178 in the library — run in
+cover for the rest: the rack's other tests — 180 in the library — run in
 `.githooks/pre-push`, on the machine doing the pushing, as the gate has run
 them on both runners since pull request 31.
 

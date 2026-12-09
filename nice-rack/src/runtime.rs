@@ -3906,6 +3906,99 @@ mod tests {
         }
     }
 
+    /// The rack's file doors belong to its window, and this is what keeps them there.
+    ///
+    /// `persistence_path` starts as `None` for every rack and is named by exactly one
+    /// piece of code: `gui.rs`, where a window decides where its own record lives. That
+    /// is not tidiness. A rack that chose a path for itself would be a rack reading a
+    /// picture nobody handed it — `Settings::path()` is the working directory plus a
+    /// file name, and the standalone's record sits in it right now on every machine
+    /// this rack runs on. And since a card can be a rack, a picture read from nowhere
+    /// is a rack building racks out of whatever its caller's directory happened to
+    /// hold: one level per read, with nobody left to ask. This is the door the depth
+    /// cap would have needed a counting channel to police; it is cheaper to keep shut.
+    ///
+    /// The contrast is in the same test, because a rack that wrote nothing at all would
+    /// pass it for the wrong reason: the second rack is handed the same file, and that
+    /// one does change it.
+    #[test]
+    fn a_rack_with_no_window_opens_no_file_and_writes_no_file() {
+        let dir = frost::scratch::claim("rack-without-a-window");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("nice-rack-settings.ron");
+        let written = Settings {
+            preferences: crate::RackPreferences {
+                meter_gate_db: -20.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        written.save_to(&file).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+
+        let mut hosted = Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        });
+        settle(&mut hosted);
+        assert!(
+            hosted.persistence_path.is_none(),
+            "a rack with no window has no record of anywhere to put itself"
+        );
+        assert_ne!(
+            hosted.meter_gate(),
+            -20.0,
+            "the rack wore a number out of a file nobody handed it: the only reading \
+             of a settings file belongs to whoever opens the window"
+        );
+        // Every way this rack puts itself on disk, asked for on the same beat an
+        // operator's edit would have asked for them.
+        hosted.set_meter_gate(-33.0);
+        hosted.persist();
+        hosted.persist_document();
+        hosted.tick();
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            bytes,
+            "a hosted rack wrote over the record its window would have owned"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "and left no file of its own beside it"
+        );
+
+        // And the save path is not broken, which is what makes the silence above mean
+        // the `None` rather than a writer that never fires: the same rack, given the
+        // path a window would have given it, reaches the disk.
+        let mut owned = Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        });
+        settle(&mut owned);
+        owned.persistence_path = Some(file.clone());
+        owned.set_meter_gate(-33.0);
+        owned.persist();
+        owned.persist_document();
+        let (saved, warning) = Settings::load_from(&file);
+        assert_eq!(warning, None);
+        assert_eq!(
+            saved.preferences.meter_gate_db, -33.0,
+            "a rack that owns its record writes it, so the rack above stayed quiet on purpose"
+        );
+
+        for rack in [&mut hosted, &mut owned] {
+            rack.close();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !rack.stopped() {
+                rack.tick();
+                assert!(Instant::now() < deadline, "{}", rack.message);
+                std::thread::yield_now();
+            }
+        }
+    }
+
     /// An edit lands on a hosted rack whose caller is not playing, on the beat
     /// it was asked for. A device-backed chain in the same position — asked to
     /// stop, with no callback in sight — has to be waited out for three seconds

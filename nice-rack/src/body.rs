@@ -573,5 +573,45 @@ impl Vst3Plugin for RackPlugin {
     ];
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a host keeps for a rack it added and never opened: an empty rack, which is
+    /// a wire — and *not* the rack that happens to be saved on this machine.
+    ///
+    /// `Default` builds its runtime from `Settings::default()` rather than from
+    /// `Settings::load()`, and that distinction is the recursion door. The standalone's
+    /// record lives in the working directory, which is also where a plugin's working
+    /// directory is, so a body that went looking for it would wear whatever the
+    /// operator's rack held last — including, since a card may be a rack, a card that
+    /// is this same plugin. One level per read, in a process whose caller never mentioned
+    /// a file. The picture a hosted instance starts with has to come from its caller or
+    /// not at all, which is why `Runtime::hosted` has no path either
+    /// (`runtime::tests::a_rack_with_no_window_opens_no_file_and_writes_no_file`).
+    #[test]
+    fn an_instance_nobody_opened_is_an_empty_rack_and_not_this_machines_saved_one() {
+        let plugin = RackPlugin::default();
+        let text = plugin.params.document();
+        assert!(
+            text.contains("(plugins:[]"),
+            "an instance nobody opened should be a rack with nothing in it: {text}"
+        );
+        // The empty card list is an answer, not a stub string: the same picture carries
+        // the rack's numbers and the widths its two ends wish for, so `plugins:[]` is
+        // the rack saying it holds nothing rather than saying nothing.
+        assert!(text.contains("meter_gate_db"), "{text}");
+        assert!(text.contains("input_width"), "{text}");
+        assert_eq!(
+            plugin
+                .rack
+                .hold(|rack| (rack.persistence_path.is_none(), rack.cards.len()))
+                .expect("this thread made the rack, so this thread may look at it"),
+            (true, 0),
+            "a rack a host made owns no record and holds no cards"
+        );
+    }
+}
+
 nice_export_clap!(RackPlugin);
 nice_export_vst3!(RackPlugin);
