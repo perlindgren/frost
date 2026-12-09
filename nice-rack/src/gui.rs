@@ -258,6 +258,14 @@ struct RackUi {
     /// document, a roster, a routing and byte-states, kept in the file as
     /// one `Text` payload (see `nice_common::presets`).
     saver: nice_common::presets::Saver,
+    /// The space bar's memory: the whole document the rack last gave up —
+    /// by a save or a load — and which side of the walk is underfoot. The
+    /// rules live in `nice_common::presets::Compare`, shared with every
+    /// panel; this is the rack's copy of one.
+    compare: nice_common::presets::Compare,
+    /// Space is a commit everywhere in this family, so it is taken on its
+    /// rising edge and never twice for one press.
+    was_space: bool,
     save_hot: bool,
     load_hot: bool,
     /// What just happened, for as long as it is news: the sentence the
@@ -2441,6 +2449,8 @@ pub fn run(
         history_pending: Default::default(),
         replay_pointer: Default::default(),
         saver: nice_common::presets::Saver::new("nice-rack-presets.ron"),
+        compare: Default::default(),
+        was_space: false,
         save_hot: false,
         load_hot: false,
         news: None,
@@ -2560,6 +2570,7 @@ impl RackUi {
     /// conversion is the one the tick loop uses, so the two paths can never
     /// drift apart.
     fn set_trim(&mut self, id: u64, side: bool, gain_db: f32) {
+        self.maybe_depart();
         // Read first, then write: a step is the pair, and the value being
         // replaced is the half that no longer exists by the time the write is
         // done. A trim the rack never held for this wire starts at unity,
@@ -2594,6 +2605,7 @@ impl RackUi {
     /// reads as alive, which is the whole difference between a wire that is
     /// unplugged and an amplifier that is turned down.
     fn set_open_circuit(&mut self, id: u64, side: bool, open: bool) {
+        self.maybe_depart();
         let from = self.runtime.open_circuit(id, side);
         if let Some(wire) = self.wire_meters.get_mut(&(id, side)) {
             wire.open_circuit = open;
@@ -2655,6 +2667,7 @@ impl RackUi {
     /// in the history that never happened — and the operator would meet it on
     /// the first Ctrl-Z, which is exactly when a history has to be true.
     fn edit(&mut self, cards: Vec<Card>) {
+        self.maybe_depart();
         let before = self.runtime.cards.clone();
         if !self.runtime.edit(cards.clone()) {
             return;
@@ -2793,13 +2806,6 @@ impl RackUi {
                 return;
             }
         };
-        let (cards, states) = match self.build_roster(&picture) {
-            Ok(built) => built,
-            Err(error) => {
-                self.runtime.message = error;
-                return;
-            }
-        };
         // The name is chosen before the door, not after: the `Default` row
         // arrives nameless, and so does any picture in a tongue this rack
         // does not speak, and both leave wearing the module's word for the
@@ -2808,15 +2814,48 @@ impl RackUi {
             .clone()
             .filter(|_| readable)
             .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
-        if !self.runtime.wear(Some(stored), cards, states) {
+        if !self.don(Some(stored), &picture) {
+            return;
+        }
+        self.history = Default::default();
+        let news = match (&name, readable) {
+            (Some(name), true) => format!("Loaded preset {name}"),
+            // The name row reads `Default` by then, so what the news adds is
+            // what that word turns out to mean here: a rack with nothing on
+            // it and every trim at rest — whether the row said so or the
+            // picture simply was not this rack's to wear.
+            _ => "Loaded the default picture".to_owned(),
+        };
+        self.runtime.message = news.clone();
+        self.set_news(news);
+    }
+    /// Put a read picture on the rack: the roster through [`Runtime::wear`],
+    /// every value through the setter that owns it, recording switched off
+    /// the way the history's own replay switches it. What the caller does
+    /// afterwards — clearing the undo stack for a load, keeping it for a
+    /// walk onto the other side of a comparison, the news each of them says
+    /// — is the caller's contract, not this one. `name` is what the chain
+    /// will be called once it arrives: a load's own, or the name already
+    /// worn when this is only the rack stepping between two pictures. A
+    /// roster that cannot be built or wired leaves the rack untouched and
+    /// says why.
+    fn don(&mut self, name: Option<String>, picture: &crate::RackPreferences) -> bool {
+        let (cards, states) = match self.build_roster(picture) {
+            Ok(built) => built,
+            Err(error) => {
+                self.runtime.message = error;
+                return false;
+            }
+        };
+        if !self.runtime.wear(name, cards, states) {
             if self.runtime.busy() {
                 self.runtime.message =
                     "The rack is between chains — ask the load again when it settles".into();
             }
-            return;
+            return false;
         }
-        // Ids are never handed out twice, so the rack's own next number must
-        // stand clear of everything the file named, too.
+        // Ids are never handed out twice, so the rack's own next number
+        // must stand clear of everything the file named, too.
         self.next_id = self.next_id.max(
             picture
                 .plugins
@@ -2826,10 +2865,6 @@ impl RackUi {
                 .unwrap_or(0)
                 + 2,
         );
-        // The rest of the picture, worn through the family's own doors —
-        // recording switched off, because this is a picture arriving, not
-        // work worth undoing, and the stack is cleared wholesale below
-        // anyway.
         let was = std::mem::replace(&mut self.replaying, true);
         self.runtime.set_meter_gate(picture.meter_gate_db);
         self.set_trim(MASTER_WIRE_KEY, false, picture.output_gain_db);
@@ -2843,17 +2878,48 @@ impl RackUi {
             self.set_pause(saved.id, saved.paused);
         }
         self.replaying = was;
-        self.history = Default::default();
-        let news = match (&name, readable) {
-            (Some(name), true) => format!("Loaded preset {name}"),
-            // The name row reads `Default` by then, so what the news adds is
-            // what that word turns out to mean here: a rack with nothing on
-            // it and every trim at rest — whether the row said so or the
-            // picture simply was not this rack's to wear.
-            _ => "Loaded the default picture".to_owned(),
-        };
-        self.runtime.message = news.clone();
-        self.set_news(news);
+        true
+    }
+    /// Write the rack's whole picture out, in the one tongue the preset
+    /// file, the settings record and the comparison's memory all speak.
+    fn document_text(&self) -> String {
+        ron::to_string(&self.runtime.document_preferences()).unwrap_or_default()
+    }
+    /// Put a remembered document back on the rack: the same door a load
+    /// walks — roster through the runtime, every value through its setter —
+    /// without the load's aftermath. The undo stack is the operator's own
+    /// work and a walk does not eat it, and the rack keeps wearing the name
+    /// it wore, because an excursion is not a rename. A picture that will
+    /// not build or wire says so, and the rack stays as it was.
+    fn wear_document(&mut self, text: String) {
+        match ron::from_str::<crate::RackPreferences>(&text) {
+            Ok(picture) => {
+                let worn = self.runtime.preset_name.clone();
+                self.don(worn, &picture);
+            }
+            Err(error) => {
+                self.runtime.message = format!("Could not read that picture: {error}");
+            }
+        }
+    }
+    /// The comparison's memory is the picture the rack gave up, and an
+    /// edit is one of the two ways a rack gives one up: the first touch
+    /// after a settle writes down the untouched document it is walking away
+    /// from, before that touch lands. Later touches in the same excursion
+    /// say nothing — the picture given up was the one the first touch left
+    /// — and while a remembered picture is being worn an edit belongs to
+    /// that picture, which the comparison keeps on its own side of the
+    /// step. Every gesture door calls this before it writes; the replay
+    /// flag answers for the doors a load or the history walks through.
+    fn maybe_depart(&mut self) {
+        if self.replaying || self.compare.anchored() {
+            return;
+        }
+        let abandoned = self.document_text();
+        self.compare.replaced(
+            self.runtime.preset_name.clone(),
+            nice_common::presets::Payload::Text(abandoned),
+        );
     }
     /// Run one step one way. Every value is written through the same setter the
     /// operator's own gesture used, for two reasons: a setter is the only place
@@ -3073,6 +3139,7 @@ impl RackUi {
     /// that is already paused is not a thing that happened, and both paths
     /// know that here rather than in two places.
     fn set_pause(&mut self, id: u64, paused: bool) {
+        self.maybe_depart();
         self.gain_click = GainClick::default();
         let was = self.runtime.paused(id);
         self.runtime.set_paused(id, paused);
@@ -3114,6 +3181,7 @@ impl RackUi {
     /// Bypass or restore one card, and write the change to the history. See
     /// `set_pause` for why the toggle and the act are two functions.
     fn set_bypass(&mut self, id: u64, bypassed: bool) {
+        self.maybe_depart();
         self.gain_click = GainClick::default();
         let was = self.runtime.bypassed(id);
         self.runtime.set_bypassed(id, bypassed);
@@ -3912,9 +3980,16 @@ impl Process for RackUi {
         if self.news_left == 0.0 {
             self.news = None;
         }
+        // While a walk is underway the caption names both sides, the way
+        // every panel's status line does: a player should see what the
+        // space bar is standing between.
+        let worn = match self.compare.sides() {
+            Some((a, b)) if self.compare.comparing() => Some(format!("{a} \u{21c4} {b}")),
+            _ => self.runtime.preset_name.clone(),
+        };
         if let Some(window) = ctx.window() {
             window.set_title(&caption(
-                self.runtime.preset_name.as_deref(),
+                worn.as_deref(),
                 self.history.can_undo(),
                 self.news.as_deref(),
             ));
@@ -4257,7 +4332,8 @@ impl Process for RackUi {
         // keeping — a save that could only say "nothing has changed" is a
         // message, not a button — and a press on either is taken before
         // anything under the icon can answer.
-        self.save_hot = mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
+        self.save_hot = self.history.can_undo()
+            && mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
         self.load_hot = mouse.is_some_and(|at| nice_common::presets::Saver::load_hit(&arrows, at));
         if clicked
             && self.choosing.is_none()
@@ -5815,9 +5891,13 @@ impl Process for RackUi {
         // its byte-states and its gains, every one of them part of the
         // document. Only a flow in progress needs it written out; a frame
         // that draws no dropdown has no use for a serialised rack.
+        // Whether a flow stood when the frame began: the Enter that commits
+        // a typed name closes its flow mid-frame, and a comparison must not
+        // read that same Enter as a settle — one press, one decision.
+        let popup_was_open = self.saver.active();
         self.saver.remember(self.runtime.preset_name.clone());
         let document = if self.saver.active() {
-            ron::to_string(&self.runtime.document_preferences()).unwrap_or_default()
+            self.document_text()
         } else {
             String::new()
         };
@@ -5853,6 +5933,58 @@ impl Process for RackUi {
             }
             None => {}
         }
+        // The A/B comparison, the family's: Space walks between the live
+        // document and the one the rack last gave up — by a save or a load;
+        // Escape, while away, returns home and keeps the memory for the
+        // next step; Enter settles the picture underfoot down as current,
+        // with the load's contract — the undo stack goes with the road
+        // travelled. None of the three belongs to the rack while a list, a
+        // name field or the dB editor has the keys, or a drag is on its
+        // way. A step here is a whole chain coming down and going back up:
+        // that is what a rack-sized picture costs, said slowly and truly
+        // rather than quickly and falsely.
+        let space = ctx.key_down(frost::KeyCode::Space);
+        if self.choosing.is_none()
+            && self.overlay.is_none()
+            && self.gain_edit.is_none()
+            && self.drag.is_none()
+            && !popup_was_open
+        {
+            if space && !self.was_space {
+                let live = self.document_text();
+                if let Some(nice_common::presets::Payload::Text(home)) =
+                    self.compare.toggle(self.runtime.preset_name.clone(), live)
+                {
+                    self.wear_document(home);
+                }
+            } else if ctx.key_down(frost::KeyCode::Enter) && self.compare.comparing() {
+                // Enter on a remembered picture: it becomes the current
+                // one, under its own name, and the comparison settles —
+                // the load's contract, discharged the load's way.
+                if let Some(name) = self.compare.commit() {
+                    self.runtime.preset_name = name.clone();
+                    self.history = Default::default();
+                    let news = match name {
+                        Some(name) => format!("Selected preset {name}"),
+                        // The remembered picture may have belonged to no
+                        // slot: the name row already reads `live`, and the
+                        // news says no more than it.
+                        None => "Kept the current picture".to_owned(),
+                    };
+                    self.runtime.message = news.clone();
+                    self.set_news(news);
+                }
+            } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
+                // Escape is a way back, not a way out: the current picture
+                // goes back on the rack and the memory stays for the next
+                // step, carrying whatever was edited while it was shown.
+                let live = self.document_text();
+                if let Some(nice_common::presets::Payload::Text(home)) = self.compare.escape(live) {
+                    self.wear_document(home);
+                }
+            }
+        }
+        self.was_space = space;
         self.render_paint
             .observe(own_begun.elapsed().as_secs_f64() * 1000.0);
     }
