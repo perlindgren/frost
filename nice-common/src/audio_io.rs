@@ -81,6 +81,12 @@ pub trait Graph: Send {
         out_right: &mut [f32],
     ) -> bool;
 }
+/// The chain's resting place: shared by every callback that runs it and
+/// by the owner that installs and reclaims it, so a handover is a lock,
+/// bounded by one block from either side.
+type GraphSlot = Arc<Mutex<Option<Box<dyn Graph>>>>;
+/// A flag the callback raises and the owner reads between blocks.
+type Flag = Arc<AtomicBool>;
 /// The one-way door between an owner that builds chains and a graphed
 /// transport that runs one. Installing is how a chain gets on the devices;
 /// reclaiming is how it comes off — at any moment, from any thread, because
@@ -89,12 +95,13 @@ pub trait Graph: Send {
 /// That is what lets a graphed rack retire its plugins on its own thread
 /// while the driver keeps cycling, with no worker to join and no ring to
 /// hand back.
-/// The chain's resting place: shared by every callback that runs it and
-/// by the owner that installs and reclaims it, so a handover is a lock,
-/// bounded by one block from either side.
-type GraphSlot = Arc<Mutex<Option<Box<dyn Graph>>>>;
-/// A flag the callback raises and the owner reads between blocks.
-type Flag = Arc<AtomicBool>;
+///
+/// Cloning a handle copies the door, not the chain: every clone opens the
+/// same slot and reads the same two flags, which is what lets a caller who is
+/// not the owner — a plugin's `process`, say, on the host's audio thread —
+/// hold a way to run the chain while the thread that builds chains keeps the
+/// right to take it back.
+#[derive(Clone)]
 pub struct GraphHandle {
     slot: GraphSlot,
     finished: Flag,

@@ -352,6 +352,22 @@ impl Route {
             output_rate: settings.output_sample_rate,
         }
     }
+    /// The rack's ends as its own document asks for them, for a rack whose
+    /// caller is a host rather than a device. Nothing here is answered by
+    /// hardware: the widths are the two cards' choice ([`crate::Width`]) and the
+    /// rates are the ones the caller named, since a host's clock is one clock
+    /// both ways. A rack hosted by another rack is hosted by these settings too
+    /// — the outer rack hands the frames, which makes it the clock, and the
+    /// widths are what the inner rack's cards said when it was saved.
+    pub fn of_hosted(settings: &Settings) -> Self {
+        let (input, output) = settings.preferences.ends();
+        Self {
+            input: input.channels(),
+            input_rate: settings.sample_rate,
+            output: output.channels(),
+            output_rate: settings.output_sample_rate.or(settings.sample_rate),
+        }
+    }
 }
 
 /// A card that cannot sit where the rack has put it: the wire that would feed
@@ -926,7 +942,53 @@ enum Line {
     Rings(Endpoints),
     Graph(GraphHandle),
 }
-type OpenResult = Result<Option<(DeviceStreams, Line, Settings)>, String>;
+/// Who hands the rack its blocks.
+///
+/// A device does, on a thread the rack owns or inside the driver's own
+/// callback: that is [`Clock::Device`], and it is every rack that has ever
+/// opened a transport. [`Clock::Hosted`] is the rack as a plugin inside a host —
+/// including inside another rack, which is only a host with a canvas. The host's
+/// `process` is called once per block by somebody who has already promised the
+/// driver's rules of their own caller, so the chain needs no stream and no clock
+/// of its own, only the slot it rests in between calls
+/// ([`GraphHandle::borrowed`]).
+///
+/// What differs is not the chain but who is answerable for it, and that shows up
+/// in two places: whether silence from the caller means the chain died (a driver
+/// that stopped delivering does, a host whose transport is stopped does not), and
+/// whether asking for devices makes any sense at all (it does not, and so a
+/// hosted rack's open answers on the spot, from no thread).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    Device,
+    Hosted,
+}
+/// What the open step answers with: the line the chain is to run on, and what
+/// the rack has to keep alongside it.
+///
+/// A device answers with the streams it opened and the settings those streams
+/// resolved to — the settings the next roster edit is judged against when the
+/// rack asks whether the transport may be reused. A rack whose backend is off
+/// answers with `Silent`, and that is still a chain: the plugins are built so
+/// they go on answering controls and editors with no transport under them.
+/// A rack whose caller is a host answers with a borrowed slot: the line is
+/// already there, because the caller's callback is the line.
+#[allow(clippy::large_enum_variant)] // the device's answer carries a driver by value, the way
+// `DeviceStreams` is handed about everywhere else; the channel it travels through boxes the
+// payload regardless, and an open happens once per edit rather than once per block.
+enum Opened {
+    Device {
+        io: DeviceStreams,
+        line: Line,
+        settings: Settings,
+    },
+    Borrowed {
+        handle: GraphHandle,
+        settings: Settings,
+    },
+    Silent,
+}
+type OpenResult = Result<Opened, String>;
 struct Opening {
     result: Receiver<OpenResult>,
     action: Action,
@@ -1050,6 +1112,11 @@ pub struct Runtime {
     /// to the preset's bytes half-applied to a roster that never arrived.
     pre_load_states: Option<BTreeMap<NodeId, Vec<u8>>>,
     worker: Option<JoinHandle<Endpoints>>,
+    /// Who hands this rack its blocks, and so what its silence means. Fixed for
+    /// the life of the rack: a rack does not change from being its own process
+    /// to being somebody's plugin, and the two answers to "where do the frames
+    /// come from" are asked before the first chain is ever built.
+    clock: Clock,
     stopping: Option<JoinHandle<()>>,
     io: Option<DeviceStreams>,
     /// The rings of `io` while no worker owns them. `spawn_dsp` returns them
@@ -1144,7 +1211,21 @@ fn remembered_gate(db: f32) -> f32 {
     }
 }
 impl Runtime {
+    /// A rack that owns its transport: it asks for devices, and the device's
+    /// clock is the rack's. This is the standalone.
     pub fn new(settings: Settings) -> Self {
+        Self::built(settings, Clock::Device)
+    }
+    /// A rack that is somebody else's plugin: the caller's `process` is the
+    /// clock, the chain runs on a slot with no device behind it, and the two
+    /// ends are what the document's cards ask for rather than what a device
+    /// answers. The settings a hosted rack is built from name a rate, not a
+    /// device — and nothing here writes a settings file, because a hosted rack's
+    /// document belongs to whoever is holding it.
+    pub fn hosted(settings: Settings) -> Self {
+        Self::built(settings, Clock::Hosted)
+    }
+    fn built(settings: Settings, clock: Clock) -> Self {
         let mut runtime = Self {
             cards: Vec::new(),
             applied: Settings::default(),
@@ -1213,6 +1294,7 @@ impl Runtime {
             pending_preset: None,
             pre_load_states: None,
             persistence_path: None,
+            clock,
             worker: None,
             stopping: None,
             io: None,
@@ -1242,7 +1324,13 @@ impl Runtime {
         runtime
     }
     pub fn audio_running(&self) -> bool {
-        self.io.is_some() && (self.worker.is_some() || self.graph_running)
+        match self.clock {
+            Clock::Device => self.io.is_some() && (self.worker.is_some() || self.graph_running),
+            // A borrowed chain has no streams to be the other half of the
+            // answer: the chain is on its slot, and whether anyone is calling is
+            // the caller's business, not a fault of the rack's.
+            Clock::Hosted => self.graph_running,
+        }
     }
     /// The route the rack is wired against, which is what the two endpoint
     /// cards are for: while streams run it is the settings they were opened
@@ -1251,7 +1339,38 @@ impl Runtime {
     /// first thing a runtime does. A rack that has opened nothing yet reports
     /// the default route, because that is what it is wired against.
     pub fn route(&self) -> Route {
-        Route::of(self.live_settings.as_ref().unwrap_or(&self.applied))
+        self.route_of(self.live_settings.as_ref().unwrap_or(&self.applied))
+    }
+    /// The route a chain built from `settings` would be wired against: the
+    /// device's answer for a rack that opens devices, the document's choice for
+    /// a rack whose caller is a host. Both cards, the build and the canvas read
+    /// it through here, so the two mouths can never disagree about what the
+    /// rack's two ends are.
+    fn route_of(&self, settings: &Settings) -> Route {
+        match self.clock {
+            Clock::Device => Route::of(settings),
+            Clock::Hosted => Route::of_hosted(settings),
+        }
+    }
+    /// The caller's door onto the chain: a handle that runs it
+    /// ([`GraphHandle::drive`]) as many times per second as the caller's clock
+    /// says, and reports whether the chain answered its stop.
+    ///
+    /// A hosted rack hands this out because its caller is a different party from
+    /// its owner — a plugin body's `process` runs on the host's audio thread,
+    /// while the thread that builds chains, services plugins and owns the
+    /// editors stays the host's main thread. Cloning the handle is what lets both
+    /// exist: the chain's handover is the same lock a driver's callback and a
+    /// graphed rack have always shared, bounded by one block from either side.
+    ///
+    /// A rack that opened devices answers with `None`, whatever road its
+    /// transport took. Its caller is the driver, and a second door onto that
+    /// slot would be a way to hand the driver's frames to somebody else.
+    pub fn line(&self) -> Option<GraphHandle> {
+        match (self.clock, self.graph.as_ref()) {
+            (Clock::Hosted, Some(handle)) => Some(handle.clone()),
+            _ => None,
+        }
     }
     /// The width conversions the engine makes for the cards as they are
     /// arranged right now, read back off the graph `chain` builds rather than
@@ -1369,18 +1488,39 @@ impl Runtime {
         if let Some(session) = &self.session {
             session.request_stop();
         }
-        // The belt for a graphed chain that will never hear the request:
-        // a live callback answers `request_stop` from inside the next
-        // block, but a transport whose callbacks have stopped delivering
-        // has no next block to answer in — and the action gate below will
-        // not build the new chain over a slot it still counts as running.
-        // Same silence the heartbeat watchdog already calls dead.
+        // The belt for a chain that will never hear the request: a live
+        // callback answers `request_stop` from inside the next block, and the
+        // action gate below will not build the new chain over a slot it still
+        // counts as running. Which block answers, and who runs it, is the
+        // clock's business.
         if self.graph_running
-            && self.last_audio.elapsed() > Duration::from_secs(3)
             && let Some(handle) = &self.graph
         {
-            drop(handle.reclaim());
-            self.graph_running = false;
+            match self.clock {
+                // A transport whose callbacks have stopped delivering has no
+                // next block to answer in. Same silence the heartbeat watchdog
+                // already calls dead.
+                Clock::Device if self.last_audio.elapsed() > Duration::from_secs(3) => {
+                    drop(handle.reclaim());
+                    self.graph_running = false;
+                }
+                // A borrowed chain has no clock to run dry: its caller is a host
+                // whose transport may simply be stopped, which is not a dead
+                // chain and must not be called one. So the rack runs the block
+                // that answers the ask itself, over nothing — the same
+                // zero-frame call an audio-off rack makes to hand its graph
+                // back — and a caller that is in fact driving loses one block to
+                // the lock and nothing else. Only ever reached with an edit
+                // already waiting, which is the one moment a hosted chain is
+                // allowed to be taken off its caller's clock.
+                Clock::Hosted => {
+                    let (mut nothing, mut also_nothing) = ([0.0f32; 0], [0.0f32; 0]);
+                    handle.drive(&[], &[], &mut nothing, &mut also_nothing);
+                    drop(handle.reclaim());
+                    self.graph_running = false;
+                }
+                _ => {}
+            }
         }
         self.action = Some(action);
     }
@@ -1396,6 +1536,50 @@ impl Runtime {
         if let Some(session) = &self.session {
             session.request_stop();
         }
+    }
+    /// A hosted rack's caller standing down: bring the chain to rest now, on a
+    /// thread the caller is not using to drive.
+    ///
+    /// A chain normally comes down the way every chain does — `request_stop`,
+    /// and the next block says so from inside the callback. A caller that has
+    /// stopped calling has no next block, and a host that is finished with a
+    /// plugin wants its instances gone before it forgets the plugin exists. So
+    /// the rack answers the ask itself, over a block of nothing, and takes the
+    /// pieces back on the thread that owns the plugins. That is legal exactly
+    /// where the caller is known not to be driving: after the host has left
+    /// `process`, or in a rack a test thread both owns and calls.
+    ///
+    /// A rack that opened devices does nothing: its caller is a driver, and the
+    /// arrangement there is already written down — request the stop, keep
+    /// servicing, and the callback answers or the transport is declared dead.
+    pub fn stop_line(&mut self) {
+        if self.clock != Clock::Hosted {
+            return;
+        }
+        if let Some(session) = &self.session {
+            session.request_stop();
+        }
+        if let Some(handle) = &self.graph {
+            let (mut nothing, mut also_nothing) = ([0.0f32; 0], [0.0f32; 0]);
+            handle.drive(&[], &[], &mut nothing, &mut also_nothing);
+            drop(handle.reclaim());
+            self.graph_running = false;
+        }
+        // The line goes with the chain. What is left of it is a lock and two
+        // flags, and a rack that owes nobody a chain owes nobody a door either:
+        // `stopped` is what a caller that has stood down gets to ask, and the
+        // next `apply` will make a fresh line the way the first one was made.
+        drop(self.graph.take());
+        if let Some(session) = &mut self.session {
+            let _ = session.service();
+            if let Ok(states) = session.snapshot() {
+                self.states.extend(states);
+            }
+        }
+        // The chain came down and its plugins came with it, as they do for every
+        // other way a chain ends: a settle is how the caller stops calling, not
+        // a statement that the rack is finished with the plugins it holds.
+        self.park();
     }
     pub fn stopped(&self) -> bool {
         self.worker.is_none()
@@ -1578,6 +1762,13 @@ impl Runtime {
                         drop(idle);
                         drop(io);
                     });
+                } else if self.graph.is_some() {
+                    // A hosted rack's line is a lock and two flags with no
+                    // driver behind it, so it goes right here with everything
+                    // else. The law about never releasing a driver from the
+                    // thread that is watching the clock has nothing to say
+                    // about something that was never a driver.
+                    drop(self.graph.take());
                 }
             }
             if let Some(opening) = &self.opening {
@@ -1671,19 +1862,45 @@ impl Runtime {
                 && (self.idle.is_some() || (self.graph.is_some() && !self.graph_running))
                 && same_devices(&self.applied, &action.settings);
             let (sender, result) = bounded(1);
-            if reuse {
+            if self.clock == Clock::Hosted {
+                // Nothing to ask a device for, and no thread to ask it with. A
+                // hosted rack's line is a slot with nothing behind it, made on
+                // the spot, and the answer goes into the same channel the
+                // reuse path has always answered into: an open is an open,
+                // whether it took a driver's time or none.
+                //
+                // The old chain is off its slot already — `begin` answered its
+                // stop a beat ago, or the rack has never had a chain — so what
+                // is left of that slot is a lock and two flags, and they die
+                // here on the thread that made them rather than on the one that
+                // drops a driver. Nor is there a reuse to consider: a device's
+                // transport costs a driver to reopen, which is why a roster edit
+                // keeps one, while a borrowed slot costs nothing and the chain
+                // on it has to be rebuilt either way.
+                drop(self.graph.take());
+                self.live_settings = None;
+                let _ = sender.send(Ok(Opened::Borrowed {
+                    handle: GraphHandle::borrowed(),
+                    settings: action.settings.clone(),
+                }));
+                self.message = "Building the chain…".into();
+            } else if reuse {
                 let opened = match (
                     self.io.take(),
                     self.idle.take(),
                     self.graph.take(),
                     self.live_settings.take(),
                 ) {
-                    (Some(io), Some(rings), None, Some(resolved)) => {
-                        Ok(Some((io, Line::Rings(rings), resolved)))
-                    }
-                    (Some(io), None, Some(handle), Some(resolved)) => {
-                        Ok(Some((io, Line::Graph(handle), resolved)))
-                    }
+                    (Some(io), Some(rings), None, Some(resolved)) => Ok(Opened::Device {
+                        io,
+                        line: Line::Rings(rings),
+                        settings: resolved,
+                    }),
+                    (Some(io), None, Some(handle), Some(resolved)) => Ok(Opened::Device {
+                        io,
+                        line: Line::Graph(handle),
+                        settings: resolved,
+                    }),
                     // Unreachable while `reuse` is the only door: streams
                     // without an owner to hand back are not reuse, they are
                     // a hole in this file's bookkeeping, and saying so
@@ -1715,7 +1932,7 @@ impl Runtime {
                     let result = (|| {
                         let backend = settings.backend.as_deref().unwrap_or("dummy");
                         if backend == "dummy" {
-                            return Ok(None);
+                            return Ok(Opened::Silent);
                         }
                         let snapshot = nice_common::devices::snapshot(
                             backend,
@@ -1735,9 +1952,13 @@ impl Runtime {
                             let (io, endpoints) = nice_common::audio_io::open(&resolved)?;
                             (io, Line::Rings(endpoints))
                         };
-                        Ok(Some((io, line, resolved)))
+                        Ok(Opened::Device {
+                            io,
+                            line,
+                            settings: resolved,
+                        })
                     })();
-                    if let Err(crossbeam::channel::SendError(Ok(Some((io, ..))))) =
+                    if let Err(crossbeam::channel::SendError(Ok(Opened::Device { io, .. }))) =
                         sender.send(result)
                     {
                         // The rack stopped waiting and took the receiver with it.
@@ -1790,22 +2011,45 @@ impl Runtime {
                 self.retired.take()
             };
             let prepared = result.and_then(|opened| {
-                let Some((io, line, resolved)) = opened else {
+                // Three answers, one build. What differs between them is where
+                // the frames will come from, whether anything has to be handed
+                // back if the build fails, and who names the rate — so the
+                // answer says those three things and everything below is shared
+                // by all three roads.
+                let (io, line, resolved, rate) = match opened {
                     // Retain inactive instances for controls even with audio off.
-                    let route = Route::of(&opening.action.settings);
-                    let (graph, bindings) =
-                        refuse(chain(&opening.action.cards, route), &opening.action.cards)?;
-                    let (session, mut audio) =
-                        LiveSession::reusing(retired, &graph, &bindings, 48000.0, BLOCK, &states)?;
-                    session.request_stop();
-                    self.stopping = Some(std::thread::spawn(move || {
-                        let _ = audio.process(&[], &mut [], 0);
-                    }));
-                    self.session = Some(session);
-                    return Ok(());
+                    Opened::Silent => {
+                        let route = Route::of(&opening.action.settings);
+                        let (graph, bindings) =
+                            refuse(chain(&opening.action.cards, route), &opening.action.cards)?;
+                        let (session, mut audio) = LiveSession::reusing(
+                            retired, &graph, &bindings, 48000.0, BLOCK, &states,
+                        )?;
+                        session.request_stop();
+                        self.stopping = Some(std::thread::spawn(move || {
+                            let _ = audio.process(&[], &mut [], 0);
+                        }));
+                        self.session = Some(session);
+                        return Ok(());
+                    }
+                    Opened::Device { io, line, settings } => {
+                        // The resolver's answer is the rate the streams run at,
+                        // which is the only rate a chain built against them can
+                        // be built at.
+                        let rate = settings.sample_rate.unwrap() as f64;
+                        (Some(io), line, settings, rate)
+                    }
+                    // A borrowed line has no device to answer with a rate, so the
+                    // caller names one in its settings — the rate its own clock
+                    // runs at. A caller that named none is asking for the rate an
+                    // audio-off rack is built at, which is a rack that answers
+                    // controls and editors and waits for a block to arrive.
+                    Opened::Borrowed { handle, settings } => {
+                        let rate = settings.sample_rate.unwrap_or(48_000.0) as f64;
+                        (None, Line::Graph(handle), settings, rate)
+                    }
                 };
-                let rate = resolved.sample_rate.unwrap() as f64;
-                let route = Route::of(&resolved);
+                let route = self.route_of(&resolved);
                 let (graph, bindings) =
                     refuse(chain(&opening.action.cards, route), &opening.action.cards)?;
                 let (session, mut audio) =
@@ -1816,7 +2060,7 @@ impl Runtime {
                         // avoids everywhere else, and the rollback two lines below
                         // is about to ask for those devices again.
                         Err(error) => {
-                            self.io = Some(io);
+                            self.io = io;
                             match line {
                                 Line::Rings(endpoints) => self.idle = Some(endpoints),
                                 Line::Graph(handle) => self.graph = Some(handle),
@@ -1840,9 +2084,14 @@ impl Runtime {
                         self.worker = Some(spawn_dsp(audio, endpoints, self.levels.clone(), route));
                     }
                     Line::Graph(handle) => {
-                        // The chain goes onto the driver's own thread by way
-                        // of the slot; the transport has been cycling silence
-                        // since it opened, and takes this block as its next.
+                        // The chain goes onto the callback's thread by way of
+                        // the slot. A graphed transport has been cycling silence
+                        // since it opened and takes this block as its next; a
+                        // borrowed slot has been silent because nothing has ever
+                        // been on it, and waits for a caller that has not
+                        // started calling yet. Either way the rack's side of the
+                        // handover is the same: install, and count the chain as
+                        // running until somebody drives its stop out of it.
                         handle.install(Box::new(GraphedDsp::new(
                             audio,
                             self.levels.clone(),
@@ -1853,7 +2102,7 @@ impl Runtime {
                     }
                 }
                 self.session = Some(session);
-                self.io = Some(io);
+                self.io = io;
                 self.live_settings = Some(resolved);
                 self.last_audio = Instant::now();
                 self.healthy_since = Instant::now();
@@ -1877,7 +2126,7 @@ impl Runtime {
                     }
                     self.states
                         .retain(|id, _| self.cards.iter().any(|card| card.id == *id));
-                    self.message = if self.io.is_some() {
+                    self.message = if self.audio_running() {
                         "Audio running".into()
                     } else {
                         "Audio off — choose a backend in settings".into()
@@ -2087,6 +2336,11 @@ impl Runtime {
             output_gain_db: self.trim(u64::MAX, false).unwrap_or_default(),
             input_gain_db: self.trim(0, true).unwrap_or_default(),
             current_preset: self.preset_name.clone(),
+            // The two ends travel with the document they were chosen for, which
+            // is how a rack that asks for two channels in is still a rack that
+            // asks for two channels in when somebody else is holding it.
+            input_width: self.applied.preferences.input_width,
+            output_width: self.applied.preferences.output_width,
         }
     }
     /// Wear a preset: the same roster door [`Runtime::edit`] walks through —
@@ -3095,6 +3349,138 @@ mod tests {
         );
         drop(dsp);
         assert_eq!(session.service().unwrap(), LiveStatus::Stopped);
+    }
+    /// A rack whose caller is a host rather than a device: no stream opened, no
+    /// driver named, no thread started, and the frames from the caller's own
+    /// hand. This is the arrangement a CLAP body drives, and — since a rack
+    /// inside a rack differs from a rack inside a DAW only in who is holding it
+    /// — the arrangement a nested rack runs on too.
+    #[test]
+    fn a_hosted_rack_runs_the_blocks_its_caller_hands_it() {
+        let mut runtime = Runtime::hosted(Settings {
+            // A backend and a device no machine could answer to. A rack that
+            // opens devices stops here with the words it was saved with; a
+            // hosted rack never looks, because its caller is the transport.
+            backend: Some("no-such-driver".into()),
+            input_device: Some("no such device".into()),
+            sample_rate: Some(44_100.0),
+            ..Settings::default()
+        });
+        settle(&mut runtime);
+        assert!(runtime.audio_running());
+        assert!(
+            runtime.io.is_none(),
+            "no transport was opened, because none was asked for"
+        );
+        assert!(
+            !runtime.stopped(),
+            "the chain is up, on a line the rack owns"
+        );
+        assert_eq!(
+            runtime.route(),
+            Route {
+                input: Channels::Mono,
+                input_rate: Some(44_100.0),
+                output: Channels::Stereo,
+                output_rate: Some(44_100.0),
+            },
+            "the ends are what the cards ask for, and one clock the caller named answers both ways"
+        );
+        let line = runtime
+            .line()
+            .expect("a hosted rack hands its caller the chain to run");
+        let mut out_left = [7.0f32; 2];
+        let mut out_right = [9.0f32; 2];
+        assert!(
+            line.drive(&[0.25, 0.75], &[-0.5, -1.0], &mut out_left, &mut out_right),
+            "the chain spoke"
+        );
+        assert_eq!(out_left, [0.25, 0.75], "the empty rack is a straight wire");
+        assert_eq!(
+            out_right,
+            [0.25, 0.75],
+            "a mono IN jack is the one channel both hands of the engine are made from"
+        );
+        // The master meter reads the block's RMS over the one channel the route
+        // feeds, so the frames this test handed the right hand are not in the
+        // number — the same arithmetic the worker and the driver's callback make.
+        let rms = ((0.25f64.powi(2) + 0.75f64.powi(2)) / 2.0).sqrt() as f32;
+        assert_eq!(
+            f32::from_bits(runtime.levels.input.load(Ordering::Relaxed)),
+            rms,
+            "the master meter moves on this road exactly as it does on the other two"
+        );
+        // The caller stands down. Nothing is left of the arrangement: the chain
+        // answered its stop, the plugins were serviced once more and parked, and
+        // no thread is joined because there was never one to join.
+        runtime.stop_line();
+        assert!(!runtime.audio_running());
+        assert!(runtime.stopped());
+        assert!(
+            runtime.line().is_none(),
+            "a rack that owes nobody a chain owes nobody a door either"
+        );
+    }
+    /// An edit lands on a hosted rack whose caller is not playing, on the beat
+    /// it was asked for. A device-backed chain in the same position — asked to
+    /// stop, with no callback in sight — has to be waited out for three seconds
+    /// before the rack will call the transport dead and build over it. A
+    /// borrowed chain is answered by a block the rack runs itself, and that is
+    /// the whole reason a rack inside a DAW can be edited while its transport is
+    /// stopped: nothing it waits for belongs to the transport.
+    #[test]
+    fn an_edit_lands_on_a_hosted_rack_while_its_callers_transport_is_stopped() {
+        let mut runtime = Runtime::hosted(Settings {
+            sample_rate: Some(48_000.0),
+            ..Settings::default()
+        });
+        settle(&mut runtime);
+        assert_eq!(
+            runtime.route().input,
+            Channels::Mono,
+            "a document that never chose its ends takes one channel, in a host as anywhere else"
+        );
+        // The IN jack's width, asked for the way every other change is asked
+        // for: through the one door, carrying the whole record.
+        assert!(
+            runtime
+                .apply(Settings {
+                    preferences: crate::RackPreferences {
+                        input_width: Some(crate::Width::Stereo),
+                        ..Default::default()
+                    },
+                    sample_rate: Some(48_000.0),
+                    ..Settings::default()
+                })
+                .is_ok()
+        );
+        assert!(
+            !runtime.audio_running(),
+            "the chain came down inside the call that asked for another, over a caller that was not playing"
+        );
+        settle(&mut runtime);
+        assert!(
+            runtime.audio_running(),
+            "and the wider chain is on the line"
+        );
+        assert_eq!(runtime.route().input, Channels::Stereo);
+        let line = runtime.line().unwrap();
+        let mut out_left = [0.0f32; 2];
+        let mut out_right = [0.0f32; 2];
+        assert!(line.drive(&[0.5, 0.25], &[-0.5, -0.25], &mut out_left, &mut out_right));
+        assert_eq!(out_left, [0.5, 0.25]);
+        assert_eq!(
+            out_right,
+            [-0.5, -0.25],
+            "a stereo IN jack reads both hands the caller hands it"
+        );
+        // And the width travels with the document it was chosen in, which is how
+        // a rack that asks for two channels in is still asking for them when
+        // somebody else is holding it — an outer rack, or the host's state blob.
+        assert_eq!(
+            runtime.document_preferences().input_width,
+            Some(crate::Width::Stereo)
+        );
     }
     /// A mono rack output on the graphed road gets the same mirrored frame
     /// the worker used to push: the backends' mono fold, `(l + r) * 0.5`,

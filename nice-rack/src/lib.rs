@@ -53,6 +53,64 @@ pub struct RackPreferences {
     /// the rack keeps wearing the name of the preset it was last told to
     /// wear until it is told to wear another.
     pub current_preset: Option<String>,
+    /// What the IN jack is fed and what the OUT jack hands back, as this rack's
+    /// settings ask for them. These are the two halves of the settings page the
+    /// two endpoint cards open: on a rack that opens devices, those halves offer
+    /// devices and routes and answer with what the device settled on; on a rack
+    /// whose caller is a host there is no device to choose, so those halves offer
+    /// widths, and the caller hands what it hands ([`Width`]).
+    ///
+    /// They live in the settings rather than beside a card, for the family's
+    /// reason: wherever this rack's record goes — the standalone's file today, a
+    /// host's state blob tomorrow, an outer rack's card the day after — the two
+    /// ends go with it, so a rack that asks for two channels in is a rack that
+    /// asks for two channels in wherever it ends up playing. A rack that opens
+    /// devices ignores both, because there the ends are an answer rather than a
+    /// wish; and a choice nobody made is `None`, so no file written before the
+    /// cards could ask rewires a rack that has been running for years.
+    pub input_width: Option<Width>,
+    pub output_width: Option<Width>,
+}
+
+/// One of the rack's two ends, as its settings ask for it. `Mono` is one
+/// channel, `Stereo` two.
+///
+/// The width is a wish, not a contract, and the caller's frames are the fact: a
+/// rack that asked for two channels and is handed one takes the left in and makes
+/// both hands of the engine from it, which is the same thing a one-channel route
+/// has always done on the way in. A rack that asked for one and is handed two
+/// takes the left and leaves the rest, as it takes one capture channel out of a
+/// device that offers eight. Nothing is refused and nothing has to be converted
+/// at the jack, because the jack is a selection; the width still matters, because
+/// it is what the chain inside is wired for and what the cards say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Width {
+    Mono,
+    Stereo,
+}
+
+impl Width {
+    /// This width as the engine counts it.
+    pub fn channels(self) -> crate::routing::Channels {
+        match self {
+            Self::Mono => crate::routing::Channels::Mono,
+            Self::Stereo => crate::routing::Channels::Stereo,
+        }
+    }
+}
+
+impl RackPreferences {
+    /// The widths the two ends ask for, in the order the signal meets them. A
+    /// document that never chose asks for what every rack has always been wired
+    /// for — one channel in, two out — which is why the two fields above can be
+    /// `None` without any file having to say the old racks were mono.
+    pub fn ends(&self) -> (Width, Width) {
+        (
+            self.input_width.unwrap_or(Width::Mono),
+            self.output_width.unwrap_or(Width::Stereo),
+        )
+    }
 }
 
 /// Written by hand rather than derived, so the one preference that does not
@@ -68,6 +126,8 @@ impl Default for RackPreferences {
             output_gain_db: 0.0,
             input_gain_db: 0.0,
             current_preset: None,
+            input_width: None,
+            output_width: None,
         }
     }
 }
@@ -311,10 +371,17 @@ mod tests {
             output_gain_db: -3.0,
             input_gain_db: 1.5,
             current_preset: Some("warm".into()),
+            input_width: Some(Width::Stereo),
+            output_width: Some(Width::Mono),
         };
         let text = ron::to_string(&picture).expect("the document can be written");
         let back: RackPreferences = ron::from_str(&text).expect("the document can be read");
         assert_eq!(picture, back);
+        assert_eq!(
+            back.ends(),
+            (Width::Stereo, Width::Mono),
+            "and a document that chose its ends is still asking for them after the trip"
+        );
     }
 
     #[test]
@@ -379,10 +446,21 @@ mod tests {
             output_gain_db: 0.0,
             input_gain_db: 0.0,
             current_preset: Some("warm".into()),
+            // Ends this document never chose — the shape of every file written
+            // before the cards could ask, and of every rack that means to take
+            // what its caller hands. Silence has to read back as the same
+            // silence it was written as, because `ends` is what answers for it.
+            input_width: None,
+            output_width: None,
         };
         let text = ron::to_string(&picture).unwrap();
         let back: RackPreferences = ron::from_str(&text).unwrap();
         assert_eq!(picture, back);
+        assert_eq!(
+            back.ends(),
+            (Width::Mono, Width::Stereo),
+            "a document that named no widths asks for what every rack was always wired for"
+        );
         // Both shapes of the ID, read straight from text: the bare number
         // the serializer has always written, and an option around it for
         // whatever hand wrote one that way.
