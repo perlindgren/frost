@@ -524,46 +524,6 @@ pub fn fill_plugin_child_at(_frame: isize, _width: u32, _height: u32) -> bool {
     false
 }
 
-/// Move one named child window to a named rectangle inside its parent.
-///
-/// [`fill_plugin_child_at`] answers "fill the frame", and moves every baseview
-/// child it finds there; a panel laying a guest editor on a *part* of its own
-/// window — a rack seating a card's window under its toolbar, say — has
-/// already chosen the child, by naming it out of [`plugin_child`], and wants
-/// the rectangle too. The coordinates are the parent's client pixels, the same
-/// contract [`fill_plugin_child_at`] states: origins are corners of the
-/// parent, never of the screen, and a child clipped to its parent shows a
-/// wrong origin as a missing editor. The `IsWindow` guard is the one
-/// [`repaint_now`] states: a handle from an earlier enumeration can be stale,
-/// and a stale slot may by then belong to somebody else's window — moving it
-/// would be this rack resizing a stranger.
-#[cfg(windows)]
-#[allow(unsafe_code)] // SAFETY: stated at the calls.
-pub fn place_plugin_child(child: isize, x: i32, y: i32, width: u32, height: u32) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, MoveWindow};
-
-    if width == 0 || height == 0 {
-        return false;
-    }
-    // SAFETY: `IsWindow` answers for any integer at all, valid or not —
-    // that is what it is for — and a window destroyed since the caller
-    // last held this handle answers false, which is the point here.
-    if unsafe { IsWindow(child) } == 0 {
-        return false;
-    }
-    // SAFETY: a live handle by the guard above, on the caller's thread, and
-    // the caller documented that the rectangle is in the parent's client
-    // coordinates. No repaint flag, for the same reason as the fill: the
-    // child's synchronous answer to `WM_SIZE` is the repaint.
-    unsafe { MoveWindow(child, x, y, width as i32, height as i32, 0) != 0 }
-}
-
-/// Nothing to move where there is no child window.
-#[cfg(not(windows))]
-pub fn place_plugin_child(_child: isize, _x: i32, _y: i32, _width: u32, _height: u32) -> bool {
-    false
-}
-
 /// Damage `window` and paint it now, without waiting for the message queue
 /// to get around to it.
 ///
@@ -614,160 +574,486 @@ pub fn repaint_now(_window: isize) -> bool {
     false
 }
 
-#[cfg(all(windows, test))]
-mod placement_tests {
-    use super::place_plugin_child;
-    use std::ptr::null;
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+/// A top-level frame window, said as a window.
+///
+/// The CLAP embed door demands a [`HasWindowHandle`] to parent an editor
+/// onto, and a bare `HWND` from [`open_frame`] says nothing: this says it
+/// on its behalf. Like every handle this crate carries, a frame that has
+/// come down answers honestly rather than dangerously — and the caller who
+/// holds one across frames re-asks with [`frame_lives`] before relying on
+/// it, because a window can come down between the asking and the use, and
+/// no handle can promise otherwise.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameWindow {
+    pub hwnd: isize,
+}
+
+impl FrameWindow {
+    pub fn new(hwnd: isize) -> Self {
+        Self { hwnd }
+    }
+}
+
+impl HasWindowHandle for FrameWindow {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let hwnd = std::num::NonZeroIsize::new(self.hwnd)
+            .ok_or(raw_window_handle::HandleError::Unavailable)?;
+        // SAFETY: the handle denotes the live frame of `open_frame` while
+        // that frame stands; this is the same trust every other door in
+        // this crate states — an enumeration on the owning thread, checked
+        // with `IsWindow` by whoever acts on it.
+        Ok(unsafe {
+            raw_window_handle::WindowHandle::borrow_raw(raw_window_handle::RawWindowHandle::Win32(
+                raw_window_handle::Win32WindowHandle::new(hwnd),
+            ))
+        })
+    }
+}
+
+/// The window that owns a window: the top-level ancestor of `window`, which
+/// for a panel embedded in a host is the host's own window — the one a
+/// frame this process makes should answer to, so it minimises when the host
+/// minimises and does not outlive the panel that made it in the z-order.
+/// `None` where the window is gone or has no ancestor to name.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn root_window(window: &impl HasWindowHandle) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+    let hwnd = window_hwnd(window)?;
+    // SAFETY: `GetAncestor` answers for any integer, and a stale one answers
+    // NULL, which reads back as `None` — no window, no owner.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    (root != 0).then_some(root)
+}
+
+/// Nothing to own a window where there is no window.
+#[cfg(not(windows))]
+pub fn root_window(_window: &impl HasWindowHandle) -> Option<isize> {
+    None
+}
+
+/// The frame window's client area, in pixels: what an editor seated inside
+/// it is asked to fill, and what a resize settles against.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn frame_client(window: isize) -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
+    if unsafe { IsWindow(window) } == 0 {
+        return None;
+    }
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: a live handle by the guard above, on the caller's thread; the
+    // struct is a writable local the call fills synchronously.
+    if unsafe { GetClientRect(window, &mut client) } == 0 {
+        return None;
+    }
+    let (w, h) = (client.right.max(0) as u32, client.bottom.max(0) as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// No client area without a client.
+#[cfg(not(windows))]
+pub fn frame_client(_window: isize) -> Option<(u32, u32)> {
+    None
+}
+
+/// The frame window's outer rectangle in screen pixels: `(x, y, width,
+/// height)`, top-left origin. Where a host remembers where its windows sat.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn frame_place(window: isize) -> Option<(i32, i32, u32, u32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+    if unsafe { IsWindow(window) } == 0 {
+        return None;
+    }
+    let mut outer = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: live handle by the guard; writable local filled synchronously.
+    if unsafe { GetWindowRect(window, &mut outer) } == 0 {
+        return None;
+    }
+    Some((
+        outer.left,
+        outer.top,
+        (outer.right - outer.left).max(0) as u32,
+        (outer.bottom - outer.top).max(0) as u32,
+    ))
+}
+
+/// No place without a window.
+#[cfg(not(windows))]
+pub fn frame_place(_window: isize) -> Option<(i32, i32, u32, u32)> {
+    None
+}
+
+/// Size a frame so its client area is exactly `client` pixels, wherever its
+/// border puts the outer rectangle. A card's plugin answers sizes for its
+/// editor's client, and the window the editor lives in must obey in those
+/// units — sizing the outer rectangle instead loses a title bar's worth of
+/// editor to the frame every time.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn fit_frame_client(window: isize, client: (u32, u32)) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+    let (Some(outer), Some(now)) = (frame_place(window), frame_client(window)) else {
+        return false;
+    };
+    let border_w = (outer.2 as i64 - now.0 as i64).max(0) as u32;
+    let border_h = (outer.3 as i64 - now.1 as i64).max(0) as u32;
+    // SAFETY: a live handle (`frame_place` answered for it); moving the
+    // outer rectangle by the border's worth, in place, no z- or focus
+    // change — the documented shape of a client-size fit.
+    unsafe {
+        SetWindowPos(
+            window,
+            0,
+            outer.0,
+            outer.1,
+            (client.0 + border_w) as i32,
+            (client.1 + border_h) as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+/// Nothing to fit where no window stands.
+#[cfg(not(windows))]
+pub fn fit_frame_client(_window: isize, _client: (u32, u32)) -> bool {
+    false
+}
+
+/// Rename a frame: its title is the card's name, and a card renamed at the
+/// canvas should be renamed in the title bar too.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn frame_says(window: isize, title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SetWindowTextW};
+    if unsafe { IsWindow(window) } == 0 {
+        return false;
+    }
+    let wide: Vec<u16> = title
+        .encode_utf16()
+        .take(240)
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: a live handle; the buffer is owned here, NUL-terminated and
+    // alive for the call, and the call copies the text without keeping it.
+    unsafe { SetWindowTextW(window, wide.as_ptr()) != 0 }
+}
+
+/// No name to give.
+#[cfg(not(windows))]
+pub fn frame_says(_window: isize, _title: &str) -> bool {
+    false
+}
+
+/// Whether the handle still names a window at all — the question every
+/// holder of a cached frame must re-ask, because the operator can close a
+/// window at any moment, from its own title bar.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: `IsWindow` answers for any integer; that is its use.
+pub fn frame_lives(window: isize) -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(window) != 0 }
+}
+
+/// A frame never stood where frames cannot stand.
+#[cfg(not(windows))]
+pub fn frame_lives(_window: isize) -> bool {
+    false
+}
+
+/// Bring a frame the operator asked for back to the front of the pile.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn raise_frame(window: isize) -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window) != 0 }
+}
+
+/// Nowhere to raise to.
+#[cfg(not(windows))]
+pub fn raise_frame(_window: isize) -> bool {
+    false
+}
+
+/// Put a frame in front of the operator: a window that was never shown (a
+/// frame made unseen so its plugin could answer about its shape first), or a
+/// window the operator closed from its title bar and now wants back.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn show_frame(window: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_SHOW, ShowWindow};
+    if unsafe { IsWindow(window) } == 0 {
+        return false;
+    }
+    // SAFETY: a live handle by the guard above; showing is the documented
+    // answer for a window of this thread.
+    unsafe { ShowWindow(window, SW_SHOW) != 0 }
+}
+
+/// Nothing to show.
+#[cfg(not(windows))]
+pub fn show_frame(_window: isize) -> bool {
+    false
+}
+
+/// Whether a frame is being shown, as opposed to standing unseen: the frame
+/// procedure hides a window the operator closed rather than destroying it, so
+/// a closed frame reads here as the news the seating beat acts on — close the
+/// editor through the plugin, then take the frame down.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: `IsWindowVisible` answers about any handle; a stale one is simply not visible.
+pub fn frame_visible(window: isize) -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) != 0 }
+}
+
+/// An unseen frame where no frames are shown.
+#[cfg(not(windows))]
+pub fn frame_visible(_window: isize) -> bool {
+    false
+}
+
+/// Run this thread's message queue for a while: the frames this crate opens
+/// live on the thread that made them, and a thread that wants its new
+/// window to have painted before it answers for it has to pump the
+/// messages that paint it. Tests wait on their own frames this way.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn pump_queue(ms: u32) {
+    use windows_sys::Win32::System::Threading::Sleep;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect,
-        RegisterClassExW, UnregisterClassW, WNDCLASSEXW, WS_CHILD, WS_POPUP,
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
+    while std::time::Instant::now() < until {
+        // SAFETY: a zeroed `MSG` is the shape `PeekMessageW` fills before
+        // anyone reads it; a handle of 0 is the documented "this thread's
+        // windows"; translate-and-dispatch is the documented pair for a
+        // message taken off the queue with `PM_REMOVE`.
+        let busy = unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                true
+            } else {
+                false
+            }
+        };
+        if !busy {
+            // SAFETY: a plain sleep of this thread.
+            unsafe { Sleep(5) };
+        }
+    }
+}
+
+/// No queue to run where this crate opens no windows.
+#[cfg(not(windows))]
+pub fn pump_queue(_ms: u32) {}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+unsafe extern "system" fn frame_proc(
+    window: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, SW_HIDE, ShowWindow, WM_CLOSE, WM_DESTROY, WM_SIZE,
+    };
+    match message {
+        WM_SIZE => {
+            // The new client size rides in `lparam`, and the editor seated
+            // in this frame moves to it here, synchronously, before the
+            // resize reaches the screen: the same black-edge argument
+            // `fill_plugin_child` makes for a frame being dragged, which is
+            // exactly what this is.
+            let width = ((lparam as u32) & 0xffff).max(1);
+            let height = (((lparam as u32) >> 16) & 0xffff).max(1);
+            fill_plugin_child_at(window, width, height);
+            0
+        }
+        WM_CLOSE => {
+            // The operator closed the window from its title bar. The frame
+            // hides here and nowhere else comes down: whoever seats an editor
+            // in this frame re-asks `frame_visible` on its own beat and
+            // closes the seat there, through the plugin — and a frame
+            // destroyed inside this message would take the editor's window
+            // with it without the plugin ever being told, leaving it painting
+            // into a dead child. The window never waits on that beat, and the
+            // beat never waits on the window.
+            // SAFETY: a live handle — this message arrived for this window,
+            // on this thread — and hiding is the documented answer for it.
+            unsafe { ShowWindow(window, SW_HIDE) };
+            0
+        }
+        WM_DESTROY =>
+        // Deliberately no `PostQuitMessage`: this thread belongs to the
+        // host, and a frame closing must not ask it to stop.
+        {
+            0
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// A frame window the rack owns, standing where a hosted rack cannot: its
+/// own top-level window, titled, moveable, resizable, closable, owned by
+/// `owner` (which should name the host's own window) so it minimises with
+/// the picture it belongs to and stays with it in the z-order.
+///
+/// This is the standalone's `winit` frame rebuilt in plain window-manager
+/// terms, because a rack drawn inside a host has no winit loop of its own
+/// to ask for one: the host pumps the thread these frames live on, and the
+/// window procedure is this crate's — which fills the frame with the editor
+/// seated in it (`fill_plugin_child`) and answers a close click by hiding,
+/// leaving the seat itself to be closed on its owner's beat. `client` is the
+/// client-area size in pixels the frame opens at; a `None` position is the
+/// manager's to choose; `visible` false makes the frame unseen, for a caller
+/// that has a shape to fit to before the frame should ever be looked at.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn open_frame(
+    title: &str,
+    position: Option<[i32; 2]>,
+    client: (u32, u32),
+    owner: isize,
+    visible: bool,
+) -> Option<isize> {
+    use std::ptr::null;
+    use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, IDC_ARROW, LoadCursorW,
+        RegisterClassExW, SW_SHOW, ShowWindow, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     };
 
-    unsafe extern "system" fn quiet(
-        window: isize,
-        message: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize {
-        // SAFETY: the arguments are passed through exactly as the window
-        // manager sent them to this window, and `DefWindowProcW` is the
-        // resting place of every message this fixture does not answer.
-        unsafe { DefWindowProcW(window, message, wparam, lparam) }
-    }
-
-    /// A parent window of this crate's own making, off every screen, with a
-    /// class no toolkit claims: what the pane will be from the guest's side —
-    /// a window somebody else may seat a child in — and the only window this
-    /// test trusts. `hInstance` NULL throughout is the documented freedom of
-    /// a process that has no module of its own to name.
-    fn fixture() -> (isize, &'static [u16]) {
-        const NAME: &[u16] = &[
-            b'R' as u16,
-            b'a' as u16,
-            b'c' as u16,
-            b'k' as u16,
-            b'P' as u16,
-            b'P' as u16,
-            b'l' as u16,
-            b'a' as u16,
-            b'c' as u16,
-            b'e' as u16,
-            b'P' as u16,
-            b'X' as u16,
-            0,
-        ];
+    const CLASS: &[u16] = &[
+        b'N' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'R' as u16,
+        b'a' as u16,
+        b'c' as u16,
+        b'k' as u16,
+        b'F' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        0,
+    ];
+    // One class per process, registered once: every frame of the rack's
+    // shares it, and a second registration of the same name is not an
+    // outcome this process should ever see.
+    static CLASS_MADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CLASS_MADE.get_or_init(|| {
+        let cursor = unsafe { LoadCursorW(0, IDC_ARROW) };
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(quiet),
+            lpfnWndProc: Some(frame_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: 0,
             hIcon: 0,
-            hCursor: 0,
+            hCursor: cursor,
             hbrBackground: 0,
             lpszMenuName: null(),
-            lpszClassName: NAME.as_ptr(),
+            lpszClassName: CLASS.as_ptr(),
             hIconSm: 0,
         };
-        // SAFETY: the class struct is fully initialised above and reads for
-        // the length of the call; the name is a live static.
-        assert_ne!(
-            unsafe { RegisterClassExW(&class) },
-            0,
-            "the class registers"
-        );
-        // SAFETY: a borderless popup far off screen; the name static lives;
-        // a NULL instance and no parameters are the documented forms.
-        let parent = unsafe {
-            CreateWindowExW(
-                0,
-                NAME.as_ptr(),
-                NAME.as_ptr(),
-                WS_POPUP,
-                -32000,
-                -32000,
-                800,
-                600,
-                0,
-                0,
-                0,
-                null(),
-            )
-        };
-        assert_ne!(parent, 0, "the fixture's window exists");
-        (parent, NAME)
+        // SAFETY: the class struct is initialised and lives for the call;
+        // the cursor came from the documented NULL-instance system arrow.
+        unsafe { RegisterClassExW(&class) != 0 }
+    }) {
+        return None;
     }
 
-    #[test]
-    fn a_named_child_moves_to_the_named_rectangle() {
-        let (parent, name) = fixture();
-        // SAFETY: the live parent above, the same class name, a child style
-        // that cannot escape its parent's client area.
-        let child = unsafe {
-            CreateWindowExW(
-                0,
-                name.as_ptr(),
-                name.as_ptr(),
-                WS_CHILD,
-                0,
-                0,
-                10,
-                10,
-                parent,
-                0,
-                0,
-                null(),
-            )
-        };
-        assert_ne!(child, 0, "the guest has a window to move");
-        // A rectangle with no width or height is not a placement, and taking
-        // one is how a hidden panel would shrink a guest to nothing.
-        assert!(!place_plugin_child(child, 0, 0, 0, 400));
-        assert!(!place_plugin_child(child, 0, 0, 400, 0));
-        assert!(place_plugin_child(child, 10, 20, 400, 300));
-        // The child's corner is where the parent's client space says it is:
-        // compare in screen coordinates, which is the only frame both windows
-        // share and the frame a wrong origin (screen instead of client) would
-        // slide out of.
-        let mut corner = POINT { x: 10, y: 20 };
-        let mut child_rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        // SAFETY: both handles are live fixtures of this thread; both structs
-        // are writable locals the calls fill synchronously.
+    let wide: Vec<u16> = title
+        .encode_utf16()
+        .take(240)
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: the class is registered above; the wide strings are owned and
+    // NUL-terminated for the call; the owner is the caller's documented
+    // ancestor handle or 0; a NULL instance and no parameters are the
+    // documented forms.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            CLASS.as_ptr(),
+            wide.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            position.map_or(CW_USEDEFAULT, |p| p[0]),
+            position.map_or(CW_USEDEFAULT, |p| p[1]),
+            client.0 as i32,
+            client.1 as i32,
+            owner,
+            0,
+            0,
+            null(),
+        )
+    };
+    if hwnd == 0 {
+        return None;
+    }
+    // The size asked was the client's; the border took its share off —
+    // fit it back before the window is ever seen.
+    fit_frame_client(hwnd, client);
+    if visible {
+        // SAFETY: the live frame made above, same thread.
         unsafe {
-            ClientToScreen(parent, &mut corner);
-            GetWindowRect(child, &mut child_rect);
-        }
-        assert!(
-            child_rect.left - corner.x <= 1
-                && child_rect.left - corner.x >= -1
-                && child_rect.top - corner.y <= 1
-                && child_rect.top - corner.y >= -1,
-            "the corner is the client's (10, 20), not a screen's somewhere"
-        );
-        assert_eq!(child_rect.right - child_rect.left, 400);
-        assert_eq!(child_rect.bottom - child_rect.top, 300);
-        // SAFETY: this thread's fixture windows and this process's class.
-        unsafe {
-            DestroyWindow(child);
-        }
-        assert!(
-            !place_plugin_child(child, 0, 0, 10, 10),
-            "a window that is gone answers no move"
-        );
-        unsafe {
-            DestroyWindow(parent);
-            UnregisterClassW(name.as_ptr(), 0);
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
         }
     }
+    Some(hwnd)
 }
+
+/// No frame can stand where this crate opens no windows.
+#[cfg(not(windows))]
+pub fn open_frame(
+    _title: &str,
+    _position: Option<[i32; 2]>,
+    _client: (u32, u32),
+    _owner: isize,
+    _visible: bool,
+) -> Option<isize> {
+    None
+}
+
+/// Take a frame down. Any editor still seated in it dies with it on
+/// Windows — a child cannot outlive its parent — which is why the seat is
+/// closed through the plugin first, by whoever holds the seat, and this is
+/// the last door, not the first.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn close_frame(window: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+    // SAFETY: `IsWindow` answers for any integer; destroying only a window
+    // that still stands, on the thread that made it.
+    if unsafe { IsWindow(window) != 0 } {
+        unsafe { DestroyWindow(window) };
+    }
+}
+
+/// Nothing to take down.
+#[cfg(not(windows))]
+pub fn close_frame(_window: isize) {}
 
 mod thread_cpu;
 pub use thread_cpu::current_thread_cpu_time;
