@@ -48,18 +48,25 @@ Asked for a panel, the bundle opens this crate's own canvas — the arrangement 
 because the rack has never claimed a size below which it stops working. A hosted
 rack speaks on that canvas rather than in a title bar it does not own, and every
 edit made there reaches the state the host saves. A click on a card opens that
-card's own editor window *inside the panel*: the panel lends the window baseview
-named for it when the panel spawned — weakly, so the moment the host takes the
-window back the borrow is known gone — and the guest is seated as a child of the
-panel under the icon group, fitted to the plugin's own answer about its shape
-(a plugin that takes the size it is handed fills the pane, one that clings to a
-shape is centred in it), and redrawn by the rack's own beat, the same pace chain
-that already carries this panel's frames. The rack's toolbar and status sentence
-stay above the guest, the pane's `×` — and Escape — live on the strip between,
-and a card gone from the roster takes its pane down with it. Where no window can
-be hung — a plugin that refuses the embed, or a platform whose child-window doors
-are not built — the click answers with the parameter overlay instead, and the
-sentence says what stands in for what. A file drag does work, and works the same
+card's editor the way the standalone does: in a window of its own, titled with
+the card's name, moveable, resizable, closable, and owned by the host's own
+top-level window — which the panel names from the window baseview gave it when
+the panel spawned, weakly, so the moment the host takes that window back the
+rack knows it has no ancestry to name — so the card's window minimises with the
+picture it belongs to and never outlives the panel that made it. There is no
+`winit` loop in a hosted rack to ask for such a frame, so it is plain
+window-manager furniture: the editor seats through the same embed door the
+standalone uses, the frame fills with the editor the moment its own resize
+message arrives, and once a drag comes to rest the plugin is asked what shape
+that size may be and the frame snaps to the answer — a plugin that clings to a
+ratio gets it. Closing the window at its title bar takes the editor down
+through the plugin rather than leaving it pointing at a dead child; a rename at
+the canvas renames the title bar; a card struck from the roster takes its
+window down; and a window at rest has its rectangle remembered, so it stands
+where the operator left it the next time. Where no window can be opened — a
+plugin that refuses the embed, or a platform whose frame doors are not built —
+the click answers with the parameter overlay instead, and the sentence says
+what stands in for what. A file drag does work, and works the same
 way at either nesting depth: the host's window is the one the shell talks to, so
 baseview parses the drag, the panel says whether it can load the file, and the rack
 is told what landed — a card dropped on an inner rack's canvas lands in that inner

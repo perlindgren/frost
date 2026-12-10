@@ -355,9 +355,10 @@ cargo test -p nice-gate || fail 'cargo test -p nice-gate'
 # passed on the Linux machine this mono rework was made on, the two device
 # tests included, against the bundled exports; the nested-rack ones — a rack
 # wearing a rack, the widths one rack publishes and the other follows — and
-# the pane's witness, a real plugin editor seated in and cleared out of a
-# window the test made rather than the toolkit, have been run on Windows,
-# where the rack and its host build and read each other's own exports.
+# the card-window witnesses — a real plugin editor seated in and cleared out
+# of a window made without a toolkit, and a rack frame holding one, closed
+# down through its plugin — have been run on Windows, where the rack and its
+# host build and read each other's own exports.
 printf 'pre-push: running `cargo test -p nice-rack -p nice-rack-engine -p nice-clap-host -p nice-rack-standalone -p rack-window-input`...\n'
 cargo test -p nice-rack -p nice-rack-engine -p nice-clap-host -p nice-rack-standalone -p rack-window-input \
     || fail 'cargo test -p nice-rack -p nice-rack-engine -p nice-clap-host -p nice-rack-standalone -p rack-window-input'
