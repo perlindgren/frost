@@ -631,9 +631,10 @@ impl nice_plugin::WindowState for RackWindow {
 }
 
 impl RackWindow {
-    /// The window the panel lives in, for the canvas that wants to lend it to
-    /// a guest editor. `None` before the window exists and after the host has
-    /// taken it back — the handle's own answer, not a policy added here.
+    /// The window the panel lives in, for the canvas that names the host's
+    /// window to own its card frames with. `None` before the window exists
+    /// and after the host has taken it back — the handle's own answer, not a
+    /// policy added here.
     fn guest_parent(&self) -> Option<nice_plugin::PlatformHandle> {
         self.adopted.lock().ok().and_then(|slot| slot.clone())
     }
@@ -652,11 +653,12 @@ fn panel(
     window: Arc<RackWindow>,
     publisher: Arc<std::sync::Mutex<Option<GuiContext>>>,
 ) -> RackEditor {
-    // The canvas is handed a door to this window, not the window: what a
-    // hosted pane needs is to ask, each time it needs it, whether the panel
-    // still has a window to lend — and [`RackWindow::guest_parent`] answers
-    // that from a weak handle, which is the only honest answer about a
-    // window somebody else owns.
+    // The canvas is handed a door to this window, not the window: a hosted
+    // rack's card frames answer to the host's own top-level window, and to
+    // name it the canvas must ask, each time, whether the panel still has a
+    // window to ask through — and [`RackWindow::guest_parent`] answers that
+    // from a weak handle, which is the only honest answer about a window
+    // somebody else owns.
     let seats = Arc::clone(&window);
     nice_plugin::Editor::new(
         window,

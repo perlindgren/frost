@@ -316,6 +316,7 @@ impl nice_common::Preferences for RackPreferences {
 
 mod body;
 mod editors;
+mod frames;
 mod gui;
 mod history;
 mod persistence;

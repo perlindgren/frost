@@ -1,13 +1,15 @@
 //! Run explicitly after building this repository's own nice-tuner CLAP export.
 //! Windows only, because this is the story of a child window.
 //!
-//! The hosted rack's pane lends its own panel window to a card's editor: a
-//! guest window seated inside a window this process did not make. Here is that
-//! claim without a rack and without a DAW — a plain window this test registers
-//! and creates, a real editor from this repository's own tuner embedded into
-//! it through the same `open_editor` the pane calls, and the plugin's own
-//! baseview window then found inside *this* window, among this window's
-//! children. Then the editor closes, and the child comes down with it.
+//! A card of a hosted rack gets a frame window of its own: a plain
+//! window-manager window the rack made, with the plugin's editor seated in it
+//! — a guest window inside a window this process made without a toolkit. Here
+//! is that claim without a rack and without a DAW — a plain window this test
+//! registers and creates, a real editor from this repository's own tuner
+//! embedded into it through the same `open_editor` the rack's frames call, and
+//! the plugin's own baseview window then found inside *this* window, among
+//! this window's children. Then the editor closes, and the child comes down
+//! with it.
 
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -130,8 +132,8 @@ mod win {
     }
 
     /// The plugin's own window inside `parent`, if it has one: the first
-    /// child whose class is a baseview GUI — the same reading the rack's pane
-    /// makes when it looks for the guest to place and poke.
+    /// child whose class is a baseview GUI — the same reading the frame pump
+    /// makes when it decides what a frame may stretch over itself.
     pub fn baseview_child(parent: isize) -> Option<isize> {
         let mut child = 0isize;
         loop {

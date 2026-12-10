@@ -143,42 +143,12 @@ struct DropCache {
 /// for as long as the host lets it stand. `None` before the window arrives and
 /// after the host has taken it back — a weak handle's own answer, kept honest
 /// by asking afresh every time — and `None` for a standalone canvas forever,
-/// which owns winit frames of its own and has never needed to lend a window.
-/// This is how a hosted rack gives a card its editor a parent: the panel is a
-/// child of the host's window, and a rack may hand that child down.
+/// which owns winit frames of its own and has never needed to ask. This is how
+/// a hosted rack names the window its card frames should answer to: the panel
+/// is a child of the host's window, and the top of that ancestry is the frame
+/// that minimises with the picture and leaves with it.
 pub(crate) type PanelWindow =
     std::sync::Arc<dyn Fn() -> Option<nice_plugin::PlatformHandle> + Send + Sync>;
-
-/// One card's window, seated inside the rack's own panel: what `Windows` is to
-/// a rack that owns a window, for the rack that owns none. A pane is exactly
-/// one because exactly one guest window sits in the panel, and the rack lays
-/// it where the canvas says rather than where a title bar would.
-///
-/// The remembered numbers are what keeps a repaint cheap: `placed` is the last
-/// rectangle the guest's window was moved to, in panel pixels, so a frame that
-/// only redraws costs the guest no `WM_SIZE`; `asked` is the last fitting the
-/// plugin was offered, so a plugin is never asked twice for the same shape;
-/// `size` is the plugin's answer to that fitting — its own size when it clings
-/// to one — and `child` names the window as this rack last found it, to poke
-/// and to move.
-pub(crate) struct Pane {
-    id: NodeId,
-    /// Whether the plugin takes the shape it is handed, or only its own.
-    resizable: bool,
-    /// The size the plugin last reported, in the logical units `open_editor`
-    /// and `resize_editor` speak.
-    size: Option<(u32, u32)>,
-    /// The fitting last asked of the plugin, so the same rectangle is not
-    /// negotiated twice, and a plugin's own request can re-ask it.
-    asked: Option<(u32, u32)>,
-    /// The guest's window as this rack last enumerated it, to place and poke.
-    /// Re-found whenever the rectangle moves, which is also the moment a
-    /// window destroyed and rebuilt behind the pane is seen again.
-    child: Option<isize>,
-    /// The rectangle `child` was last moved to, in the panel's physical
-    /// pixels: `(x, y, width, height)` from the panel's top-left.
-    placed: Option<(i32, i32, u32, u32)>,
-}
 
 /// The rack's canvas.
 ///
@@ -274,10 +244,11 @@ pub struct RackUi {
     size: Option<(u32, u32)>,
     windows: crate::editors::Windows,
     overlay: Option<NodeId>,
-    /// A card's own window, seated under the toolbar of a hosted panel — the
-    /// successor to the parameter overlay wherever a window can be hung, with
-    /// the overlay standing in wherever it cannot (see `open_pane`).
-    pane: Option<Pane>,
+    /// The card windows of a hosted rack: what `windows` is to the
+    /// standalone, for the rack that has no winit loop of its own — one
+    /// window per card, made through the window-manager doors and kept true
+    /// on the panel's beat (see [`crate::frames::Frames`]).
+    frames: crate::frames::Frames,
     /// This canvas's door to its window: always present, honest about whether
     /// one exists — see [`PanelWindow`].
     panel_window: PanelWindow,
@@ -2426,7 +2397,7 @@ pub(crate) fn canvas(
         windows: Default::default(),
         render_paint: Default::default(),
         overlay: None,
-        pane: None,
+        frames: Default::default(),
         panel_window,
         parameter_scroll: 0.0,
         press_origin: None,
@@ -2458,37 +2429,12 @@ pub(crate) const START_SIZE: [u32; 2] = [1040, 580];
 
 /// The line the hosted toolbar's icons are drawn on, and everything beside it
 /// answers to: `y` in the canvas's own space, origin centred and pointing up.
-/// One definition because the pane sits under this line and the status sentence
-/// under the icons — three numbers that must move together or the guest's
-/// window overlaps the rack's own ink.
+/// One definition because the status sentence sits under the icons — two
+/// numbers that must move together or the rack's own ink walks over itself.
+/// A card's editor window is no longer one of the things that answers to it:
+/// those windows stand on the desktop, not on this canvas.
 fn toolbar_line(h: f32) -> f32 {
     h / 2.0 - 32.0
-}
-
-/// The strip between the toolbar's line and the pane's top, where the rack
-/// draws the pane's name and its `×` — the last band of canvas a guest window
-/// does not cover.
-fn pane_strip(h: f32) -> f32 {
-    toolbar_line(h) - 35.0
-}
-
-/// The rectangle a pane's guest window fills: `(left, bottom, width, height)`
-/// in the canvas's logical space — full width less the margins the cards keep,
-/// from just below the status sentence down to near the floor. Below the icon
-/// group and its sentence, because those are the panel's own face: a guest
-/// that covered the toolbar would take the rack's undo, presets and cog with
-/// it, and the operator could not reach the rack any more.
-fn pane_box(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    let top = toolbar_line(h) - 46.0;
-    let bottom = -h / 2.0 + 8.0;
-    let left = -w / 2.0 + 12.0;
-    let right = w / 2.0 - 12.0;
-    (
-        left,
-        bottom,
-        (right - left).max(0.0),
-        (top - bottom).max(0.0),
-    )
 }
 
 /// The picture behind every control: a backdrop the cards are painted onto.
@@ -5715,14 +5661,6 @@ impl RackUi {
             self.drag = None;
             self.press_origin = None;
         }
-        // Escape puts the pane away before anything else reads the key: the
-        // window this rack lent is the closest thing on screen to a dialog,
-        // and an operator dismissing it means the pane — not the A/B walk
-        // behind it, which reads this same key on the same frame.
-        let pane_esc = ctx.key_down(frost::KeyCode::Escape) && self.pane.is_some();
-        if pane_esc {
-            self.close_pane(rack);
-        }
         if self.drag.is_some()
             && let (Some(a), Some(b)) = (self.press_origin, mouse)
         {
@@ -5738,21 +5676,17 @@ impl RackUi {
                 .is_some_and(|s| s.editor_supported(id))
             {
                 if self.hosted {
-                    if self.pane.as_ref().is_some_and(|pane| pane.id == id) {
-                        // The card under the pane, clicked wherever the guest
-                        // window does not cover it: the pane toggles away.
-                        self.close_pane(rack);
-                    } else if !self.open_pane(rack, id, ctx.scale_factor()) {
-                        // No window to lend — a panel no host has adopted, a
-                        // plugin that refuses the embed, a platform without
-                        // pane furniture — so the click answers itself the
-                        // way a hosted click always used to: the parameter
-                        // overlay, drawn here on the canvas this rack does
-                        // own, the sentence saying what stands in for what.
+                    if !self.open_card_window(rack, id, ctx.scale_factor()) {
+                        // No window to open — a plugin that refuses the
+                        // embed, a platform whose frame doors are not built —
+                        // so the click answers itself the way a hosted click
+                        // always used to: the parameter overlay, drawn here
+                        // on the canvas this rack does own, the sentence
+                        // saying what stands in for what.
                         self.overlay = Some(id);
                         self.parameter_scroll = 0.0;
                         rack.message = format!(
-                            "{} - its window could not be hung here: its parameters are here",
+                            "{} - its window could not be opened here: its parameters are here",
                             rack.cards
                                 .iter()
                                 .find(|card| card.id == id)
@@ -6151,54 +6085,15 @@ impl RackUi {
         if let Some(id) = self.overlay {
             self.draw_parameters(rack, ctx, id, overlay_clicked, down);
         }
-        // A pane is a window, not a drawing, and this is where it is kept
-        // true to the canvas: the guest's window moved to the rectangle the
-        // pane claims, its fitting re-offered whenever the panel changed
-        // shape, its paint taken on this frame's beat. The strip above it
-        // carries the pane's whole chrome — whose window this is, and the
-        // `×` that hands it back. The guest covers everything below the
-        // strip, so the strip is where the rack's own ink still reaches the
-        // operator, and the `×` is drawn where the cog's column keeps it out
-        // of the name's way.
-        if self.pane.is_some() {
-            let crossed = hit(mouse, w / 2.0 - 22.0, pane_strip(h), 20.0, 12.0);
-            if overlay_clicked && crossed {
-                self.close_pane(rack);
-            } else {
-                self.service_pane(rack, w, h, ctx.scale_factor());
-                if let Some(pane) = &self.pane {
-                    let name = rack
-                        .cards
-                        .iter()
-                        .find(|card| card.id == pane.id)
-                        .map(|card| card.name.clone())
-                        .unwrap_or_default();
-                    let words = format!("{} — window", short(&name, 30));
-                    let wide = ctx.text_width(&self.font, &words, 14.0, 500.0);
-                    let (bx, _, bw, _) = pane_box(w, h);
-                    ctx.text(
-                        bx + (wide / 2.0).min(bw / 2.0),
-                        pane_strip(h),
-                        &self.font,
-                        words,
-                        14.0,
-                        500.0,
-                        style::LIVE,
-                        0.2,
-                    );
-                    ctx.text(
-                        w / 2.0 - 22.0,
-                        pane_strip(h),
-                        &self.font,
-                        "×",
-                        20.0,
-                        600.0,
-                        if crossed { style::AMBER } else { style::TEXT },
-                        0.2,
-                    );
-                }
-            }
-        }
+        // A card's editor window is a window, not a drawing, and this is the
+        // hosted rack's steady beat — the one place its frames are kept
+        // true: the plugin's news about its view followed, a resized frame
+        // settled against the shape the plugin agrees to, windows the
+        // operator closed at their title bar taken down through the host,
+        // renames carried into title bars, and resting rectangles remembered.
+        // (For the standalone this map is empty and the call is nothing: its
+        // editors live in `windows` and the winit loop, as they always did.)
+        self.frames.service(rack, ctx.scale_factor());
         // The rack's own pass, timed from just after the pokes to the last
         // drawn command here — the cost the `IN` card wears in amber as
         // the frame's starting one, and which every bar downstream then
@@ -6304,8 +6199,6 @@ impl RackUi {
         let space = ctx.key_down(frost::KeyCode::Space);
         if self.choosing.is_none()
             && self.overlay.is_none()
-            && self.pane.is_none()
-            && !pane_esc
             && self.gain_edit.is_none()
             && self.drag.is_none()
             && !popup_was_open
@@ -6366,223 +6259,41 @@ impl RackUi {
 
 impl Drop for RackUi {
     fn drop(&mut self) {
-        // The panel goes away, and on Windows the guest's window goes with it
-        // — a child cannot outlive its parent. What must not wait for the
-        // window manager is the CLAP half: the editor is stood down through
-        // the host here, the same door a click on the pane's `×` walks, so the
-        // plugin is told its view came down while its instance is still
-        // reachable. A rack already out of this thread's hands is past being
-        // told; the session's own drop closes what it still holds.
-        if let Some(pane) = self.pane.take() {
-            self.rack.hold(|rack| {
-                if let Some(session) = rack.session.as_mut() {
-                    session.close_editor(pane.id);
-                }
-            });
+        // The panel goes away, and the card windows it was holding would
+        // stand on the desktop with no rack behind them. Each comes down the
+        // way a title-bar close takes it down: the editor closed through the
+        // host first, the plugin told its view came down while its instance
+        // is still reachable, then the frame. A rack already out of this
+        // thread's hands is past being told; the session's own drop closes
+        // what it still holds.
+        let mut frames = std::mem::take(&mut self.frames);
+        self.rack.hold(|rack| frames.close_all(rack));
+    }
+}
+
+impl RackUi {
+    /// Open one card's own window — or bring the standing one back and to
+    /// the front, which is what the same card clicked twice means.
+    ///
+    /// True when the card has a window now; false when it could not be given
+    /// one, which is the canvas's cue to fall back to the parameter overlay
+    /// — the click's old answer, kept for exactly the cases a window cannot
+    /// cover: a plugin that refuses the embed, and every platform whose
+    /// frame doors are not built. The new frame is owned by the host's own
+    /// top-level window — the panel's window names the ancestry, weakly, and
+    /// `None` from that door (none yet, or the host took it back, or a
+    /// platform with no such windows to name) is no owner and so no frame.
+    fn open_card_window(&mut self, rack: &mut Runtime, id: NodeId, scale: f32) -> bool {
+        let owner =
+            (self.panel_window)().and_then(|window| rack_window_input::root_window(&window));
+        match owner {
+            Some(owner) => self.frames.open(rack, id, scale, owner),
+            None => false,
         }
     }
 }
 
 impl RackUi {
-    /// Seat one card's own window inside this panel, and remember the seating.
-    ///
-    /// True when the guest has a window inside the panel's; false when it
-    /// could not be given one, which is the canvas's cue to fall back to the
-    /// parameter overlay — the click's old answer, kept for exactly the cases
-    /// a window cannot cover: a panel no host has adopted yet, a card whose
-    /// plugin refuses the embed, and every platform whose child-window doors
-    /// are not built — the pane is Windows furniture today, and elsewhere the
-    /// overlay says so honestly rather than half-placing a window.
-    fn open_pane(&mut self, rack: &mut Runtime, id: NodeId, scale: f32) -> bool {
-        if !cfg!(windows) {
-            return false;
-        }
-        let Some(parent) = (self.panel_window)() else {
-            return false;
-        };
-        let name = rack
-            .cards
-            .iter()
-            .find(|card| card.id == id)
-            .map(|card| card.name.clone());
-        let Some(session) = rack.session.as_mut() else {
-            return false;
-        };
-        // No saved size: a pane is laid by the panel, and the first fitting a
-        // plugin hears is the pane's own rectangle, asked by the service on
-        // the frame after this one. The Arc travels with the editor —
-        // `open_editor` keeps the parent beside the plugin until the editor
-        // is destroyed — which is what a borrowed window wants: it cannot be
-        // let go from under a guest still sitting in it.
-        match session.open_editor(id, Arc::new(parent), None, f64::from(scale)) {
-            Ok((_, resizable)) => {
-                self.pane = Some(Pane {
-                    id,
-                    resizable,
-                    size: None,
-                    asked: None,
-                    child: None,
-                    placed: None,
-                });
-                rack.message = format!(
-                    "{} — its window is here",
-                    name.unwrap_or_else(|| "That card".to_string())
-                );
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    /// Take the pane's window away. Closing an editor says nothing about the
-    /// sound: the instance and its parameter state stay exactly where they
-    /// are, so this only hands the window back to the guest and forgets the
-    /// rectangle it had been given.
-    fn close_pane(&mut self, rack: &mut Runtime) {
-        let Some(pane) = self.pane.take() else {
-            return;
-        };
-        if let Some(session) = rack.session.as_mut() {
-            session.close_editor(pane.id);
-        }
-    }
-
-    /// Keep the guest window true to the rectangle the pane draws, and keep
-    /// it painting on this frame's beat.
-    ///
-    /// Every panel resize re-offers the fitting — the plugin's own
-    /// `adjust_size` answers what shape it may be, so a ratio-locking plugin
-    /// gets its shape and the pane centres it — and the window moves only when
-    /// that answer moves, so a frame that only redraws costs the guest no
-    /// `WM_SIZE`. The paint is the same damage-and-update the standalone's
-    /// poke deals hosted editors, inline on this thread, on the same chain
-    /// that carries the panel's own frames. Nothing here waits on anything:
-    /// the events come off a queue, the fitting and the moves are calls into a
-    /// plugin of this process and windows of this thread.
-    fn service_pane(&mut self, rack: &mut Runtime, w: f32, h: f32, scale: f32) {
-        // Asked for before the pane is borrowed: the door lives behind the
-        // same `self` the pane does, and the honest answer must be read fresh
-        // every frame — a window the host took back mid-pane is the one case
-        // this service exists to survive.
-        let parent = (self.panel_window)();
-        let Some(pane) = self.pane.as_mut() else {
-            return;
-        };
-        // A pane whose card is gone is a frame around nothing: the card was
-        // struck out from under the window. Take it down; `close_editor` is
-        // polite about an editor that already went with it.
-        if !rack.cards.iter().any(|card| card.id == pane.id) {
-            let id = pane.id;
-            self.pane = None;
-            if let Some(session) = rack.session.as_mut() {
-                session.close_editor(id);
-            }
-            return;
-        }
-        let mut died = false;
-        if let Some(session) = rack.session.as_mut() {
-            for (id, event) in session.editor_events() {
-                if id != pane.id {
-                    continue;
-                }
-                match event {
-                    nice_clap_host::EditorEvent::Closed => died = true,
-                    // A size or visibility asked for from the plugin's side:
-                    // the pane owns the rectangle and the fitting below owns
-                    // the answer, so the news only invalidates the memory
-                    // that the fitting is up to date.
-                    _ => pane.asked = None,
-                }
-            }
-        }
-        if died {
-            let id = pane.id;
-            self.pane = None;
-            if let Some(session) = rack.session.as_mut() {
-                session.close_editor(id);
-            }
-            return;
-        }
-        let Some(parent) = parent else {
-            // The host took the window back while a guest still sat in it. On
-            // Windows the child died with its parent; the CLAP half is stood
-            // down here, in the order that leaves nothing pointing at a dead
-            // window.
-            let id = pane.id;
-            self.pane = None;
-            if let Some(session) = rack.session.as_mut() {
-                session.close_editor(id);
-            }
-            return;
-        };
-        let (bx, by, bw, bh) = pane_box(w, h);
-        if bw < 1.0 || bh < 1.0 {
-            return;
-        }
-        // The offer, in the units the plugin speaks: logical pixels, asked
-        // once per rectangle. `resize_editor` carries the plugin's own
-        // `adjust_size`, so its answer — the pane, or a shape of its own —
-        // is what gets placed below.
-        let ask = (bw as u32, bh as u32);
-        if pane.asked != Some(ask) {
-            if let Some(session) = rack.session.as_mut()
-                && let Ok(size) = session.resize_editor(pane.id, [ask.0, ask.1])
-            {
-                pane.size = Some((size[0], size[1]));
-            }
-            pane.asked = Some(ask);
-        }
-        // Logical canvas space to panel pixels, y-up canvas to a y-down
-        // client corner: the canvas grows up from its centre, a child window
-        // is measured down from the panel's top-left.
-        let scale = scale.max(0.1);
-        let x = ((bx + w / 2.0) * scale).round() as i32;
-        let y = ((h / 2.0 - by - bh) * scale).round() as i32;
-        let width = (bw * scale).round() as u32;
-        let height = (bh * scale).round() as u32;
-        // Where the guest sits: a plugin that takes the shape it is handed
-        // fills the pane; a plugin with a shape of its own gets that shape,
-        // centred; a plugin that has answered no fitting yet, or one whose
-        // answer is bigger than the pane it was asked to fill, takes the
-        // pane — the ask is the best placement there is until the plugin
-        // says better.
-        let own = pane.size.map(|(sw, sh)| {
-            (
-                ((sw as f32) * scale).round() as u32,
-                ((sh as f32) * scale).round() as u32,
-            )
-        });
-        let (px, py, pw, ph) = if pane.resizable && pane.size == Some(ask) {
-            (x, y, width, height)
-        } else if let Some((sw, sh)) = own.filter(|(sw, sh)| *sw <= width && *sh <= height) {
-            (
-                x + ((width - sw) / 2) as i32,
-                y + ((height - sh) / 2) as i32,
-                sw,
-                sh,
-            )
-        } else {
-            (x, y, width, height)
-        };
-        let placed = (px, py, pw, ph);
-        if pane.placed != Some(placed) || pane.child.is_none() {
-            // The guest's window is named afresh whenever the rectangle moves
-            // (or before it has ever been found): the same class test the
-            // frame pump uses to decide what a frame may stretch — a baseview
-            // window is a window a plugin of this process made, and anything
-            // else is not this rack's to move.
-            pane.child = rack_window_input::plugin_child(&parent);
-            if let Some(child) = pane.child
-                && rack_window_input::place_plugin_child(child, px, py, pw, ph)
-            {
-                pane.placed = Some(placed);
-            }
-        }
-        if let Some(child) = pane.child {
-            rack_window_input::repaint_now(child);
-        }
-    }
-
     fn draw_parameters(
         &mut self,
         rack: &mut Runtime,
@@ -6787,31 +6498,6 @@ mod tests {
             })
             .collect()
     }
-    #[test]
-    fn the_pane_sits_under_the_toolbar_and_inside_the_panel() {
-        // The pane's rectangle is the only promise between the canvas and a
-        // window it cannot draw into: the guest fills what it is given, so
-        // the promise must keep the guest under the rack's own ink (toolbar
-        // and status sentence), inside the panel on every side, and never
-        // inverted at a size the rack never opened at.
-        for (w, h) in [
-            (1040.0, 580.0),
-            (640.0, 360.0),
-            (2400.0, 1300.0),
-            (120.0, 90.0),
-        ] {
-            let (left, bottom, width, height) = pane_box(w, h);
-            assert!(width > 0.0 && height > 0.0, "pane survives {w}x{h}");
-            assert!(left >= -w / 2.0 && left + width <= w / 2.0);
-            assert!(bottom >= -h / 2.0 && bottom + height <= toolbar_line(h));
-            // The strip is the rack's: the pane's top stops below it, and the
-            // strip is below the toolbar's own line — the three always in
-            // this order, or the guest covers the rack's face.
-            assert!(bottom + height <= pane_strip(h));
-            assert!(pane_strip(h) < toolbar_line(h));
-        }
-    }
-
     #[test]
     fn the_title_bar_says_which_preset_and_whether_it_is_kept() {
         // The caption is the only place a rack speaks to a player who is
