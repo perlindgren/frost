@@ -339,17 +339,24 @@ cargo test -p nice-gate || fail 'cargo test -p nice-gate'
 # gate in pull request 31 and only the gate. Its tests have run on runners ever
 # since and on no machine at the other end of a push — the adapter compiled
 # here for the first time while this line was being tried, which is the whole
-# argument for the line. Twenty more stand aside on Linux — thirteen behind
-# `NICE_RACK_TEST_CLAP`, which names a freshly built plugin export, two of those
+# argument for the line. Thirty-six more stand aside on Linux — twenty-five behind
+# `NICE_RACK_TEST_CLAP`, which names a freshly built plugin export: two of those
 # opening this machine's real audio devices and one wanting a live X server
-# besides; one behind `NICE_RACK_TEST_CLAP_WIDE` and `NICE_RACK_TEST_CLAP_NARROW`
-# together, the pair naming a stereo and a narrow export; one behind
-# `NICE_DIST_TEST_CLAP`; two wanting only an X server; three printing cost
+# besides, one reading the tuner's export under that same name, one printing a
+# cost table in front of a card, and the rest wiring, dragging, nesting and
+# round-tripping against whatever export the name points at; one behind
+# `NICE_RACK_TEST_CLAPS`, the list a many-editor beat opens at once; two behind
+# `NICE_RACK_TEST_CLAP_WIDE` and `NICE_RACK_TEST_CLAP_NARROW` together, the pair
+# naming a stereo and a narrow export; one behind `NICE_DIST_TEST_CLAP`; one
+# behind `NICE_RACK_TEST_NAM`; two wanting only an X server; four printing cost
 # tables — and a few fewer on Windows, where the X-server-gated ones do not
 # exist. A hook that grabs your speakers is a hook you start skipping, so the
 # export build stays out of a push. Every one of them that needs no X server
 # passed on the Linux machine this mono rework was made on, the two device
-# tests included, against the bundled exports.
+# tests included, against the bundled exports; the nested-rack ones — a rack
+# wearing a rack, the widths one rack publishes and the other follows — have
+# been run on Windows, where the rack and its host build and read each other's
+# own exports.
 printf 'pre-push: running `cargo test -p nice-rack -p nice-rack-engine -p nice-clap-host -p nice-rack-standalone -p rack-window-input`...\n'
 cargo test -p nice-rack -p nice-rack-engine -p nice-clap-host -p nice-rack-standalone -p rack-window-input \
     || fail 'cargo test -p nice-rack -p nice-rack-engine -p nice-clap-host -p nice-rack-standalone -p rack-window-input'
