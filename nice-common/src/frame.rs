@@ -36,6 +36,13 @@
 //!   when the client starts moving (a resize wants its paints) or the drag
 //!   ends. A forced-paint service reads [`paint_parked`] and sleeps while
 //!   the mark stands.
+//! - *Pulse*: a host that paints its children inline, poke by poke, on its
+//!   own display's beat [`note_poke`]s the child with the tick of each poke,
+//!   and a forced-paint service reads [`last_poke_ms`] and stands down
+//!   while the age stays small — one drummer per child, whichever loop is
+//!   actually answering for it. A host whose loop goes quiet ages out of
+//!   the threshold and the service returns, which is what the service is
+//!   for.
 //! - *Meter*: the same beat answers back. A poked panel times its own frame
 //!   — the one frame whose cost a host cannot time honestly from outside,
 //!   because a submit that waits on the GPU waits behind whoever submitted
@@ -239,6 +246,87 @@ pub fn unpark_paint(_window: isize) -> bool {
 #[cfg(not(windows))]
 pub fn paint_parked(_window: isize) -> bool {
     false
+}
+
+/// The window property carrying when the host last ran this child's paint
+/// itself, inline — the standalone's `poke`, which repaints every stamped
+/// child on every frame of its own panel, the display's beat. A forced-paint
+/// service reads [`last_poke_ms`] before forcing one of its own: a child
+/// whose host poked it moments ago has a drummer already, and forcing a
+/// second paint per displayed frame is how a nested rack came to read
+/// **117.1 fps on a 60 Hz display** (`Late@110.52` beside it) while the
+/// outer rack read 60 — the outer one carries the claim, the pump stands
+/// down for it, and only the poked children were drawn twice per beat. The
+/// mark is a timestamp, not a claim: a host whose loop has gone quiet —
+/// someone is dragging a window, the panel behind the pokes has closed —
+/// ages out of the service's threshold and the helper takes the child back,
+/// which is exactly what the helper was built for. The tick is the poking
+/// process's own monotonic millisecond clock — the helper a poke answers
+/// for is a thread of the same process, started beside the editor it
+/// watches, and no tick across a process boundary is ever compared.
+#[cfg(windows)]
+const POKED: windows::core::PCWSTR = windows::core::w!("NiceHostPoked");
+
+/// Milliseconds since this process first stamped a poke — the clock both
+/// halves of the pulse read, a `u64` that fits a window property's handle.
+#[cfg(windows)]
+fn poke_tick() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Say that `window` (an HWND as an integer) was poked — painted inline by
+/// its host — at this instant, worn as [`poke_tick`] so the helper thread
+/// can weigh the age.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn note_poke(window: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the handle wraps a tick count, never a pointer — `last_poke_ms`
+    // reads the integer back and dereferences nothing. `+ 1` keeps even the
+    // first millisecond of a process's pokes a non-null handle.
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            POKED,
+            Some(HANDLE(std::ptr::without_provenance_mut(
+                poke_tick().saturating_add(1) as usize,
+            ))),
+        )
+    }
+    .is_ok()
+}
+
+/// Milliseconds since [`note_poke`] last marked `window`, or `None` when no
+/// host has ever poked it — a foreign window, a DAW's child no one paints
+/// inline, a platform without the arrangement. Those answer `None` and keep
+/// whatever forced paints their host offers, as they did before the
+/// arrangement existed.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn last_poke_ms(window: isize) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without a stamp answers with a null handle, and the tick inside a
+    // stamped one is never dereferenced.
+    let handle = unsafe { GetPropW(windows::Win32::Foundation::HWND(window as *mut _), POKED) };
+    (handle.0 as usize)
+        .checked_sub(1)
+        .map(|tick| poke_tick().saturating_sub(tick as u64))
+}
+
+#[cfg(not(windows))]
+pub fn note_poke(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn last_poke_ms(_window: isize) -> Option<u64> {
+    None
 }
 
 /// The window property carrying the cost of the panel's last painted frame,
@@ -700,6 +788,10 @@ mod tests {
         // the host's own dispatch timing stands in, as it did before the
         // arrangement existed.
         assert_eq!(last_paint(1), None);
+        // The pulse too: an absent window has never been poked, and no host
+        // can start stamping one it does not own.
+        assert_eq!(last_poke_ms(1), None);
+        assert!(!note_poke(1));
     }
 
     #[cfg(windows)]
@@ -747,6 +839,50 @@ mod tests {
                 last_paint(hwnd),
                 None,
                 "and an unmarked window answers nothing"
+            );
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_poked_window_answers_how_fresh_the_poke_is() {
+        // The pulse, round-tripped on a message-only window: a host that
+        // stamps its pokes is readable by a forced-paint service that lives
+        // on another thread — that is who stands down on the age — and a
+        // window nobody poked answers `None`, which is how a DAW's child and
+        // a third-party editor keep the full pump.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, RemovePropW, WINDOW_EX_STYLE,
+            WINDOW_STYLE,
+        };
+        #[allow(unsafe_code)] // SAFETY: one window made here, destroyed there.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("Static"),
+                windows::core::w!("Nice pulse witness"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .expect("a message-only window needs no desktop");
+            let hwnd = window.0 as isize;
+            assert_eq!(last_poke_ms(hwnd), None, "nobody has poked here yet");
+            assert!(note_poke(hwnd));
+            let age = last_poke_ms(hwnd).expect("the poke is stamped");
+            assert!(age < 5, "a poke stamped now reads now: {age} ms");
+            assert!(RemovePropW(window, POKED).is_ok());
+            assert_eq!(
+                last_poke_ms(hwnd),
+                None,
+                "and an unstamped window answers nothing"
             );
             let _ = DestroyWindow(window);
         }

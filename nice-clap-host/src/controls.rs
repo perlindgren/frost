@@ -693,7 +693,14 @@ impl Drop for EditorFramePump {
 /// (`nice_common::frame::park_paint`): while a drag loop holds the frame the
 /// editor sits in, a forced paint is a repaint, present included, run inside
 /// that loop on the owner's thread — the drag pays for it, and a frame that
-/// is only being moved needed no paint in the first place.
+/// is only being moved needed no paint in the first place. And so is an
+/// editor whose host says it painted it moments ago
+/// (`nice_common::frame::note_poke`, read back as `last_poke_ms`): the
+/// standalone's poke is that editor's display beat, painted inline from the
+/// panel's draw, and a forced paint beside it is the same frame twice — the
+/// sum a nested rack once read as 117 fps. The stamp is an age, not a claim:
+/// when the poking loop goes quiet — dragged window, closed panel — the age
+/// passes the threshold and the helper returns to the child it was built for.
 #[allow(unsafe_code)]
 fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePump> {
     #[cfg(target_os = "windows")]
@@ -814,6 +821,22 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
                         // same watching rate as a self-paced child; the host
                         // unparks the moment the client moves again or the
                         // drag ends.
+                        sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    if nice_common::frame::last_poke_ms(editor).is_some_and(|age| age < 100) {
+                        // The editor's host painted it inline less than a
+                        // hundred milliseconds ago — the standalone's poke,
+                        // beating from the panel's own draw, on the display's
+                        // beat. A forced `WM_PAINT` beside that paint is the
+                        // same frame drawn twice per beat, which is what a
+                        // nested rack's header called 117 fps over a 60 Hz
+                        // display. The age is the whole test: while the
+                        // host's loop answers for this window the helper
+                        // watches, and when it goes quiet — a modal drag
+                        // loop, a closed panel, a minimized owner — the age
+                        // passes and the helper paints again, which is the
+                        // only reason the helper exists.
                         sleep(Duration::from_millis(50));
                         continue;
                     }

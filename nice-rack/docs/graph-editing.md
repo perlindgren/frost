@@ -246,4 +246,8 @@ the seat stamps the editor's child with `nice_common::frame::host_paces`, the
 beat law every panel of the family reads, so the paint pump's retrace beat is
 the only drummer; unmarked the panel would also keep baseview's 15 ms redraw
 timer, and the two clocks together read on the header as 117 fps over a 60 Hz
-display — which is what a nested rack reported the day the frames shipped.
+display. The nested rack that reported that reading beat to a second drummer
+of another shape — inside the standalone it was the rack's own inline poke
+and the paint pump, one beat apart — and that drummer answers the same law
+where it lives: the poke stamps its tick on the child and the pump stands
+down while the tick is fresh (`docs/windows-editor-frames.md`).

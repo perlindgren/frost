@@ -287,6 +287,25 @@ editor shows black edges along the border) or the drag ends. Unlike the claim,
 a park needs no clock behind it: it asks for no frames, only for the drag to be
 left alone, which is a promise a host can honestly make.
 
+**A poked child is a drummed child.** In the standalone the rack paints each
+hosted child itself — `Windows::poke` runs `repaint_now` on every stamped
+child at the end of every panel frame, which *is* the display's beat for
+those windows. The editor's paint pump (the §3 helper that `open_editor`
+starts for every editor, in every kind of host) kept forcing its `WM_PAINT`
+once a retrace beside that, so every frame was painted twice and a nested
+rack read **117.1 fps, Late@110.52**, on a 60 Hz display while the outer rack
+— claimed, and stood down by the pump — read 60. So a poke stamps its tick
+on the child (`nice_common::frame::note_poke` / `last_poke_ms`, the
+`NiceHostPoked` property) and the pump reads the age before forcing: poked
+within the last hundred milliseconds means the host is answering for that
+window and the pump watches; go past it — a modal drag loop, a closed panel,
+a minimized owner, all the quiet the pump was built for — and the pump is the
+drummer again. Unlike the claim, the stamp makes no promise about *how* the
+child gets painted, only that it just was; unlike the park, it needs no
+host that acts on it, only a host that pokes and goes quiet honestly.
+Third-party editors are never poked and never stamped, and keep the full
+pump as they always did.
+
 This is what §6 item 2 became: self-paced editors cost the rack's thread their
 paints and nothing else, and foreign ones are capped by the display. No new
 dependency entered the tree: `windows` 0.62 was already in it (wgpu's hal

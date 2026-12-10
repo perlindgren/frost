@@ -460,6 +460,13 @@ impl Windows {
     /// mark is ever stamped and this walks the frames doing nothing —
     /// every panel there kept its own clock.
     ///
+    /// Each inline repaint stamps the child's poke tick
+    /// (`nice_common::frame::note_poke`), and the paint helper the CLAP door
+    /// started beside the editor stands down for a fresh one: this loop is
+    /// the child's drummer while it runs, and the helper's is the child's
+    /// drummer the moment this loop goes quiet — one drummer per child,
+    /// never both, which is the law a nested rack's 117 fps once broke.
+    ///
     /// A desk-backed panel acquires, presents and waits on a thread of
     /// frost's own (see `frost::backend::desk`), so what `repaint_now`
     /// runs on *this* thread is the panel's draw and submission — half a
@@ -507,6 +514,15 @@ impl Windows {
             }
             let begun = Instant::now();
             if rack_window_input::repaint_now(child) {
+                // Say so on the child, for the paint helper the CLAP door
+                // started with the editor: a poke this fresh means the
+                // child's display beat is already answered from here, and
+                // the helper's forced `WM_PAINT` would be the same frame a
+                // second time — the sum a nested rack read as 117 fps. The
+                // helper watches the age; this panel's draw goes quiet when
+                // a drag or a closed window stops it, and the helper takes
+                // the child back exactly then.
+                nice_common::frame::note_poke(child);
                 // The panel's own number, kept if it gave one: what it
                 // drew, from after its surface acquire to its submission
                 // (see `nice_common::frame::report_paint`) — a skipped
