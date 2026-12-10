@@ -524,24 +524,53 @@ impl Plugin for RackPlugin {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    /// Two in, two out, and one layout.
+    /// Every width pair the rack can be wired at, in an order that answers two
+    /// questions at once.
     ///
-    /// The alternative — asking the rack's two cards what widths they were set to and
-    /// advertising those per instance — is not available in the shape hosts use: a
-    /// plugin's layout list is a property of the *class*, answered without touching
-    /// the instance, so a rack's own widths could not be in it without one entry per
-    /// combination the operator might have saved. And it would be the wrong promise
-    /// anyway. The width of a rack's end is a wish, and the caller's frames are the
-    /// fact ([`crate::Width`]): a rack that asked for one channel and is handed two
-    /// takes the left, a rack that asked for two and is handed one makes both hands
-    /// of it. That selection is the rack's work at its own jack, where the meter and
-    /// the trim are, which is exactly why it is not something to hoist into a port
-    /// list the host picks from before the rack is asked anything.
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
-        main_input_channels: NonZeroU32::new(2),
-        main_output_channels: NonZeroU32::new(2),
-        ..AudioIOLayout::const_default()
-    }];
+    /// The list used to be one stereo entry, on the reasoning that a rack's width
+    /// is a wish and the caller's frames the fact, so there was nothing to offer a
+    /// host to pick. That reasoning held only while nobody downstream needed to
+    /// *know*: a rack nested in another rack answers these numbers to the bus
+    /// question its holder asks before wiring it, and a holder that can select one
+    /// of these configs can wire a nested rack at the width its operator chose
+    /// instead of at stereo whatever the cog said. So all four pairs are here. The
+    /// order is not decoration: a holder may ask with one width instead of a pair,
+    /// and whoever answers picks the first entry that fits that hand — so the two
+    /// matched pairs sit where each ask lands, mono finding mono/mono first and
+    /// stereo finding stereo/stereo, and a document written when stereo/stereo was
+    /// the only answer still seats at exactly that. A host that selects nothing
+    /// lands on the first entry, which is mono/mono: as a plugin the rack opens at
+    /// the width a rack can always be wired at, and the operator widens either
+    /// hand from the cog.
+    ///
+    /// What the list changes is the bus the caller wires, never the chain inside:
+    /// the widths of [`crate::RackPreferences`] stay the wish they were, the chain
+    /// is still built for them, and a caller wired at one width whose frames arrive
+    /// at another is answered by the same jack selection [`crate::Width`] has always
+    /// described — take the left, make both hands, leave the rest. The list is the
+    /// door a considerate caller walks through, not a promise it is graded on.
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(1),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(1),
+            ..AudioIOLayout::const_default()
+        },
+    ];
 
     type Editor = RackEditor;
     type SysExMessage = ();
@@ -881,6 +910,46 @@ mod tests {
             .join()
             .expect("the thread answered");
         assert!(declined, "nor does a lifecycle call on one");
+    }
+
+    /// The four pairs a caller may wire a rack at, and where a one-handed ask lands.
+    ///
+    /// A nested rack's width reaches its holder through these entries — the holder
+    /// selects one and every port question the instance then answers is about that
+    /// bus — so the list is part of the rack's contract with whoever holds it, and
+    /// this test is its ledger: four entries, no pair missing, and each matched
+    /// pair sitting where a holder that asks with one width rather than a pair
+    /// finds it — mono first at index zero, stereo's match at index two — because
+    /// a document written when stereo/stereo was the only answer re-seats at
+    /// exactly that. The first entry is also what a document of silences asks for,
+    /// so the cog and the bus agree before anybody touched either.
+    #[test]
+    fn the_rack_offers_every_pair_it_can_be_wired_at() {
+        let width = |l: &AudioIOLayout| {
+            (
+                l.main_input_channels.map(|c| c.get()),
+                l.main_output_channels.map(|c| c.get()),
+            )
+        };
+        let layouts = RackPlugin::AUDIO_IO_LAYOUTS;
+        assert_eq!(layouts.len(), 4, "two hands, each mono or stereo");
+        assert_eq!(width(&layouts[0]), (Some(1), Some(1)), "first is mono/mono");
+        assert_eq!(width(&layouts[1]), (Some(1), Some(2)));
+        assert_eq!(
+            width(&layouts[2]),
+            (Some(2), Some(2)),
+            "a holder asking with one stereo hand gets the pair old racks were saved at"
+        );
+        assert_eq!(width(&layouts[3]), (Some(2), Some(1)));
+        let silence = crate::RackPreferences::default();
+        assert_eq!(
+            (
+                silence.ends().0.channels().count(),
+                silence.ends().1.channels().count()
+            ),
+            (1, 1),
+            "the first layout is what a document of silences asks for"
+        );
     }
 }
 

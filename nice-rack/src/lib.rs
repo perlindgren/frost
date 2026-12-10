@@ -102,13 +102,19 @@ impl Width {
 
 impl RackPreferences {
     /// The widths the two ends ask for, in the order the signal meets them. A
-    /// document that never chose asks for what every rack has always been wired
-    /// for — one channel in, two out — which is why the two fields above can be
-    /// `None` without any file having to say the old racks were mono.
+    /// document that never chose asks for one channel each way: as a plugin the
+    /// rack opens at the width a rack can always be wired at — mono in, mono out,
+    /// the first of its declared layouts, so a host that selects nothing lands on
+    /// the same shape the cog shows — and the operator widens either hand from the
+    /// settings when the sound asks for it. The two fields can still be `None` so
+    /// that no file written before the cards could ask has to say the old racks
+    /// were mono; what changed is only what a silence answers today, and a rack
+    /// whose caller hands more than it asked for is answered by the same jack
+    /// selection as ever.
     pub fn ends(&self) -> (Width, Width) {
         (
             self.input_width.unwrap_or(Width::Mono),
-            self.output_width.unwrap_or(Width::Stereo),
+            self.output_width.unwrap_or(Width::Mono),
         )
     }
 }
@@ -495,8 +501,8 @@ mod tests {
         assert_eq!(picture, back);
         assert_eq!(
             back.ends(),
-            (Width::Mono, Width::Stereo),
-            "a document that named no widths asks for what every rack was always wired for"
+            (Width::Mono, Width::Mono),
+            "a document that named no widths asks for the pair a rack opens at: one channel each way"
         );
         // Both shapes of the ID, read straight from text: the bare number
         // the serializer has always written, and an option around it for

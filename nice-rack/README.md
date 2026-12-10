@@ -26,7 +26,11 @@ this crate builds beside its library. `tests/rack_clap.rs` loads that bundle by
 path: it asks which layouts the rack advertises, plays blocks on a worker thread
 while the main thread pumps, and checks that an empty rack is a wire the host can
 hear, that a chain comes back down when the host stops, and that the state a host
-keeps is the rack's own picture, worn again by the next instance.
+keeps is the rack's own picture, worn again by the next instance. The layouts are
+all four pairs — mono/mono, mono/stereo, stereo/stereo, stereo/mono, the matched
+pairs where a one-handed bus question finds them — and an instance nobody selected
+wears the first: as a plugin the rack opens one channel each way, the width it can
+always be wired at, and either hand widens from the settings.
 
 Asked for a panel, the bundle opens this crate's own canvas — the arrangement under
 *Main view* below — drawn inside the window the host lends, resizeable either way
@@ -184,7 +188,10 @@ this page has no rows to describe. That page is where a hosted rack's `IN` and `
 widths are chosen, and `Route::of_hosted` is the only place those two fields are
 read; a rack that opened devices is asked for neither width, because one capture
 channel is a fact about a capture device and the playback width is how many channels
-its chosen route carries.
+its chosen route carries. The pair chosen there is also the pair the plugin presents
+at its CLAP ports — the four layouts above are every pair there is to choose — so a
+holder that selects the rack's config wires it at what the operator named, and a
+rack whose cog was never turned sits at mono/mono in the DAW and in the cog alike.
 
 Which transports exist is the platform's, and the panel's backend row is where
 that shows. On Windows the row offers `ASIO` and `no audio (dummy)` and nothing

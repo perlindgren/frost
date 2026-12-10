@@ -3829,10 +3829,11 @@ mod tests {
             Route {
                 input: Channels::Mono,
                 input_rate: Some(44_100.0),
-                output: Channels::Stereo,
+                output: Channels::Mono,
                 output_rate: Some(44_100.0),
             },
-            "the ends are what the cards ask for, and one clock the caller named answers both ways"
+            "the ends are what the cards ask for — one channel each way for a document \
+             of silences — and one clock the caller named answers both ways"
         );
         let line = runtime
             .line()
@@ -4014,9 +4015,11 @@ mod tests {
             outer.tick();
             rounds += 1;
         }
-        // Both jacks' law, applied twice: the outer rack is asked for one channel and
-        // takes the left hand, the inner one is asked for one and takes the left hand it
-        // was given, and the pair comes back out of two mouths that both wanted two.
+        // Both jacks' law, applied twice, at the widths each rack opens at: the
+        // outer takes the left of the pair it is handed, the inner is wired at the
+        // same pair and answers with one hand, and the pair comes back out because
+        // a mono mouth mirrors what it says — both hands carry what one channel
+        // carries, which is what every transport's mono fold has always expected.
         assert!(
             heard.0.iter().all(|&sample| sample == 0.5)
                 && heard.1.iter().all(|&sample| sample == 0.5),
@@ -4212,12 +4215,16 @@ mod tests {
             "a document that never chose its ends takes one channel, in a host as anywhere else"
         );
         // The IN jack's width, asked for the way every other change is asked
-        // for: through the one door, carrying the whole record.
+        // for: through the one door, carrying the whole record. The OUT jack is
+        // widened in the same ask because the chain is wired as a pair and the
+        // drive below is the question "did both hands of a wider IN arrive" —
+        // which needs a rack that answers with two hands to ask it of.
         assert!(
             runtime
                 .apply(Settings {
                     preferences: crate::RackPreferences {
                         input_width: Some(crate::Width::Stereo),
+                        output_width: Some(crate::Width::Stereo),
                         ..Default::default()
                     },
                     sample_rate: Some(48_000.0),
@@ -4263,7 +4270,9 @@ mod tests {
     /// at, because the row is the only way the choice has ever reached a rack. A
     /// hosted rack's ends come from its document and nowhere else, so before this
     /// the two fields were written by tests and read by nothing a person could
-    /// reach: a rack inside a host was a mono-in, stereo-out rack, by rule.
+    /// reach: a rack inside a host was whatever its fallback answered, by rule —
+    /// today one channel each way, the first of the pairs the plugin presents, so
+    /// the rule and the bus the host finds on an untouched instance say one thing.
     #[test]
     fn a_hosted_rack_is_asked_for_its_two_ends_and_a_second_ask_cannot_jump_the_queue() {
         let mut runtime = Runtime::hosted(Settings {
@@ -4273,8 +4282,9 @@ mod tests {
         settle(&mut runtime);
         assert_eq!(
             (runtime.route().input, runtime.route().output),
-            (Channels::Mono, Channels::Stereo),
-            "a document that never chose its ends is wired as every rack always was"
+            (Channels::Mono, Channels::Mono),
+            "a document that never chose its ends is wired one channel each way, \
+             the pair the plugin presents first"
         );
         // Both ends in one ask, which is how a row answers: the chain is wired as a
         // pair, so a page that sent one end alone would have to know the other.
