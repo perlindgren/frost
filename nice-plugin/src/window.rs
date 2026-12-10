@@ -531,6 +531,13 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         standalone: bool,
     ) -> Result<Self, HandlerError> {
         let chords = Arc::new(Chords::new());
+        // The window tells its owner what window it is, before the factory has
+        // built anything: a hosted panel can lend this handle to a guest editor
+        // (a rack hanging a card's window inside its own panel), and the offer
+        // must stand before the first click can ask. Weak in baseview's sense —
+        // after the host takes the window back it answers `Unavailable`, and
+        // that answer is the taker's cue to let go.
+        state.adopted(window.platform_handle());
         let frame = FrameDriver {
             window: window.clone(),
             engine: RefCell::new(None),

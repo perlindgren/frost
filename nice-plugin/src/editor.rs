@@ -35,6 +35,19 @@ pub trait WindowState: Send + Sync + 'static {
         false
     }
     fn prepare(&self, _parented: bool) {}
+    /// The window this panel draws inside, handed over once when the window
+    /// spawns — a weak handle to the panel's own window, which a hosted panel
+    /// is told about the moment baseview has it.
+    ///
+    /// A panel owns no window: hosted, it is a child of somebody else's, and
+    /// the only window it could ever lend onward — to a card editor a rack
+    /// hosts inside its own panel, say — is this one. The handle is weak in
+    /// baseview's sense: it is safe to hold, and it starts answering
+    /// [`HandleError::Unavailable`](raw_window_handle::HandleError) the moment
+    /// the window is gone, which is how a taker learns the window it borrowed
+    /// has been taken back. Anything that uses it should ask again when it
+    /// needs it and let go when the asking fails.
+    fn adopted(&self, _window: baseview::PlatformHandle) {}
     fn position(&self) -> Option<(i32, i32)> {
         None
     }

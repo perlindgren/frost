@@ -8,7 +8,7 @@ pub mod lifecycle;
 #[cfg(feature = "standalone")]
 pub mod standalone;
 mod window;
-pub use baseview::WindowSize;
+pub use baseview::{PlatformHandle, WindowSize};
 pub use editor::{Editor, EditorHandle, WindowConfig, WindowState};
 /// The undo vocabulary, from the one crate the rack and the plugin family share.
 /// A panel writes parameters and names its own steps; which press takes a step
