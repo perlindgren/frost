@@ -151,6 +151,37 @@ New nested documents should be edited with this version of Nice Rack; an older
 binary understands only the compatibility lane projection and cannot preserve
 all nested routing semantics.
 
+### A rack inside a rack says its width
+
+A card can be a rack, and a rack has two rows that name its jacks. Nothing in
+CLAP lets a plugin tell its host that its buses changed shape — the port list
+answers about the layout the host selected, not about the row the operator has
+just moved — so a hosted rack publishes its ends as three hidden,
+non-automatable parameters instead: the input width, the output width, and a
+revision that moves whenever its document does. An ordinary parameter query
+reads all three; the generic parameter view never sees them.
+
+A rack holding a rack reads them on its own beat, a quarter second at a time,
+and follows what it hears:
+
+- The card is asked to wear the announced pair through its own port-config
+  list, the same question a drag asks, and then the plan is asked what it can
+  wire — the drop's own door, so the three rules above are the whole law here
+  too, fold and refusal included.
+- The announcement, or the engine's refusal of it, is said on the message line
+  with the card's name in it. Each announcement is followed once: a refusal is
+  remembered as said, and the same words are not refused again every quarter
+  second.
+- What moves is the wiring between the holder's jacks, never the jacks: the
+  pair a caller selected at the start is that caller's to keep, and a
+  narrower channel is carried on it the way a mono output has always been
+  carried on a stereo pair.
+
+A revision that moved with no width moving is a nested document edited behind a
+panel the outer rack never opened, and the byte-state kept for that card is
+yesterday's picture; the outer rack asks every instance what it is on that beat,
+so the next save writes what the plugins say they are now.
+
 ## Equivalent drop slots
 
 The UI caches a semantic drop table for each routing expression and dragged ID.

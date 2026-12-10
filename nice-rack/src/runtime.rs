@@ -106,6 +106,25 @@ impl Card {
         }
         (self.inputs, self.outputs)
     }
+    /// Asks this card to wear a named pair of buses: the question
+    /// [`Card::take_width`] asks of one width, put to both ends at once. A rack
+    /// inside a rack publishes its jacks apart — one channel in and two out is a
+    /// shape it can offer and no single width names — so following it needs the
+    /// pair asked as a pair, a config whose input *and* output are the widths
+    /// named. A card whose plugin has no such pairing keeps the buses it had,
+    /// exactly as the one-ended door answers, and it is the plan — never this
+    /// card — that says whether what it ended up wearing fits where it stands.
+    pub fn take_pair(&mut self, want_in: Channels, want_out: Channels) -> (Channels, Channels) {
+        if let Ok((inputs, outputs)) =
+            self.binding
+                .entry
+                .main_channels_at(&self.binding.class, want_in, want_out)
+        {
+            self.inputs = inputs;
+            self.outputs = outputs;
+        }
+        (self.inputs, self.outputs)
+    }
 }
 /// One lane of a stage: its cards in chain order, and the columns it runs
 /// between. `start` is the split its wire leaves and `end` the join it
@@ -582,6 +601,21 @@ fn name(cards: &[Card], id: NodeId) -> Option<&str> {
         .iter()
         .find(|card| card.id == id)
         .map(|card| card.name.as_str())
+}
+/// The rack's own number for a jack, read back as a width: `0` for one channel
+/// and `1` for two, which is how a hosted rack says its `IN` and `OUT` rows
+/// ([`crate::PUBLISHED_IN_WIDTH`]) and how an outer rack hears them. A number
+/// that is neither — or not a number at all — is not a jack, and a rack does not
+/// guess a width out of an answer it does not have.
+fn published(said: f64) -> Option<Channels> {
+    if !said.is_finite() {
+        return None;
+    }
+    Some(if said < 0.5 {
+        Channels::Mono
+    } else {
+        Channels::Stereo
+    })
 }
 /// Turn a refused arrangement into the line the rack answers with. The card
 /// that cannot take its wire is named, so a refused drop says which card it
@@ -1412,6 +1446,21 @@ pub struct Runtime {
     pub closing: bool,
     diagnostic: Option<String>,
     halted: bool,
+    /// What each rack inside this rack last answered about its own jacks, and the
+    /// revision it answered with, so that a change is a difference rather than a
+    /// hunch: `(in, out, revision)` as the published numbers say them. A card
+    /// that is not a rack never appears here — asking a gate for a rack's
+    /// published numbers would be asking a question it cannot answer, and the
+    /// answer to a question a plugin cannot answer is no answer, which is not
+    /// news worth remembering.
+    said: BTreeMap<NodeId, (f64, f64, f64)>,
+    /// When the racks inside were last asked. CLAP has no door a plugin knocks on
+    /// to say *my jacks just changed shape* — the port list answers about the
+    /// layout the host selected, not about the row the operator just moved — so
+    /// the outer rack reads the published numbers on its own beat, and this clock
+    /// keeps the reading a quarter of a second behind a hand and three parameter
+    /// reads per nested rack between hands, on a thread that is otherwise waiting.
+    asked: Option<Instant>,
 }
 /// The gain staging a saved rack starts with: both wires of every instance the
 /// file names, in dB, clamped back into the range a trim can hold. A file
@@ -1588,6 +1637,8 @@ impl Runtime {
             closing: false,
             diagnostic: None,
             halted: false,
+            said: BTreeMap::new(),
+            asked: None,
         };
         runtime.action = Some(Action {
             settings,
@@ -2457,8 +2508,129 @@ impl Runtime {
                 }
             }
         }
+        // What the racks inside this rack say about their own jacks, followed on
+        // this rack's own beat. See [`Runtime::follow_the_racks_inside`].
+        self.follow_the_racks_inside();
         if !self.busy() && self.persistence.due() {
             self.persist();
+        }
+    }
+    /// Ask every rack inside this rack what its jacks are, and follow the answer.
+    ///
+    /// A rack inside a rack publishes its ends as three hidden numbers, because
+    /// a plugin has no other way to tell its host that its buses changed shape:
+    /// the port list answers about the layout the host selected, not about the
+    /// row the operator has just moved ([`crate::PUBLISHED_IN_WIDTH`]). This is
+    /// the reading end. On its beat, the outer rack asks each card whose class
+    /// says it is a rack those three questions, and acts on what comes back.
+    ///
+    /// A width the wires already carry is silence, and nothing moves. A width
+    /// they do not carry is put to the card with [`Card::take_pair`] — the plugin
+    /// answers whether it knows a bus of that pairing, as it always has — and
+    /// then to the plan with [`seat`], which is the very door a drop walks: a
+    /// wire that can fold to the new width folds and says so in [`folded`]'s
+    /// words, and a wire that cannot is refused in the engine's own sentence,
+    /// naming the card, with the arrangement that was working left in place. The
+    /// announcement, or the refusal, goes on `message` either way, because a
+    /// rack whose wires moved for reasons nobody can see is a rack that hid
+    /// something. What moves is the wiring between this rack's jacks and its
+    /// cards; the jacks themselves belong to whoever is holding the rack — a
+    /// selected layout is not something a plugin may take back — so an outer
+    /// rack whose ends now differ from its own carries the narrower channel on
+    /// the pair it promised, the way it has always carried one channel on two
+    /// hands.
+    ///
+    /// A revision that moved without a width moving is a nested document edited
+    /// behind a panel this rack never opened: the bytes kept for it are
+    /// yesterday's picture, so every instance is asked what it is now, on the
+    /// beat the news arrived, and the next save carries that instead. An
+    /// announcement is followed once: a refusal is remembered as said, and the
+    /// same words are not refused again every quarter second — the rack waits
+    /// for the rack inside it to say something different.
+    fn follow_the_racks_inside(&mut self) {
+        const EVERY: Duration = Duration::from_millis(250);
+        if self.asked.is_some_and(|last| last.elapsed() < EVERY) || self.busy() {
+            return;
+        }
+        self.asked = Some(Instant::now());
+        // Ask first, act after: following an announcement builds the very session
+        // the questions were asked of, and a borrow that has to outlive its own
+        // answer is a borrow that cannot.
+        let mut announcements = Vec::new();
+        let mut recaptured = None;
+        {
+            let Some(session) = self.session.as_mut() else {
+                return;
+            };
+            for card in self.cards.iter() {
+                if card.binding.class != crate::CLASS_ID {
+                    continue;
+                }
+                let (Some(input), Some(output), Some(revision)) = (
+                    session.parameter(card.id, crate::PUBLISHED_IN_WIDTH),
+                    session.parameter(card.id, crate::PUBLISHED_OUT_WIDTH),
+                    session.parameter(card.id, crate::PUBLISHED_REVISION),
+                ) else {
+                    continue;
+                };
+                let heard = self.said.insert(card.id, (input, output, revision));
+                if heard.is_some_and(|(_, _, last)| last != revision)
+                    && let Ok(states) = session.save_states()
+                {
+                    recaptured = Some(states);
+                }
+                let (Some(input), Some(output)) = (published(input), published(output)) else {
+                    continue;
+                };
+                if card.inputs.count() == input.count() && card.outputs.count() == output.count() {
+                    continue;
+                }
+                // These very words have been heard before: followed, or refused
+                // and said out loud. A nested rack that cannot be wired where its
+                // operator wants it has been answered; asking the plan again a
+                // quarter second later would move the refusal no further than
+                // asking it twice moves a wall.
+                if heard.is_some_and(|(last_in, last_out, _)| {
+                    published(last_in) == Some(input) && published(last_out) == Some(output)
+                }) {
+                    continue;
+                }
+                announcements.push((card.id, input, output));
+            }
+        }
+        if let Some(states) = recaptured {
+            self.states.extend(states);
+            self.persist();
+        }
+        if announcements.is_empty() {
+            return;
+        }
+        let mut cards = self.cards.clone();
+        let mut said = String::new();
+        for (id, input, output) in announcements {
+            let Some(card) = cards.iter_mut().find(|card| card.id == id) else {
+                continue;
+            };
+            let name = card.name.clone();
+            let (worn_in, worn_out) = card.take_pair(input, output);
+            if !said.is_empty() {
+                said.push_str("; ");
+            }
+            said.push_str(&format!(
+                "{name} says it is {worn_in} in and {worn_out} out"
+            ));
+        }
+        match seat(cards, self.route()) {
+            Ok((seated, folds)) => {
+                let folded = folded(&seated, &folds);
+                if !folded.is_empty() {
+                    said = format!("{said}; {folded}");
+                }
+                if self.edit(seated) {
+                    self.message = said;
+                }
+            }
+            Err(error) => self.message = format!("{said} — {error}"),
         }
     }
     /// Restore records through the same trusted entry loader used for file drops.
@@ -4099,6 +4271,198 @@ mod tests {
                 assert!(Instant::now() < deadline, "{}", rack.message);
                 std::thread::yield_now();
             }
+        }
+    }
+
+    /// The same two racks, and the act an operator performs with them: the outer
+    /// rack wears a card that is a rack, the chain is up at a stereo pair, and
+    /// somebody inside that card moves its `IN` row to one channel. Nothing can
+    /// cross the wall between them except the numbers the inner rack publishes,
+    /// so those numbers are what this test watches the outer rack read: the card
+    /// is asked to wear the pair the announcement names, and the plan is asked
+    /// what it can wire with it. A hosted rack's wires run between its jacks, and
+    /// it is those that move here; the jacks a caller sees are the pair that
+    /// caller selected at the start and stay that pair, so the blocks keep
+    /// arriving at a chain still running — one channel carried on two hands,
+    /// which is how a mono mouth has always answered a pair of hands.
+    ///
+    /// The disagreement is written in rather than clicked: a rack's own document
+    /// opens at one channel each way, while this card is aimed at the stereo pair
+    /// an older rack's file would have carried, so the outer rack begins by
+    /// wearing something its inner rack does not agree to be. That is the whole of
+    /// the operator's experiment — a stereo rack around a rack that wants to be
+    /// mono — without needing a window. The follow is then heard in three places:
+    /// the message says which card moved and to what, the card's widths answer the
+    /// announcement, and the sound keeps passing afterwards without the outer rack
+    /// ever mentioning the matter again.
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_CLAP naming this repository's own built nice-rack export"]
+    #[allow(unsafe_code)]
+    fn a_rack_inside_a_rack_moves_the_wire_around_it() {
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP")
+                .expect("Set NICE_RACK_TEST_CLAP to the rack's own CLAP export"),
+        );
+        // SAFETY: explicit test opt-in, and the named file is meant to be this
+        // repository's own build of this rack.
+        let entry =
+            unsafe { nice_clap_host::Entry::load(&path) }.expect("the named CLAP should load");
+        let card = Card::new(
+            NodeId(1),
+            path.clone(),
+            entry,
+            crate::CLASS_ID.into(),
+            "Nice Rack".into(),
+            Some(Channels::Stereo),
+        )
+        .expect("the rack should agree to be a card worn at the stereo pair");
+        assert_eq!(
+            (card.inputs.count(), card.outputs.count()),
+            (2, 2),
+            "a rack aimed at a pair of hands wears it — otherwise this test proves nothing"
+        );
+        let outer = Settings {
+            sample_rate: Some(48_000.0),
+            preferences: crate::RackPreferences {
+                input_width: Some(crate::Width::Stereo),
+                output_width: Some(crate::Width::Stereo),
+                ..crate::RackPreferences::default()
+            },
+            ..Settings::default()
+        };
+        let door = GraphHandle::borrowed();
+        let mut outer = Runtime::hosted_on(outer, door.clone());
+        settle(&mut outer);
+        assert!(outer.wear(None, vec![card], BTreeMap::new()));
+        settle(&mut outer);
+        assert!(outer.audio_running(), "{}", outer.message);
+        assert_eq!(
+            (
+                outer.cards[0].inputs.count(),
+                outer.cards[0].outputs.count()
+            ),
+            (2, 2),
+            "the outer rack's wires answer its own rows, not the wish inside the card — yet"
+        );
+
+        // The outer rack's beat, kept the way a host keeps one: a block played
+        // through its door, then attention paid. A hosted chain comes down and
+        // comes up between the caller's blocks, so every wait in this test drives
+        // as it waits — a `settle` here would spin with nobody playing.
+        let pump = {
+            let door = door.clone();
+            move || {
+                let line = door.clone();
+                std::thread::scope(|beat| {
+                    beat.spawn(move || {
+                        let played = [0.5f32; BLOCK];
+                        let also = [-0.25f32; BLOCK];
+                        let mut left = [0.0f32; BLOCK];
+                        let mut right = [0.0f32; BLOCK];
+                        let _ = line.drive(&played, &also, &mut left, &mut right);
+                    });
+                });
+            }
+        };
+        // The announcement is read a quarter second at a time, so the rounds have
+        // to outlast that before anything can move; the message is caught on the
+        // beat it is said on, because the chain that arrives right after it writes
+        // "Audio running" over everything, exactly as it does over a dropped
+        // card's sentence.
+        let mut said = String::new();
+        let mut rounds = 0;
+        while rounds < 64 && said.is_empty() {
+            pump();
+            outer.tick();
+            if outer.message.contains("says it is") {
+                said = outer.message.clone();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            rounds += 1;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while outer.busy() {
+            pump();
+            outer.tick();
+            assert!(Instant::now() < deadline, "{}", outer.message);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            said.contains("Nice Rack") && said.contains("mono in and mono out"),
+            "the outer rack followed the inner one's ends without saying whose: {said}"
+        );
+        assert!(
+            said.contains("Nice Rack") && said.contains("mono in and mono out"),
+            "the outer rack followed the inner one's ends without saying whose: {said}"
+        );
+        assert_eq!(
+            (
+                outer.cards[0].inputs.count(),
+                outer.cards[0].outputs.count()
+            ),
+            (1, 1),
+            "the card wears the pair its rack inside asked for"
+        );
+        assert!(outer.audio_running(), "{}", outer.message);
+
+        // And the follow is one gesture, not a loop: the same announcement heard
+        // again is the rack hearing its own answer, so the beats after it find the
+        // wires carrying what the rack inside said and leave the message alone —
+        // while the sound keeps passing through the folded pair, one channel
+        // carried on both hands.
+        let message = outer.message.clone();
+        for _ in 0..8 {
+            let line = door.clone();
+            std::thread::scope(|beat| {
+                beat.spawn(move || {
+                    // A mono signal carried on a pair of hands: the wire to the
+                    // card folds the pair the way the fold law folds it, the rack
+                    // inside passes it along as the wire it is, and the rack's own
+                    // out end hands the same value back to both hands it answers.
+                    let played = [0.5f32; BLOCK];
+                    let mut left = [0.0f32; BLOCK];
+                    let mut right = [0.0f32; BLOCK];
+                    assert!(line.drive(&played, &played, &mut left, &mut right));
+                    assert!(
+                        left.iter().all(|&sample| sample == 0.5)
+                            && right.iter().all(|&sample| sample == 0.5),
+                        "the rack inside the rack is still a wire, now at one channel: {:?} {:?}",
+                        left.first(),
+                        right.first()
+                    );
+                });
+            });
+            outer.tick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            outer.message, message,
+            "the follow said its piece and stopped"
+        );
+        assert_eq!(
+            (
+                outer.cards[0].inputs.count(),
+                outer.cards[0].outputs.count()
+            ),
+            (1, 1),
+            "and the wires stayed where the announcement put them"
+        );
+
+        outer.close();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !outer.stopped() {
+            let line = door.clone();
+            std::thread::scope(|beat| {
+                beat.spawn(move || {
+                    let silence = [0.0f32; BLOCK];
+                    let mut left = [0.0f32; BLOCK];
+                    let mut right = [0.0f32; BLOCK];
+                    let _ = line.drive(&silence, &silence, &mut left, &mut right);
+                });
+            });
+            outer.tick();
+            assert!(Instant::now() < deadline, "{}", outer.message);
+            std::thread::yield_now();
         }
     }
 

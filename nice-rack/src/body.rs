@@ -972,7 +972,7 @@ impl RackPlugin {
 }
 
 impl ClapPlugin for RackPlugin {
-    const CLAP_ID: &'static str = "com.frost.nice-rack";
+    const CLAP_ID: &'static str = crate::CLASS_ID;
     const CLAP_DESCRIPTION: Option<&'static str> = Some(
         "A rack of CLAP plugins — a chain of cards, trims and meters — as a plugin \
          itself; independent and unaffiliated",

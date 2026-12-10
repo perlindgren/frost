@@ -308,6 +308,38 @@ impl Entry {
         }
     }
 
+    /// The same question asked of both ends at once: what would this class's
+    /// main buses be if the rack asked it to carry `want_in` in *and* `want_out`
+    /// out? A width asked of one end travels through the class's own port-config
+    /// list and brings the other end with it, so a class whose bus shapes pair
+    /// unequally answers a one-ended ask with the pair it happens to have; this
+    /// door only accepts a config whose two buses are the two widths named, and
+    /// a class offering no such pairing keeps the buses it came with rather than
+    /// wearing half of what was asked. The answer is a query, exactly as
+    /// [`Entry::main_channels_taking`]'s is: the chain builder selects again on
+    /// the instance it actually runs.
+    pub fn main_channels_at(
+        &self,
+        id: &str,
+        want_in: nice_rack_engine::Channels,
+        want_out: nice_rack_engine::Channels,
+    ) -> Result<(nice_rack_engine::Channels, nice_rack_engine::Channels), String> {
+        let mut instance = self.bus_instance(id)?;
+        let (inputs, outputs) = main_bus_widths(&mut instance)?;
+        if inputs == want_in && outputs == want_out {
+            return Ok((inputs, outputs));
+        }
+        if adopt_width(
+            &mut instance,
+            want_in.count() as u32,
+            Some(want_out.count() as u32),
+        ) {
+            main_bus_widths(&mut instance)
+        } else {
+            Ok((inputs, outputs))
+        }
+    }
+
     /// A throwaway instance of a class for asking it bus questions: nothing
     /// activated, no state loaded, dropped as soon as it has answered.
     fn bus_instance(&self, id: &str) -> Result<PluginInstance<Host>, String> {

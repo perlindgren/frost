@@ -32,6 +32,17 @@ pairs where a one-handed bus question finds them — and an instance nobody sele
 wears the first: as a plugin the rack opens one channel each way, the width it can
 always be wired at, and either hand widens from the settings.
 
+Those two rows are also said where a holder can hear them: three hidden,
+non-automatable parameters — the input width, the output width, and a revision
+that moves when the document moves — read by an ordinary parameter query. A rack
+holding a rack asks on its own beat, and follows what it hears: the card is asked
+to wear the pair the inner rack named, the plan is asked what it can wire, and the
+sentence that lands on the canvas names the card and what it moved to, exactly as
+a drop's does. A jack a caller selected is not something the rack takes back, so
+what moves is the wiring between the jacks, and a narrower channel is carried on
+the pair it promised. A refusal is said once: a rack follows each announcement,
+not each quarter second.
+
 Asked for a panel, the bundle opens this crate's own canvas — the arrangement under
 *Main view* below — drawn inside the window the host lends, resizeable either way
 because the rack has never claimed a size below which it stops working. A hosted

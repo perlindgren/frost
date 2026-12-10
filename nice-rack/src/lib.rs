@@ -119,6 +119,13 @@ impl RackPreferences {
     }
 }
 
+/// The name a rack answers to on the plugin wire, written once because two
+/// readers have to spell it the same way: `ClapPlugin` answers with it when a
+/// host asks the rack what it is, and an outer rack reads it off a card's class
+/// to know that the card it is holding is a rack too — which is the only thing
+/// that makes a card worth asking for published widths at all.
+pub const CLASS_ID: &str = "com.frost.nice-rack";
+
 /// The names a hosted rack publishes under, and the only three words it ever says
 /// to whoever is holding it.
 ///
