@@ -32,12 +32,15 @@ Asked for a panel, the bundle opens this crate's own canvas — the arrangement 
 *Main view* below — drawn inside the window the host lends, resizeable either way
 because the rack has never claimed a size below which it stops working. A hosted
 rack speaks on that canvas rather than in a title bar it does not own, and every
-edit made there reaches the state the host saves. Two things a desktop rack does
-have no equivalent here, both because the message loop belongs to the caller: a
-card's own editor window has no handle to hang from and no idle beat to service, so
-a click opens the parameter overlay and says why; and an OS file drop has no path
-into an embedded window yet, so a hosted rack arranges the cards its session
-brought and cannot gain one.
+edit made there reaches the state the host saves. One thing a desktop rack does has
+no equivalent here, because the message loop belongs to the caller: a card's own
+editor window has no handle to hang from and no idle beat to service, so a click
+opens the parameter overlay and says why. A file drag does work, and works the same
+way at either nesting depth: the host's window is the one the shell talks to, so
+baseview parses the drag, the panel says whether it can load the file, and the rack
+is told what landed — a card dropped on an inner rack's canvas lands in that inner
+rack. Its position comes from the drag rather than from a window query, since an
+embedded panel has no window of its own to ask.
 
 This branch continues the in-process baseline. The macOS threading measurements
 and isolation limitations are recorded in

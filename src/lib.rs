@@ -720,6 +720,24 @@ pub trait Process {
     fn file_dropped(&mut self, _path: std::path::PathBuf) {}
     /// Native file drag entered the window, or was cancelled/completed.
     fn file_hovered(&mut self, _path: Option<std::path::PathBuf>) {}
+    /// Whether this application would use `path` if a file drag landed on it,
+    /// asked while the drag is still outside — the one moment a drag can still
+    /// be turned away. Defaults to false: a file this application has never said
+    /// it can open is not a file it should promise to take.
+    ///
+    /// Only a guest is asked. A native standalone window on Windows gets no
+    /// asking at all: winit answers every file drag it parses with `DROPEFFECT_COPY`
+    /// before the application hears of it, so `file_dropped` is where a windowed
+    /// process discovers what landed. A guest panel sits in a window someone
+    /// else owns, and that someone asks first, because the answer is what the
+    /// shell paints: accept and the pointer promises a copy, decline and the
+    /// operator sees immediately that this panel is not a destination. Getting
+    /// that answer wrong is worse than not being asked — a yes here is a promise
+    /// the file will be used, and a panel that swallows one leaves the operator
+    /// hunting for a file that never arrives.
+    fn file_wanted(&self, _path: &std::path::Path) -> bool {
+        false
+    }
 
     fn process(&mut self, ctx: &mut Context, dt: f32);
 }

@@ -57,6 +57,7 @@
 //! # }
 //! ```
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -474,6 +475,49 @@ impl<P: Process> Embedded<P> {
     /// nothing.
     pub fn set_focused(&mut self, focused: bool) {
         self.frost.set_focused(focused);
+    }
+
+    /// The OS is dragging `path` over the surface, or `None` says that drag has
+    /// left it — [`Process::file_hovered`], which is what a guest calls what a
+    /// windowed app gets from its window events.
+    ///
+    /// This is the hook that makes a panel drop-able. The windowed path has a
+    /// file drop handed to it by its own event loop; a guest has whoever owns
+    /// its window, and on Windows that owner is baseview, which registers an
+    /// OLE drop target on the child window and turns `CF_HDROP` into paths —
+    /// then asks the host's handler whether the drag is wanted. Forwarding here
+    /// is that answer, spoken to the panel.
+    pub fn file_hovered(&mut self, path: Option<PathBuf>) {
+        self.frost.note_file_hovered(path);
+    }
+
+    /// A file landed on the surface: [`Process::file_dropped`], same door. The
+    /// hover is cleared before the landing is announced, so a panel that paints
+    /// a drop target from the hover alone stops painting it the moment the file
+    /// is taken; a host forwarding a drop does not have to know that.
+    ///
+    /// Feed [`Self::set_cursor`] with the drag's own position first when the
+    /// event carries one. A guest has no window to ask where the pointer is —
+    /// `Context::mouse_position` reads what the host last reported — so a drop
+    /// whose position is never reported lands at whatever the last reported
+    /// position was, which for a panel the mouse only just entered is the wrong
+    /// end of the canvas.
+    pub fn file_dropped(&mut self, path: PathBuf) {
+        self.frost.note_file_dropped(path);
+    }
+
+    /// Whether the panel would use `path` if a drag landed it — the answer a
+    /// host should give the platform when the platform asks, which on Windows it
+    /// does before a drag is allowed to become a drop.
+    ///
+    /// Ask this instead of deciding for the panel. The panel's [`Process`] is the
+    /// only thing that knows which files it can open, and the answer is shown to
+    /// the operator as the drag's cursor: promising a copy the panel will not use
+    /// is a worse outcome for them than declining the drag outright.
+    ///
+    /// [`Process`]: crate::Process
+    pub fn file_wanted(&self, path: &Path) -> bool {
+        self.frost.file_wanted(path)
     }
 
     // ==================== state ====================

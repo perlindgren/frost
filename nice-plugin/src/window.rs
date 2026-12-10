@@ -932,10 +932,17 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         if let Some(direction) = crate::chord::read(&self.chord, &event) {
             self.chords.note(direction);
         }
+        // The panel's verdict comes back with its translation: a file drag it
+        // can use has to be accepted here, at the top of this function, or OLE
+        // never calls the drop it is asking for. `Captured` is what every other
+        // event gets, and what a panel that is not up yet gets — no panel to
+        // want the file, no drop.
+        let mut status = EventStatus::Captured;
         if let Ok(mut guard) = self.frame.engine.try_borrow_mut()
             && let Some(engine) = guard.as_mut()
         {
-            crate::input::forward(&mut engine.embedded, event, self.window.size().scale_factor);
+            status =
+                crate::input::forward(&mut engine.embedded, event, self.window.size().scale_factor);
         }
         // The same law as in `draw`: a panel a family host paces asks for
         // no frame of its own. This line was the timer era's self-heal — the
@@ -954,7 +961,7 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         if !paced {
             self.window.request_redraw();
         }
-        EventStatus::Captured
+        status
     }
 
     fn resized(&self, new_size: baseview::WindowSize) -> Result<(), HandlerError> {

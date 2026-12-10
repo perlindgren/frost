@@ -9,6 +9,7 @@ use std::future::Future;
 // size, and the wasm check — which no cargo hook runs — is how that came back
 // to bite (docs/benchmarking.md §1, trap (a)'s cousin).
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 // `block_on`'s machinery, and `block_on` is native-only for the reason on its
 // own doc comment; ungated, these three were dead imports on the web target.
@@ -1530,6 +1531,33 @@ impl<P: Process> Frost<P> {
         self.mouse = None;
         self.mouse_buttons.clear();
     }
+
+    /// The OS is dragging a file over the surface, and `None` says that drag
+    /// has left it. [`Process::file_hovered`], through the door a guest needs:
+    /// the windowed path calls that hook straight from its window events, and a
+    /// panel inside someone else's window has no window events of its own.
+    pub(crate) fn note_file_hovered(&mut self, path: Option<PathBuf>) {
+        self.process.file_hovered(path);
+    }
+    /// A file landed on the surface — [`Process::file_dropped`], same door. The
+    /// hover is cleared here before the landing is announced, so a process that
+    /// draws a drop target from the hover alone stops drawing it the moment the
+    /// file is taken, and whoever forwards a drop cannot get that order wrong by
+    /// accident. The windowed path comes through this door too — `DroppedFile`
+    /// below calls it — which is the reason the order has one owner: two callers
+    /// keeping the same two-line ritual is how one of them stops keeping it.
+    pub(crate) fn note_file_dropped(&mut self, path: PathBuf) {
+        self.process.file_hovered(None);
+        self.process.file_dropped(path);
+    }
+
+    /// Whether the process would use `path` — [`Process::file_wanted`], and a
+    /// question only a guest's host window asks. It takes `&self` because the
+    /// platform wants its answer in the middle of a drag, between frames, when
+    /// there is no frame to ask in.
+    pub(crate) fn file_wanted(&self, path: &Path) -> bool {
+        self.process.file_wanted(path)
+    }
 }
 
 impl<P: Process> ApplicationHandler for Frost<P> {
@@ -1576,11 +1604,12 @@ impl<P: Process> ApplicationHandler for Frost<P> {
                     // land where the icon was.
                     WaylandDropEvent::HoverEnd => self.process.file_hovered(None),
                     WaylandDropEvent::Dropped(paths) => {
-                        // Mirror the winit semantics the window-event arm
-                        // below applies for X11: hover clears, then files.
-                        self.process.file_hovered(None);
+                        // The same door the winit arm uses, for the same reason:
+                        // the hover clears, then the files. A third copy of that
+                        // order is how one of them ends up disagreeing with the
+                        // other two about when the preview goes away.
                         for path in paths {
-                            self.process.file_dropped(path);
+                            self.note_file_dropped(path);
                         }
                     }
                 }
@@ -1678,10 +1707,7 @@ impl<P: Process> ApplicationHandler for Frost<P> {
             return;
         }
         match event {
-            WindowEvent::DroppedFile(path) => {
-                self.process.file_hovered(None);
-                self.process.file_dropped(path);
-            }
+            WindowEvent::DroppedFile(path) => self.note_file_dropped(path),
             WindowEvent::HoveredFile(path) => self.process.file_hovered(Some(path)),
             WindowEvent::HoveredFileCancelled => self.process.file_hovered(None),
             WindowEvent::KeyboardInput { event, .. } => {

@@ -44,6 +44,15 @@ struct Dropped {
     point: Option<[f32; 2]>,
     captured: bool,
 }
+/// Whether a path names something this rack can load: a CLAP file, or a `.clap`
+/// bundle, which is a directory whose name carries the extension. Two callers
+/// ask it and must not disagree — the drag, which promises a copy before
+/// anything lands, and the landing, which still has to say so when a folder of
+/// pictures arrives anyway.
+fn is_clap(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("clap"))
+}
 /// One wire's meter: its peak-hold, the gain trim (dB) the user sets by
 /// dragging the expanded meter as a slider, and whether the meter is
 /// expanded (`open`) or minimised to the stub box on the wire. Closing
@@ -3844,6 +3853,14 @@ impl Process for RackUi {
         false
     }
 
+    fn file_wanted(&self, path: &Path) -> bool {
+        // Asked before a drag is allowed to become a drop, by a host window that
+        // owns the panel — which is the only way an inner rack can be told a file
+        // is coming at all. Answering here is the rack saying it can load this
+        // file; the alternative is a promise the shell shows the operator and the
+        // rack then breaks.
+        is_clap(path)
+    }
     fn file_hovered(&mut self, path: Option<PathBuf>) {
         self.external_drag = path.is_some();
     }
@@ -4380,10 +4397,7 @@ impl RackUi {
                         .then_some(route.input)
                 })
             });
-            if !path
-                .extension()
-                .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("clap"))
-            {
+            if !is_clap(&path) {
                 rack.message = "Drop a CLAP file or .clap bundle".into();
             } else {
                 match (self.loader)(&path) {
@@ -6547,6 +6561,28 @@ mod tests {
         // A lone lane is no fork to stand ahead of or behind.
         let chain = vec![spanning(&[&[1, 3]])];
         assert_eq!(fork_lanes(&chain, None, &aim(1, Side::Split)), None);
+    }
+    #[test]
+    fn the_rack_promises_a_drag_only_for_what_the_landing_can_load() {
+        // A host window asks this question before the shell commits to a drop,
+        // and the answer is shown to the operator as the drag's cursor. So it is
+        // the same question the landing asks when the file arrives, asked early,
+        // and it is answered by the same function: a rack that promised a photo
+        // would owe the operator a card it has no way to build.
+        assert!(is_clap(Path::new("C:\\rack\\Nice Echo.clap")));
+        assert!(
+            is_clap(Path::new("Nice GATE.CLAP")),
+            "the shell's case is not the rack's business"
+        );
+        // A macOS/Linux bundle is a directory whose name carries the extension,
+        // and the shell hands over that name, so the answer is the same one.
+        assert!(is_clap(Path::new("/plugins/Nice Wah.clap")));
+        assert!(!is_clap(Path::new("holiday.jpg")));
+        assert!(
+            !is_clap(Path::new("clap")),
+            "a file called clap is not a CLAP"
+        );
+        assert!(!is_clap(Path::new("Nice Echo.clap.nam")));
     }
     #[test]
     fn internal_and_external_drops_use_the_same_four_zones() {

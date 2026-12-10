@@ -53,15 +53,17 @@
 //! rather than into a caption, which is not ours to write on. See
 //! [`crate::gui::RackUi::hosted`].
 //!
-//! Two things the desktop rack does, this panel does not, and they are one fact
-//! seen twice: this process does not own the loop. A card's own editor window has
-//! no handle of ours to hang from and no idle beat to service it, so a click on a
-//! card opens the parameter overlay instead and says why; and an OS file drop has
-//! no path into an embedded window yet, so a hosted rack arranges the cards its
-//! session brought and cannot gain one. Everything else the canvas does — cables,
-//! trims, breaks, bypasses, pauses, the meter gate, the two ends, undo, A/B — it
-//! does here too, and every one of those edits reaches the state the host saves
-//! through `Runtime::host`.
+//! One thing the desktop rack does, this panel does not: a card's own editor
+//! window has no handle of ours to hang from and no idle beat to service it, so a
+//! click on a card opens the parameter overlay instead and says why. A file drop
+//! does reach this panel, by a different road: the caller owns the window, so
+//! baseview parses the OS drag and asks whether the file is wanted, and the rack
+//! then hears the same [`crate::gui::RackUi::file_dropped`] its own loop would
+//! have called. It is told the drag's position instead of querying a window it
+//! does not own, which is the one difference about where a dropped card lands.
+//! Everything else the canvas does — cables, trims, breaks, bypasses, pauses, the
+//! meter gate, the two ends, undo, A/B — it does here too, and every one of those
+//! edits reaches the state the host saves through `Runtime::host`.
 
 use crate::{
     Settings,

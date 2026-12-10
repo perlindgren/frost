@@ -1,8 +1,9 @@
 //! Input translation is separate from GPU resources so the complete event
 //! contract can be exercised without opening a window.
-use baseview::{Event as B, MouseEvent as M, WindowEvent as W};
+use baseview::{DropData, DropEffect, Event as B, EventStatus, MouseEvent as M, WindowEvent as W};
 use frost::{KeyCode, MouseButton};
 use keyboard_types::KeyState;
+use std::path::{Path, PathBuf};
 
 trait Sink {
     fn key(&mut self, key: KeyCode, down: bool);
@@ -13,6 +14,16 @@ trait Sink {
     fn scroll(&mut self, x: f64, y: f64);
     fn leave(&mut self);
     fn focus(&mut self, focused: bool);
+    /// The shell is dragging `path` over the panel, or `None` says the drag has
+    /// left — [`frost::Process::file_hovered`], which is what a guest calls what
+    /// a windowed app gets from its own window events.
+    fn hover(&mut self, path: Option<PathBuf>);
+    /// A file landed on the panel — [`frost::Process::file_dropped`].
+    fn drop_file(&mut self, path: PathBuf);
+    /// Whether the panel would take this file if it landed. A platform asks this
+    /// *before* it lets go of the drag, so it is the one chance anyone gets to
+    /// turn a drag away. [`frost::Process::file_wanted`]. See [`wanted`].
+    fn takes_file(&self, path: &Path) -> bool;
 }
 impl<U: frost::Process> Sink for frost::embedded::Embedded<U> {
     fn key(&mut self, key: KeyCode, down: bool) {
@@ -39,15 +50,33 @@ impl<U: frost::Process> Sink for frost::embedded::Embedded<U> {
     fn focus(&mut self, value: bool) {
         self.set_focused(value);
     }
+    fn hover(&mut self, path: Option<PathBuf>) {
+        self.file_hovered(path);
+    }
+    fn drop_file(&mut self, path: PathBuf) {
+        self.file_dropped(path);
+    }
+    fn takes_file(&self, path: &Path) -> bool {
+        self.file_wanted(path)
+    }
 }
 pub(crate) fn forward<U: frost::Process>(
     sink: &mut frost::embedded::Embedded<U>,
     event: B,
     scale: f64,
-) {
-    dispatch(sink, event, scale);
+) -> EventStatus {
+    dispatch(sink, event, scale)
 }
-fn dispatch(sink: &mut impl Sink, event: B, scale: f64) {
+/// Translates one baseview event into the calls the panel's host window would
+/// have made for it, and answers the one question the host window can ask back:
+/// whether a file drag is wanted here. See [`wanted`].
+fn dispatch(sink: &mut impl Sink, event: B, scale: f64) -> EventStatus {
+    // The verdict is taken first: the drag's payload is moved into the calls
+    // below, and the answer is made of that payload. `takes` is that verdict read
+    // back as a fact about the drag, which the drag arms below ask before telling
+    // the panel anything.
+    let status = wanted(sink, &event);
+    let takes = matches!(status, EventStatus::AcceptDrop(_));
     match event {
         B::Keyboard(ke) => {
             let down = ke.state == KeyState::Down;
@@ -87,11 +116,91 @@ fn dispatch(sink: &mut impl Sink, event: B, scale: f64) {
                 sink.scroll(0.0, y);
             }
             M::CursorLeft => sink.leave(),
+            // A drag carries its files in the event, its place in the position,
+            // and its verdict in what this function returns. The position is
+            // reported as a cursor move because that is what it is: a guest has
+            // no window to ask where the pointer is, so the drag's own
+            // coordinates are the only ones anyone will ever get, and a rack
+            // that seats a card under the pointer needs them.
+            //
+            // All three arms ride on `takes`, the verdict this call is returning,
+            // so that the panel hears about a drag exactly when the platform is
+            // told to expect one. A declined drag is therefore silent here: no
+            // preview painted for a file the panel has already said it cannot
+            // open, and no phantom cursor moved by a drag that was turned away.
+            M::DragEntered { position, data, .. } | M::DragMoved { position, data, .. }
+                if takes =>
+            {
+                sink.cursor(position.x / scale, position.y / scale);
+                sink.hover(files(&data).first().cloned());
+            }
+            // Leaving is the one drag event that is not gated, because it carries
+            // no payload to judge: there is nothing left to ask the panel about,
+            // so there is no verdict to ride on. Clearing a preview that was never
+            // painted costs nothing, while swallowing the one event that says a
+            // drag is over leaves a drop target lit until the next drag replaces
+            // it.
+            M::DragLeft => sink.hover(None),
+            M::DragDropped { data, position, .. } if takes => {
+                sink.cursor(position.x / scale, position.y / scale);
+                // One file at a time, the way the standalone path hands them
+                // over: a shell drop of three `.clap` files is three cards, not
+                // one decision with three names in it.
+                for path in files(&data) {
+                    sink.drop_file(path.clone());
+                }
+            }
             _ => {}
         },
         B::Window(W::Focused) => sink.focus(true),
         B::Window(W::Unfocused) => sink.focus(false),
         _ => {}
+    }
+    status
+}
+/// The answer to give the platform for this event.
+///
+/// This one value is the difference between a file drag landing and a file drag
+/// never happening. baseview registers an OLE drop target on the panel's child
+/// window, parses the `CF_HDROP` a shell drag carries, and then asks this
+/// handler what to make of it: anything that is not `AcceptDrop` is answered to
+/// the shell as "no", the pointer grows the forbidden circle, and the drop is
+/// never delivered — which is what this crate's blanket `Captured` said to every
+/// file drag on every panel in the family, for as long as baseview has been
+/// registering a target to answer with.
+///
+/// So the yes has to be earned, and the only party who can earn it is the panel:
+/// a promise here is what the shell shows the operator, and a panel that takes a
+/// file it cannot use leaves them holding a card that never arrives. Hence the
+/// question to [`Sink::file_wanted`], and a decline when the drag carries no
+/// file at all — the shell can offer text or a shell object, and nothing in this
+/// family can use either.
+fn wanted(sink: &impl Sink, event: &B) -> EventStatus {
+    let data = match event {
+        B::Mouse(M::DragEntered { data, .. })
+        | B::Mouse(M::DragMoved { data, .. })
+        | B::Mouse(M::DragDropped { data, .. }) => data,
+        // Everything else, a drag leaving included: nothing is being asked, and
+        // the yes of the arms above must not be read into a goodbye.
+        _ => return EventStatus::Captured,
+    };
+    // One wanted file is enough to take the drag: a drag of two models and a
+    // text file is a drag this panel can do something about, and the landing
+    // says which of its files it could not use.
+    if !files(data).iter().any(|path| sink.takes_file(path)) {
+        return EventStatus::Captured;
+    }
+    // `Copy`, never `Move`: taking a file out of the operator's folder is not
+    // something a plugin may do to their disk, whatever the shell offered.
+    EventStatus::AcceptDrop(DropEffect::Copy)
+}
+/// The drag's payload as files, empty when it carries none.
+fn files(data: &DropData) -> &[PathBuf] {
+    match data {
+        DropData::Files(paths) => paths,
+        // `DropData` is `#[non_exhaustive]`: baseview may learn to carry other
+        // kinds of payload, and an unknown one is not a file.
+        _ => &[],
     }
 }
 pub fn map_key(key: &keyboard_types::Key) -> Option<frost::KeyCode> {
@@ -192,6 +301,10 @@ mod tests {
         scroll: [f64; 2],
         focused: bool,
         left: bool,
+        hovered: Vec<Option<PathBuf>>,
+        dropped: Vec<PathBuf>,
+        /// What this pretend panel can load, by extension. See [`rack`].
+        takes: Vec<&'static str>,
     }
     impl Sink for Input {
         fn key(&mut self, k: KeyCode, d: bool) {
@@ -217,6 +330,17 @@ mod tests {
         }
         fn focus(&mut self, f: bool) {
             self.focused = f;
+        }
+        fn hover(&mut self, path: Option<PathBuf>) {
+            self.hovered.push(path);
+        }
+        fn drop_file(&mut self, path: PathBuf) {
+            self.dropped.push(path);
+        }
+        fn takes_file(&self, path: &Path) -> bool {
+            self.takes
+                .iter()
+                .any(|ext| path.extension().is_some_and(|e| e == *ext))
         }
     }
     #[test]
@@ -325,5 +449,169 @@ mod tests {
         assert!(!sink.focused);
         dispatch(&mut sink, B::Mouse(M::CursorLeft), 1.0);
         assert!(sink.left);
+    }
+    /// The panel every drag test below needs: one that can load a CLAP and
+    /// nothing else, which is a rack. The older tests above keep
+    /// [`Input::default`] — they never touch a file.
+    fn rack() -> Input {
+        Input {
+            takes: vec!["clap"],
+            ..Default::default()
+        }
+    }
+    /// The payload a shell drag carries, from names.
+    fn files(names: &[&str]) -> DropData {
+        DropData::Files(names.iter().map(PathBuf::from).collect())
+    }
+    fn point(x: f64, y: f64) -> baseview::dpi::PhysicalPosition<f64> {
+        baseview::dpi::PhysicalPosition::new(x, y)
+    }
+    /// A rack asked for its own bundle: accepted, previewed, and delivered with
+    /// the pointer where the drag had it. The scale division is pinned at 2.0
+    /// because a guest has no other source of coordinates — get that wrong and
+    /// the card lands half-way to the cursor on every HiDPI display.
+    #[test]
+    fn a_file_drag_the_panel_can_load_is_accepted_and_its_files_arrive() {
+        let mut sink = rack();
+        let verdict = dispatch(
+            &mut sink,
+            B::Mouse(M::DragEntered {
+                position: point(400.0, 180.0),
+                modifiers: Modifiers::empty(),
+                data: files(&["Nice Echo.clap"]),
+            }),
+            2.0,
+        );
+        assert_eq!(verdict, EventStatus::AcceptDrop(DropEffect::Copy));
+        assert_eq!(sink.hovered, vec![Some(PathBuf::from("Nice Echo.clap"))]);
+        assert_eq!(sink.cursor, [200.0, 90.0]);
+        dispatch(
+            &mut sink,
+            B::Mouse(M::DragMoved {
+                position: point(700.0, 300.0),
+                modifiers: Modifiers::empty(),
+                data: files(&["Nice Echo.clap"]),
+            }),
+            2.0,
+        );
+        assert_eq!(sink.cursor, [350.0, 150.0]);
+        // Two files in one drag: two deliveries, in the order the shell had them.
+        assert_eq!(
+            dispatch(
+                &mut sink,
+                B::Mouse(M::DragDropped {
+                    position: point(800.0, 400.0),
+                    modifiers: Modifiers::empty(),
+                    data: files(&["Nice Echo.clap", "Nice Gate.clap"]),
+                }),
+                2.0,
+            ),
+            EventStatus::AcceptDrop(DropEffect::Copy)
+        );
+        assert_eq!(
+            sink.dropped,
+            vec![
+                PathBuf::from("Nice Echo.clap"),
+                PathBuf::from("Nice Gate.clap")
+            ]
+        );
+        assert_eq!(sink.cursor, [400.0, 200.0]);
+        // Leaving clears the preview and is not itself an offer to accept.
+        assert_eq!(
+            dispatch(&mut sink, B::Mouse(M::DragLeft), 2.0),
+            EventStatus::Captured
+        );
+        assert_eq!(
+            sink.hovered.last().unwrap(),
+            &None,
+            "the preview has to be told to go away"
+        );
+    }
+    /// The same drag, over a rack that cannot load it. Declining is not a detail:
+    /// baseview asks before the shell commits, and a yes here is what the operator
+    /// is shown as a promise. A panel that took such a drag would swallow a file
+    /// the operator aimed at this window and never see again.
+    #[test]
+    fn a_file_drag_the_panel_cannot_load_is_declined_and_the_panel_hears_nothing() {
+        let mut sink = rack();
+        assert_eq!(
+            dispatch(
+                &mut sink,
+                B::Mouse(M::DragEntered {
+                    position: point(400.0, 180.0),
+                    modifiers: Modifiers::empty(),
+                    data: files(&["holiday.jpg"]),
+                }),
+                1.0,
+            ),
+            EventStatus::Captured
+        );
+        assert!(sink.hovered.is_empty(), "a declined drag paints no preview");
+        assert_eq!(sink.cursor, [0.0, 0.0], "a declined drag moves no pointer");
+        // A payload that is not files at all — the shell drags plenty of things
+        // that are not files — is declined without the panel being consulted.
+        assert_eq!(
+            dispatch(
+                &mut sink,
+                B::Mouse(M::DragEntered {
+                    position: point(0.0, 0.0),
+                    modifiers: Modifiers::empty(),
+                    data: DropData::None,
+                }),
+                1.0,
+            ),
+            EventStatus::Captured
+        );
+        assert!(sink.hovered.is_empty());
+        assert!(sink.dropped.is_empty());
+    }
+    /// A drag of several files where the panel can use one of them is a drag it
+    /// can use: the landing is what sorts the useful from the rest, and the rack
+    /// says so when a file it cannot load arrives.
+    #[test]
+    fn one_usable_file_in_a_drag_is_enough_to_take_the_whole_drag() {
+        let mut sink = rack();
+        assert_eq!(
+            dispatch(
+                &mut sink,
+                B::Mouse(M::DragEntered {
+                    position: point(10.0, 10.0),
+                    modifiers: Modifiers::empty(),
+                    data: files(&["notes.txt", "Nice Wah.clap"]),
+                }),
+                1.0,
+            ),
+            EventStatus::AcceptDrop(DropEffect::Copy)
+        );
+    }
+    /// Every event that is not a drag keeps the answer it always had: `Captured`,
+    /// which for a keyboard event is the difference between the panel having the
+    /// key and the host stealing it back for its own piano keys.
+    #[test]
+    fn every_other_event_is_still_captured_so_the_host_keeps_its_own_bindings() {
+        let mut sink = rack();
+        assert_eq!(
+            dispatch(
+                &mut sink,
+                B::Keyboard(KeyboardEvent {
+                    key: Key::Named(NamedKey::Escape),
+                    state: KeyState::Down,
+                    ..Default::default()
+                }),
+                1.0,
+            ),
+            EventStatus::Captured
+        );
+        assert_eq!(
+            dispatch(
+                &mut sink,
+                B::Mouse(M::CursorMoved {
+                    position: point(4.0, 6.0),
+                    modifiers: Modifiers::empty(),
+                }),
+                1.0,
+            ),
+            EventStatus::Captured
+        );
     }
 }
