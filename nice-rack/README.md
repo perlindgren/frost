@@ -35,7 +35,13 @@ rack speaks on that canvas rather than in a title bar it does not own, and every
 edit made there reaches the state the host saves. One thing a desktop rack does has
 no equivalent here, because the message loop belongs to the caller: a card's own
 editor window has no handle to hang from and no idle beat to service, so a click
-opens the parameter overlay and says why. A file drag does work, and works the same
+opens the parameter overlay and says why. The shape that door will take is settled
+rather than open — the guest's window becomes a child of the panel's own window,
+fills the canvas under the icon group, and is redrawn by the rack's own beat, the
+same pace chain that already carries this panel's frames: the handle conversion it
+needs exists (`nice-plugin/src/window.rs`) and so does the poke. It is not built
+yet, and the overlay stands in until it is, because an embedded panel is limited to
+the size the rack's window happens to be. A file drag does work, and works the same
 way at either nesting depth: the host's window is the one the shell talks to, so
 baseview parses the drag, the panel says whether it can load the file, and the rack
 is told what landed — a card dropped on an inner rack's canvas lands in that inner
