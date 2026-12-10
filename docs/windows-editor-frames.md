@@ -271,6 +271,22 @@ therefore starts only for a window this process owns outright
 re-arm and lets the host's clock rule. `NiceFramePacing` means "the owner posts
 one redraw per beat", which is a promise only an owner can make.
 
+**A hosted host may park, and the rack's frames do.** A promise about who
+drives the paint is not the only reason to stand the pump down: a frame whose
+operator is dragging it by the title bar is a window whose content is not
+changing, and the pump's forced `WM_PAINT` — an editor's whole repaint, present
+included, run synchronously inside the window manager's modal drag loop on the
+owner's thread — makes the drag pay for it. Moving and resizing a nested rack's
+window was sluggish for exactly this. So a second property,
+`NicePaintParked` (`nice_common::frame::park_paint` / `unpark_paint` /
+`paint_parked`), says "no forced frames until I say otherwise": the hosted
+rack's `Frames` mark the editor's child while a *move* holds the frame — the
+frame procedure tells move from size, `WM_MOVING` from `WM_SIZING` — and lift
+the mark when the client starts moving (a resize wants its paints, or the
+editor shows black edges along the border) or the drag ends. Unlike the claim,
+a park needs no clock behind it: it asks for no frames, only for the drag to be
+left alone, which is a promise a host can honestly make.
+
 This is what §6 item 2 became: self-paced editors cost the rack's thread their
 paints and nothing else, and foreign ones are capped by the display. No new
 dependency entered the tree: `windows` 0.62 was already in it (wgpu's hal

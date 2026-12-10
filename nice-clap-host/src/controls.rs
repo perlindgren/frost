@@ -688,7 +688,12 @@ impl Drop for EditorFramePump {
 /// set by a plugin built on `nice-plugin` when it owns the window outright —
 /// never a panel hosted in someone else's window, which leaves the painting to
 /// its host) is left alone entirely: its owner posts a redraw per retrace, and
-/// forcing `WM_PAINT` on top of that clock would draw every frame twice.
+/// forcing `WM_PAINT` on top of that clock would draw every frame twice. So is
+/// an editor whose host has parked its paint
+/// (`nice_common::frame::park_paint`): while a drag loop holds the frame the
+/// editor sits in, a forced paint is a repaint, present included, run inside
+/// that loop on the owner's thread — the drag pays for it, and a frame that
+/// is only being moved needed no paint in the first place.
 #[allow(unsafe_code)]
 fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePump> {
     #[cfg(target_os = "windows")]
@@ -796,6 +801,19 @@ fn start_editor_frame_pump(parent: &dyn HasWindowHandle) -> Option<EditorFramePu
                         // Its owner listens to the display for this window;
                         // stand down and watch only for the editor going
                         // away, at the same rate as an unconfirmed child.
+                        sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    if nice_common::frame::paint_parked(editor) {
+                        // Its host says the paint is parked — a title-bar
+                        // drag has the frame, and the window manager is
+                        // running its modal loop on the owner's thread. A
+                        // forced `WM_PAINT` now would run the editor's whole
+                        // repaint, present included, inside that loop and
+                        // take the thread from the drag. Stand down at the
+                        // same watching rate as a self-paced child; the host
+                        // unparks the moment the client moves again or the
+                        // drag ends.
                         sleep(Duration::from_millis(50));
                         continue;
                     }

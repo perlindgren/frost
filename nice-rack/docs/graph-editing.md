@@ -216,10 +216,24 @@ window, named through `nice_plugin::WindowState` (`adopted`, a weak baseview
 handle, so a window the host took back answers nothing): it minimises with the
 host and the panel's death takes it down. The embed is the same CLAP
 `create`/`set_parent` door the standalone uses, and so is the settle — once a
-resized frame comes to rest the plugin's own `adjust_size` answers what shape
-it may be and the frame snaps to it — as is the remembering: a frame at rest
-has its rectangle written to the rack's `editor_geometry`, one document write
-per drag rather than per frame. A title-bar close, a card struck from the
+resized frame's operator lets go and the frame stands still for a beat, the
+plugin's own `adjust_size` answers what shape it may be and the frame snaps to
+it — as is the remembering: that same beat writes the resting rectangle to the
+rack's `editor_geometry`, one document write per drag rather than per frame.
+Neither the settle nor the remembering runs *during* a drag: the window
+manager's modal drag loop runs on the very thread the panel is drawn on, and a
+`resize_editor`, a `SetWindowPos` and a document write made from inside that
+loop — sixty a second, one per drag step, as an earlier revision did — compete
+with the drag for the thread, and moving and resizing card windows were
+sluggish for it. The frame procedure marks the grab (`WM_ENTERSIZEMOVE` to
+`WM_EXITSIZEMOVE`, move or size noted from the first `WM_MOVING` or
+`WM_SIZING`), and the seat beats against the mark: a title-bar move parks the
+editor's forced paints (`nice_common::frame::park_paint`, and the paint pump
+sleeps while the mark stands — a window being moved needs no repaints, and a
+paint forced into the drag loop is paid by the drag), a sizing move parks
+nothing — its client chases the border and the editor follows live — and the
+moment the drag lets go, the beat settles, snaps and remembers, once.
+A title-bar close, a card struck from the
 roster, the plugin closing its own view and the panel's death each take the
 seat down through the host, the plugin told before its child window dies; an
 editor is a view, so the instance and its state keep their seats through all of

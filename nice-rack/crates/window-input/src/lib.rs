@@ -825,6 +825,86 @@ pub fn frame_visible(_window: isize) -> bool {
     false
 }
 
+/// The frame's own window property: while it carries a value, the window
+/// manager has this frame inside a modal drag loop — the operator holds its
+/// title bar or a border — and the value says which kind of drag (1 grabbed
+/// and undecided, 2 a move, 3 a size). Set by the frame procedure below and
+/// read by [`frame_dragging`] and [`frame_moving`], it stays this crate's
+/// own fact:
+/// an arrangement with the editor seated inside belongs to `nice-common`,
+/// and this says nothing about the child — only about what the manager is
+/// doing to the frame, which only this crate's procedure gets to hear.
+#[cfg(windows)]
+const DRAG_PROPERTY: &[u16] = &[
+    b'N' as u16,
+    b'i' as u16,
+    b'c' as u16,
+    b'e' as u16,
+    b'F' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'm' as u16,
+    b'e' as u16,
+    b'D' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    0,
+];
+
+/// The drag kinds [`DRAG_PROPERTY`] carries.
+#[cfg(windows)]
+const DRAG_UNDECIDED: usize = 1;
+#[cfg(windows)]
+const DRAG_MOVING: usize = 2;
+#[cfg(windows)]
+const DRAG_SIZING: usize = 3;
+
+/// Whether the window manager holds this frame in a modal drag loop at this
+/// moment: from the `WM_ENTERSIZEMOVE` that fires when the operator grabs
+/// the title bar or a border to the `WM_EXITSIZEMOVE` that fires when they
+/// let go. A beat that finds this true asks nothing of the plugin and writes
+/// nothing to any document — the message loop running meanwhile belongs to
+/// the drag, on the very thread that would be answering.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn frame_dragging(window: isize) -> bool {
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without the mark — no drag, stale handle, another's window — answers
+    // a null handle.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(window, DRAG_PROPERTY.as_ptr()) != 0
+    }
+}
+
+/// Whether the drag holding this frame is a move of the whole frame: the
+/// title-bar kind, whose client area never changes size while it runs. A
+/// sizing drag answers false — its client follows the dragged border, and
+/// the editor inside wants its paints all the way down — and so does no
+/// drag at all.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn frame_moving(window: isize) -> bool {
+    // SAFETY: as for [`frame_dragging`]; comparing the handle's value is
+    // reading the kind this crate stamped, nothing else.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(window, DRAG_PROPERTY.as_ptr())
+            == DRAG_MOVING as isize
+    }
+}
+
+/// No drags where no frames stand.
+#[cfg(not(windows))]
+pub fn frame_dragging(_window: isize) -> bool {
+    false
+}
+
+/// No moves where no frames stand.
+#[cfg(not(windows))]
+pub fn frame_moving(_window: isize) -> bool {
+    false
+}
+
 /// Run this thread's message queue for a while: the frames this crate opens
 /// live on the thread that made them, and a thread that wants its new
 /// window to have painted before it answers for it has to pump the
@@ -872,7 +952,8 @@ unsafe extern "system" fn frame_proc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, SW_HIDE, ShowWindow, WM_CLOSE, WM_DESTROY, WM_SIZE,
+        DefWindowProcW, RemovePropW, SW_HIDE, SetPropW, ShowWindow, WM_CLOSE, WM_DESTROY,
+        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_SIZE, WM_SIZING,
     };
     match message {
         WM_SIZE => {
@@ -885,6 +966,39 @@ unsafe extern "system" fn frame_proc(
             let height = (((lparam as u32) >> 16) & 0xffff).max(1);
             fill_plugin_child_at(window, width, height);
             0
+        }
+        WM_ENTERSIZEMOVE => {
+            // The operator has the frame: from here to `WM_EXITSIZEMOVE`
+            // the window manager runs a modal loop on this thread, and what
+            // that thread does meanwhile is the drag. The mark says only
+            // that a grab stands until the first message says its kind.
+            // SAFETY: this message arrived for this live window, and the
+            // property is this crate's own sentinel on its own frame.
+            unsafe { SetPropW(window, DRAG_PROPERTY.as_ptr(), DRAG_UNDECIDED as isize) };
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_MOVING => {
+            // A move: the whole frame travels, the client keeps its size.
+            // SAFETY: as for the enter arm; the value is this crate's own
+            // kind tag, read back only by `frame_moving`.
+            unsafe { SetPropW(window, DRAG_PROPERTY.as_ptr(), DRAG_MOVING as isize) };
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_SIZING => {
+            // A size: the client follows the border, and the editor inside
+            // wants every paint it gets all the way to the release.
+            // SAFETY: as for the enter arm.
+            unsafe { SetPropW(window, DRAG_PROPERTY.as_ptr(), DRAG_SIZING as isize) };
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_EXITSIZEMOVE => {
+            // The operator let go. The mark comes off before the answer, so
+            // the next beat to ask finds the drag over and the frame's
+            // rectangle — final now — worth asking the plugin about.
+            // SAFETY: as for the enter arm; removing a property this crate
+            // set on this crate's frame cannot touch anything else's.
+            unsafe { RemovePropW(window, DRAG_PROPERTY.as_ptr()) };
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
         }
         WM_CLOSE => {
             // The operator closed the window from its title bar. The frame

@@ -28,6 +28,14 @@
 //!   the child itself, in the host's message loop, once per displayed
 //!   frame. A host that stamps nothing (every third-party DAW) leaves the
 //!   panel its timer, exactly as before the arrangement existed.
+//! - *Park*: the beat can stand down for a while. An operator dragging a
+//!   frame by its title bar moves a window whose content is not changing,
+//!   and a forced `WM_PAINT` delivered inside the window manager's modal
+//!   drag loop takes that thread from the drag — so a host [`park_paint`]s
+//!   its editor's child for the length of a move, and [`unpark_paint`]s it
+//!   when the client starts moving (a resize wants its paints) or the drag
+//!   ends. A forced-paint service reads [`paint_parked`] and sleeps while
+//!   the mark stands.
 //! - *Meter*: the same beat answers back. A poked panel times its own frame
 //!   — the one frame whose cost a host cannot time honestly from outside,
 //!   because a submit that waits on the GPU waits behind whoever submitted
@@ -151,6 +159,85 @@ pub fn host_paces(_window: isize) -> bool {
 
 #[cfg(not(windows))]
 pub fn host_paced(_window: isize) -> bool {
+    false
+}
+
+/// The window property by which a host says "this window's paint is parked;
+/// do not force a frame until I say otherwise". Where [`BEAT`] names whose
+/// clock drives the paint, this one stops that clock for a while: a frame
+/// whose operator is dragging it by the title bar is not a window whose
+/// content is changing, and a forced `WM_PAINT` delivered while the window
+/// manager runs its modal drag loop on the owner's thread takes the thread
+/// from the drag — editors animating inside a dragged frame are what made
+/// moving a card window sluggish. The host parks its editor's child when the
+/// drag begins and unparks it the moment the client starts moving again (a
+/// resize wants its paints) or the drag ends.
+#[cfg(windows)]
+const PARKED: windows::core::PCWSTR = windows::core::w!("NicePaintParked");
+
+/// Mark `window` (an HWND as an integer) as one whose forced paints stand
+/// down until [`unpark_paint`] says otherwise.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn park_paint(window: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // SAFETY: the property is a non-null sentinel on a window of this
+    // process; the handle is never dereferenced — only its being non-null
+    // is read back by [`paint_parked`].
+    unsafe {
+        SetPropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            PARKED,
+            Some(HANDLE(std::ptr::without_provenance_mut(1))),
+        )
+    }
+    .is_ok()
+}
+
+/// Clear the mark [`park_paint`] set. Dropping a parked window without this
+/// costs nothing it cannot live with — the property dies with the window —
+/// but a seat that unparks on its way out is the one that never leaves an
+/// editor standing silent.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn unpark_paint(window: isize) -> bool {
+    // SAFETY: removing a named property is safe whether or not it was set;
+    // a window without the mark answers an error (the underlying call
+    // returns null), which this reports as false.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RemovePropW(
+            windows::Win32::Foundation::HWND(window as *mut _),
+            PARKED,
+        )
+        .is_ok()
+    }
+}
+
+/// Whether [`park_paint`] marked `window` and [`unpark_paint`] has not
+/// cleared it. A window nobody parked answers false, which is every
+/// third-party editor and every platform without the arrangement: the pump
+/// pumps, as it did before drags had a say.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the call.
+pub fn paint_parked(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    // SAFETY: reading a named property cannot fail to be safe; a window
+    // without the mark answers with a null handle.
+    unsafe { !GetPropW(windows::Win32::Foundation::HWND(window as *mut _), PARKED).is_invalid() }
+}
+
+#[cfg(not(windows))]
+pub fn park_paint(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn unpark_paint(_window: isize) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn paint_parked(_window: isize) -> bool {
     false
 }
 

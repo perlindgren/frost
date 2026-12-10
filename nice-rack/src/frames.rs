@@ -9,12 +9,15 @@
 //! window so they minimise with the picture they belong to. The editor inside
 //! a frame is the same embed the standalone performs, and the same duties keep
 //! it true: the frame fills with the editor as it is resized (the window
-//! procedure, in `rack-window-input`, at every `WM_SIZE`), the plugin is asked
-//! for a shape whenever a frame's client has stopped changing and snaps the
-//! frame to its answer (this file's `service`), and the rectangle is
-//! remembered under the card once the window comes to rest — the geometry the
-//! standalone has always kept, so a frame stands where the operator left it
-//! the next time it is asked for.
+//! procedure, in `rack-window-input`, at every `WM_SIZE`), and everything the
+//! frame's operator can do to it happens inside the window manager's modal
+//! drag loop — on the very thread this panel is drawn on — so while that loop
+//! runs the seat parks the editor's paint (the pump's forced frames would be
+//! painted by the drag) and asks the plugin and the document nothing at all.
+//! When the drag lets go, one beat settles the frame against the plugin's own
+//! `adjust_size`, snaps to the answer, and remembers the rectangle under the
+//! card — the geometry the standalone has always kept, so a frame stands
+//! where the operator left it the next time it is asked for.
 
 use crate::EditorGeometry;
 use crate::routing::NodeId;
@@ -35,13 +38,27 @@ struct Seat {
     title: String,
     /// The client size, in pixels, last settled with the plugin. A frame
     /// merely repainting or moving is not a resize, and the plugin is asked
-    /// only when this no longer matches the client the frame now has.
-    asked: Option<(u32, u32)>,
-    /// Where the frame stood when this module last looked, screen pixels. A
-    /// place that repeats is a window the operator has let go of — and only
-    /// then is its rectangle remembered, so dragging a frame around the
-    /// desktop costs one document write at the end and not one per frame.
-    at: Option<(i32, i32)>,
+    /// about a size only when this no longer matches the client at rest.
+    settled: Option<(u32, u32)>,
+    /// The frame's rectangle — outer place and client size, in pixels — as
+    /// the last beat saw it. A rectangle that repeats is a frame the
+    /// operator has let go of, and only the first beat on which one repeats
+    /// settles and remembers: a drag asks the plugin nothing and writes the
+    /// document not at all, and the frame coming to rest writes one geometry
+    /// for the whole drag, not one per step of it.
+    rest: Option<((i32, i32), (u32, u32))>,
+    /// Whether the rectangle now standing at rest has been settled and
+    /// remembered already.
+    rested: bool,
+    /// The client size as of the last beat, telling a frame whose editor
+    /// wants a paint right now — a sizing drag, whose client chases the
+    /// border — from one that wants none: a title-bar drag moves a content
+    /// that stands still, and its forced paints belong nowhere but inside
+    /// the drag loop they would take the thread from.
+    last_client: Option<(u32, u32)>,
+    /// Whether this seat's editor child stands paint-parked, and so whose
+    /// mark the next beat lifts.
+    parked: bool,
 }
 
 /// The frames a hosted rack owns: at most one per card, exactly as the
@@ -148,8 +165,11 @@ impl Frames {
                     Seat {
                         window,
                         title: name.clone(),
-                        asked: None,
-                        at: position.map(|[x, y]| (x, y)),
+                        settled: None,
+                        rest: None,
+                        rested: false,
+                        last_client: None,
+                        parked: false,
                     },
                 );
                 rack.message = format!("{name} — its own window");
@@ -165,12 +185,14 @@ impl Frames {
     }
 
     /// Keep every standing frame true: follow the plugin's own news about its
-    /// view, settle a resized frame against the shape the plugin agrees to,
+    /// view, park the editor's paint while a title-bar drag holds the frame,
     /// notice windows the operator closed from the title bar, carry card
-    /// renames into title bars, and remember where each window came to rest.
-    /// Called on the panel's beat — the hosted rack's only steady heartbeat —
-    /// and waiting on nothing: every answer is a window-manager query about a
-    /// window of this thread or a plugin of this process.
+    /// renames into title bars, and — once a drag has ended and the frame has
+    /// stopped moving — settle its shape with the plugin and remember where
+    /// it came to rest. Called on the panel's beat — the hosted rack's only
+    /// steady heartbeat — and waiting on nothing: every answer is a
+    /// window-manager query about a window of this thread or a plugin of this
+    /// process.
     pub(crate) fn service(&mut self, rack: &mut Runtime, scale: f32) {
         if self.seats.is_empty() {
             return;
@@ -211,7 +233,7 @@ impl Frames {
             // this rack has a reason to keep.
             self.close(rack, id);
         }
-        let mut settled = false;
+        let mut remembered = false;
         for id in self.seats.keys().copied().collect::<Vec<_>>() {
             let Some(seat) = self.seats.get_mut(&id) else {
                 continue;
@@ -252,14 +274,64 @@ impl Frames {
             {
                 nice_common::frame::host_paces(child);
             }
-            if let Some(client) = rack_window_input::frame_client(hwnd)
-                && seat.asked != Some(client)
-            {
-                // The drag ended somewhere; the plugin's own
-                // `adjust_size` (inside `resize_editor`) answers what
-                // shape that size may be, and an answer that is not the
-                // dragged size is snapped to — the standalone's settle,
-                // once per settle rather than every frame of the drag.
+            let client = rack_window_input::frame_client(hwnd);
+            let place = rack_window_input::frame_place(hwnd).map(|outer| (outer.0, outer.1));
+            // The paint pump exists for a host loop that has stopped paying
+            // attention to the editor's window; a drag loop is the opposite
+            // — it is paying attention, and that is what it is spending the
+            // thread on. A move carries an editor whose content stands
+            // still, and a paint forced into that modal loop makes the drag
+            // pay for the whole repaint, present included: moving a card
+            // window is what taught this. So a beat that finds a move
+            // holding the frame parks the editor's paint, and lifts the
+            // mark the moment the frame is let go — or the moment its client
+            // starts moving anyway, which says a resize wants its paints
+            // back. A sizing drag parks nothing ever: its client chases the
+            // border, and the editor follows live or shows black.
+            let moving = rack_window_input::frame_moving(hwnd);
+            if moving && client == seat.last_client && !seat.parked {
+                if let Some(child) = rack_window_input::plugin_child(&*seat.window) {
+                    nice_common::frame::park_paint(child);
+                    seat.parked = true;
+                }
+            } else if seat.parked && (!moving || client != seat.last_client) {
+                if let Some(child) = rack_window_input::plugin_child(&*seat.window) {
+                    nice_common::frame::unpark_paint(child);
+                }
+                seat.parked = false;
+            }
+            seat.last_client = client;
+            // The plugin is asked for a shape, and the document for a
+            // rectangle, only from a frame that is not being held and has
+            // now stopped moving: a drag keeps this very thread inside the
+            // window manager's modal loop, and a `resize_editor` or a
+            // document write made from inside that loop is a plugin call and
+            // a host call competing with the drag for the thread — per step
+            // of a resize, which is what made these frames crawl before.
+            let rectangle = place.zip(client);
+            if rack_window_input::frame_dragging(hwnd) {
+                seat.rest = rectangle;
+                seat.rested = false;
+                continue;
+            }
+            if rectangle != seat.rest || rectangle.is_none() {
+                seat.rest = rectangle;
+                seat.rested = false;
+                continue;
+            }
+            if seat.rested {
+                continue;
+            }
+            seat.rested = true;
+            let (Some(place), Some(client)) = (place, client) else {
+                continue;
+            };
+            // At rest, once per rest: the plugin's own `adjust_size` (inside
+            // `resize_editor`) answers what shape this size may be, and an
+            // answer that is not the dragged size is snapped to — the
+            // standalone's settle, at the end of the drag rather than in the
+            // middle of it.
+            if Some(client) != seat.settled {
                 let logical = (to_logical(client.0), to_logical(client.1));
                 if let Some(session) = rack.session.as_mut()
                     && let Ok(size) = session.resize_editor(id, [logical.0, logical.1])
@@ -268,31 +340,24 @@ impl Frames {
                     if want != client {
                         rack_window_input::fit_frame_client(hwnd, want);
                     }
+                    seat.settled = Some(want);
                 }
-                seat.asked = Some(client);
             }
-            // The rectangle is remembered only once it stops moving: a place
-            // the last beat also saw, so an operator dragging a frame across
-            // the desktop writes one geometry at the end of the drag, not one
-            // per frame of it.
-            let place = rack_window_input::frame_place(hwnd).map(|outer| (outer.0, outer.1));
-            if seat.at != place {
-                seat.at = place;
-                continue;
-            }
-            let (Some(client), Some(place)) = (rack_window_input::frame_client(hwnd), place) else {
-                continue;
-            };
+            // And the rectangle is remembered here and nowhere else: one
+            // write per drag, at the end of it, the size the frame now
+            // stands at — the snapped size if it was snapped, so the
+            // remembered geometry and the live client are one number.
+            let client = seat.settled.unwrap_or(client);
             let geometry = EditorGeometry {
                 position: Some([place.0, place.1]),
                 size: [to_logical(client.0), to_logical(client.1)],
             };
             if rack.editor_geometry.get(&id) != Some(&geometry) {
                 rack.editor_geometry.insert(id, geometry);
-                settled = true;
+                remembered = true;
             }
         }
-        if settled {
+        if remembered {
             rack.persist_document();
         }
     }
@@ -437,6 +502,16 @@ mod tests {
             nice_common::frame::host_paced(child),
             "the seat stamps the child it hosts its editor in"
         );
+        // And the paint is not parked: the park mark is a drag's doing, and
+        // nothing holds this frame in a drag loop. The witness cannot drag a
+        // window on anyone's desktop, so this is as far as the park travels
+        // here — its far half is the pump standing down in `nice-clap-host`,
+        // and its near half is the `frame_moving` answer the beat reads.
+        assert!(
+            !nice_common::frame::paint_parked(child),
+            "a seat nobody is dragging paints freely"
+        );
+        assert!(!rack_window_input::frame_dragging(hwnd));
         // The client is the saved size: the frame was fitted to the editor,
         // not the other way around.
         assert_eq!(rack_window_input::frame_client(hwnd), Some((500, 360)));
