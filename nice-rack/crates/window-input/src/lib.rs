@@ -462,6 +462,13 @@ pub fn plugin_child(_frame: &impl HasWindowHandle) -> Option<isize> {
 /// [`fill_plugin_child`] is for.
 #[cfg(windows)]
 pub fn fill_plugin_child_at(frame: isize, width: u32, height: u32) -> bool {
+    move_baseview_children(frame, 0, 0, width, height)
+}
+
+/// The walking half of [`fill_plugin_child_at`]: every baseview child of
+/// `frame` moved to the named rectangle.
+#[cfg(windows)]
+fn move_baseview_children(frame: isize, x: i32, y: i32, width: u32, height: u32) -> bool {
     use std::ptr::null;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW, MoveWindow};
 
@@ -504,7 +511,7 @@ pub fn fill_plugin_child_at(frame: isize, width: u32, height: u32) -> bool {
         // parent: the editor would vanish and the bare frame show through.
         // No repaint flag: the child answers `WM_SIZE` synchronously, and
         // that answer is the repaint.
-        if unsafe { MoveWindow(child, 0, 0, width as i32, height as i32, 0) } != 0 {
+        if unsafe { MoveWindow(child, x, y, width as i32, height as i32, 0) } != 0 {
             moved = true;
         }
     }
@@ -514,6 +521,46 @@ pub fn fill_plugin_child_at(frame: isize, width: u32, height: u32) -> bool {
 /// Nothing to stretch a child over where there is no child window to move.
 #[cfg(not(windows))]
 pub fn fill_plugin_child_at(_frame: isize, _width: u32, _height: u32) -> bool {
+    false
+}
+
+/// Move one named child window to a named rectangle inside its parent.
+///
+/// [`fill_plugin_child_at`] answers "fill the frame", and moves every baseview
+/// child it finds there; a panel laying a guest editor on a *part* of its own
+/// window — a rack seating a card's window under its toolbar, say — has
+/// already chosen the child, by naming it out of [`plugin_child`], and wants
+/// the rectangle too. The coordinates are the parent's client pixels, the same
+/// contract [`fill_plugin_child_at`] states: origins are corners of the
+/// parent, never of the screen, and a child clipped to its parent shows a
+/// wrong origin as a missing editor. The `IsWindow` guard is the one
+/// [`repaint_now`] states: a handle from an earlier enumeration can be stale,
+/// and a stale slot may by then belong to somebody else's window — moving it
+/// would be this rack resizing a stranger.
+#[cfg(windows)]
+#[allow(unsafe_code)] // SAFETY: stated at the calls.
+pub fn place_plugin_child(child: isize, x: i32, y: i32, width: u32, height: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, MoveWindow};
+
+    if width == 0 || height == 0 {
+        return false;
+    }
+    // SAFETY: `IsWindow` answers for any integer at all, valid or not —
+    // that is what it is for — and a window destroyed since the caller
+    // last held this handle answers false, which is the point here.
+    if unsafe { IsWindow(child) } == 0 {
+        return false;
+    }
+    // SAFETY: a live handle by the guard above, on the caller's thread, and
+    // the caller documented that the rectangle is in the parent's client
+    // coordinates. No repaint flag, for the same reason as the fill: the
+    // child's synchronous answer to `WM_SIZE` is the repaint.
+    unsafe { MoveWindow(child, x, y, width as i32, height as i32, 0) != 0 }
+}
+
+/// Nothing to move where there is no child window.
+#[cfg(not(windows))]
+pub fn place_plugin_child(_child: isize, _x: i32, _y: i32, _width: u32, _height: u32) -> bool {
     false
 }
 
@@ -565,6 +612,161 @@ pub fn repaint_now(window: isize) -> bool {
 #[cfg(not(windows))]
 pub fn repaint_now(_window: isize) -> bool {
     false
+}
+
+#[cfg(all(windows, test))]
+mod placement_tests {
+    use super::place_plugin_child;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect,
+        RegisterClassExW, UnregisterClassW, WNDCLASSEXW, WS_CHILD, WS_POPUP,
+    };
+
+    unsafe extern "system" fn quiet(
+        window: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        // SAFETY: the arguments are passed through exactly as the window
+        // manager sent them to this window, and `DefWindowProcW` is the
+        // resting place of every message this fixture does not answer.
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// A parent window of this crate's own making, off every screen, with a
+    /// class no toolkit claims: what the pane will be from the guest's side —
+    /// a window somebody else may seat a child in — and the only window this
+    /// test trusts. `hInstance` NULL throughout is the documented freedom of
+    /// a process that has no module of its own to name.
+    fn fixture() -> (isize, &'static [u16]) {
+        const NAME: &[u16] = &[
+            b'R' as u16,
+            b'a' as u16,
+            b'c' as u16,
+            b'k' as u16,
+            b'P' as u16,
+            b'P' as u16,
+            b'l' as u16,
+            b'a' as u16,
+            b'c' as u16,
+            b'e' as u16,
+            b'P' as u16,
+            b'X' as u16,
+            0,
+        ];
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(quiet),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: 0,
+            hIcon: 0,
+            hCursor: 0,
+            hbrBackground: 0,
+            lpszMenuName: null(),
+            lpszClassName: NAME.as_ptr(),
+            hIconSm: 0,
+        };
+        // SAFETY: the class struct is fully initialised above and reads for
+        // the length of the call; the name is a live static.
+        assert_ne!(
+            unsafe { RegisterClassExW(&class) },
+            0,
+            "the class registers"
+        );
+        // SAFETY: a borderless popup far off screen; the name static lives;
+        // a NULL instance and no parameters are the documented forms.
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                NAME.as_ptr(),
+                NAME.as_ptr(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                800,
+                600,
+                0,
+                0,
+                0,
+                null(),
+            )
+        };
+        assert_ne!(parent, 0, "the fixture's window exists");
+        (parent, NAME)
+    }
+
+    #[test]
+    fn a_named_child_moves_to_the_named_rectangle() {
+        let (parent, name) = fixture();
+        // SAFETY: the live parent above, the same class name, a child style
+        // that cannot escape its parent's client area.
+        let child = unsafe {
+            CreateWindowExW(
+                0,
+                name.as_ptr(),
+                name.as_ptr(),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                parent,
+                0,
+                0,
+                null(),
+            )
+        };
+        assert_ne!(child, 0, "the guest has a window to move");
+        // A rectangle with no width or height is not a placement, and taking
+        // one is how a hidden panel would shrink a guest to nothing.
+        assert!(!place_plugin_child(child, 0, 0, 0, 400));
+        assert!(!place_plugin_child(child, 0, 0, 400, 0));
+        assert!(place_plugin_child(child, 10, 20, 400, 300));
+        // The child's corner is where the parent's client space says it is:
+        // compare in screen coordinates, which is the only frame both windows
+        // share and the frame a wrong origin (screen instead of client) would
+        // slide out of.
+        let mut corner = POINT { x: 10, y: 20 };
+        let mut child_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: both handles are live fixtures of this thread; both structs
+        // are writable locals the calls fill synchronously.
+        unsafe {
+            ClientToScreen(parent, &mut corner);
+            GetWindowRect(child, &mut child_rect);
+        }
+        assert!(
+            child_rect.left - corner.x <= 1
+                && child_rect.left - corner.x >= -1
+                && child_rect.top - corner.y <= 1
+                && child_rect.top - corner.y >= -1,
+            "the corner is the client's (10, 20), not a screen's somewhere"
+        );
+        assert_eq!(child_rect.right - child_rect.left, 400);
+        assert_eq!(child_rect.bottom - child_rect.top, 300);
+        // SAFETY: this thread's fixture windows and this process's class.
+        unsafe {
+            DestroyWindow(child);
+        }
+        assert!(
+            !place_plugin_child(child, 0, 0, 10, 10),
+            "a window that is gone answers no move"
+        );
+        unsafe {
+            DestroyWindow(parent);
+            UnregisterClassW(name.as_ptr(), 0);
+        }
+    }
 }
 
 mod thread_cpu;
