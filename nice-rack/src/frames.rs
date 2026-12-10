@@ -132,6 +132,17 @@ impl Frames {
                 let want = saved.map_or(size, |geometry| geometry.size);
                 rack_window_input::fit_frame_client(hwnd, (to_px(want[0]), to_px(want[1])));
                 rack_window_input::show_frame(hwnd);
+                // The beat law, stamped at the attach: this frame's host —
+                // the editor's own paint pump, started with the seat —
+                // delivers the next frame, so the panel must not also keep
+                // baseview's 15 ms redraw timer alive. Unmarked, both clocks
+                // run and the panel paints at the sum of them: a rack nested
+                // in one of these frames reported its 60 Hz display as 117.
+                // A non-baseview editor is unnamed here, unstamped, and kept
+                // on the full pump, exactly as a third-party panel is.
+                if let Some(child) = rack_window_input::plugin_child(&*window) {
+                    nice_common::frame::host_paces(child);
+                }
                 self.seats.insert(
                     id,
                     Seat {
@@ -230,6 +241,16 @@ impl Frames {
             {
                 rack_window_input::frame_says(hwnd, &card.name);
                 seat.title.clone_from(&card.name);
+            }
+            // The mark is a fact about a window, never a promise: a plugin
+            // can rebuild its child window under the old stamping, and the
+            // panel asks the mark afresh every frame — so the beat that
+            // owns this frame's paint stamps the child that exists now,
+            // whenever it finds one standing unmarked.
+            if let Some(child) = rack_window_input::plugin_child(&*seat.window)
+                && !nice_common::frame::host_paced(child)
+            {
+                nice_common::frame::host_paces(child);
             }
             if let Some(client) = rack_window_input::frame_client(hwnd)
                 && seat.asked != Some(client)
@@ -408,6 +429,14 @@ mod tests {
         let child = rack_window_input::plugin_child(&*seat_window)
             .expect("the plugin's editor window sits inside the frame");
         assert!(rack_window_input::frame_lives(child));
+        // The beat law is stamped: the editor's child carries the host's
+        // mark, so the panel stands its own redraw timer down and the
+        // pump's retrace beat is the frame's one clock. Unmarked, both
+        // clocks paint and a nested rack reads its 60 Hz display as 117.
+        assert!(
+            nice_common::frame::host_paced(child),
+            "the seat stamps the child it hosts its editor in"
+        );
         // The client is the saved size: the frame was fitted to the editor,
         // not the other way around.
         assert_eq!(rack_window_input::frame_client(hwnd), Some((500, 360)));

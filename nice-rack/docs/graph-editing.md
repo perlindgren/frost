@@ -227,4 +227,9 @@ it, and a nested rack behind that editor keeps publishing its widths.
 
 Where no window can be opened — a refusing plugin, a platform whose frame
 doors are not built — the click falls back to the parameter overlay and says
-so, which is what every hosted click used to do.
+so, which is what every hosted click used to do. One clock rules each frame:
+the seat stamps the editor's child with `nice_common::frame::host_paces`, the
+beat law every panel of the family reads, so the paint pump's retrace beat is
+the only drummer; unmarked the panel would also keep baseview's 15 ms redraw
+timer, and the two clocks together read on the header as 117 fps over a 60 Hz
+display — which is what a nested rack reported the day the frames shipped.
