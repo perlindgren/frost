@@ -408,6 +408,34 @@ impl LiveSession {
             })
             .collect()
     }
+    /// Ask one plugin one question by parameter name, and take the answer as a
+    /// number — including of parameters it hides.
+    ///
+    /// [`LiveSession::parameters`] answers the view a person would be shown, and a
+    /// hidden parameter is hidden from that view exactly as it is hidden from a
+    /// person; but a hidden non-automatable parameter is what a plugin publishes
+    /// *for a host that knows to ask*, which is the one conversation this query is.
+    /// Names are the wire's own, and the first parameter bearing the name answers.
+    ///
+    /// The number is the wire's: a stepped parameter — a plugin's whole number —
+    /// answers with its position along its own list, so a plugin publishing plain
+    /// numbers starts its range at zero and the position answers plain, which is
+    /// what Nice Rack's published widths and revision do. Every call reads the
+    /// plugin itself, so a plugin publishing news is heard on the beat after it is
+    /// published, without a rescan or a flush.
+    pub fn parameter(&mut self, id: NodeId, name: &str) -> Option<f64> {
+        let owner = self.owners.get_mut(&id)?;
+        owner.refresh_parameters();
+        let handle = owner.instance.plugin_handle();
+        let params = handle.get_extension::<PluginParams>()?;
+        let id = owner
+            .parameters
+            .as_ref()?
+            .iter()
+            .find(|info| info.name == name)
+            .map(|info| info.id)?;
+        params.get_value(&handle, id)
+    }
     pub fn set_parameter(&mut self, id: NodeId, param: u32, value: f64) -> Result<(), String> {
         if !value.is_finite() {
             return Err("Invalid parameter value".into());

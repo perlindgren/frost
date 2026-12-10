@@ -71,6 +71,8 @@ use crate::{
 };
 use nice_clap_host::Entry;
 use nice_common::audio_io::GraphHandle;
+use nice_plug::context::gui::GuiContext;
+use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::*;
 use std::{
     cell::RefCell,
@@ -189,7 +191,12 @@ impl Main {
 /// The parameters a host can see, which for a rack is not many: every control the
 /// rack has lives on its canvas, where it has to say what it is wired to, and none
 /// of them is a number a host could automate without meaning. What a host does get
-/// is the rack's own document, and the name it is wearing.
+/// is the rack's own document, and the name it is wearing — plus three numbers that
+/// answer to [`PUBLISHED_IN_WIDTH`], [`PUBLISHED_OUT_WIDTH`] and
+/// [`PUBLISHED_REVISION`], which are not controls either but the rack's own truth
+/// said out loud: the widths its operator chose and the age of its picture, so that
+/// a holder — an outer rack, or a DAW that bothers to look — can hear what changed
+/// without opening the document to read it.
 #[derive(Params)]
 pub struct RackParams {
     /// The rack's whole picture — its cards, their routing and byte-states, its
@@ -209,35 +216,155 @@ pub struct RackParams {
     /// save or a load and at nothing else, so an edit never renames a rack.
     #[persist = "current_preset"]
     pub current_preset: RwLock<Option<String>>,
+    /// The width of the `IN` jack, said the way the jack's row says it: 0 for
+    /// mono, 1 for stereo. That spelling is not shorthand — nice-plug's wire
+    /// answers a stepped parameter as its position along its integer range, so a
+    /// `0..=1` range answers the plain number itself, and a host reading
+    /// `get_value` reads the width. Hidden and non-automatable: the outer rack
+    /// reads this, and nobody turns it.
+    #[id = "in_width"]
+    pub published_in: IntParam,
+    /// The width of the `OUT` jack. See [`RackParams::published_in`].
+    #[id = "out_width"]
+    pub published_out: IntParam,
+    /// A number that moves whenever the document moves, and at nothing else. The
+    /// widths above only speak when a width changes; this speaks for every other
+    /// edit a document can hold, so a holder that is keeping this instance's bytes
+    /// knows when the copy it kept has gone stale. It wraps at the far end rather
+    /// than saturating: any move is news, and the exact count is nobody's business.
+    #[id = "revision"]
+    pub published_revision: IntParam,
 }
+
+/// The highest revision the published number reaches before wrapping. A bounded
+/// range stays exact through CLAP's f32 normalisation — the same arithmetic
+/// `nice-nam`'s asset revision chose for the same reason.
+const REVISION_MAX: i32 = 65_535;
 
 impl Default for RackParams {
     fn default() -> Self {
+        let width = |name: &'static str| {
+            IntParam::new(name, 0, IntRange::Linear { min: 0, max: 1 })
+                .hide()
+                .non_automatable()
+        };
         Self {
             document: RwLock::new(String::new()),
             current_preset: RwLock::new(None),
+            published_in: width(crate::PUBLISHED_IN_WIDTH),
+            published_out: width(crate::PUBLISHED_OUT_WIDTH),
+            published_revision: IntParam::new(
+                crate::PUBLISHED_REVISION,
+                0,
+                IntRange::Linear {
+                    min: 0,
+                    max: REVISION_MAX,
+                },
+            )
+            .hide()
+            .non_automatable(),
         }
     }
 }
 
 impl RackParams {
-    /// Write down what the rack is, at the moment the host might ask. Called after
-    /// every step that could change the answer, because a host saves at its own
-    /// convenience and a state that was a chain behind the sound is a state that
-    /// silently undoes an edit.
-    fn remember(&self, rack: &Runtime) {
-        self.remember_picture(&rack.document_preferences());
+    /// Write down what the rack is, at the moment the host might ask, and say it
+    /// out loud if the writing was news. Called after every step that could change
+    /// the answer, because a host saves at its own convenience and a state that was
+    /// a chain behind the sound is a state that silently undoes an edit.
+    ///
+    /// `publisher` is the host's own `GuiContext`, while a panel is open: with it,
+    /// the published numbers also reach the host as parameter events, which marks
+    /// this instance changed and brings its state back into the host's saving.
+    /// Without one the numbers still move — a holder that asks gets the truth — but
+    /// nothing rings the host's bell, which is the one thing about this channel
+    /// that needs a window.
+    fn remember(&self, rack: &Runtime, publisher: Option<&GuiContext>) {
+        let picture = rack.document_preferences();
+        if self.remember_picture(&picture) {
+            self.publish(&picture, publisher);
+        }
     }
     /// Write down a picture the rack has just handed over, which is the same act seen
     /// from the other side of [`Runtime::host`]: the rack does not know who is keeping
-    /// it, and this mirror does not know who wrote the picture.
-    fn remember_picture(&self, picture: &crate::RackPreferences) {
+    /// it, and this mirror does not know who wrote the picture. Answers whether the
+    /// picture said anything the last one did not.
+    fn remember_picture(&self, picture: &crate::RackPreferences) -> bool {
         let text = ron::to_string(picture).unwrap_or_default();
+        let mut changed = false;
         if let Ok(mut document) = self.document.write() {
-            *document = text;
+            changed = *document != text;
+            if changed {
+                *document = text;
+            }
         }
         if let Ok(mut preset) = self.current_preset.write() {
             *preset = picture.current_preset.clone();
+        }
+        changed
+    }
+    /// Say the picture out loud: the two widths and a turn of the revision.
+    ///
+    /// The values move whether or not anybody is listening, because the outer rack
+    /// reads them with an ordinary query on its own beat and a query deserves the
+    /// truth even in a session where the rack's panel was never opened. The event
+    /// push below is only what a listening host additionally gets.
+    ///
+    /// The one `unsafe` this crate allows outside a test: nice-plug exposes no safe
+    /// writer for a parameter value — its sanctioned door is `GuiContext`, which
+    /// only exists once a panel has opened — and a rack that could say its widths
+    /// only after the operator opened it would be saying yesterday's widths until
+    /// then. The write below is the same write the wrapper itself performs when a
+    /// host writes a parameter or a state is restored.
+    #[allow(unsafe_code)]
+    fn publish(&self, picture: &crate::RackPreferences, publisher: Option<&GuiContext>) {
+        let (input, output) = picture.ends();
+        // Published as the jack's row says it: 0 mono, 1 stereo — the parameter's
+        // plain position, which the wire answers untouched for a zero-based range,
+        // so a host reading `get_value` reads the width.
+        let width = |w: crate::Width| w.channels().count() as i32 - 1;
+        let (in_width, out_width) = (width(input), width(output));
+        let mut widths_changed = false;
+        for (param, value) in [
+            (&self.published_in, in_width),
+            (&self.published_out, out_width),
+        ] {
+            if param.value() != value {
+                // SAFETY: this is the same write nice-plug's own wrapper makes on a
+                // parameter when a host writes one or a state is restored — an
+                // in-range plain value, from the host's main thread, to a parameter
+                // this struct made and owns. Non-automatable and hidden means no
+                // lane and no host control races this value; the only writer beside
+                // here is a host ignoring the flags, and the next edit re-states the
+                // rack's own answer. The interface carries its `internal` name
+                // because the sanctioned door, `param_setter`, deliberately routes
+                // through the host first — but a rack whose caller is its own holder
+                // publishing its widths is not hiding a change from anybody who can
+                // read the number, and it must be publishable in the sessions where
+                // no `GuiContext` was ever made.
+                unsafe { param._internal_set_plain_value(value) };
+                widths_changed = true;
+            }
+        }
+        let revision = {
+            let last = self.published_revision.value();
+            if last >= REVISION_MAX { 0 } else { last + 1 }
+        };
+        // SAFETY: as above — the same write, the same thread, an in-range value.
+        unsafe { self.published_revision._internal_set_plain_value(revision) };
+        if let Some(context) = publisher {
+            let setter = context.param_setter();
+            if widths_changed {
+                setter.begin_set_parameter(&self.published_in);
+                setter.set_parameter(&self.published_in, in_width);
+                setter.end_set_parameter(&self.published_in);
+                setter.begin_set_parameter(&self.published_out);
+                setter.set_parameter(&self.published_out, out_width);
+                setter.end_set_parameter(&self.published_out);
+            }
+            setter.begin_set_parameter(&self.published_revision);
+            setter.set_parameter(&self.published_revision, revision);
+            setter.end_set_parameter(&self.published_revision);
         }
     }
     /// What the host kept for this instance, if it kept anything. An empty string is
@@ -270,6 +397,15 @@ pub struct RackPlugin {
     /// forty times, and the rack's news is not overwritten before the first
     /// listener hears it.
     pumping: Arc<AtomicBool>,
+    /// The host's `GuiContext`, taken from the first panel this instance opens and
+    /// kept. It is the door the published numbers are announced *through* — the one
+    /// road that rings the host's bell and marks this instance worth saving — and
+    /// it stays open after the panel closes because the context belongs to the
+    /// instance, not to the window: `Nice NAM` keeps its own revision door open on
+    /// exactly this reasoning. With no panel ever opened there is no announcement,
+    /// and the published numbers move quietly: a holder that asks still gets the
+    /// truth, only never a knock.
+    publisher: Arc<std::sync::Mutex<Option<GuiContext>>>,
     /// Whether this instance is inside the caller's audio call, which is the first
     /// question the pump asks before it works.
     ///
@@ -293,6 +429,7 @@ impl Default for RackPlugin {
     fn default() -> Self {
         let line = GraphHandle::borrowed();
         let params: Arc<RackParams> = Arc::default();
+        let publisher: Arc<std::sync::Mutex<Option<GuiContext>>> = Arc::default();
         let mut runtime = Runtime::hosted_on(Settings::default(), line.clone());
         // A rack knows what it is from the moment it is made, so its picture is
         // written down before anybody asks for it. The alternative is a state that
@@ -300,18 +437,23 @@ impl Default for RackPlugin {
         // first block has been played — and a host that saves an instance the operator
         // added and never looked at would be keeping nothing, which is how a session
         // loses a rack the operator had every right to expect in it.
-        params.remember(&runtime);
+        params.remember(&runtime, None);
         // Every later edit leaves by this door. The canvas is not here — it is a
         // window the operator may never open — but every change it makes goes out of
         // `Runtime::persist_document`, and this is that moment's other mouth: without
         // it, an operator's edit on a rack's panel inside a host would live in the
         // running rack and be gone from the session the host saves. A rack that owns
         // its record leaves the door shut (`gui::run` never sets it) and writes its
-        // file, as it has always done.
+        // file, as it has always done. An edit that said anything new is also said
+        // out loud, through the publisher door if a panel has opened one.
         let mirror = {
             let params = Arc::clone(&params);
-            Arc::new(move |picture: &crate::RackPreferences| params.remember_picture(picture))
-                as crate::runtime::Document
+            let publisher = Arc::clone(&publisher);
+            Arc::new(move |picture: &crate::RackPreferences| {
+                if params.remember_picture(picture) {
+                    params.publish(picture, announcement(&publisher).as_ref());
+                }
+            }) as crate::runtime::Document
         };
         runtime.host = Some(mirror);
         Self {
@@ -320,6 +462,7 @@ impl Default for RackPlugin {
             window: Arc::default(),
             line,
             pumping: Arc::new(AtomicBool::new(false)),
+            publisher,
             playing: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -345,6 +488,20 @@ impl Drop for Inside {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Copy the announcement door out of its latch, if a panel has put one there.
+///
+/// The `GuiContext` is a cheap handle — one `Arc` — so copying it out under the
+/// lock keeps every caller's borrow of the latch shorter than the CLAP call it is
+/// about to make: a parameter push reaches into the host, and the host is allowed
+/// to answer in any way a host answers, which is not a conversation to hold the
+/// rack's own latch through.
+fn announcement(publisher: &std::sync::Mutex<Option<GuiContext>>) -> Option<GuiContext> {
+    publisher
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
 }
 
 /// Bring the rack to rest at whatever it was asked to do last: a hosted rack's
@@ -469,7 +626,11 @@ impl nice_plugin::WindowState for RackWindow {
 /// per control, because a rack's state is its rack — its cards, its wires, its two
 /// ends — and the canvas reads that through [`Main::frame`], the same door its own
 /// frames use.
-fn panel(rack: Main, window: Arc<RackWindow>) -> RackEditor {
+fn panel(
+    rack: Main,
+    window: Arc<RackWindow>,
+    publisher: Arc<std::sync::Mutex<Option<GuiContext>>>,
+) -> RackEditor {
     nice_plugin::Editor::new(
         window,
         nice_plugin::WindowConfig {
@@ -479,14 +640,21 @@ fn panel(rack: Main, window: Arc<RackWindow>) -> RackEditor {
             min_size: nice_plug::editor::dpi::LogicalSize::new(0.0, 0.0),
             resize_hint: PANEL_HINT,
         },
-        move |_context, _chords| {
-            // The host's `GuiContext` is not kept, and that is a decision: the other
-            // panels take it in order to ask the host to flush a *parameter*, and a
-            // rack's canvas has no parameter to flush — every control on it has to say
-            // what it is wired to, which is why `RackParams` carries two persistent
-            // fields and not one automatable number. The picture leaves by
-            // [`Runtime::host`] instead, at the moment it changes.
-            //
+        move |context, _chords| {
+            // The host's `GuiContext` is kept now, and that too is a decision: the
+            // rack has exactly three numbers to flush — the two widths and the
+            // revision, [`crate::PUBLISHED_IN_WIDTH`] and its two sentences beside
+            // it — and a panel opening is the moment the host becomes reachable to
+            // hear them. What the rack still refuses to take is the context as a
+            // control surface: no row on this canvas pushes a value to the host that
+            // wants one, every control here says what it is wired to, and the
+            // picture itself still leaves by [`Runtime::host`], at the moment it
+            // changes, with the context only carrying the announcement.
+            if let Some(context) = context
+                && let Ok(mut slot) = publisher.lock()
+            {
+                *slot = Some(context);
+            }
             // The window's undo box is declined for the same kind of reason: this
             // rack's history is of whole documents, and a box the host's Ctrl-Z rings
             // would have the host's undo reaching for card moves it never made. The
@@ -590,7 +758,11 @@ impl Plugin for RackPlugin {
     /// the rack's caption stays shut while it is open and the rack's status sentence is
     /// drawn on the canvas instead. See [`crate::gui::RackUi::hosted`].
     fn editor(&mut self, _: AsyncExecutor<Self>) -> Option<Self::Editor> {
-        Some(panel(self.rack.clone(), Arc::clone(&self.window)))
+        Some(panel(
+            self.rack.clone(),
+            Arc::clone(&self.window),
+            Arc::clone(&self.publisher),
+        ))
     }
 
     fn task_executor(&mut self) -> TaskExecutor<Self> {
@@ -603,6 +775,7 @@ impl Plugin for RackPlugin {
         let params = self.params.clone();
         let pumping = self.pumping.clone();
         let playing = self.playing.clone();
+        let publisher = self.publisher.clone();
         Box::new(move |()| {
             pumping.store(false, Ordering::Release);
             // See `RackPlugin::playing`: this closure may be running inside the
@@ -614,7 +787,7 @@ impl Plugin for RackPlugin {
             }
             let _ = rack.hold(|runtime| {
                 runtime.tick();
-                params.remember(runtime);
+                params.remember(runtime, announcement(&publisher).as_ref());
             });
         })
     }
@@ -682,7 +855,8 @@ impl Plugin for RackPlugin {
                 }
                 settle(rack);
             }
-            self.params.remember(rack);
+            self.params
+                .remember(rack, announcement(&self.publisher).as_ref());
             Some(rack.chain_latency())
         });
         // `hold` answers twice: whether the rack could be reached at all, and what
@@ -719,7 +893,8 @@ impl Plugin for RackPlugin {
         let _ = self.rack.hold(|rack| {
             rack.stop_line();
             settle(rack);
-            self.params.remember(rack);
+            self.params
+                .remember(rack, announcement(&self.publisher).as_ref());
         });
     }
 
@@ -864,6 +1039,103 @@ mod tests {
                 .expect("this thread made the rack, so this thread may look at it"),
             (true, 0),
             "a rack a host made owns no record and holds no cards"
+        );
+    }
+
+    /// The rack's three published numbers, checked at the source they are read
+    /// from: the parameter objects themselves, which is what a host's ordinary
+    /// `get_value` answers from and what the outer rack polls on its beat.
+    ///
+    /// The three exist for one reason — an outer rack has no other door into a
+    /// nested one's document — so the ledger is the whole test: hidden and
+    /// non-automatable (a DAW's generic view should not offer them, and a lane over
+    /// a rack would automate nothing), the widths carrying the picture's own ends
+    /// rather than what the last panel happened to show, and the revision moving on
+    /// every real edit and at nothing else, since a holder that re-saved an instance
+    /// on a stale signal would be a holder undoing nothing, and one that missed a
+    /// real edit would be keeping yesterday's rack.
+    #[test]
+    fn a_hosted_rack_publishes_its_widths_and_moves_its_revision_only_on_news() {
+        use nice_plug::prelude::{Param as _, ParamFlags as Flags};
+        let plugin = RackPlugin::default();
+        for param in [
+            &plugin.params.published_in,
+            &plugin.params.published_out,
+            &plugin.params.published_revision,
+        ] {
+            assert!(param.flags().contains(Flags::HIDDEN), "{}", param.name());
+            assert!(
+                param.flags().contains(Flags::NON_AUTOMATABLE),
+                "{}",
+                param.name()
+            );
+        }
+        assert_eq!(plugin.params.published_in.name(), crate::PUBLISHED_IN_WIDTH);
+        assert_eq!(
+            plugin.params.published_out.name(),
+            crate::PUBLISHED_OUT_WIDTH
+        );
+        assert_eq!(
+            plugin.params.published_revision.name(),
+            crate::PUBLISHED_REVISION
+        );
+        // A rack nobody has touched publishes the pair it opens at — one channel
+        // each way, said as the row says it, zero — and one turn of the revision:
+        // `Default` wrote the first picture down, and writing news is what moves
+        // the number.
+        assert_eq!(plugin.params.published_in.value(), 0);
+        assert_eq!(plugin.params.published_out.value(), 0);
+        let first = plugin.params.published_revision.value();
+        // A pump with nothing to report moves nothing: remembering the same picture
+        // is not news, and a revision that moved on every beat would train a holder
+        // to re-save the same bytes forty times a second.
+        plugin
+            .rack
+            .hold(|rack| plugin.params.remember(rack, None))
+            .expect("this thread made the rack");
+        assert_eq!(
+            plugin.params.published_revision.value(),
+            first,
+            "remembering the picture the rack already had is not news"
+        );
+        // The ends the operator names on the settings page are the widths published,
+        // without a panel in sight: the value is written where a query reads it, and
+        // the event push is only the knock that comes with it when a host is listening.
+        let changed = plugin
+            .rack
+            .hold(|rack| {
+                // The first chain has to exist before an ask can rewire it: a body
+                // at rest has never had one, and `apply` refuses between chains —
+                // which is the same order `activate` keeps, settle first.
+                settle(rack);
+                let asked = rack
+                    .set_ends(Some(crate::Width::Stereo), Some(crate::Width::Mono))
+                    .is_ok();
+                settle(rack);
+                asked && {
+                    plugin.params.remember(rack, None);
+                    true
+                }
+            })
+            .expect("this thread made the rack");
+        assert!(
+            changed,
+            "the rack should agree to be rewired with nothing running"
+        );
+        assert_eq!(
+            plugin.params.published_in.value(),
+            1,
+            "the published IN follows the picture, not the panel: one step, mono→stereo"
+        );
+        assert_eq!(
+            plugin.params.published_out.value(),
+            0,
+            "and the OUT stayed at its opening value, said as zero"
+        );
+        assert_eq!(
+            plugin.params.published_revision.value(),
+            first + 1,
+            "and one real edit is exactly one turn"
         );
     }
 

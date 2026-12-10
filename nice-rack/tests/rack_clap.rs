@@ -310,3 +310,66 @@ fn a_nested_rack_can_be_wired_at_the_narrow_pair() {
     }
     assert_eq!(session.service().unwrap(), LiveStatus::Stopped);
 }
+
+/// The published numbers, read the way an outer rack will read them: through the
+/// generic host's one question — a name and a node — with no rack-awareness in the
+/// host and no window in the process.
+///
+/// This is the whole contract in one block: the rack publishes its ends and its
+/// revision as ordinary CLAP parameters the moment it comes up, the hidden flag
+/// keeps them out of any generic view, and `LiveSession::parameter` — which reads
+/// exactly what a `get_value` would — answers them for the holder that knows the
+/// names. A value the outer could not query is a value nobody published, so this
+/// is where the width propagation stands or falls; the fold that follows the query
+/// belongs to the outer rack and is tested there.
+#[test]
+#[ignore = "requires NICE_RACK_TEST_CLAP pointing at this repository's own built nice-rack CLAP export"]
+fn a_host_reading_names_hears_what_the_rack_publishes() {
+    let path = std::env::var_os("NICE_RACK_TEST_CLAP").expect("Set NICE_RACK_TEST_CLAP");
+    // SAFETY: the repository's own build, named by whoever runs this test.
+    let entry = unsafe { Entry::load(Path::new(&path)) }.expect("the named CLAP should load");
+    let (graph, bindings) = one_rack(entry);
+    let (mut session, mut audio) =
+        LiveSession::prepare(&graph, &bindings, 48_000.0, FRAMES, &BTreeMap::new()).unwrap();
+    for _ in 0..8 {
+        drive(&mut session, &mut audio, FRAMES);
+    }
+    let card = NodeId(1);
+    // The empty rack is mono/mono, published the way its row says it — zero — and
+    // a generic host that knows the names reads exactly that. Zero is mono and one
+    // is stereo; the outer rack turns the number back into a width and acts on it,
+    // which is the fold tested in the runtime.
+    assert_eq!(
+        session.parameter(card, nice_rack::PUBLISHED_IN_WIDTH),
+        Some(0.0),
+        "an untouched rack answers one channel in"
+    );
+    assert_eq!(
+        session.parameter(card, nice_rack::PUBLISHED_OUT_WIDTH),
+        Some(0.0),
+        "and one channel out"
+    );
+    let revision = session
+        .parameter(card, nice_rack::PUBLISHED_REVISION)
+        .expect("the revision is published from the first picture");
+    assert!(
+        (0.5..=3.0).contains(&revision),
+        "writing the first picture down is at least one turn: {revision}"
+    );
+    // And none of the three is in the view a person would be shown: they are the
+    // rack's bookkeeping, hidden exactly as `Nice NAM`'s asset revision is.
+    let shown = session.parameters(card);
+    assert!(
+        shown.iter().all(|p| p.name != nice_rack::PUBLISHED_IN_WIDTH
+            && p.name != nice_rack::PUBLISHED_OUT_WIDTH
+            && p.name != nice_rack::PUBLISHED_REVISION),
+        "the published numbers are for the holder, not the generic view: {shown:?}"
+    );
+    session.request_stop();
+    drive(&mut session, &mut audio, 0);
+    for _ in 0..64 {
+        if session.service().unwrap() == LiveStatus::Stopped {
+            break;
+        }
+    }
+}

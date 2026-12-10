@@ -119,6 +119,26 @@ impl RackPreferences {
     }
 }
 
+/// The names a hosted rack publishes under, and the only three words it ever says
+/// to whoever is holding it.
+///
+/// The two widths are the operator's `IN` and `OUT` rows, said where a holder can
+/// hear them without opening the rack's document — `0` for one channel, `1` for
+/// two, the parameter's plain position which the wire answers untouched, so a
+/// `LiveSession::parameter` query reads the width back whole. The third is a number
+/// that moves whenever the document moves, which is how an outer rack learns that
+/// the bytes it kept for a nested one have gone stale. All three are hidden and
+/// non-automatable: a rack's automation lane would be a lane over a rack, and a
+/// generic parameter view should not have to tidy up after a nested one's
+/// bookkeeping. A host that knows these names can read them with an ordinary
+/// parameter query; the outer rack does exactly that, which is why the names are
+/// here in the open rather than a string in each of two files.
+pub const PUBLISHED_IN_WIDTH: &str = "Input width";
+/// See [`PUBLISHED_IN_WIDTH`].
+pub const PUBLISHED_OUT_WIDTH: &str = "Output width";
+/// See [`PUBLISHED_IN_WIDTH`].
+pub const PUBLISHED_REVISION: &str = "Document revision";
+
 /// Written by hand rather than derived, so the one preference that does not
 /// start at zero has one place that says what it starts at. `Default` is also
 /// what `#[serde(default)]` above falls back to for a field an older file
