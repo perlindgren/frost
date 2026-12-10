@@ -202,3 +202,23 @@ Branch order is part of equivalence: top-to-bottom execution is preserved.
 Internal moves and external file drops use this same table. Pointer movement and
 scrolling reuse it; the potentially more expensive graph comparisons run only
 when the routing or dragged instance changes.
+
+## A hosted panel can open a card's own window
+
+A click on a card of a hosted rack opens that card's editor as a child of the
+panel's own window: the panel learns its window from `nice_plugin::WindowState`
+(`adopted`, a weak baseview handle, so a window the host took back answers
+nothing), and lends it to the CLAP `create`/`set_parent` door the standalone
+already used. The guest fills the canvas under the icon group; the fitting goes
+through the plugin's own `adjust_size` each time the panel changes shape, so a
+plugin that clings to an aspect gets it and the pane centres it, and a repaint
+costs the guest no resize at all. The pane is serviced where the hosted rack is
+serviced anyway — the panel's frame — placing the window only when the
+rectangle moved and handing it the frame's paint the way a hosted editor is
+handed every paint. `×`, Escape, the card's removal, the plugin closing its
+own view, and the panel's death each take the pane down; the editor is a view,
+so the instance and its state keep their seats through all of it.
+
+Where no window can be hung — a refusing plugin, a platform whose child-window
+doors are not built — the click falls back to the parameter overlay and says
+so, which is what every hosted click used to do.

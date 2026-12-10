@@ -47,16 +47,19 @@ Asked for a panel, the bundle opens this crate's own canvas — the arrangement 
 *Main view* below — drawn inside the window the host lends, resizeable either way
 because the rack has never claimed a size below which it stops working. A hosted
 rack speaks on that canvas rather than in a title bar it does not own, and every
-edit made there reaches the state the host saves. One thing a desktop rack does has
-no equivalent here, because the message loop belongs to the caller: a card's own
-editor window has no handle to hang from and no idle beat to service, so a click
-opens the parameter overlay and says why. The shape that door will take is settled
-rather than open — the guest's window becomes a child of the panel's own window,
-fills the canvas under the icon group, and is redrawn by the rack's own beat, the
-same pace chain that already carries this panel's frames: the handle conversion it
-needs exists (`nice-plugin/src/window.rs`) and so does the poke. It is not built
-yet, and the overlay stands in until it is, because an embedded panel is limited to
-the size the rack's window happens to be. A file drag does work, and works the same
+edit made there reaches the state the host saves. A click on a card opens that
+card's own editor window *inside the panel*: the panel lends the window baseview
+named for it when the panel spawned — weakly, so the moment the host takes the
+window back the borrow is known gone — and the guest is seated as a child of the
+panel under the icon group, fitted to the plugin's own answer about its shape
+(a plugin that takes the size it is handed fills the pane, one that clings to a
+shape is centred in it), and redrawn by the rack's own beat, the same pace chain
+that already carries this panel's frames. The rack's toolbar and status sentence
+stay above the guest, the pane's `×` — and Escape — live on the strip between,
+and a card gone from the roster takes its pane down with it. Where no window can
+be hung — a plugin that refuses the embed, or a platform whose child-window doors
+are not built — the click answers with the parameter overlay instead, and the
+sentence says what stands in for what. A file drag does work, and works the same
 way at either nesting depth: the host's window is the one the shell talks to, so
 baseview parses the drag, the panel says whether it can load the file, and the rack
 is told what landed — a card dropped on an inner rack's canvas lands in that inner
