@@ -575,6 +575,12 @@ struct RackWindow {
     /// Whether a panel is standing: the difference between a rack somebody is looking
     /// at and a rack that is only making sound.
     open: AtomicBool,
+    /// The window the panel draws inside, as baseview named it when the panel
+    /// spawned. Weak by construction: once the host takes the window back the
+    /// handle answers nothing, and a canvas that asks again each time it needs
+    /// it inherits that honesty — which is the whole reason the handle is kept
+    /// rather than a cached integer.
+    adopted: std::sync::Mutex<Option<nice_plugin::PlatformHandle>>,
 }
 
 impl Default for RackWindow {
@@ -598,6 +604,7 @@ impl Default for RackWindow {
             // panel here starts the same way for the same reason.
             scale: crossbeam::atomic::AtomicCell::new(1.0),
             open: AtomicBool::new(false),
+            adopted: std::sync::Mutex::new(None),
         }
     }
 }
@@ -616,6 +623,20 @@ impl nice_plugin::WindowState for RackWindow {
     fn set_open(&self, value: bool) {
         self.open.store(value, Ordering::Release);
     }
+    fn adopted(&self, window: nice_plugin::PlatformHandle) {
+        if let Ok(mut slot) = self.adopted.lock() {
+            *slot = Some(window);
+        }
+    }
+}
+
+impl RackWindow {
+    /// The window the panel lives in, for the canvas that wants to lend it to
+    /// a guest editor. `None` before the window exists and after the host has
+    /// taken it back — the handle's own answer, not a policy added here.
+    fn guest_parent(&self) -> Option<nice_plugin::PlatformHandle> {
+        self.adopted.lock().ok().and_then(|slot| slot.clone())
+    }
 }
 
 /// The panel a host opens, standing on the rack this instance made.
@@ -631,6 +652,12 @@ fn panel(
     window: Arc<RackWindow>,
     publisher: Arc<std::sync::Mutex<Option<GuiContext>>>,
 ) -> RackEditor {
+    // The canvas is handed a door to this window, not the window: what a
+    // hosted pane needs is to ask, each time it needs it, whether the panel
+    // still has a window to lend — and [`RackWindow::guest_parent`] answers
+    // that from a weak handle, which is the only honest answer about a
+    // window somebody else owns.
+    let seats = Arc::clone(&window);
     nice_plugin::Editor::new(
         window,
         nice_plugin::WindowConfig {
@@ -677,9 +704,16 @@ fn panel(
                         .unwrap_or(1)
                 })
                 .unwrap_or(1);
+            let seats = Arc::clone(&seats);
             (
                 crate::gui::backdrop(),
-                crate::gui::canvas(rack.clone(), next_id, Box::new(open_entry), true),
+                crate::gui::canvas(
+                    rack.clone(),
+                    next_id,
+                    Box::new(open_entry),
+                    true,
+                    Arc::new(move || seats.guest_parent()),
+                ),
             )
         },
     )
