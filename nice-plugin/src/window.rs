@@ -1338,6 +1338,11 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
                     // to this panel's name.
                     #[cfg(windows)]
                     self.last_cpu_ms.set(engine.embedded.last_frame_cpu_ms());
+                    #[cfg(target_os = "macos")]
+                    if !self.standalone {
+                        let micros = (engine.embedded.last_frame_cpu_ms() * 1000.0).max(0.0) as u64;
+                        macos_metal_view::report_editor_work(&self.window.platform_handle(), micros);
+                    }
                     Ok(())
                 }
                 // SizeInvalid = zero-sized panel mid-collapse: nothing was

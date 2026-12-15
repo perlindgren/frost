@@ -4024,6 +4024,29 @@ impl RackUi {
         // green and no amber of its own, for the rack's cost is counted
         // once, at the head. Plan order is the chain order; the sum
         // walks it.
+        #[cfg(target_os = "macos")]
+        {
+            let mut child_work = 0u64;
+            for card in &rack.cards {
+                let sample = if self.hosted {
+                    self.frames.sample_paint(card.id)
+                } else {
+                    self.windows.sample_paint(card.id)
+                };
+                self.timing_meters.entry(card.id).or_default().editor_paint =
+                    sample.map(|(paint, micros)| {
+                        child_work = child_work.saturating_add(micros);
+                        paint
+                    });
+            }
+            // This Rack's own draw publishes separately. Pass only the child
+            // delta up so the outer Rack counts each editor's work once.
+            if self.hosted && child_work > 0
+                && let Some(panel) = (self.panel_window)()
+            {
+                nice_common::report_editor_work(&panel, child_work);
+            }
+        }
         let mut stacked = self.render_paint.average_ms;
         let head = self.timing_meters.entry(INPUT_JACK).or_default();
         head.editor_paint = Some(self.render_paint);
@@ -4116,12 +4139,20 @@ impl RackUi {
                     );
                 }
             }
-            self.timing_meters.entry(card.id).or_default().editor_paint =
-                self.windows.paint(card.id);
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.timing_meters.entry(card.id).or_default().editor_paint =
+                    self.windows.paint(card.id);
+            }
             self.timing_meters
                 .entry(card.id)
                 .or_default()
-                .tick(sample, dt, rack.paused(card.id.0));
+                .tick(
+                    rack.timings.average_sample(card.id),
+                    dt,
+                    rack.paused(card.id.0),
+                    sample.is_some_and(|time| time.total() >= 1.0),
+                );
         }
         // The `IN` card wears a DSP bar as its own, fed by the head card's
         // incoming: the block's own clock says how long it spent delivering
@@ -4131,12 +4162,12 @@ impl RackUi {
         let head_load = input_load(
             rack.cards
                 .first()
-                .and_then(|head| rack.timings.sample(head.id)),
+                .and_then(|head| rack.timings.average_sample(head.id)),
         );
         self.timing_meters
             .entry(INPUT_JACK)
             .or_default()
-            .tick(head_load, dt, false);
+            .tick(head_load, dt, false, false);
         // Measure the complete graph through final mixing/output copies, rather
         // than estimating it from the last plugin's cumulative timestamp.
         let master = self
@@ -4157,7 +4188,12 @@ impl RackUi {
         // in-process clock, met by the render line's "what we spent" with
         // the loop's "what we missed".
         master.gui_line = Some(self.ui_load.label().to_owned());
-        master.tick(rack.timings.graph_sample(), dt, false);
+        master.tick(
+            rack.timings.graph_average_sample(),
+            dt,
+            false,
+            rack.timings.graph_sample().is_some_and(|time| time.total() >= 1.0),
+        );
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();
         // A file drag in from the shell produces no cursor events on X11 — the
@@ -4221,14 +4257,18 @@ impl RackUi {
         let size = (w as u32, h as u32);
         if self.size != Some(size) {
             self.size = Some(size);
-            let geometry = nice_common::WindowGeom {
-                x: None,
-                y: None,
-                width: w,
-                height: h,
-            };
-            if let Err(error) = Settings::save_window(geometry) {
-                rack.message = error;
+            // Only the standalone owns a settings file. A hosted editor's
+            // window belongs to its host, even when that host is another Rack.
+            if let Some(path) = &rack.persistence_path {
+                let geometry = nice_common::WindowGeom {
+                    x: None,
+                    y: None,
+                    width: w,
+                    height: h,
+                };
+                if let Err(error) = Settings::save_window_to(path, geometry) {
+                    rack.message = error;
+                }
             }
         }
         let down = self
@@ -6286,11 +6326,18 @@ impl RackUi {
     /// `None` from that door (none yet, or the host took it back, or a
     /// platform with no such windows to name) is no owner and so no frame.
     fn open_card_window(&mut self, rack: &mut Runtime, id: NodeId, scale: f32) -> bool {
-        let owner =
-            (self.panel_window)().and_then(|window| rack_window_input::root_window(&window));
-        match owner {
-            Some(owner) => self.frames.open(rack, id, scale, owner),
-            None => false,
+        let Some(window) = (self.panel_window)() else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let _ = scale;
+            self.frames.open(rack, id, &window)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            rack_window_input::root_window(&window)
+                .is_some_and(|owner| self.frames.open(rack, id, scale, owner))
         }
     }
 }

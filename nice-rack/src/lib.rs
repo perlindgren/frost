@@ -316,6 +316,7 @@ impl nice_common::Preferences for RackPreferences {
 
 mod body;
 mod editors;
+#[cfg_attr(target_os = "macos", path = "frames_macos.rs")]
 mod frames;
 mod gui;
 mod history;

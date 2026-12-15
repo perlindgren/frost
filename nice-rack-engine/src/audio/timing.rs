@@ -43,6 +43,8 @@ struct Slot {
     version: AtomicU64,
     incoming: AtomicU64,
     added: AtomicU64,
+    average_incoming: AtomicU64,
+    average_added: AtomicU64,
     updated: AtomicU64,
     calls: AtomicU64,
     overruns: AtomicU64,
@@ -87,6 +89,7 @@ impl ProcessingTimes {
         value: ProcessingTime,
         end: Instant,
         duration: Duration,
+        budget: f64,
     ) {
         let Some(slot) = (if index == usize::MAX {
             Some(&self.graph)
@@ -96,10 +99,8 @@ impl ProcessingTimes {
             return;
         };
         slot.version.fetch_add(1, Ordering::AcqRel);
-        slot.calls.store(
-            slot.calls.load(Ordering::Relaxed).saturating_add(1),
-            Ordering::Relaxed,
-        );
+        let calls = slot.calls.load(Ordering::Relaxed);
+        slot.calls.store(calls.saturating_add(1), Ordering::Relaxed);
         slot.overruns.store(
             slot.overruns
                 .load(Ordering::Relaxed)
@@ -117,6 +118,27 @@ impl ProcessingTimes {
         slot.incoming
             .store(value.incoming.to_bits(), Ordering::Relaxed);
         slot.added.store(value.added.to_bits(), Ordering::Relaxed);
+        // Weight work by the audio time it covers. A GUI frame may skip
+        // dozens of short audio blocks, but all of them belong in the meter.
+        let mix = if calls == 0 {
+            1.0
+        } else {
+            budget / (0.25 + budget)
+        };
+        for (average, fraction) in [
+            (&slot.average_incoming, value.incoming),
+            (&slot.average_added, value.added),
+        ] {
+            let previous = if calls == 0 {
+                0.0
+            } else {
+                f64::from_bits(average.load(Ordering::Relaxed))
+            };
+            average.store(
+                (previous + mix * (fraction - previous)).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
         slot.updated.store(
             end.duration_since(self.epoch)
                 .as_nanos()
@@ -159,10 +181,23 @@ impl ProcessingTimes {
             .slots
             .iter()
             .find(|slot| slot.key.load(Ordering::Acquire) == id.0 && id.0 != 0)?;
-        self.read_sample(slot)
+        self.read_sample(slot, false)
     }
     pub fn graph_sample(&self) -> Option<ProcessingTime> {
-        self.read_sample(&self.graph)
+        self.read_sample(&self.graph, false)
+    }
+
+    /// DSP budget averaged on the audio thread, independently of UI sampling.
+    pub fn average_sample(&self, id: NodeId) -> Option<ProcessingTime> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| id.0 != 0 && slot.key.load(Ordering::Acquire) == id.0)?;
+        self.read_sample(slot, true)
+    }
+
+    pub fn graph_average_sample(&self) -> Option<ProcessingTime> {
+        self.read_sample(&self.graph, true)
     }
     pub(super) fn publish_graph(&self, duration: Duration, budget: f64, end: Instant) {
         self.publish(
@@ -173,17 +208,23 @@ impl ProcessingTimes {
             },
             end,
             duration,
+            budget,
         );
     }
-    fn read_sample(&self, slot: &Slot) -> Option<ProcessingTime> {
+    fn read_sample(&self, slot: &Slot, average: bool) -> Option<ProcessingTime> {
         let version = slot.version.load(Ordering::Acquire);
         if version & 1 != 0 {
             return None;
         }
         let updated = slot.updated.load(Ordering::Relaxed);
+        let (incoming, added) = if average {
+            (&slot.average_incoming, &slot.average_added)
+        } else {
+            (&slot.incoming, &slot.added)
+        };
         let value = ProcessingTime {
-            incoming: f64::from_bits(slot.incoming.load(Ordering::Relaxed)),
-            added: f64::from_bits(slot.added.load(Ordering::Relaxed)),
+            incoming: f64::from_bits(incoming.load(Ordering::Relaxed)),
+            added: f64::from_bits(added.load(Ordering::Relaxed)),
         };
         fence(Ordering::Acquire);
         if slot.version.load(Ordering::Relaxed) != version {
@@ -199,6 +240,27 @@ impl ProcessingTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enclosing_dsp_average_includes_inner_work_even_when_the_ui_skips_blocks() {
+        let outer = ProcessingTimes::new(0);
+        let inner = ProcessingTimes::new(0);
+        for index in 0..401 {
+            let budget = if index % 2 == 0 { 0.001 } else { 0.002 };
+            let child = Duration::from_micros(if index % 3 == 0 { 900 } else { 60 });
+            let end = Instant::now();
+            inner.publish_graph(child, budget, end);
+            outer.publish_graph(child + Duration::from_micros(20), budget, end);
+        }
+        let outer_average = outer.graph_average_sample().unwrap().added;
+        let inner_average = inner.graph_average_sample().unwrap().added;
+        assert!(outer_average > inner_average);
+        assert!(inner_average > inner.graph_sample().unwrap().added);
+        assert_eq!(inner.graph_summary().unwrap().calls, 401);
+        inner.register(&[]);
+        assert!(inner.graph_average_sample().is_none());
+    }
+
     #[test]
     fn early_returns_finish_the_graph_observation() {
         fn fail(times: &ProcessingTimes) -> Result<(), ()> {
@@ -238,7 +300,7 @@ mod tests {
             incoming: 0.3,
             added: 0.25,
         };
-        times.publish(0, value, Instant::now(), Duration::from_micros(550));
+        times.publish(0, value, Instant::now(), Duration::from_micros(550), 0.001);
         let peak = times.summary(NodeId(1)).unwrap();
         assert_eq!(peak.calls, 1);
         assert_eq!(peak.maximum_ns, 550_000);

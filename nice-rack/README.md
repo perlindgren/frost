@@ -47,8 +47,8 @@ Asked for a panel, the bundle opens this crate's own canvas — the arrangement 
 *Main view* below — drawn inside the window the host lends, resizeable either way
 because the rack has never claimed a size below which it stops working. A hosted
 rack speaks on that canvas rather than in a title bar it does not own, and every
-edit made there reaches the state the host saves. A click on a card opens that
-card's editor the way the standalone does: in a window of its own, titled with
+edit made there reaches the state the host saves. On Windows and macOS, a click
+on a card opens that card's editor in a window of its own, titled with
 the card's name, moveable, resizable, closable, and owned by the host's own
 top-level window — which the panel names from the window baseview gave it when
 the panel spawned, weakly, so the moment the host takes that window back the
@@ -66,7 +66,10 @@ window down; and a window at rest has its rectangle remembered, so it stands
 where the operator left it the next time. Where no window can be opened — a
 plugin that refuses the embed, or a platform whose frame doors are not built —
 the click answers with the parameter overlay instead, and the sentence says
-what stands in for what. A file drag does work, and works the same
+what stands in for what. On macOS, the render bars include CPU work reported
+by Nice editors inside a nested Rack, sampled over the parent Rack's frame
+interval. DSP time is measured by the audio graph and stays on the DSP bar.
+A file drag works the same
 way at either nesting depth: the host's window is the one the shell talks to, so
 baseview parses the drag, the panel says whether it can load the file, and the rack
 is told what landed — a card dropped on an inner rack's canvas lands in that inner

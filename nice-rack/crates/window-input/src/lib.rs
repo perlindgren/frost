@@ -2,6 +2,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 use raw_window_handle::HasWindowHandle;
 
+#[cfg(target_os = "macos")]
+mod cocoa_frame;
+#[cfg(target_os = "macos")]
+pub use cocoa_frame::CocoaFrame;
+
 /// Cursor in logical window points, centered with y up. Only valid on the
 /// main thread while the supplied window lives. Other platforms use the normal
 /// event position in the application and return None from this fallback.

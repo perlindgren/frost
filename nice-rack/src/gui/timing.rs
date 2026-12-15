@@ -53,7 +53,13 @@ pub(super) struct TimingMeter {
     pub gui_line: Option<String>,
 }
 impl TimingMeter {
-    pub fn tick(&mut self, sample: Option<ProcessingTime>, dt: f32, paused: bool) {
+    pub fn tick(
+        &mut self,
+        sample: Option<ProcessingTime>,
+        dt: f32,
+        paused: bool,
+        latest_overload: bool,
+    ) {
         if self.paused != paused {
             self.value.added = 0.0;
             self.overload = 0.0;
@@ -67,16 +73,10 @@ impl TimingMeter {
                 value.added = 0.0;
             }
 
-            if value.total() >= 1.0 {
+            if latest_overload || value.total() >= 1.0 {
                 self.overload = 0.5;
             }
-            let mix = if self.live {
-                1.0 - (-f64::from(dt) / 0.08).exp()
-            } else {
-                1.0
-            };
-            self.value.incoming += (value.incoming - self.value.incoming) * mix;
-            self.value.added += (value.added - self.value.added) * mix;
+            self.value = value;
             self.live = true;
         } else {
             self.live = false;
@@ -333,7 +333,7 @@ impl TimingMeter {
 mod tests {
     use super::*;
     #[test]
-    fn smoothing_preserves_the_sum_and_overload_holds_then_clears_on_stop() {
+    fn displays_the_audio_average_and_holds_overload_until_stop() {
         let mut meter = TimingMeter::default();
         meter.tick(
             Some(ProcessingTime {
@@ -342,18 +342,20 @@ mod tests {
             }),
             0.016,
             false,
+            false,
         );
         meter.tick(
             Some(ProcessingTime {
-                incoming: 0.8,
-                added: 0.3,
+                incoming: 0.4,
+                added: 0.2,
             }),
             0.016,
             false,
+            true,
         );
-        assert!(meter.value.total() > 0.3 && meter.value.total() < 1.1);
+        assert!((meter.value.total() - 0.6).abs() < 1e-9);
         assert_eq!(meter.overload, 0.5);
-        meter.tick(None, 0.016, false);
+        meter.tick(None, 0.016, false, false);
         assert_eq!(meter.value.total(), 0.0);
         assert!(!meter.live);
         assert_eq!(meter.overload, 0.0);
@@ -369,13 +371,14 @@ mod tests {
             }),
             0.016,
             false,
+            false,
         );
         assert!(
             meter
                 .reading()
                 .is_some_and(|total| (total - 0.6).abs() < 1e-9)
         );
-        meter.tick(None, 0.016, false);
+        meter.tick(None, 0.016, false, false);
         assert_eq!(meter.reading(), None);
     }
     #[test]
@@ -406,6 +409,7 @@ mod paused_tests {
             }),
             0.016,
             false,
+            false,
         );
         assert_eq!(meter.value.added, 0.2);
         meter.tick(
@@ -415,6 +419,7 @@ mod paused_tests {
             }),
             0.016,
             true,
+            false,
         );
         assert_eq!(meter.value.added, 0.0);
         assert_eq!(meter.value.incoming, 0.3);
@@ -426,6 +431,7 @@ mod paused_tests {
                 added: 0.25,
             }),
             0.016,
+            false,
             false,
         );
         assert!(meter.value.added > 0.0);

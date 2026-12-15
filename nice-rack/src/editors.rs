@@ -113,15 +113,28 @@ pub(crate) struct Paint {
     /// When a poke last heard from this editor. `None` only before the
     /// first sample, when there is nothing yet to age.
     seen: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    last_work_us: u64,
 }
 
 /// What a rest of one half-life costs the displayed mean: halved. A
 /// poke that misses a frame or two (a border held, a claim of ownership
 /// for a beat) barely moves it; a feed that has truly stopped goes dark
 /// in seconds.
+#[cfg(any(not(target_os = "macos"), test))]
 const PAINT_REST_HALF_LIFE: f64 = 0.5;
 
 impl Paint {
+    /// Account for all child draws since the last Rack draw, even when the
+    /// two windows are paced by different display links.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn observe_work(&mut self, work_us: u64) -> (Self, u64) {
+        let last = std::mem::replace(&mut self.last_work_us, work_us);
+        let delta = work_us.checked_sub(last).unwrap_or(work_us);
+        self.observe(delta as f64 / 1000.0);
+        (*self, delta)
+    }
+
     /// One measured paint. Kept apart from the Win32 calls so the ledger's
     /// arithmetic is testable without a window — or a display.
     pub(crate) fn observe(&mut self, ms: f64) {
@@ -139,6 +152,7 @@ impl Paint {
     /// feed ran at this instant, halved for every half-life of silence
     /// since. The accumulations ride out untouched — they are what they
     /// are, and say when they were.
+    #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn aged(&self, now: std::time::Instant) -> f64 {
         match self.seen {
             Some(seen) if self.frames > 0 => {
@@ -148,6 +162,16 @@ impl Paint {
             _ => self.average_ms,
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn cumulative_paint_counts_only_new_work_between_rack_frames() {
+    let mut paint = Paint::default();
+    assert_eq!(paint.observe_work(1200).1, 1200);
+    assert_eq!(paint.observe_work(3300).1, 2100);
+    assert_eq!(paint.observe_work(3300).1, 0);
+    assert!((paint.total_ms - 3.3).abs() < 1e-9);
 }
 
 /// What one poke's measurement means, given who is answering and who has
@@ -573,10 +597,18 @@ impl Windows {
     /// What the beat last measured for one card's editor, aged to this
     /// instant: an editor whose feed stopped fades out of the bars within
     /// a second or two rather than wearing its last sample forever.
+    #[cfg(not(target_os = "macos"))]
     pub fn paint(&self, id: NodeId) -> Option<Paint> {
         let mut paint = *self.paints.get(&id)?;
         paint.average_ms = paint.aged(std::time::Instant::now());
         Some(paint)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn sample_paint(&mut self, id: NodeId) -> Option<(Paint, u64)> {
+        let Frame::Winit(window) = self.windows.get(&id)?;
+        let micros = nice_common::editor_work_total(&**window)?;
+        Some(self.paints.entry(id).or_default().observe_work(micros))
     }
     /// Whether the rack owes some hosted editor its beat. Only the beat's
     /// absence should ever stop the canvas from drawing (see

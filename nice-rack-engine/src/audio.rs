@@ -1102,6 +1102,7 @@ impl PreparedRack {
                     },
                     end,
                     end.duration_since(started),
+                    deadline,
                 );
             }
         }

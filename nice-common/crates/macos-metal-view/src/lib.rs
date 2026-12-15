@@ -23,8 +23,9 @@ pub fn activate_standalone() {
         if let Some(main) = objc2::MainThreadMarker::new() {
             let app = objc2_app_kit::NSApplication::sharedApplication(main);
             let window = app.keyWindow().or_else(|| app.mainWindow()).or_else(|| {
-                app.windows()
-                    .iter()
+                let windows = app.windows();
+                (0..windows.count())
+                    .map(|index| windows.objectAtIndex(index))
                     .find(|window| window.isVisible() && window.canBecomeKeyWindow())
             });
             if let Some(window) = &window
@@ -123,6 +124,70 @@ pub fn in_live_resize(window: &impl raw_window_handle::HasWindowHandle) -> bool 
     // SAFETY: the live NSView is borrowed for this main-thread query.
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     view.window().is_some_and(|window| window.inLiveResize())
+}
+
+/// Read the cumulative CPU microseconds reported to a host-owned editor view.
+#[cfg(target_os = "macos")]
+pub fn editor_work_total(window: &impl raw_window_handle::HasWindowHandle) -> Option<u64> {
+    with_main_view(window, work_total).flatten()
+}
+
+/// Add work to the editor's parent view, shared across the host and plugin dylibs.
+#[cfg(target_os = "macos")]
+pub fn report_editor_work(window: &impl raw_window_handle::HasWindowHandle, micros: u64) {
+    if micros == 0 {
+        return;
+    }
+    with_main_view(window, |view| {
+        // SAFETY: the editor is live and this synchronous query is on the main thread.
+        if let Some(parent) = unsafe { view.superview() } {
+            let total = work_total(&parent).unwrap_or(0).saturating_add(micros);
+            let value = objc2_foundation::NSNumber::numberWithUnsignedLongLong(total);
+            // SAFETY: the live view owns this association and retains the number.
+            // Both reader and writer use the main thread.
+            unsafe {
+                objc2::ffi::objc_setAssociatedObject(
+                    objc2::rc::Retained::as_ptr(&parent).cast_mut().cast(),
+                    work_key(),
+                    objc2::rc::Retained::as_ptr(&value).cast_mut().cast(),
+                    objc2::ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn with_main_view<T>(
+    window: &impl raw_window_handle::HasWindowHandle,
+    read: impl FnOnce(&objc2_app_kit::NSView) -> T,
+) -> Option<T> {
+    use raw_window_handle::RawWindowHandle;
+    let _main = objc2::MainThreadMarker::new()?;
+    let borrowed = window.window_handle().ok()?;
+    let RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+        return None;
+    };
+    // SAFETY: the live view is borrowed for this call and accessed on the main thread.
+    Some(read(unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() }))
+}
+
+#[cfg(target_os = "macos")]
+fn work_key() -> *const std::ffi::c_void {
+    // SAFETY: the selector is interned by the runtime. Its name has the same
+    // stable address in the host and every plugin image in this process.
+    unsafe { objc2::ffi::sel_getName(objc2::sel!(niceEditorCpuMicrosecondsV1)) }.cast()
+}
+
+#[cfg(target_os = "macos")]
+fn work_total(view: &objc2_app_kit::NSView) -> Option<u64> {
+    // SAFETY: this association is read on the main thread and retained before
+    // use so the object cannot disappear. Absence is represented by null.
+    let value = unsafe {
+        let value = objc2::ffi::objc_getAssociatedObject(std::ptr::from_ref(view).cast(), work_key());
+        objc2::rc::Retained::retain(value.cast_mut())
+    }?;
+    value.downcast::<objc2_foundation::NSNumber>().ok().map(|value| value.unsignedLongLongValue())
 }
 
 /// Read a view's containing window state on the main thread. No native handle
