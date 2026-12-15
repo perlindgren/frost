@@ -169,7 +169,9 @@ fn with_main_view<T>(
         return None;
     };
     // SAFETY: the live view is borrowed for this call and accessed on the main thread.
-    Some(read(unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() }))
+    Some(read(unsafe {
+        handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref()
+    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -184,10 +186,14 @@ fn work_total(view: &objc2_app_kit::NSView) -> Option<u64> {
     // SAFETY: this association is read on the main thread and retained before
     // use so the object cannot disappear. Absence is represented by null.
     let value = unsafe {
-        let value = objc2::ffi::objc_getAssociatedObject(std::ptr::from_ref(view).cast(), work_key());
+        let value =
+            objc2::ffi::objc_getAssociatedObject(std::ptr::from_ref(view).cast(), work_key());
         objc2::rc::Retained::retain(value.cast_mut())
     }?;
-    value.downcast::<objc2_foundation::NSNumber>().ok().map(|value| value.unsignedLongLongValue())
+    value
+        .downcast::<objc2_foundation::NSNumber>()
+        .ok()
+        .map(|value| value.unsignedLongLongValue())
 }
 
 /// Read a view's containing window state on the main thread. No native handle
@@ -359,7 +365,7 @@ impl Drop for HostedDragAspect {
         let center = objc2_foundation::NSNotificationCenter::defaultCenter();
         for observer in &self.observers {
             // SAFETY: these tokens were registered with the default center above.
-            unsafe { center.removeObserver((&**observer).as_ref()) };
+            unsafe { center.removeObserver((**observer).as_ref()) };
         }
     }
 }

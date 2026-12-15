@@ -294,6 +294,9 @@ there is no crossfade or seamless live graph swap yet.
 
 ## Validation
 
+See the [Nice plugin test automation plan](../docs/nice-test-automation.md)
+for proposed generated audio, DSP timing, and native editor coverage.
+
 ```sh
 cargo test -p nice-rack -p nice-rack-engine
 cargo test -p nice-common --features audio-io,ui
