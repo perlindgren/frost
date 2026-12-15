@@ -99,8 +99,30 @@ pub struct WindowLayout {
     /// Native zoom or full-screen state; do not resize this rectangle in response
     /// to its own resize notification.
     pub maximized: bool,
+    /// AppKit is tracking a user resize of this window.
+    pub live_resize: bool,
     /// Largest content size that fits the screen, excluding window decorations.
     pub maximum_content_size: [f64; 2],
+}
+
+/// Whether AppKit is tracking a border drag on the view's containing window.
+#[cfg(target_os = "macos")]
+pub fn in_live_resize(window: &impl raw_window_handle::HasWindowHandle) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::RawWindowHandle;
+    let Some(_main) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Ok(borrowed) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+        return false;
+    };
+    // SAFETY: the live NSView is borrowed for this main-thread query.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    view.window().is_some_and(|window| window.inLiveResize())
 }
 
 /// Read a view's containing window state on the main thread. No native handle
@@ -138,11 +160,12 @@ pub fn window_layout(
     let content = window.contentRectForFrameRect(frame);
     Ok(Some(WindowLayout {
         maximized: full_screen || window.isZoomed(),
+        live_resize: window.inLiveResize(),
         maximum_content_size: [content.size.width, content.size.height],
     }))
 }
 
-/// Configure interactive sizing on a standalone window owned by the caller.
+/// Configure interactive sizing on a window owned by the caller.
 #[cfg(target_os = "macos")]
 pub fn set_drag_aspect(
     window: &impl raw_window_handle::HasWindowHandle,
@@ -181,6 +204,99 @@ pub fn set_drag_aspect(
         }
     }
     Ok(())
+}
+
+/// Keeps the native ratio in force for a Rack editor frame using winit.
+#[cfg(target_os = "macos")]
+pub struct HostedDragAspect {
+    observers: [ResizeObserver; 2],
+}
+
+#[cfg(target_os = "macos")]
+type ResizeObserver =
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2::runtime::NSObjectProtocol>>;
+
+#[cfg(target_os = "macos")]
+impl HostedDragAspect {
+    pub fn install(
+        window: &impl raw_window_handle::HasWindowHandle,
+        ratio: f64,
+        minimum: [f64; 2],
+    ) -> Result<Self, String> {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{
+            NSView, NSWindow, NSWindowDidResizeNotification, NSWindowStyleMask,
+            NSWindowWillStartLiveResizeNotification,
+        };
+        use objc2_foundation::{NSNotification, NSNotificationCenter, NSSize};
+        use raw_window_handle::RawWindowHandle;
+        use std::ptr::NonNull;
+
+        let _main = MainThreadMarker::new().ok_or("Window sizing requires the main thread")?;
+        let borrowed = window.window_handle().map_err(|error| error.to_string())?;
+        let RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+            return Err("Expected an AppKit view".into());
+        };
+        // SAFETY: the live view is borrowed for this call and accessed on the main thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let native_window = view.window().ok_or("Editor frame is not attached")?;
+        set_drag_aspect(window, Some((ratio, minimum)))?;
+        let aspect = NSSize::new(ratio, 1.0);
+        let restore = block2::RcBlock::new(move |notification: NonNull<NSNotification>| {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            // SAFETY: Notification Center supplies a live notification for this callback.
+            let notification = unsafe { notification.as_ref() };
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            // SAFETY: this is a read-only AppKit notification-name constant.
+            let starting =
+                &*notification.name() == unsafe { NSWindowWillStartLiveResizeNotification };
+            if !window.styleMask().contains(NSWindowStyleMask::FullScreen)
+                && (starting || window.inLiveResize())
+                && window.contentAspectRatio() != aspect
+            {
+                window.setContentAspectRatio(aspect);
+            }
+        });
+        let center = NSNotificationCenter::defaultCenter();
+        // Winit writes content resize increments at drag start, which can
+        // clear the ratio. Restore it at drag start and check again on resize
+        // so the ratio also wins if winit's callback ran after ours.
+        // SAFETY: these are AppKit notification constants. The block captures
+        // only numbers, and the sender filter scopes the callbacks to this window.
+        let observers = unsafe {
+            [
+                NSWindowWillStartLiveResizeNotification,
+                NSWindowDidResizeNotification,
+            ]
+            .map(|name| {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    Some(&native_window),
+                    None,
+                    &restore,
+                )
+            })
+        };
+        Ok(Self { observers })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HostedDragAspect {
+    fn drop(&mut self) {
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        for observer in &self.observers {
+            // SAFETY: these tokens were registered with the default center above.
+            unsafe { center.removeObserver((&**observer).as_ref()) };
+        }
+    }
 }
 
 /// Rename the window that owns a plugin-owned view, so the standalone app's

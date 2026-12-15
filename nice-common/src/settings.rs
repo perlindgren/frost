@@ -231,9 +231,7 @@ impl<P: Preferences> Settings<P> {
     }
 
     pub fn path() -> PathBuf {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(P::FILE_NAME)
+        standalone_data_path(P::FILE_NAME)
     }
 
     /// Whether a settings FILE exists at all — distinct from "settings
@@ -533,12 +531,80 @@ impl<'de> serde::Deserializer<'de> for SettingsValue {
 fn read_value(text: &str) -> Result<Value, String> {
     ron::from_str(text).map_err(|e| e.to_string())
 }
+
+pub(crate) fn standalone_data_path(file_name: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(directory) = bundled_data_directory() {
+        return directory.join(file_name);
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(file_name)
+}
+
+#[cfg(target_os = "macos")]
+fn bundled_data_directory() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    if !is_nice_app_executable(&executable) {
+        return None;
+    }
+    std::env::var_os("NICE_STANDALONE_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|directory| directory.is_absolute())
+        .or_else(|| {
+            std::env::home_dir().map(|home| home.join("Library/Application Support/Nice"))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn is_nice_app_executable(executable: &std::path::Path) -> bool {
+    executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with("nice-")
+                && executable.ends_with(
+                    std::path::Path::new(&format!("{name}.app"))
+                        .join("Contents/MacOS")
+                        .join(name),
+                )
+        })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_our_standalone_bundle_layout_uses_app_data() {
+    use std::path::Path;
+    for (path, bundled) in [
+        ("/Applications/nice-rack.app/Contents/MacOS/nice-rack", true),
+        ("/tmp/nice-tuner-standalone.app/Contents/MacOS/nice-tuner-standalone", true),
+        ("/tmp/target/release/nice-rack", false),
+        ("/Applications/Host.app/Contents/MacOS/Host", false),
+    ] {
+        assert_eq!(is_nice_app_executable(Path::new(path)), bundled, "{path}");
+    }
+}
+
+// Only create the default app data directory. Explicit save paths keep their
+// existing behavior when their parent is missing.
+pub(crate) fn ensure_standalone_data_parent(_path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(directory) = bundled_data_directory()
+        && _path.parent() == Some(directory.as_path())
+    {
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+    }
+    Ok(())
+}
+
 /// Stage in the destination directory so rename stays on one filesystem.
 /// A successful replacement exposes the complete new file; no delete-first
 /// fallback is permitted. This is not a power-loss durability guarantee for
 /// the directory entry, nor a lock against concurrent read/modify/write saves.
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    ensure_standalone_data_parent(path)?;
     atomic_write_with(
         path,
         |file| {

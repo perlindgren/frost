@@ -3,6 +3,7 @@
 //! Windows about the child inside it — once to be sure it got shown, once to
 //! request a paint when the host loop starves low-priority paint delivery.
 use super::*;
+use clack_extensions::gui::AspectRatioStrategy;
 use clack_host::events::{Pckn, event_types::ParamValueEvent};
 use raw_window_handle::HasWindowHandle;
 // The raw handle is named only by the two Win32 helpers at the end of this file,
@@ -295,9 +296,9 @@ impl LiveSession {
     /// it clings to and a minimum size it refuses to go below, for a host
     /// that wants to clamp its own resize loop.
     ///
-    /// A pure question: the plugin's own `adjust_size` is asked with three
-    /// probes of deliberately impossible shape — one wide and short, one
-    /// tall and narrow, one tiny. A plugin that clings to a ratio answers
+    /// Read the CLAP ratio hint first. As a fallback, probe `adjust_size`
+    /// with one wide and one tall proposal. Always probe with a tiny size
+    /// to discover the minimum. A plugin that clings to a ratio answers
     /// the first two with its own sizes, and those two answers agree on
     /// one shape; the wide probe comes back short. A plugin that takes any
     /// size answers with the probes themselves, and a plugin that only
@@ -317,35 +318,39 @@ impl LiveSession {
         if !gui.can_resize(&handle) {
             return None;
         }
-        let wide = gui.adjust_size(
-            &handle,
-            GuiSize {
-                width: 1000,
-                height: 611,
-            },
-        )?;
-        let tall = gui.adjust_size(
-            &handle,
-            GuiSize {
-                width: 611,
-                height: 1000,
-            },
-        )?;
-        let tiny = gui.adjust_size(
-            &handle,
-            GuiSize {
-                width: 1,
-                height: 1,
-            },
-        )?;
-        Some(EditorShape {
-            ratio: common_ratio(
+        let hinted_ratio = gui
+            .get_resize_hints(&handle)
+            .and_then(|hints| match hints.strategy {
+                AspectRatioStrategy::Preserve { width, height } => {
+                    Some(f64::from(width) / f64::from(height))
+                }
+                AspectRatioStrategy::Disregard => None,
+            });
+        let ratio = hinted_ratio.or_else(|| {
+            let wide = gui.adjust_size(
+                &handle,
+                GuiSize {
+                    width: 1000,
+                    height: 611,
+                },
+            )?;
+            let tall = gui.adjust_size(
+                &handle,
+                GuiSize {
+                    width: 611,
+                    height: 1000,
+                },
+            )?;
+            common_ratio(
                 [wide.width, wide.height],
                 [tall.width, tall.height],
                 [[1000, 611], [611, 1000]],
-            ),
-            minimum: reported_minimum([tiny.width, tiny.height], [1, 1]),
-        })
+            )
+        });
+        let minimum = gui
+            .adjust_size(&handle, GuiSize { width: 1, height: 1 })
+            .and_then(|tiny| reported_minimum([tiny.width, tiny.height], [1, 1]));
+        Some(EditorShape { ratio, minimum })
     }
     pub fn editor_events(&self) -> Vec<(NodeId, EditorEvent)> {
         let mut events = Vec::new();

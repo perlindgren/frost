@@ -867,6 +867,13 @@ impl<U: frost::Process + 'static> Drop for PluginWindow<U> {
 
 impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     fn draw(&self) -> Result<(), HandlerError> {
+        #[cfg(target_os = "macos")]
+        if macos_metal_view::in_live_resize(&self.window.platform_handle())
+            && let Ok(mut guard) = self.frame.engine.try_borrow_mut()
+            && let Some(engine) = guard.as_mut()
+        {
+            engine.embedded.invalidate_cursor_position();
+        }
         #[cfg(all(windows, feature = "unsafe"))]
         self.track_geometry();
         self.sync_title();
@@ -965,6 +972,14 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     }
 
     fn on_event(&self, event: baseview::Event) -> EventStatus {
+        // A native border drag owns the pointer even if Baseview delivers a
+        // move to the child view. Wait for a move after AppKit releases it.
+        #[cfg(target_os = "macos")]
+        if matches!(event, baseview::Event::Mouse(baseview::MouseEvent::CursorMoved { .. }))
+            && macos_metal_view::in_live_resize(&self.window.platform_handle())
+        {
+            return EventStatus::Captured;
+        }
         // The undo chord first, and off the event rather than off what the panel
         // samples next frame: frost keeps the *level* of a key, and a quick tap
         // can have both its press and its release fall between two frames. The

@@ -1091,16 +1091,23 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             );
         }
         if let Some(note) = self.note.as_ref().or(blocker.as_ref()) {
-            ctx.text(
-                0.0,
-                by + 34.0 * fit,
-                &font,
-                clip(note, 90),
-                21.6 * fit,
-                550.0,
-                AMBER,
-                z,
-            );
+            let size = 18.0 * fit;
+            let line_height = 22.0 * fit;
+            let bottom = by + 31.0 * fit;
+            let top = rows
+                .len()
+                .checked_sub(1)
+                .map_or(h / 2.0, |last| row_y(last) - 24.0 * fit);
+            let max_lines = (1.0 + ((top - bottom) / line_height).floor()).max(1.0) as usize;
+            let width = w - 36.0 * fit;
+            let lines = wrap_status(note, max_lines, |line| {
+                ctx.text_width(&font, line, size, 550.0) <= width
+            });
+            let top = bottom + line_height * lines.len().saturating_sub(1) as f32;
+            for (index, line) in lines.into_iter().enumerate() {
+                let y = top - index as f32 * line_height;
+                ctx.text(0.0, y, &font, line, size, 550.0, AMBER, z);
+            }
         }
         // Open dropdown: drawn last (on top), items hit first.
         if let Some(dd) = self.open_dropdown {
@@ -1291,6 +1298,53 @@ fn rate(value: f32) -> String {
 fn point_in(p: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     p.is_some_and(|[px, py]| (px - x).abs() <= w && (py - y).abs() <= h)
 }
+fn wrap_status(note: &str, max_lines: usize, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut remaining = note.trim();
+    while !remaining.is_empty() && lines.len() < max_lines {
+        let (paragraph, rest) = remaining.split_once('\n').unwrap_or((remaining, ""));
+        if fits(paragraph) && (lines.len() + 1 < max_lines || rest.trim().is_empty()) {
+            lines.push(paragraph.trim_end().to_owned());
+            remaining = rest.trim_start();
+            continue;
+        }
+        if lines.len() + 1 == max_lines {
+            if fits("…") {
+                let mut end = 0;
+                for (index, ch) in paragraph.char_indices() {
+                    let next = index + ch.len_utf8();
+                    if !fits(&format!("{}…", paragraph[..next].trim_end())) {
+                        break;
+                    }
+                    end = next;
+                }
+                lines.push(format!("{}…", paragraph[..end].trim_end()));
+            }
+            break;
+        }
+        let mut end = 0;
+        let mut word_end = 0;
+        for (index, ch) in paragraph.char_indices() {
+            let next = index + ch.len_utf8();
+            if ch.is_whitespace() {
+                word_end = index;
+            }
+            if !fits(&paragraph[..next]) {
+                break;
+            }
+            end = next;
+        }
+        // A path or other long token can wrap at a character boundary.
+        let end = if word_end > 0 { word_end } else { end };
+        if end == 0 {
+            break;
+        }
+        lines.push(remaining[..end].trim_end().to_owned());
+        remaining = remaining[end..].trim_start();
+    }
+    lines
+}
+
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() > max {
         text.chars()
@@ -1330,6 +1384,19 @@ fn clip_port(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_wraps_words_and_paths_within_the_available_lines() {
+        let fits = |line: &str| line.chars().count() <= 10;
+        assert_eq!(
+            super::wrap_status("Could not save settings", 3, fits),
+            ["Could not", "save", "settings"]
+        );
+        assert_eq!(
+            super::wrap_status("/tmp/å-file.ron\nRead-only file system", 3, fits),
+            ["/tmp/å-fil", "e.ron", "Read-only…"]
+        );
+    }
+
     use super::*;
     use crate::settings::NoPreferences;
     fn panel() -> AudioPanel<NoPreferences> {

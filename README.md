@@ -143,7 +143,7 @@ until it closes, package it as an app and use `open -W`:
 
 ```sh
 cargo xtask package-standalone --macos-app nice-tuner --release
-open -W target/macos-apps/nice-tuner-standalone.app
+open -W --env "NICE_STANDALONE_DATA_DIR=$PWD" target/macos-apps/nice-tuner-standalone.app
 ```
 
 Use this launch path if a standalone started directly from a terminal opens

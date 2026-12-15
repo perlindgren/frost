@@ -241,12 +241,9 @@ pub struct Collection {
 }
 
 impl Collection {
-    /// Where a plugin's preset file lives: the process working directory, by
-    /// the policy [`Settings::path`](crate::Settings::path) states for its kind.
+    /// Presets use the same directory as standalone settings.
     pub fn path(file_name: &str) -> PathBuf {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(file_name)
+        crate::settings::standalone_data_path(file_name)
     }
 
     /// Read a file. A missing one is an empty collection with no complaint; a
@@ -277,6 +274,7 @@ impl Collection {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())
             .map_err(|problem| problem.to_string())?;
+        crate::settings::ensure_standalone_data_parent(path)?;
         let temp = path.with_extension("ron.tmp");
         std::fs::write(&temp, text).map_err(|problem| format!("{}: {problem}", temp.display()))?;
         std::fs::rename(&temp, path).map_err(|problem| format!("{}: {problem}", path.display()))

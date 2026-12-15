@@ -200,16 +200,23 @@ fn frame_is_sizing(window: &Window) -> bool {
     rack_window_input::window_hwnd(window).is_some_and(frost::embedded::is_sizing)
 }
 
-/// Nowhere but Windows does a border drag keep a window's messages from
-/// the event loop, so everywhere else every `Resized` is a settled one
-/// and negotiation always runs.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn frame_is_sizing(window: &Window) -> bool {
+    nice_common::window_layout(window)
+        .ok()
+        .flatten()
+        .is_some_and(|layout| layout.live_resize)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn frame_is_sizing(_window: &Window) -> bool {
     false
 }
 #[derive(Default)]
 pub(crate) struct Windows {
     windows: BTreeMap<NodeId, Frame>,
+    #[cfg(target_os = "macos")]
+    drag_aspects: BTreeMap<NodeId, nice_common::HostedDragAspect>,
     /// The children the rack stamped with the host's beat mark at open —
     /// the family's own panels. The mark lives on a window handle, and a
     /// handle recreated under the stamp arrives unmarked; this ledger is
@@ -367,6 +374,8 @@ impl Windows {
             let _ = window_position::unlock(&**window);
         }
         self.settle.retain(|dragged| *dragged != id);
+        #[cfg(target_os = "macos")]
+        self.drag_aspects.remove(&id);
         self.windows.remove(&id);
         self.paints.remove(&id);
     }
@@ -680,6 +689,8 @@ impl Windows {
                 service.quit();
             }
         }
+        #[cfg(target_os = "macos")]
+        self.drag_aspects.clear();
         self.windows.clear();
         self.pending.clear();
         self.paints.clear();
@@ -859,6 +870,24 @@ impl Windows {
                 window.set_resizable(resizable);
                 let _ = window.request_inner_size(api_size(&window, size));
                 window.set_visible(true);
+                #[cfg(target_os = "macos")]
+                if let Some(shape) = runtime
+                    .session
+                    .as_mut()
+                    .and_then(|session| session.editor_shape(id))
+                    && let Some(ratio) = shape.ratio
+                {
+                    // Set constraints on the now-visible Rack-owned frame.
+                    let minimum = shape.minimum.unwrap_or([1, 1]).map(f64::from);
+                    match nice_common::HostedDragAspect::install(&*window, ratio, minimum) {
+                        Ok(lock) => {
+                            self.drag_aspects.insert(id, lock);
+                        }
+                        Err(error) => {
+                            trace_open(&format!("'{name}': could not set native resize ratio: {error}"));
+                        }
+                    }
+                }
                 trace_open(&format!(
                     "'{name}': editor shown, {} ms all told",
                     begun.elapsed().as_millis()
@@ -945,11 +974,12 @@ impl Windows {
         window: &Window,
         size: [u32; 2],
         runtime: &mut Runtime,
+        correct_frame: bool,
     ) -> bool {
         let mut accepted = true;
         if let Some(session) = &mut runtime.session {
             match session.resize_editor(node, size) {
-                Ok(adjusted) if adjusted != size => {
+                Ok(adjusted) if correct_frame && adjusted != size => {
                     accepted = false;
                     let _ = window.request_inner_size(api_size(window, adjusted));
                 }
@@ -981,7 +1011,7 @@ impl Windows {
                 continue;
             }
             let size = api_dimensions(&window, window.inner_size());
-            if self.negotiate_size(node, &window, size, runtime) {
+            if self.negotiate_size(node, &window, size, runtime, true) {
                 rack_window_input::fill_plugin_child(&*window);
             }
         }
@@ -1038,10 +1068,15 @@ impl Windows {
                     if !self.settle.contains(&node) {
                         self.settle.push(node);
                     }
+                    // AppKit already applies the ratio to the outer frame.
+                    // Update the child as it changes, and defer any outer
+                    // correction (including rounding) until drag end.
+                    #[cfg(target_os = "macos")]
+                    self.negotiate_size(node, &window, size, runtime, false);
                     true
                 } else {
                     self.settle.retain(|dragged| *dragged != node);
-                    self.negotiate_size(node, &window, size, runtime)
+                    self.negotiate_size(node, &window, size, runtime, true)
                 };
                 // Stretch the plugin's GUI over the frame the beat this
                 // message arrives, without waiting for the plugin to hear

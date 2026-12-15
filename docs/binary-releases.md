@@ -63,7 +63,7 @@ To build the bundle locally and keep the shell waiting until the app closes:
 
 ```sh
 cargo xtask package-standalone --macos-app nice-tuner --release
-open -W target/macos-apps/nice-tuner-standalone.app
+open -W --env "NICE_STANDALONE_DATA_DIR=$PWD" target/macos-apps/nice-tuner-standalone.app
 ```
 
 The `--macos-app` option also works for the other Nice standalones. We observed
@@ -71,6 +71,12 @@ this in iTerm2, but whether it depends on the terminal app or macOS version is
 unknown. AppKit treats
 [activation as a request](https://developer.apple.com/documentation/appkit/nsapplication/activate%28%29),
 so the observation does not establish a general requirement for an app bundle.
+
+Direct executable launches store settings and presets in the working directory.
+Launch Services may start the app with `/` as its working directory. Passing
+`NICE_STANDALONE_DATA_DIR=$PWD` as shown above reuses the terminal's directory
+and its existing RON files. Bundles opened without that variable use
+`~/Library/Application Support/Nice/`.
 
 ## Maintainer: testing and publishing
 

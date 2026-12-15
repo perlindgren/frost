@@ -181,3 +181,11 @@ release; wheel input is ignored during that replay frame. Standalone status is
 published before writing parameters/preferences so a settings-save error remains
 visible instead of being replaced by the Undo/Redo success text. An in-memory
 undo can succeed even when persistence fails.
+
+## Future work: shared text wrapping
+
+The shared Nice settings panel wraps read-only status messages locally using
+Frost's text measurement and drawing APIs. If another Frost UI needs the same
+behavior, such as game dialogue or menu descriptions, move the wrapping and
+overflow handling into Frost as a reusable text layout API. Multiline text
+editing can be considered separately if chat or an in-game editor needs it.

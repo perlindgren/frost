@@ -438,6 +438,12 @@ impl<P: Process> Embedded<P> {
         self.frost.set_cursor(x, y);
     }
 
+    /// Hide the cursor position from hit testing until the host reports it
+    /// again, while preserving held mouse buttons.
+    pub fn invalidate_cursor_position(&mut self) {
+        self.frost.invalidate_cursor_position();
+    }
+
     /// The cursor left the surface: the position reads as absent
     /// ([`Context::mouse_position`] answers `None`) and held buttons are
     /// dropped, because a release outside the window may never arrive.

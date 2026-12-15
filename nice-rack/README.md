@@ -186,8 +186,15 @@ The upper-right cog opens the exact `nice-common::ui::AudioPanel` used by
 nice-tuner/nice-nam. Its selected backend, devices, input channel, output route,
 separate rates and separate buffer sizes dictate the streams. Apply opens the
 requested configuration asynchronously and preserves supported plugin state.
-Settings are written to `nice-rack-settings.ron` in the working directory; window
-geometry is saved independently. Missing settings boot silently.
+Settings are written to `nice-rack-settings.ron` in the working directory for
+direct executable launches. To use the same directory with the macOS bundle:
+
+```sh
+open -W --env "NICE_STANDALONE_DATA_DIR=$PWD" target/macos-apps/nice-rack.app
+```
+
+Without that variable the bundle uses `~/Library/Application Support/Nice/`.
+Window geometry is saved independently. Missing settings boot silently.
 
 A left-click on the `IN` or `OUT` card opens the same panel about that card's
 side of the route — the capture or the playback — and leaves the application's
