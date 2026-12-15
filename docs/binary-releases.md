@@ -49,6 +49,29 @@ unsigned too. Signing/installers are separate future work.
 Check an archive against `SHA256SUMS.txt` if desired. GitHub's separate
 "Source code" downloads are repository snapshots, not the compiled downloads.
 
+### macOS standalone focus
+
+Observed with Nice Tuner on Apple Silicon running **macOS Sequoia 15.7.9
+(build 24G830)**. With a large, non-fullscreen iTerm2 window covering the
+desktop, launching `./target/release/nice-tuner-standalone` directly could
+leave iTerm2 active even when the Tuner window appeared in front. Hovering
+a Tuner border then showed no resize cursor until the window gained focus.
+Clicking the title bar restored the cursor without a resize.
+
+Launching the same app through Launch Services gave it focus on this setup.
+To build the bundle locally and keep the shell waiting until the app closes:
+
+```sh
+cargo xtask package-standalone --macos-app nice-tuner --release
+open -W target/macos-apps/nice-tuner-standalone.app
+```
+
+The `--macos-app` option also works for the other Nice standalones. We observed
+this in iTerm2, but whether it depends on the terminal app or macOS version is
+unknown. AppKit treats
+[activation as a request](https://developer.apple.com/documentation/appkit/nsapplication/activate%28%29),
+so the observation does not establish a general requirement for an app bundle.
+
 ## Maintainer: testing and publishing
 
 After merging the workflow into the default branch, open **Actions → Binary

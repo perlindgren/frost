@@ -323,6 +323,11 @@ impl<P: Process> Embedded<P> {
     /// has.
     pub fn resize(&mut self, physical: (u32, u32), scale_factor: f64) {
         let scale_changed = (scale_factor - self.scale_factor).abs() > f64::EPSILON;
+        if physical != self.physical || scale_changed {
+            // Native border drags can resize the view without delivering a
+            // cursor event. Wait for fresh coordinates before hit-testing.
+            self.frost.invalidate_cursor_position();
+        }
         self.physical = physical;
         if scale_changed {
             self.scale_factor = scale_factor.max(0.01);

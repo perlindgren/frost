@@ -13,6 +13,40 @@ pub fn require_editor_support() -> Result<(), String> {
     }
 }
 
+/// Queue one foreground activation on the main run loop, independently of paint.
+#[cfg(target_os = "macos")]
+pub fn activate_standalone() {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let activate = block2::RcBlock::new(|| {
+        if let Some(main) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(main);
+            let window = app.keyWindow().or_else(|| app.mainWindow()).or_else(|| {
+                app.windows()
+                    .iter()
+                    .find(|window| window.isVisible() && window.canBecomeKeyWindow())
+            });
+            if let Some(window) = &window
+                && !window.isKeyWindow()
+            {
+                window.makeKeyAndOrderFront(None);
+            }
+            if !app.isActive() {
+                if let Some(window) = &window {
+                    // Finish ordering while inactive: ordinary key-window
+                    // ordering can put the window behind the foreground app.
+                    window.orderFrontRegardless();
+                }
+                app.activate();
+            }
+        }
+    });
+    // SAFETY: the block captures no data and AppKit calls are guarded by a
+    // main-thread check. The run loop copies the block before this call returns.
+    unsafe { objc2_foundation::NSRunLoop::mainRunLoop().performBlock(&activate) };
+}
+
 /// Install a system CAMetalLayer as the root layer of a plugin-owned view.
 ///
 /// Call on the main thread before creating a wgpu surface and when resizing or
@@ -40,16 +74,21 @@ pub fn prepare(window: &impl raw_window_handle::HasWindowHandle, scale: f64) -> 
     // borrow. Access is on the main thread, no pointer/reference escapes, and
     // neither the caller nor its window is released during the native calls.
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    view.setWantsLayer(true);
-    let layer = view
-        .layer()
-        .and_then(|l| l.downcast::<CAMetalLayer>().ok())
-        .unwrap_or_else(CAMetalLayer::new);
-    layer.setFrame(view.bounds());
-    layer.setContentsScale(scale);
-    view.setLayer(Some(&layer));
-    // Explicitly keep the retained local alive through setLayer's retain.
-    drop(layer);
+    if let Some(layer) = view.layer().and_then(|l| l.downcast::<CAMetalLayer>().ok()) {
+        let bounds = view.bounds();
+        if layer.frame() != bounds {
+            layer.setFrame(bounds);
+        }
+        if layer.contentsScale() != scale {
+            layer.setContentsScale(scale);
+        }
+    } else {
+        view.setWantsLayer(true);
+        let layer = CAMetalLayer::new();
+        layer.setFrame(view.bounds());
+        layer.setContentsScale(scale);
+        view.setLayer(Some(&layer));
+    }
     Ok(())
 }
 
@@ -101,6 +140,47 @@ pub fn window_layout(
         maximized: full_screen || window.isZoomed(),
         maximum_content_size: [content.size.width, content.size.height],
     }))
+}
+
+/// Configure interactive sizing on a standalone window owned by the caller.
+#[cfg(target_os = "macos")]
+pub fn set_drag_aspect(
+    window: &impl raw_window_handle::HasWindowHandle,
+    lock: Option<(f64, [f64; 2])>,
+) -> Result<(), String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    use objc2_foundation::NSSize;
+    use raw_window_handle::RawWindowHandle;
+    let _main = MainThreadMarker::new().ok_or("Window sizing requires the main thread")?;
+    let borrowed = window.window_handle().map_err(|error| error.to_string())?;
+    let RawWindowHandle::AppKit(handle) = borrowed.as_raw() else {
+        return Err("Expected an AppKit view".into());
+    };
+    // SAFETY: the borrowed handle keeps the NSView valid for the call, and
+    // AppKit is accessed on the main thread without letting a reference escape.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    if let Some(window) = view.window() {
+        if window.styleMask().contains(NSWindowStyleMask::FullScreen) || window.isZoomed() {
+            return Ok(());
+        }
+        let current = window.contentAspectRatio();
+        if let Some((ratio, [width, height])) = lock {
+            let width = width.max(height * ratio);
+            let minimum = NSSize::new(width, width / ratio);
+            if window.contentMinSize() != minimum {
+                window.setContentMinSize(minimum);
+            }
+            let aspect = NSSize::new(ratio, 1.0);
+            if current != aspect {
+                window.setContentAspectRatio(aspect);
+            }
+        } else if current.height > 0.0 {
+            window.setContentAspectRatio(NSSize::new(0.0, 0.0));
+            window.setContentMinSize(NSSize::new(0.0, 0.0));
+        }
+    }
+    Ok(())
 }
 
 /// Rename the window that owns a plugin-owned view, so the standalone app's

@@ -4,7 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 pub(super) fn package(root: &Path, args: &[String]) -> anyhow::Result<()> {
-    let (mut packages, build_args) = bundle_args(args)?;
+    let macos_apps = args.iter().any(|arg| arg == "--macos-app");
+    if macos_apps && !cfg!(target_os = "macos") {
+        bail!("--macos-app requires macOS");
+    }
+    let args: Vec<_> = args
+        .iter()
+        .filter(|arg| *arg != "--macos-app")
+        .cloned()
+        .collect();
+    let (mut packages, build_args) = bundle_args(&args)?;
     for package in &mut packages {
         if package == "nice-rack" {
             *package = "nice-rack-standalone".into();
@@ -110,6 +119,20 @@ pub(super) fn package(root: &Path, args: &[String]) -> anyhow::Result<()> {
             &common,
             (package == "nice-nam").then_some(nam_notice.as_slice()),
         )?;
+        if macos_apps {
+            let app = metadata
+                .target_directory
+                .join("macos-apps")
+                .join(format!("{name}.app"));
+            stage_macos_app(
+                executable.as_std_path(),
+                app.as_std_path(),
+                name,
+                &common,
+                (package == "nice-nam").then_some(nam_notice.as_slice()),
+            )?;
+            println!("Standalone app: {app}");
+        }
         staged.insert(directory);
     }
     let shared = metadata.target_directory.join("packaged");
@@ -118,6 +141,51 @@ pub(super) fn package(root: &Path, args: &[String]) -> anyhow::Result<()> {
         println!("Standalone package: {path}");
     }
     Ok(())
+}
+
+fn stage_macos_app(
+    executable: &Path,
+    app: &Path,
+    name: &str,
+    common: &[(&str, Vec<u8>)],
+    nam: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    // The executable name becomes both an XML value and part of the bundle ID.
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        bail!("unsupported macOS executable name: {name}");
+    }
+    let contents = app.join("Contents");
+    let binaries = contents.join("MacOS");
+    fs::create_dir_all(&binaries)?;
+    fs::copy(executable, binaries.join(name))?;
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&resources)?;
+    for (name, bytes) in common {
+        fs::write(resources.join(name), bytes)?;
+    }
+    if let Some(notice) = nam {
+        fs::write(resources.join("NOTICE.txt"), notice)?;
+    }
+    fs::write(
+        contents.join("Info.plist"),
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>{name}</string>
+    <key>CFBundleIdentifier</key><string>com.frost.standalone.{name}</string>
+    <key>CFBundleName</key><string>{name}</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSMicrophoneUsageDescription</key><string>Audio input is used for live processing.</string>
+</dict>
+</plist>
+"#),
+    )?;
+    super::sign_and_verify(app)
 }
 
 fn stage(

@@ -614,9 +614,40 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         // resized() would leave the first drag's first step unclamped.
         #[cfg(all(windows, feature = "unsafe"))]
         this.update_drag_lock();
+        #[cfg(target_os = "macos")]
+        this.update_macos_drag_lock();
         this.state.resized(this.window.size());
         this.persist_geometry();
+        #[cfg(target_os = "macos")]
+        if this.standalone {
+            macos_metal_view::activate_standalone();
+        }
         Ok(this)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update_macos_drag_lock(&self) {
+        if !self.standalone {
+            return;
+        }
+        let hint = self
+            .state
+            .resize_hint()
+            .unwrap_or(self.frame.config.resize_hint);
+        let minimum = self
+            .state
+            .minimum_size()
+            .unwrap_or(self.frame.config.min_size);
+        let lock = (hint.preserve_aspect_ratio
+            && hint.aspect_ratio_width > 0
+            && hint.aspect_ratio_height > 0)
+        .then(|| {
+            (
+                f64::from(hint.aspect_ratio_width) / f64::from(hint.aspect_ratio_height),
+                [f64::from(minimum.width), f64::from(minimum.height)],
+            )
+        });
+        let _ = macos_metal_view::set_drag_aspect(&self.window.platform_handle(), lock);
     }
 
     /// Keep the Windows border-drag loop locked to the current hint. A
@@ -849,6 +880,8 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         // chain's waits, and those waits are the driver admitting a frame
         // at the host's beat, not this panel drawing.
         self.frame.tick()?;
+        #[cfg(target_os = "macos")]
+        self.update_macos_drag_lock();
         #[cfg(all(unix, not(target_os = "macos")))]
         self.paints.set(self.paints.get() + 1);
         if let Some(size) = self.state.take_resize_request() {
@@ -972,45 +1005,43 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     }
 
     fn resized(&self, new_size: baseview::WindowSize) -> Result<(), HandlerError> {
-        // Hosts negotiate plugin sizes through ResizeHint. Standalone windows
-        // have no host, so apply an opted-in aspect ratio here as well.
         #[cfg(target_os = "macos")]
-        let screen = macos_metal_view::window_layout(&self.window.platform_handle())
+        if let Some(layout) = macos_metal_view::window_layout(&self.window.platform_handle())
             .ok()
             .flatten()
-            .map(|layout| (layout.maximum_content_size, layout.maximized));
-        #[cfg(not(target_os = "macos"))]
-        let screen: Option<([f64; 2], bool)> = None;
-        if let Some((_, maximized)) = screen {
-            self.state.maximized_changed(maximized);
+        {
+            self.state.maximized_changed(layout.maximized);
         }
-        let hint = self
-            .state
-            .resize_hint()
-            .unwrap_or(self.frame.config.resize_hint);
-        let minimum = self
-            .state
-            .minimum_size()
-            .unwrap_or(self.frame.config.min_size);
-        // On Windows an interactive border drag is driven by the OS's modal
-        // sizing loop, which re-asserts its own rect every mouse message;
-        // correcting from resized() afterwards makes it rubber-band. Lock the
-        // drag at its source instead (WM_SIZING) so WM_SIZE arrives on the
-        // ratio and the correction below only answers programmatic resizes.
-        #[cfg(all(windows, feature = "unsafe"))]
-        self.update_drag_lock();
-        if self.standalone && hint.preserve_aspect_ratio {
-            let previous = self.state.logical_size();
-            if let Some([width, height]) = crate::sizing::aspect_size(
-                [new_size.logical.width, new_size.logical.height],
-                [f64::from(previous.width), f64::from(previous.height)],
-                [f64::from(minimum.width), f64::from(minimum.height)],
-                hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64,
-                screen,
-            ) {
-                self.window
-                    .resize(nice_plug::editor::dpi::LogicalSize::new(width, height))?;
-                return Ok(());
+        // AppKit owns the outer rectangle on macOS, including during fullscreen
+        // transitions. Its resize notification may be inside a frame change.
+        // Adopt the reported size without re-entering setContentSize.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let hint = self
+                .state
+                .resize_hint()
+                .unwrap_or(self.frame.config.resize_hint);
+            let minimum = self
+                .state
+                .minimum_size()
+                .unwrap_or(self.frame.config.min_size);
+            // Windows locks border drags at WM_SIZING so this correction
+            // normally only needs to handle programmatic resizes.
+            #[cfg(all(windows, feature = "unsafe"))]
+            self.update_drag_lock();
+            if self.standalone && hint.preserve_aspect_ratio {
+                let previous = self.state.logical_size();
+                if let Some([width, height]) = crate::sizing::aspect_size(
+                    [new_size.logical.width, new_size.logical.height],
+                    [f64::from(previous.width), f64::from(previous.height)],
+                    [f64::from(minimum.width), f64::from(minimum.height)],
+                    hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64,
+                    None,
+                ) {
+                    self.window
+                        .resize(nice_plug::editor::dpi::LogicalSize::new(width, height))?;
+                    return Ok(());
+                }
             }
         }
         self.state.resized(new_size);

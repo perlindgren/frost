@@ -1494,10 +1494,14 @@ impl<P: Process> Frost<P> {
         self.set_cursor_physical((x * scale) as f32, (y * scale) as f32);
     }
 
+    pub(crate) fn invalidate_cursor_position(&mut self) {
+        self.mouse = None;
+    }
+
     /// The cursor left the surface: its position reads as absent, and held
     /// buttons are dropped because a release outside may never arrive.
     pub(crate) fn cursor_left(&mut self) {
-        self.mouse = None;
+        self.invalidate_cursor_position();
         self.mouse_buttons.clear();
     }
 

@@ -136,10 +136,19 @@ and exits. The feature is required rather than advisory: the `[[bin]]` target
 declares `required-features`, so a `cargo build --release` without it compiles the
 plugin and says nothing whatever about the application. The same command leaves
 the raw shared object beside the binary — `libnice_echo.so`, `libnice_echo.dylib`,
-`nice_echo.dll` — which is what the bundler renames. Bundled on macOS the
-application is not a loose file either: build it with the `standalone` feature
-and `cargo xtask bundle` wraps it in `Nice Echo.app`, because that is where a Mac
-expects an application to live; plain `cargo run` needs no such thing.
+`nice_echo.dll` — which is what the plugin bundler renames.
+
+To launch a standalone through macOS Launch Services and wait in the terminal
+until it closes, package it as an app and use `open -W`:
+
+```sh
+cargo xtask package-standalone --macos-app nice-tuner --release
+open -W target/macos-apps/nice-tuner-standalone.app
+```
+
+Use this launch path if a standalone started directly from a terminal opens
+without focus. See [macOS standalone focus](docs/binary-releases.md#macos-standalone-focus)
+for the tested OS version and symptoms.
 
 ### The rack
 

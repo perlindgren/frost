@@ -2560,6 +2560,8 @@ pub fn run(
         // for asking whether there is a window behind it.
         Arc::new(|| None),
     );
+    #[cfg(target_os = "macos")]
+    nice_common::activate_standalone();
     frost::run_configured(
         backdrop(),
         ui,

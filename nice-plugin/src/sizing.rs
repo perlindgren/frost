@@ -1,5 +1,6 @@
 //! Aspect correction without turning an OS maximize into a larger window.
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn aspect_size(
     requested: [f64; 2],
     previous: [f64; 2],
