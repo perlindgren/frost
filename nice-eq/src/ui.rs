@@ -594,8 +594,10 @@ fn printable(marks: &[(f32, f32, bool)], frame: (f32, f32), pad: f32) -> Vec<(us
     printed
 }
 
-/// Static grid labels and their measured placement. The font is fixed for the
-/// life of this panel; only axis bounds and label scale invalidate this cache.
+/// Static grid labels and their measured placement. The font bytes are fixed
+/// for the life of this panel, and everything that moves — the axis bounds
+/// and the label scale a resize carries — stands in the key beside the
+/// answers it guards (nice-tuner's law for a cached derivation).
 #[derive(Default)]
 struct AxisCache {
     key: Option<[u32; 4]>,
@@ -678,7 +680,18 @@ impl Layout {
     /// analyser's axis, so the rail, the caption under it and the bump behind
     /// it are one claim about one frequency.
     fn new(w: f32, h: f32, bands: &[dsp::Band; BANDS]) -> Self {
-        let fit = (w / DESIGN_W).min(h / DESIGN_H).clamp(0.45, 1.0);
+        // The face scales with its window in both directions, the tuner's
+        // law: below the design canvas the type thins toward the minimum's
+        // floor, above it everything sized in fit units — every font first
+        // among them — grows with the glass instead of drowning in it. The
+        // 0.45 below the minimum is not a size, it is a trip wire for a
+        // host that ignores the resize floor; a panel drawn there would
+        // rather shrink than clip. Continuous scales are what the caches
+        // expect: the engine shapes and bakes at whole-pixel raster sizes
+        // (`canvas::text_width`'s rounding), so a drag mints a glyph atlas
+        // per pixel crossed, not per frame, and `AxisCache` below carries
+        // the scale in its key beside the answers it caches.
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
         let title_h = 44.0 * fit;
         let label_h = 20.0 * fit;
         let settings_h = 30.0 * fit;
@@ -2115,6 +2128,28 @@ mod tests {
             "the settings caption reads at {}",
             11.0 * fit_min
         );
+    }
+
+    #[test]
+    fn the_face_grows_with_its_window_past_the_design_canvas() {
+        // The tuner's law: `fit` is a scale, not a cap. The minimum window
+        // sits at the readability floor, the design canvas at exactly 1.0,
+        // and a doubled window doubles the type instead of drowning it in
+        // margin — a clamp at 1.0 was the old bug this pins shut.
+        let bands = dsp::Mode::G7.bands();
+        let Layout { fit, .. } = Layout::new(crate::MIN_SIZE.width, crate::MIN_SIZE.height, bands);
+        assert!(
+            (fit - 0.85).abs() < 1e-3,
+            "the minimum window scales the face to its readability floor, not {fit}"
+        );
+        let Layout { fit, .. } = Layout::new(DESIGN_W, DESIGN_H, bands);
+        assert_eq!(fit, 1.0);
+        let Layout { fit, .. } = Layout::new(2.0 * DESIGN_W, 2.0 * DESIGN_H, bands);
+        assert_eq!(fit, 2.0, "a doubled window doubles the drawing");
+        // Fonts ride it: the body numeral sets at whole 24 px there, which
+        // is also what the engine's cache bakes — one atlas, not a new one
+        // per frame of the drag.
+        assert_eq!(NUMERAL_SIZE * fit, 24.0);
     }
 
     /// Walk the stack the one way its own doc asks for: read the tip, run it —
