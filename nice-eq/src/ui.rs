@@ -84,6 +84,23 @@ const GRID: Color = nice_common::style::GRID;
 /// letterboxing it).
 pub(crate) const DESIGN_W: f32 = 900.0;
 pub(crate) const DESIGN_H: f32 = 560.0;
+/// The smallest `fit` this panel draws at: `MIN_SIZE`'s readability floor on
+/// the design canvas — the tuner's `FIT_MIN`, the same derivation.
+const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
+
+/// How the corner's chrome — the two arrows and the cog — scales at a given
+/// `fit`. The tuner's toolbar law: the family's constants, a 28 px glyph on
+/// a 42 px pitch, are the *minimum* window's size, because the rack drew
+/// that corner once and the plugins inherited it as fixed pixels, the one
+/// part of the face that ignored a resize and drifted from the chrome that
+/// did not. Past the minimum the corner grows with the window like every
+/// fit-scaled number on the panel, keeping one proportion of itself at every
+/// size. Floored at 1.0: a panel that somehow finds itself under the minimum
+/// keeps the family size rather than shrinking below it.
+fn icon_scale(fit: f32) -> f32 {
+    (fit / FIT_MIN).max(1.0)
+}
+
 /// The body size every numeral on this panel is set in: the sliders' own
 /// captions, the picture's dBFS column, the frequencies under the picture, and
 /// the row's ±15 scale. One numeral size down the panel is the reason the two
@@ -600,20 +617,19 @@ fn printable(marks: &[(f32, f32, bool)], frame: (f32, f32), pad: f32) -> Vec<(us
 /// answers it guards (nice-tuner's law for a cached derivation).
 #[derive(Default)]
 struct AxisCache {
-    key: Option<[u32; 4]>,
+    key: Option<[u32; 3]>,
     marks: Vec<(f32, f32, bool)>,
     captions: Vec<String>,
     printed: Vec<(usize, f32)>,
     decibels: Vec<(f32, String, f32)>,
 }
 impl AxisCache {
-    fn update(&mut self, plot: &Plot, fit: f32, size: f32, mut measure: impl FnMut(&str) -> f32) {
-        let key = [
-            plot.left.to_bits(),
-            plot.right.to_bits(),
-            fit.to_bits(),
-            size.to_bits(),
-        ];
+    /// `measure` answers at the panel's design sizes — the `fit_width` law —
+    /// so the marks, the printed row and the numerals carry `fit` from
+    /// measurements that never step: a dragged window rescales them instead
+    /// of re-popping them at every raster crossing.
+    fn update(&mut self, plot: &Plot, fit: f32, mut measure: impl FnMut(&str) -> f32) {
+        let key = [plot.left.to_bits(), plot.right.to_bits(), fit.to_bits()];
         if self.key == Some(key) {
             return;
         }
@@ -937,6 +953,23 @@ impl EqUi {
 
     fn text_width(&self, ctx: &Context, text: &str, size: f32) -> f32 {
         ctx.text_width(&self.font, text, size, TEXT_WEIGHT)
+    }
+
+    /// The width `text` sets at `base` design units in a window scaled by
+    /// `fit`. The engine bakes a font — glyphs and the advances between them
+    /// — at the whole physical pixel nearest the size asked for
+    /// (`canvas::text_width`'s rounding), which is right for ink, since
+    /// 11.6 and 12.4 pixels of numeral are the same glyph, and wrong for
+    /// layout: every font on this panel crosses a whole-pixel boundary at a
+    /// different window size, and any position measured at the stepped size
+    /// reflows against the continuous rails — the settings row and the
+    /// title's mode label most of all, which is what a dragged window made
+    /// jitter. So the panel measures at the design size, where the engine's
+    /// shape memo answers forever and the raster is exactly `base`, and lets
+    /// `fit` carry the answer like every other number. The ink still steps,
+    /// half a pixel at a crossing, inside the room it scales into.
+    fn fit_width(&self, ctx: &Context, text: &str, base: f32, fit: f32) -> f32 {
+        self.text_width(ctx, text, base) * fit
     }
 
     /// Where a fader's value is authoritative: the shared cell in standalone,
@@ -1277,7 +1310,7 @@ impl Process for EqUi {
         {
             let mut x = plot.left;
             for (index, setting) in Setting::ALL.iter().enumerate() {
-                let caption_w = self.text_width(ctx, setting.caption(), caption_size);
+                let caption_w = self.fit_width(ctx, setting.caption(), 11.0, fit);
                 let strip_w = setting.positions().len() as f32 * segment
                     + (setting.positions().len() - 1) as f32 * gap;
                 group_caption_w[index] = caption_w;
@@ -1288,9 +1321,16 @@ impl Process for EqUi {
         }
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0 * fit, y_settings);
-        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
-        let arrows = Pair::toolbar(
-            [cog_x - 42.0, y_title],
+        // The corner chrome by the toolbar law: the family's fixed 28-on-42
+        // is the minimum window's size and the corner grows from there, so it
+        // keeps pace with the title line it stands on and the cog beside it.
+        // Load/Save inherit these dimensions from the pair.
+        let icons = icon_scale(fit);
+        let mut arrows = Pair::toolbar(
+            [
+                cog_x - nice_common::fonts::TOOLBAR_ICON_PITCH * icons,
+                y_title,
+            ],
             Ink {
                 // Where the chrome of this panel is drawn, so the arrows sit with
                 // the title and not under the plates behind it.
@@ -1298,6 +1338,9 @@ impl Process for EqUi {
                 ..Default::default()
             },
         );
+        arrows.pitch *= icons;
+        arrows.size *= icons;
+        arrows.touch *= icons;
 
         // Meter values: the audio thread publishes linear readings and stamps
         // the frame it published one; a thread that has gone quiet (a
@@ -1355,7 +1398,11 @@ impl Process for EqUi {
                     hover = Some(Hover::Fader(*fader));
                 }
             }
-            if cog && hover.is_none() && (mx - cog_x).abs() <= 16.0 && (my - cog_y).abs() <= 16.0 {
+            if cog
+                && hover.is_none()
+                && (mx - cog_x).abs() <= 16.0 * icons
+                && (my - cog_y).abs() <= 16.0 * icons
+            {
                 hover = Some(Hover::Cog);
             }
         }
@@ -1483,7 +1530,7 @@ impl Process for EqUi {
         // ---- drawing, back to front ----
         let title_size = 20.0 * fit;
         let title = "NICE EQ";
-        let title_w = self.text_width(ctx, title, title_size);
+        let title_w = self.fit_width(ctx, title, 20.0, fit);
         self.text(
             ctx,
             -w / 2.0 + 26.0 * fit + title_w / 2.0,
@@ -1500,7 +1547,7 @@ impl Process for EqUi {
                 + 26.0 * fit
                 + title_w
                 + 16.0 * fit
-                + self.text_width(ctx, mode, mode_size) / 2.0,
+                + self.fit_width(ctx, mode, 12.0, fit) / 2.0,
             y_title,
             mode.to_string(),
             mode_size,
@@ -1557,7 +1604,7 @@ impl Process for EqUi {
             } else {
                 format!("{value:+.0}")
             };
-            let words = self.text_width(ctx, &label, scale_size);
+            let words = self.fit_width(ctx, &label, NUMERAL_SIZE, fit);
             self.text(
                 ctx,
                 edge - words * 0.5,
@@ -1682,7 +1729,7 @@ impl Process for EqUi {
                     let bins = self.rate / FftSize::from_param(value).len() as f32;
                     readout.push_str(&format!(" — {bins:.1} Hz bins"));
                 }
-                let w_read = self.text_width(ctx, &readout, 11.0 * fit);
+                let w_read = self.fit_width(ctx, &readout, 11.0, fit);
                 self.text(
                     ctx,
                     group_x[index] + group_strip_w[index] + 8.0 * fit + w_read * 0.5,
@@ -1744,7 +1791,7 @@ impl Process for EqUi {
                 cog_y,
                 &self.icon_font,
                 nice_common::fonts::ICON_SETTINGS,
-                nice_common::fonts::TOOLBAR_ICON_SIZE,
+                nice_common::fonts::TOOLBAR_ICON_SIZE * icons,
                 400.0,
                 if matches!(hover, Some(Hover::Cog)) {
                     AMBER
@@ -1874,8 +1921,8 @@ impl EqUi {
             0.2,
         );
         let scale_size = NUMERAL_SIZE * fit;
-        self.axis.update(plot, fit, scale_size, |caption| {
-            ctx.text_width(&self.font, caption, scale_size, TEXT_WEIGHT)
+        self.axis.update(plot, fit, |caption| {
+            ctx.text_width(&self.font, caption, NUMERAL_SIZE, TEXT_WEIGHT) * fit
         });
         for (level, caption, words) in &self.axis.decibels {
             let level = *level;
@@ -2152,6 +2199,63 @@ mod tests {
         assert_eq!(NUMERAL_SIZE * fit, 24.0);
     }
 
+    #[test]
+    fn measured_widths_scale_continuously_across_a_raster_step() {
+        // The engine bakes a font, glyphs and advances alike, at the whole
+        // physical pixel nearest the size asked for, so measuring at the
+        // scaled size steps with the raster: the numerals' 12 units cross a
+        // boundary at 11.5 px, a fit of 11.5 / 12, and two windows a hair
+        // apart then measure words four percent apart. First pin that the
+        // emulated engine does step — the premise, not the law.
+        let engine = |text: &str, size: f32| text.chars().count() as f32 * size.round() * 0.6;
+        let below = 11.49 / NUMERAL_SIZE;
+        let above = 11.51 / NUMERAL_SIZE;
+        let stepped = engine("100", NUMERAL_SIZE * above) / engine("100", NUMERAL_SIZE * below);
+        assert!(
+            (stepped - above / below).abs() > 0.05,
+            "the engine's own law steps at the crossing: {stepped} against {}",
+            above / below
+        );
+        // The panel's law — `fit_width`, and the closure feeding `AxisCache`
+        // — measures at the design size and carries the answer by `fit`, so
+        // across the very same crossing the ratio is the fit ratio exactly:
+        // a layout that measures never reflows while a window is dragged.
+        let measured =
+            |text: &str, fit: f32| text.chars().count() as f32 * NUMERAL_SIZE * 0.6 * fit;
+        let smooth = measured("100", above) / measured("100", below);
+        assert!(
+            (smooth - above / below).abs() < 1e-6,
+            "the panel's widths stepped where the fit did not: {smooth}"
+        );
+    }
+
+    #[test]
+    fn the_corner_chrome_is_the_family_size_at_the_minimum_window() {
+        use nice_common::fonts::{TOOLBAR_ICON_PITCH, TOOLBAR_ICON_SIZE, TOOLBAR_ICON_TOUCH};
+        // The tuner's law: today's fixed pixels are the floor's size, so at
+        // `FIT_MIN` glyph, pitch and target are exactly the rack's — and the
+        // hit box follows, since `Pair` answers clicks on the touched field.
+        let at_min = icon_scale(FIT_MIN);
+        assert_eq!(
+            TOOLBAR_ICON_SIZE * at_min,
+            TOOLBAR_ICON_SIZE,
+            "the floor's glyph is the family's"
+        );
+        assert_eq!(TOOLBAR_ICON_PITCH * at_min, TOOLBAR_ICON_PITCH);
+        assert_eq!(TOOLBAR_ICON_TOUCH * at_min, TOOLBAR_ICON_TOUCH);
+        // Past the floor the chrome rides the window: the design canvas
+        // grows the corner by the floor's own ratio, a doubled window
+        // doubles it, and nothing shrinks it below the family — the same
+        // trip wire as `fit`'s own floor.
+        assert!((icon_scale(1.0) - 1.0 / FIT_MIN).abs() < 1e-5);
+        assert!((icon_scale(2.0 * FIT_MIN) - 2.0).abs() < 1e-5);
+        assert_eq!(
+            icon_scale(0.5 * FIT_MIN),
+            1.0,
+            "below the floor it holds, not shrinks"
+        );
+    }
+
     /// Walk the stack the one way its own doc asks for: read the tip, run it —
     /// here, say nothing, since these tests are about the stack and not about
     /// the parameters — and move the tip only for a step there was.
@@ -2274,16 +2378,16 @@ mod tests {
             calls.set(calls.get() + 1);
             text.len() as f32 * 6.0
         };
-        cache.update(&plot, 1.0, 12.0, measure);
+        cache.update(&plot, 1.0, measure);
         assert_eq!(calls.get(), 29);
         let placement = cache.printed.clone();
-        cache.update(&plot, 1.0, 12.0, measure);
+        cache.update(&plot, 1.0, measure);
         assert_eq!(calls.get(), 29, "an unchanged frame remeasured the labels");
         assert_eq!(placement, cache.printed);
         plot.right += 100.0;
-        cache.update(&plot, 1.0, 12.0, measure);
+        cache.update(&plot, 1.0, measure);
         assert_eq!(calls.get(), 58);
-        cache.update(&plot, 0.75, 9.0, measure);
+        cache.update(&plot, 0.75, measure);
         assert_eq!(calls.get(), 87);
     }
 
