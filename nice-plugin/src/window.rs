@@ -641,12 +641,12 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         let lock = (hint.preserve_aspect_ratio
             && hint.aspect_ratio_width > 0
             && hint.aspect_ratio_height > 0)
-        .then(|| {
-            (
-                f64::from(hint.aspect_ratio_width) / f64::from(hint.aspect_ratio_height),
-                [f64::from(minimum.width), f64::from(minimum.height)],
-            )
-        });
+            .then(|| {
+                (
+                    f64::from(hint.aspect_ratio_width) / f64::from(hint.aspect_ratio_height),
+                    [f64::from(minimum.width), f64::from(minimum.height)],
+                )
+            });
         let _ = macos_metal_view::set_drag_aspect(&self.window.platform_handle(), lock);
     }
 
@@ -975,8 +975,10 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         // A native border drag owns the pointer even if Baseview delivers a
         // move to the child view. Wait for a move after AppKit releases it.
         #[cfg(target_os = "macos")]
-        if matches!(event, baseview::Event::Mouse(baseview::MouseEvent::CursorMoved { .. }))
-            && macos_metal_view::in_live_resize(&self.window.platform_handle())
+        if matches!(
+            event,
+            baseview::Event::Mouse(baseview::MouseEvent::CursorMoved { .. })
+        ) && macos_metal_view::in_live_resize(&self.window.platform_handle())
         {
             return EventStatus::Captured;
         }
@@ -1341,7 +1343,10 @@ impl<U: frost::Process + 'static> FrameDriver<U> {
                     #[cfg(target_os = "macos")]
                     if !self.standalone {
                         let micros = (engine.embedded.last_frame_cpu_ms() * 1000.0).max(0.0) as u64;
-                        macos_metal_view::report_editor_work(&self.window.platform_handle(), micros);
+                        macos_metal_view::report_editor_work(
+                            &self.window.platform_handle(),
+                            micros,
+                        );
                     }
                     Ok(())
                 }

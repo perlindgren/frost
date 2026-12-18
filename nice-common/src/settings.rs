@@ -551,9 +551,7 @@ fn bundled_data_directory() -> Option<PathBuf> {
     std::env::var_os("NICE_STANDALONE_DATA_DIR")
         .map(PathBuf::from)
         .filter(|directory| directory.is_absolute())
-        .or_else(|| {
-            std::env::home_dir().map(|home| home.join("Library/Application Support/Nice"))
-        })
+        .or_else(|| std::env::home_dir().map(|home| home.join("Library/Application Support/Nice")))
 }
 
 #[cfg(target_os = "macos")]
@@ -577,7 +575,10 @@ fn only_our_standalone_bundle_layout_uses_app_data() {
     use std::path::Path;
     for (path, bundled) in [
         ("/Applications/nice-rack.app/Contents/MacOS/nice-rack", true),
-        ("/tmp/nice-tuner-standalone.app/Contents/MacOS/nice-tuner-standalone", true),
+        (
+            "/tmp/nice-tuner-standalone.app/Contents/MacOS/nice-tuner-standalone",
+            true,
+        ),
         ("/tmp/target/release/nice-rack", false),
         ("/Applications/Host.app/Contents/MacOS/Host", false),
     ] {

@@ -1,0 +1,20 @@
+# The one toolchain every machine that builds frost agrees on. rustfmt is
+# deterministic per version across operating systems — Mac, Windows and Linux
+# produce byte-identical output at the same version and are free to disagree at
+# different ones. Without this file each machine formats with whatever `rustup`
+# last handed it, and the pre-commit hook's `cargo fmt --all` rewrote files the
+# other machine had just committed: the same tokens, different wrapping, a
+# phantom dirty tree after every cross-machine commit. Naming the version here
+# makes rustup install and use it automatically on every `cargo` call, so the
+# formatting law is one version and one answer, wherever the call is made.
+#
+# Bumping it is a deliberate act: do it on one machine, land the version and the
+# reformat it implies in one commit, and every other machine follows on its next
+# `cargo` the moment the commit is pulled.
+[toolchain]
+channel = "1.100.1"
+# The web build is checked by the pre-push hook, so the pinned toolchain must
+# answer for its target too — named here, rustup installs it on every machine
+# with the toolchain itself, and no one meets "target may not be installed"
+# at the gate they were passing yesterday.
+targets = ["wasm32-unknown-unknown"]

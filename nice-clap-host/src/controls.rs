@@ -348,7 +348,13 @@ impl LiveSession {
             )
         });
         let minimum = gui
-            .adjust_size(&handle, GuiSize { width: 1, height: 1 })
+            .adjust_size(
+                &handle,
+                GuiSize {
+                    width: 1,
+                    height: 1,
+                },
+            )
             .and_then(|tiny| reported_minimum([tiny.width, tiny.height], [1, 1]));
         Some(EditorShape { ratio, minimum })
     }

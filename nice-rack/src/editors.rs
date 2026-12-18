@@ -916,7 +916,9 @@ impl Windows {
                             self.drag_aspects.insert(id, lock);
                         }
                         Err(error) => {
-                            trace_open(&format!("'{name}': could not set native resize ratio: {error}"));
+                            trace_open(&format!(
+                                "'{name}': could not set native resize ratio: {error}"
+                            ));
                         }
                     }
                 }

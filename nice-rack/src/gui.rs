@@ -4041,7 +4041,8 @@ impl RackUi {
             }
             // This Rack's own draw publishes separately. Pass only the child
             // delta up so the outer Rack counts each editor's work once.
-            if self.hosted && child_work > 0
+            if self.hosted
+                && child_work > 0
                 && let Some(panel) = (self.panel_window)()
             {
                 nice_common::report_editor_work(&panel, child_work);
@@ -4144,15 +4145,12 @@ impl RackUi {
                 self.timing_meters.entry(card.id).or_default().editor_paint =
                     self.windows.paint(card.id);
             }
-            self.timing_meters
-                .entry(card.id)
-                .or_default()
-                .tick(
-                    rack.timings.average_sample(card.id),
-                    dt,
-                    rack.paused(card.id.0),
-                    sample.is_some_and(|time| time.total() >= 1.0),
-                );
+            self.timing_meters.entry(card.id).or_default().tick(
+                rack.timings.average_sample(card.id),
+                dt,
+                rack.paused(card.id.0),
+                sample.is_some_and(|time| time.total() >= 1.0),
+            );
         }
         // The `IN` card wears a DSP bar as its own, fed by the head card's
         // incoming: the block's own clock says how long it spent delivering
@@ -4192,7 +4190,9 @@ impl RackUi {
             rack.timings.graph_average_sample(),
             dt,
             false,
-            rack.timings.graph_sample().is_some_and(|time| time.total() >= 1.0),
+            rack.timings
+                .graph_sample()
+                .is_some_and(|time| time.total() >= 1.0),
         );
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();

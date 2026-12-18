@@ -24,8 +24,8 @@ pub mod frame;
 
 #[cfg(target_os = "macos")]
 pub use macos_metal_view::{
-    HostedDragAspect, activate_standalone, editor_work_total, report_editor_work,
-    set_drag_aspect, window_layout,
+    HostedDragAspect, activate_standalone, editor_work_total, report_editor_work, set_drag_aspect,
+    window_layout,
 };
 /// What a panel or a rack remembers, and how a step is folded, taken back and
 /// put back again. Ungated like `meter`: the host wants it and so does every
