@@ -77,6 +77,13 @@ const MUTED: Color = nice_common::style::MUTED;
 /// its frequency axis, and — at half of it, which is all `Color` has for
 /// faintness — the minors between them.
 const GRID: Color = nice_common::style::GRID;
+/// The canvas every layout number on this panel is drawn against: the default
+/// window, the aspect the window is locked to, and the denominator of `fit`
+/// are all this one rectangle (nice-tuner's arrangement — proportions live in
+/// one place so a layout change moves the window with the drawing instead of
+/// letterboxing it).
+pub(crate) const DESIGN_W: f32 = 900.0;
+pub(crate) const DESIGN_H: f32 = 560.0;
 /// The body size every numeral on this panel is set in: the sliders' own
 /// captions, the picture's dBFS column, the frequencies under the picture, and
 /// the row's ±15 scale. One numeral size down the panel is the reason the two
@@ -671,7 +678,7 @@ impl Layout {
     /// analyser's axis, so the rail, the caption under it and the bump behind
     /// it are one claim about one frequency.
     fn new(w: f32, h: f32, bands: &[dsp::Band; BANDS]) -> Self {
-        let fit = (w / 900.0).min(h / 560.0).clamp(0.45, 1.0);
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).clamp(0.45, 1.0);
         let title_h = 44.0 * fit;
         let label_h = 20.0 * fit;
         let settings_h = 30.0 * fit;
@@ -2085,6 +2092,30 @@ impl EqUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_still_reads_at_the_smallest_window() {
+        // The minimum window is the type's floor, stated as pixels: `MIN_SIZE`
+        // is 765 of the 900 design units — a `fit` of 0.85 — where the panel's
+        // smallest numerals (`NUMERAL_SIZE`, twelve units) print at 10.2 px
+        // and its smallest words, the settings captions at eleven units, at
+        // 9.35. A smaller window would be a window full of texture, not text.
+        let fit_min = crate::MIN_SIZE.width / DESIGN_W;
+        assert!(
+            (fit_min - 0.85).abs() < 1e-3,
+            "MIN_SIZE is 765 of 900 design units"
+        );
+        assert!(
+            NUMERAL_SIZE * fit_min >= 10.0,
+            "a numeral reads at {}",
+            NUMERAL_SIZE * fit_min
+        );
+        assert!(
+            11.0 * fit_min >= 9.0,
+            "the settings caption reads at {}",
+            11.0 * fit_min
+        );
+    }
 
     /// Walk the stack the one way its own doc asks for: read the tip, run it —
     /// here, say nothing, since these tests are about the stack and not about

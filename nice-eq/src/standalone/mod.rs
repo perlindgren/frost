@@ -2,19 +2,19 @@
 pub mod control;
 #[cfg(test)]
 mod process;
-use crate::{EqPlugin, MIN_SIZE, settings::Settings};
+use crate::{EqPlugin, settings::Settings};
 use std::sync::{Arc, atomic::Ordering};
 
 pub fn run(settings: Settings) -> Result<(), String> {
     let plugin = EqPlugin::default();
     if let Some(window) = settings.window {
+        // Width remembered, height derived — the window opens on its locked
+        // ratio (see `restored_editor_size`), so the first drag has no
+        // off-ratio predecessor to correct against.
         plugin
             .shared
             .logical_size
-            .store(nice_plug::editor::dpi::LogicalSize::new(
-                window.width.max(MIN_SIZE.width),
-                window.height.max(MIN_SIZE.height),
-            ));
+            .store(crate::restored_editor_size(window.width, window.height));
         // Size rides in through `logical_size`, which baseview understands.
         // Position does not exist in baseview at all, so it queues here and
         // the window handler applies it once, or centres the window when the
