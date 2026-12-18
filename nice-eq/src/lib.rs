@@ -163,6 +163,11 @@ pub struct EqSharedState {
     /// editor.rs reads this; nice-plugin writes it through
     /// `WindowState::maximized_changed`.
     editor_maximized: AtomicBool,
+    /// The caption suffix this panel asked for last frame — the slot's
+    /// name and the news behind it — which the window layer reads through
+    /// `WindowState::title_suffix`, renames the standalone window from, and
+    /// offers to the host when a host owns the frame instead.
+    window_title: Mutex<Option<String>>,
     /// The window's top-left, as the platform last reported it. Standalone
     /// only: a window inside a host belongs to the host, position included.
     #[cfg(feature = "standalone")]
@@ -344,6 +349,15 @@ pub struct EqParams {
     /// The selected transform length.
     #[id = "size"]
     pub size: IntParam,
+
+    /// The slot this panel last saved into or loaded from — the name the
+    /// title line shows. Not a parameter no host turns: it is the plugin's
+    /// own state, written down beside the parameters by every DAW and the
+    /// rack and brought back with the session, so a reopened panel opens
+    /// knowing its own name. The standalone keeps the same name in its
+    /// settings file.
+    #[persist = "current_preset"]
+    pub current_preset: std::sync::RwLock<Option<String>>,
 }
 
 /// One fader's parameter: the label the machine prints, and the range every
@@ -392,6 +406,7 @@ impl Default for EqParams {
                 spectrum::FftSize::DEFAULT.to_param(),
                 SIZE_LABELS,
             ),
+            current_preset: std::sync::RwLock::new(None),
         }
     }
 }
@@ -487,6 +502,14 @@ pub(crate) fn seed_standalone_params(
     seed_stepped(&shared.tap, &params.tap, prefs.tap);
     seed_stepped(&shared.style, &params.style, prefs.style);
     seed_stepped(&shared.size, &params.size, prefs.fft_size);
+    // The preset's name is state rather than a control: nothing to seed in
+    // the cells, only the name for the header to show.
+    if let Some(name) = prefs.current_preset.clone() {
+        *params
+            .current_preset
+            .write()
+            .expect("Poisoned RwLock on write") = Some(name);
+    }
 }
 
 impl Default for EqPlugin {
@@ -511,6 +534,7 @@ impl Default for EqPlugin {
             scale_factor: AtomicCell::new(1.0),
             open: AtomicBool::new(false),
             editor_maximized: AtomicBool::new(false),
+            window_title: Mutex::new(None),
             #[cfg(feature = "standalone")]
             window_pos: Mutex::new(None),
             #[cfg(feature = "standalone")]
@@ -996,6 +1020,7 @@ mod tests {
                 tap: Some(-4),
                 style: Some(1),
                 fft_size: Some(99),
+                current_preset: Some("warm".into()),
             },
         );
         let controls = shared.controls();
@@ -1008,5 +1033,11 @@ mod tests {
         assert_eq!(view.scope, dsp::Scope::All);
         assert_eq!(view.tap, dsp::Tap::In);
         assert_eq!(view.size, spectrum::FftSize::S32768);
+        // The slot's name seeds with the rest: a reopened app wakes knowing
+        // what it was called.
+        assert_eq!(
+            plugin.params.current_preset.read().unwrap().as_deref(),
+            Some("warm")
+        );
     }
 }

@@ -135,6 +135,19 @@ const RULER_DB: [f32; 5] = [-12.0, -6.0, 0.0, 6.0, 12.0];
 /// is a band of the ladder, the rest is the box's own level.
 const COLUMNS: usize = BANDS + 1;
 
+/// The ids the host sees the seven faders under. The same strings name the
+/// faders in a saved preset's picture, so a preset's `band_1600` and an
+/// automation lane's `band_1600` can only ever mean one thing.
+const BAND_IDS: [&str; BANDS] = [
+    "band_100",
+    "band_200",
+    "band_400",
+    "band_800",
+    "band_1600",
+    "band_3200",
+    "band_6400",
+];
+
 /// Which column is which control. The bands are positions in the ladder so the
 /// labels come from the ladder itself; a second mode with different frequencies
 /// therefore renames its own faders without this file being told.
@@ -189,6 +202,16 @@ impl Fader {
             Fader::Out => "Output level after the seven bands — double-click for zero",
         }
     }
+
+    /// The id the host sees this fader under — and so does a saved
+    /// preset, which spells its picture the way an automation lane
+    /// spells its moves.
+    fn id(self) -> &'static str {
+        match self {
+            Fader::Out => "gain_db",
+            Fader::Band(index) => BAND_IDS[index],
+        }
+    }
 }
 
 /// What the panel prints for a frequency: the way the machine prints it on its
@@ -232,6 +255,17 @@ impl Setting {
             Setting::Tap => "SOURCE",
             Setting::Style => "VIEW",
             Setting::Size => "WINDOW",
+        }
+    }
+
+    /// The id the host sees this switch under, and a preset its picture.
+    fn id(self) -> &'static str {
+        match self {
+            Setting::Mode => "mode",
+            Setting::Scope => "scope",
+            Setting::Tap => "tap",
+            Setting::Style => "style",
+            Setting::Size => "size",
         }
     }
 
@@ -869,6 +903,23 @@ pub struct EqUi {
     /// is the whole of what keeps an undo from recording itself and then
     /// offering the undo of the undo as a step.
     replaying: bool,
+    /// The two preset icons, their lists and the name field. The whole
+    /// behaviour is the shared module's (see nice-common's presets docs),
+    /// and this panel only hands it the picture and, on a save, its
+    /// emptied undo stack.
+    saver: nice_common::presets::Saver,
+    save_hot: bool,
+    load_hot: bool,
+    /// A/B against the picture the panel last kept: Space walks out to it
+    /// and home, Escape and Enter belong to the away leg — nice-common's
+    /// presets docs own the whole behaviour.
+    compare: nice_common::presets::Compare,
+    was_space: bool,
+    /// The preset flow's news for the caption — `Saved preset X` and its
+    /// two siblings. The standalone's amber line hears the same words
+    /// through [`Self::set_status`]; undo's own news keeps writing that
+    /// line directly, because the caption speaks presets, not keystrokes.
+    status: Option<String>,
     #[cfg(feature = "standalone")]
     settings_page: bool,
     #[cfg(feature = "standalone")]
@@ -912,6 +963,12 @@ impl EqUi {
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
+            saver: nice_common::presets::Saver::new("nice-eq-presets.ron"),
+            save_hot: false,
+            load_hot: false,
+            compare: nice_common::presets::Compare::default(),
+            was_space: false,
+            status: None,
             #[cfg(feature = "standalone")]
             settings_page: false,
             #[cfg(feature = "standalone")]
@@ -1000,13 +1057,15 @@ impl EqUi {
     /// down as: the one the pointer asked for may never have existed on the
     /// rail, and a step holding it would move the rail somewhere the parameter
     /// cannot go.
-    fn write_fader(&self, params: &EqParams, fader: Fader, value: f32) -> f32 {
+    fn write_fader(&mut self, params: &EqParams, fader: Fader, value: f32) -> f32 {
+        self.maybe_depart(params);
         controls::write(self.context.as_ref(), fader.param(params), value, |value| {
             fader.cell(&self.shared).store(value)
         })
     }
 
     fn set_fader(&mut self, params: &EqParams, fader: Fader, value: f32) {
+        self.maybe_depart(params);
         let from = self.fader_value(params, fader);
         let to = controls::set(self.context.as_ref(), fader.param(params), value, |value| {
             fader.cell(&self.shared).store(value)
@@ -1093,6 +1152,7 @@ impl EqUi {
     /// parameter's own range so a stale cell or a hand-edited file cannot put
     /// the analyser in a position it does not have.
     fn set_setting(&mut self, params: &EqParams, setting: Setting, position: i32) {
+        self.maybe_depart(params);
         let from = self.setting_value(params, setting);
         let to = controls::set(
             self.context.as_ref(),
@@ -1102,6 +1162,167 @@ impl EqUi {
         );
         self.record(Step::Switch { setting, from, to });
         self.save_preferences();
+    }
+
+    /// The panel's whole picture, in the vocabulary a preset is written
+    /// in: every fader at its plain value and every switch at its
+    /// position, each under the id the host sees — and `apply_picture`
+    /// below is the same vocabulary read back.
+    fn capture_picture(&self, params: &EqParams) -> nice_common::presets::Values {
+        let mut values: nice_common::presets::Values = Fader::ALL
+            .iter()
+            .map(|fader| {
+                (
+                    fader.id().to_owned(),
+                    self.fader_value(params, *fader) as f64,
+                )
+            })
+            .collect();
+        values.extend(Setting::ALL.iter().map(|setting| {
+            (
+                setting.id().to_owned(),
+                self.setting_value(params, *setting) as f64,
+            )
+        }));
+        values
+    }
+
+    /// What the load list's `Default` row means on this face: every
+    /// control at the place it starts from. The equaliser has one face —
+    /// no second machine whose switches a reset must leave alone — so the
+    /// born picture is simply a fresh plugin's: a flat ladder, a unity
+    /// trim, and the analyser on the selected window only.
+    fn default_picture() -> nice_common::presets::Values {
+        let born = EqParams::default();
+        Fader::ALL
+            .iter()
+            .map(|fader| (fader.id().to_owned(), fader.param(&born).value() as f64))
+            .chain(
+                Setting::ALL
+                    .iter()
+                    .map(|setting| (setting.id().to_owned(), setting.param(&born).value() as f64)),
+            )
+            .collect()
+    }
+
+    fn load_default(&mut self, params: &EqParams) {
+        let picture = Self::default_picture();
+        self.apply_picture(params, &picture);
+    }
+
+    /// What the `Default` row is worth to the player, in the few words a
+    /// news line has room for. On this face the defaults are exactly how
+    /// the machine was built, which is the honest thing to answer a reset
+    /// with.
+    fn default_tidings(&self) -> String {
+        "As this machine was built".to_owned()
+    }
+
+    /// Write a whole picture in one go — a load, or either leg of the A/B
+    /// comparison. Every control travels the same door an operator edit
+    /// uses, so the host hears each parameter move; the panel records no
+    /// undo steps for a jump across the whole board and saves its
+    /// preferences once, at the end. Ids it does not own it leaves alone.
+    fn apply_picture(&mut self, params: &EqParams, values: &nice_common::presets::Values) {
+        self.replaying = true;
+        for (id, value) in values {
+            if let Some(fader) = Fader::ALL.iter().find(|fader| fader.id() == id) {
+                controls::set(
+                    self.context.as_ref(),
+                    fader.param(params),
+                    *value as f32,
+                    |value| fader.cell(&self.shared).store(value),
+                );
+            } else if let Some(setting) = Setting::ALL.iter().find(|setting| setting.id() == id) {
+                controls::set(
+                    self.context.as_ref(),
+                    setting.param(params),
+                    *value as i32,
+                    |value| setting.cell(&self.shared).store(value),
+                );
+            }
+        }
+        self.replaying = false;
+        self.save_preferences();
+    }
+
+    /// The comparison's memory is the picture the panel gave up, and an
+    /// edit is one of the two ways a panel gives one up: the first touch
+    /// after a settle writes down the untouched picture it is walking
+    /// away from, before that touch lands. Later touches in the same
+    /// excursion say nothing — the picture given up was the one the first
+    /// touch left — and while a remembered picture is being shown an edit
+    /// belongs to that picture, which the comparison keeps on its own
+    /// side of the step.
+    fn maybe_depart(&mut self, params: &EqParams) {
+        if self.replaying || self.compare.anchored() {
+            return;
+        }
+        let abandoned = self.stored_preset(params);
+        let values = self.capture_picture(params);
+        self.compare.replaced(abandoned, values);
+    }
+
+    /// The slot name the plugin's state carries: a DAW or the rack
+    /// restored it with the session, the standalone seeded it from the
+    /// settings file. `None` until the first save or load — the panel
+    /// belongs to no slot.
+    fn stored_preset(&self, params: &EqParams) -> Option<String> {
+        match params.current_preset.read() {
+            Ok(name) => name.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Say which slot this picture is kept under, where the host can
+    /// save it.
+    fn store_preset(&self, params: &EqParams, name: Option<String>) {
+        match params.current_preset.write() {
+            Ok(mut slot) => *slot = name,
+            Err(poisoned) => *poisoned.into_inner() = name,
+        }
+    }
+
+    /// The preset flow's news: to the caption on every build, and to the
+    /// standalone's amber line too.
+    fn set_status(&mut self, news: Option<String>) {
+        #[cfg(feature = "standalone")]
+        {
+            self.message = news.clone().unwrap_or_default();
+        }
+        self.status = news;
+    }
+
+    /// The caption this panel would like, preset first and news behind
+    /// it: `Bright Lift`, or `Bright Lift - Saved preset Bright Lift`,
+    /// with a picture belonging to no slot under the module's live word —
+    /// the family rule nice-echo keeps. `nice-plugin` reads it back
+    /// through the window state's `title_suffix` (see `editor.rs`),
+    /// renames the standalone's window from it, and offers the same words
+    /// to a host that owns the frame instead.
+    fn caption(&self) -> String {
+        let name = self
+            .params
+            .as_ref()
+            .and_then(|params| self.stored_preset(params.as_ref()))
+            .unwrap_or_else(|| nice_common::presets::LIVE.to_owned());
+        match &self.status {
+            None => name,
+            Some(news) => {
+                let news: String = news.chars().take(75).collect();
+                format!("{name} - {news}")
+            }
+        }
+    }
+
+    /// Say this panel's caption out loud, by leaving it where the window
+    /// layer reads it.
+    fn state_caption(&self) {
+        let suffix = self.caption();
+        let mut title = self.shared.window_title.lock().unwrap();
+        if title.as_deref() != Some(suffix.as_str()) {
+            *title = Some(suffix);
+        }
     }
 
     /// The next (or, with `step` of `-1`, previous) position of a switch,
@@ -1128,6 +1349,9 @@ impl EqUi {
             settings.tap = Some(shared.tap.load());
             settings.style = Some(shared.style.load());
             settings.fft_size = Some(shared.size.load());
+            if let Some(params) = self.params.as_ref() {
+                settings.current_preset = self.stored_preset(params);
+            }
             if let Err(error) = settings.save() {
                 self.message = error;
             }
@@ -1241,7 +1465,7 @@ pub fn static_scene() -> Scene {
 }
 
 impl Process for EqUi {
-    fn process(&mut self, ctx: &mut Context, _dt: f32) {
+    fn process(&mut self, ctx: &mut Context, dt: f32) {
         // A refusal from the audio owner arrives in a slot the panel wrote
         // nothing to; it belongs to the view until the view shows it.
         #[cfg(feature = "standalone")]
@@ -1267,10 +1491,18 @@ impl Process for EqUi {
         };
         // One step, if the operator asked for one — by the chord the window
         // heard on its event stream, or by a click on the arrows at the panel's
-        // corner.
+        // corner. A preset list, a name field or an A/B step owns the panel
+        // outright: a chord spent there would spend a step of the stack the
+        // excursion promised to leave untouched — and the name field owns its
+        // keystrokes, chords included.
         // It runs here, above everything the frame reads, so the picture drawn
         // below is the picture after the walk. Requests are handled in event order.
-        let ask = self.chords.take();
+        let ask = if self.saver.active() || self.compare.comparing() {
+            self.chords.clear();
+            None
+        } else {
+            self.chords.take()
+        };
         let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
@@ -1352,8 +1584,15 @@ impl Process for EqUi {
             .tick(&mut self.input_meter, &mut self.output_meter, now);
 
         // Pointer bookkeeping: an edge on press, a delta against the same
-        // frame's position for drags, hover straight from containment.
-        let mouse = ctx.mouse_position();
+        // frame's position for drags, hover straight from containment. The
+        // preset list and its name field hold the panel exactly as a popup
+        // would: nothing behind them answers a press. The module reads the
+        // pointer itself from the context, so its own flows keep running.
+        let mouse = if self.saver.active() {
+            None
+        } else {
+            ctx.mouse_position()
+        };
         let down = self
             .replay_pointer
             .down(ctx.mouse_button_down(frost::MouseButton::Left));
@@ -1373,6 +1612,75 @@ impl Process for EqUi {
             // through the same door the chord uses.
             self.chords.note(direction);
         }
+
+        // The icons answer next: the disk only while there is work to keep,
+        // the folder always — there is always a picture to come back to. Both
+        // open the module's list, and the module runs everything after that
+        // — the naming, the file, the contract. The pointer is already
+        // suppressed while a list is up, so this cannot fire into itself.
+        if pressed
+            && self.history.can_undo()
+            && let Some(at) = mouse
+            && nice_common::presets::Saver::save_hit(&arrows, at)
+        {
+            self.saver.open();
+        } else if pressed
+            && let Some(at) = mouse
+            && nice_common::presets::Saver::load_hit(&arrows, at)
+        {
+            self.saver.open_load();
+        }
+
+        // The A/B comparison. Space walks between the live picture and the
+        // one the panel last kept — by a save, a load, or the first touch
+        // after a settle; Escape, while away, returns to the live one; Enter
+        // settles the shown one down as current, with a load's contract: the
+        // undo stack goes with the road travelled. None of the three belongs
+        // to the panel while a list or a name field is up, or while a drag is
+        // on its way — and a space typed into a half-named preset belongs to
+        // the name, not to the comparison.
+        let space = ctx.key_down(frost::KeyCode::Space);
+        if !self.saver.active() && self.drag.is_none() {
+            if space && !self.was_space {
+                let live = self.capture_picture(&params);
+                let name = self.stored_preset(&params);
+                // The memory's payload can only be this panel's own tongue:
+                // a snapshot written through this same door was numbers.
+                if let Some(nice_common::presets::Payload::Values(values)) =
+                    self.compare.toggle(name, live)
+                {
+                    self.apply_picture(&params, &values);
+                }
+            } else if ctx.key_down(frost::KeyCode::Enter) && self.compare.comparing() {
+                // Enter on a remembered picture: it becomes the current one,
+                // under its own name, and the comparison settles — the load's
+                // contract, discharged the load's way.
+                if let Some(name) = self.compare.commit() {
+                    self.store_preset(&params, name.clone());
+                    self.history = History::default();
+                    self.set_status(name.as_ref().map(|name| format!("Selected preset {name}")));
+                }
+            } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
+                // Escape is a way back, not a way out: the current picture
+                // goes on the controls and the memory stays for the next
+                // step, carrying whatever was edited while it was shown.
+                let live = self.capture_picture(&params);
+                if let Some(nice_common::presets::Payload::Values(values)) =
+                    self.compare.escape(live)
+                {
+                    self.apply_picture(&params, &values);
+                }
+            }
+        }
+        self.was_space = space;
+
+        // The two icons hear the pointer too — the disk only while there is
+        // work to keep, which is also the way it is painted.
+        self.save_hot = self.history.can_undo()
+            && !self.saver.active()
+            && mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
+        self.load_hot = !self.saver.active()
+            && mouse.is_some_and(|at| nice_common::presets::Saver::load_hit(&arrows, at));
 
         let mut hover = None;
         if let Some([mx, my]) = mouse {
@@ -1541,17 +1849,33 @@ impl Process for EqUi {
         );
         let mode = ladder.label();
         let mode_size = 12.0 * fit;
+        let mode_w = self.fit_width(ctx, mode, 12.0, fit);
         self.text(
             ctx,
-            -w / 2.0
-                + 26.0 * fit
-                + title_w
-                + 16.0 * fit
-                + self.fit_width(ctx, mode, 12.0, fit) / 2.0,
+            -w / 2.0 + 26.0 * fit + title_w + 16.0 * fit + mode_w / 2.0,
             y_title,
             mode.to_string(),
             mode_size,
             MUTED,
+        );
+        // The slot this picture wears, ending flush with the load icon's
+        // margin — the boundary the eye measures the corner against — and
+        // while comparing, both names with the side not on the controls
+        // dimmed. What cannot fit between the mode label and the icons
+        // ends in dots (nice-common's `draw_name`).
+        nice_common::presets::draw_name(
+            ctx,
+            &self.font,
+            -w / 2.0 + 26.0 * fit + title_w + 16.0 * fit + mode_w + 16.0 * fit,
+            arrows.at[0] - 2.0 * arrows.pitch - 14.0 * icons,
+            y_title,
+            1.0,
+            12.0 * fit,
+            &self
+                .stored_preset(&params)
+                .unwrap_or_else(|| nice_common::presets::LIVE.to_owned()),
+            self.compare.sides(),
+            self.compare.showing_b(),
         );
 
         // The scale of the row: the marks a fader's travel has, drawn beside
@@ -1807,8 +2131,90 @@ impl Process for EqUi {
         // so that a player who dragged a rail too far has a thing to point at.
         // They stand on the title's line at the panel's right corner; they are
         // painted here, after everything, so no plate can come over them.
-        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
+
+        // The save chrome, last of all so its list and its name field stand
+        // over every control on the panel. The picture is read on the frames
+        // the save is on offer; a save writes it away, and the panel then
+        // discharges the module's contract itself: the kept picture ends the
+        // road taken to it, so the undo stack goes with it and the icon
+        // darkens with the emptied stack. The current slot lives in the
+        // plugin's state — a DAW or the rack saves it with the parameters,
+        // the standalone with the settings — and the lists read it back from
+        // there, so a restored panel opens knowing its own name.
+        self.saver.remember(self.stored_preset(&params));
+        let picture = if self.saver.active() {
+            self.capture_picture(&params)
+        } else {
+            Vec::new()
+        };
+        let outcome = self.saver.chrome(
+            ctx,
+            &self.font,
+            &self.icon_font,
+            [w, h],
+            fit,
+            &arrows,
+            self.history.can_undo(),
+            self.save_hot,
+            self.load_hot,
+            pressed,
+            dt,
+            move || nice_common::presets::Payload::Values(picture),
+        );
+        match outcome {
+            Some(nice_common::presets::Outcome::Saved { name }) => {
+                // The contract, discharged by the panel: the picture is
+                // kept, the road to it is behind the player — and it is the
+                // B side for the next spacebar.
+                self.history = History::default();
+                self.store_preset(&params, Some(name.clone()));
+                // The picture just saved IS the current one: nothing was
+                // given up, so there is nothing to remember — the panel
+                // settles, and the first edit after this starts the memory.
+                self.compare.settled();
+                self.set_status(Some(format!("Saved preset {name}")));
+            }
+            Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
+                // A load is a save read backwards; the Default row carries
+                // neither name nor numbers, and the panel's own default
+                // picture answers — as it answers any picture this panel
+                // cannot wear, a document among its numbers being the one
+                // case. The picture this load displaces is the one the space
+                // bar will recall: read it while the controls still hold it.
+                let displaced_name = self.stored_preset(&params);
+                let displaced = self.capture_picture(&params);
+                let worn = match &payload {
+                    nice_common::presets::Payload::Values(values) if !values.is_empty() => {
+                        Some(values)
+                    }
+                    _ => None,
+                };
+                match worn {
+                    Some(values) => self.apply_picture(&params, values),
+                    None => self.load_default(&params),
+                }
+                self.history = History::default();
+                let stored = name
+                    .clone()
+                    .filter(|_| worn.is_some())
+                    .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
+                self.store_preset(&params, Some(stored));
+                self.compare.replaced(displaced_name, displaced);
+                let news = match (worn, &name) {
+                    (Some(_), Some(name)) => Some(format!("Loaded preset {name}")),
+                    // The name row reads `Default` by then, so what the news
+                    // adds is what that word turns out to mean here.
+                    _ => Some(self.default_tidings()),
+                };
+                self.set_status(news);
+            }
+            None => {}
+        }
+
+        // The caption says this frame's slot and news; the window layer
+        // renames the standalone from it and offers it to the host.
+        self.state_caption();
 
         // The app's one line of news, and its two counters: the things a host
         // would otherwise be the player's only channel for. The feed counter is
@@ -2254,6 +2660,128 @@ mod tests {
             1.0,
             "below the floor it holds, not shrinks"
         );
+    }
+
+    #[test]
+    fn the_host_state_carries_the_current_preset_name() {
+        // The name in the title line must survive the only persistence a
+        // DAW or the rack has: the plugin's own state, fields included.
+        use nice_plug::prelude::Params;
+
+        let plugin = crate::EqPlugin::default();
+        let ui = EqUi::new(plugin.shared.clone(), Arc::from([]));
+        assert_eq!(ui.stored_preset(&plugin.params), None);
+        ui.store_preset(&plugin.params, Some("warm".into()));
+        let fields = plugin.params.serialize_fields();
+        assert_eq!(
+            fields.get("current_preset").map(String::as_str),
+            Some("\"warm\""),
+            "the name must ride in the host's state"
+        );
+
+        // And a restored instance wakes knowing its own name, as the host
+        // hands state back after deserialize_fields.
+        let again = crate::EqPlugin::default();
+        let mut restored = std::collections::BTreeMap::new();
+        restored.insert(
+            "current_preset".to_owned(),
+            fields["current_preset"].clone(),
+        );
+        again.params.deserialize_fields(&restored);
+        assert_eq!(
+            again.params.current_preset.read().unwrap().as_deref(),
+            Some("warm")
+        );
+    }
+
+    #[test]
+    fn an_applied_picture_moves_every_control_it_names() {
+        let plugin = crate::EqPlugin::default();
+        let mut ui = EqUi::new(plugin.shared.clone(), Arc::from([]));
+        let picture: nice_common::presets::Values = vec![
+            ("band_100".to_owned(), 6.0),
+            ("band_6400".to_owned(), -3.0),
+            ("gain_db".to_owned(), -4.25),
+            ("scope".to_owned(), 2.0),
+            ("size".to_owned(), 3.0),
+            ("no_such_control".to_owned(), 9.0),
+        ];
+        ui.apply_picture(&plugin.params, &picture);
+        let shared = &plugin.shared;
+        assert!((shared.band(0).load() - 6.0).abs() < 1e-6);
+        assert!((shared.band(6).load() + 3.0).abs() < 1e-6);
+        assert!((shared.gain_db.load() + 4.25).abs() < 1e-6);
+        assert_eq!(shared.scope.load(), 2);
+        assert_eq!(shared.size.load(), 3);
+        // A position the machine does not have is clamped, not trusted:
+        // the ladder has one mode today, and no preset can invent a second.
+        let beyond: nice_common::presets::Values = vec![("mode".to_owned(), 5.0)];
+        ui.apply_picture(&plugin.params, &beyond);
+        assert_eq!(shared.mode.load(), crate::dsp::Mode::G7.to_param());
+        // Ids the panel does not own are left alone, not guessed at: the
+        // untouched middle band stands where it was born.
+        let stray: nice_common::presets::Values = vec![("no_such_thing".to_owned(), 0.5)];
+        ui.apply_picture(&plugin.params, &stray);
+        assert!((shared.band(0).load() - 6.0).abs() < 1e-6);
+        assert_eq!(shared.band(3).load(), 0.0);
+    }
+
+    #[test]
+    fn the_default_picture_is_the_way_the_machine_was_born() {
+        let plugin = crate::EqPlugin::default();
+        let ui = EqUi::new(plugin.shared.clone(), Arc::from([]));
+        let born = EqUi::default_picture();
+        // A fresh equaliser and the reset offer are the same numbers: flat
+        // ladder, unity trim, the analyser on the selected window only.
+        assert_eq!(ui.capture_picture(&plugin.params), born);
+        let at = |id: &str| {
+            born.iter()
+                .find(|(name, _)| name == id)
+                .map(|(_, value)| *value)
+                .expect("the born picture names every control")
+        };
+        assert_eq!(at("band_100"), 0.0);
+        assert_eq!(at("gain_db"), 0.0);
+        assert_eq!(at("mode"), crate::dsp::Mode::G7.to_param() as f64);
+        assert_eq!(at("scope"), crate::dsp::Scope::Top.to_param() as f64);
+    }
+
+    #[test]
+    fn the_first_touch_after_a_settle_remembers_the_picture_it_leaves() {
+        let plugin = crate::EqPlugin::default();
+        let mut ui = EqUi::new(plugin.shared.clone(), Arc::from([]));
+        ui.store_preset(&plugin.params, Some("warm".into()));
+        assert!(!ui.compare.anchored(), "a fresh panel has given up nothing");
+
+        ui.set_fader(&plugin.params, Fader::Band(0), 3.0);
+        assert!(
+            ui.compare.anchored(),
+            "the first edit remembers the picture it walked away from"
+        );
+
+        // Later edits belong to the same excursion: a space steps onto the
+        // untouched picture, the first band back where it was born.
+        ui.set_fader(&plugin.params, Fader::Band(0), -2.0);
+        ui.set_setting(&plugin.params, Setting::Size, 3);
+        let live = ui.capture_picture(&plugin.params);
+        let back = ui
+            .compare
+            .toggle(Some("warm".into()), live)
+            .expect("the untouched picture is remembered");
+        let nice_common::presets::Payload::Values(back) = back else {
+            panic!("the panel remembers its own tongue");
+        };
+        let first = back
+            .iter()
+            .find(|(id, _)| id == "band_100")
+            .map(|(_, value)| *value)
+            .expect("the picture names its faders by id");
+        assert_eq!(first, 0.0);
+
+        // Enter settles it: the shown picture is the current one and the
+        // next touch starts a fresh memory.
+        assert_eq!(ui.compare.commit(), Some(Some("warm".into())));
+        assert!(!ui.compare.anchored());
     }
 
     /// Walk the stack the one way its own doc asks for: read the tip, run it —

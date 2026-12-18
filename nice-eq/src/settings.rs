@@ -32,6 +32,10 @@ pub struct EqPreferences {
     pub style: Option<i32>,
     /// The selected transform length as a position in the list: 0 is 1 k.
     pub fft_size: Option<i32>,
+    /// The slot the panel last saved into or loaded from. A name rather
+    /// than a control — but a saved move all the same, so a settings file
+    /// that carries one has been touched.
+    pub current_preset: Option<String>,
 }
 
 impl nice_common::Preferences for EqPreferences {
@@ -46,6 +50,7 @@ impl nice_common::Preferences for EqPreferences {
             && self.tap.is_none()
             && self.style.is_none()
             && self.fft_size.is_none()
+            && self.current_preset.is_none()
     }
 }
 
@@ -66,6 +71,7 @@ mod tests {
                 tap: Some(0),
                 style: Some(1),
                 fft_size: Some(3),
+                current_preset: Some("bright lift".into()),
             },
             ..Default::default()
         };
