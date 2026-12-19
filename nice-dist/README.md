@@ -1,7 +1,7 @@
 # Nice Dist
 
 Independent overdrive/distortion approximations with a Frost editor, CLAP/VST3
-exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**, **SH-1**, **CAT**, and **Nice Clone**. They are inspired by the
+exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**, **SH-1**, **CAT**, and **Clone**. They are inspired by the
 TS808, TS9, OD-1, SD-1, RAT and Klon Centaur respectively; no manufacturer
 affiliation or endorsement is claimed. The OS selector controls oversampling.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
@@ -259,7 +259,7 @@ Raw data: `measurements/block_cost_64_8x_five_models.csv`. These are local
 wall-clock measurements, not worst-case realtime guarantees. Compare models
 within this run; scheduling and machine conditions differ from earlier tables.
 
-### Nice Clone family model
+### Clone family model
 
 Nice Dist replaces the provisional Lube Screecher package and plugin identity.
 Run `cargo run -p nice-dist --release --features standalone`.
@@ -267,7 +267,7 @@ Its bundles are Nice Dist.clap / Nice Dist.vst3; settings are now
 `nice-dist-settings.ron`. Provisional Lube Screecher host states and settings files
 are not automatically migrated to this renamed plugin.
 
-The Nice Clone model uses the project-owned Centaur circuit in `nice-common::clone_drive`. There is one circuit
+The Clone model uses the project-owned Centaur circuit in `nice-common::clone_drive`. There is one circuit
 implementation, not a copied model or a nested plugin. Its Gain / Treble / Output
 controls map to the existing drive / tone / level parameter IDs. Existing Nice Dist
 model numbers remain unchanged; Clone is host index 5 / settings number 6.
@@ -275,7 +275,7 @@ The family engine provides smoothing, switching and oversampling once. Nice Dist
 retains fixed 32-sample latency, including an explicit delay with oversampling Off;
 the original standalone Clone had zero latency in Off mode. A regression
 checks identical fixed-control samples against the existing Clone DSP after that
-latency alignment. See [Nice Clone's circuit documentation](docs/clone-circuit.md)
+latency alignment. See [Clone's circuit documentation](docs/clone-circuit.md)
 for component values, reference measurements and modelling limitations.
 The separate Nice Clone package is retired; Clone remains model 5 in Nice Dist.
 Historical timing tables above predate this sixth model.

@@ -33,7 +33,7 @@ Nine cards live in this workspace - `nice-tuner`, `nice-nam`, `nice-wah`,
 implementation in two shapes: a plugin, built from the crate's `cdylib`, and a
 standalone application, built from its `src/main.rs`.
 
-`nice-dist` combines TS808, TS9, OD-1, SD-1, RAT and Nice Clone models.
+`nice-dist` combines TS808, TS9, OD-1, SD-1, RAT and Clone models.
 The Clone circuit lives in `nice-common::clone_drive`; its separate plugin is retired.
 Nice Echo now contains Tape and Drum models; the separate nice-ecomplex plugin is retired.
 `nice-eq` is the graphic equaliser: seven

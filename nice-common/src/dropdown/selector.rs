@@ -347,3 +347,53 @@ const TRACK: Color = crate::style::BORE;
 const MENU_BG: Color = crate::style::FLOAT;
 const HOVER: Color = crate::style::CARD_HOVER;
 const FG: Color = crate::style::TEXT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The face's advance, as the panel's own tests estimate it: the shipped
+    /// face is monospace at six-tenths em.
+    fn estimate(text: &str, size: f32) -> f32 {
+        0.6 * size * text.chars().count() as f32
+    }
+
+    /// The law every plugin's dropdown field now wears: the box holds its
+    /// widest option with the value centred, and the value never touches the
+    /// caret — whatever the field's strings and size, the widest centred word
+    /// and the caret's reach stay apart inside the box.
+    #[test]
+    fn a_field_holds_every_option_and_still_clears_its_caret() {
+        for fit in [0.45f32, 1.0, 2.0] {
+            for (options, size) in [
+                (vec!["BS808", "BS9", "SH-1", "OH-1", "CAT", "Clone"], 14.0),
+                (vec!["Off", "2×", "4×", "8×"], 13.0),
+                (vec![""], 16.0),
+                (vec!["a very much longer option than its siblings"], 9.0),
+            ] {
+                let words: Vec<(&str, f32)> =
+                    options.iter().map(|word| (*word, size * fit)).collect();
+                let mut measure = estimate;
+                let half = field_half_width(&mut measure, &words, fit);
+                let widest = words
+                    .iter()
+                    .map(|(word, word_size)| estimate(word, *word_size))
+                    .fold(0.0f32, f32::max);
+                // The centred value fits…
+                assert!(
+                    widest / 2.0 <= half,
+                    "a field of half-width {half} cannot hold {} of word at fit {fit}",
+                    widest / 2.0
+                );
+                // …and the field's law leaves it the caret's own gap: between
+                // the widest word's edge and the caret's inner point there is
+                // always the pad minus the caret's total reach.
+                let gap = half - widest / 2.0 - (FIELD_CARET_EDGE + FIELD_CARET) * fit;
+                assert!(
+                    gap > 0.0,
+                    "the caret sits on the word at fit {fit}: {gap} of room between them"
+                );
+            }
+        }
+    }
+}

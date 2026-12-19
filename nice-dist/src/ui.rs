@@ -3,7 +3,7 @@ use crate::{DistParams, DistSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_common::chord::Chords;
-use nice_common::dropdown::{Placement, draw_dropdown};
+use nice_common::dropdown::{FIELD_HALF_HEIGHT, Placement, draw_dropdown, draw_field};
 use nice_common::history::buttons::{Ink, Pair};
 use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
@@ -41,6 +41,16 @@ const MUTED: Color = nice_common::style::MUTED;
 /// The wordmark and the size the design canvas prints it at.
 const TITLE: &str = "NICE DIST";
 const TITLE_SIZE: f32 = 25.0;
+
+/// The sizes the fields print their values at, unscaled. One place each, so
+/// a field's measured width and the drawing of its text cannot disagree
+/// about how big that field's words are — nice-echo's `field_text_size`,
+/// spelled as two constants because this panel has one field per size. The
+/// settings page prints its picker at sixteen, where the header prints the
+/// model at fourteen.
+const MODEL_FIELD_SIZE: f32 = 14.0;
+const SETTINGS_FIELD_SIZE: f32 = 16.0;
+const OVER_FIELD_SIZE: f32 = 13.0;
 
 /// The panel's design canvas: the size every constant below is spelled in,
 /// the default window, the resize hint's locked ratio, and the size a
@@ -488,7 +498,17 @@ impl DistUi {
         self.was_down = down;
         let was_open = self.variant_open;
         let at = [60.0 * fit, 25.0 * fit];
-        let half = [80.0 * fit, 16.0 * fit];
+        // The same law as the header's fields: the widest model name at
+        // the size this page prints it, plus the caret's padding.
+        let mut measure = |text: &str, size: f32| self.fit_width(ctx, text, size / fit, fit);
+        let words: Vec<(&str, f32)> = Variant::ALL
+            .iter()
+            .map(|v| (v.label(), SETTINGS_FIELD_SIZE * fit))
+            .collect();
+        let half = [
+            nice_common::dropdown::field_half_width(&mut measure, &words, fit),
+            16.0 * fit,
+        ];
         let inside = |at: [f32; 2], half: [f32; 2]| {
             mouse
                 .is_some_and(|p| (p[0] - at[0]).abs() <= half[0] && (p[1] - at[1]).abs() <= half[1])
@@ -502,14 +522,15 @@ impl DistUi {
             TEXT,
         );
         self.text(ctx, -100.0 * fit, at[1], "Model".into(), 14.0 * fit, MUTED);
-        ctx.rectangle(at[0], at[1], half[0], half[1], knob::PANEL, 0.48);
-        self.text(
+        draw_field(
             ctx,
-            at[0],
-            at[1],
-            format!("{} ▾", self.variant(&params).label()),
-            16.0 * fit,
-            knob::AMBER,
+            &self.font,
+            at,
+            half,
+            fit,
+            0.48,
+            self.variant(&params).label().into(),
+            SETTINGS_FIELD_SIZE * fit,
         );
         self.text(
             ctx,
@@ -887,8 +908,31 @@ impl Process for DistUi {
         let y_credit = y_title - 28.0 * fit;
         let title_w = self.fit_width(ctx, TITLE, TITLE_SIZE, fit);
         let title_at = [-w / 2.0 + edge + title_w / 2.0, y_title];
-        let variant_half = [60.0 * fit, 15.0 * fit];
-        let over_half = [65.0 * fit, 15.0 * fit];
+        // The two fields are sized by the family's law (nice-common's
+        // `field_half_width`): a box holds its widest option — every model
+        // name, every oversampling ratio — at the size that option prints,
+        // plus the padding the law reserves for the caret at the box's edge,
+        // and wears the family's field height. They used to be fixed plates
+        // with their caret glyphs printed inline, which sized a field to
+        // nothing: `CAT` got the box `BS808` needs, and the caret went
+        // wherever the string happened to end.
+        let mut measure = |text: &str, size: f32| self.fit_width(ctx, text, size / fit, fit);
+        let model_words: Vec<(&str, f32)> = Variant::ALL
+            .iter()
+            .map(|v| (v.label(), MODEL_FIELD_SIZE * fit))
+            .collect();
+        let over_words: Vec<(&str, f32)> = Oversampling::ALL
+            .iter()
+            .map(|o| (o.label(), OVER_FIELD_SIZE * fit))
+            .collect();
+        let variant_half = [
+            nice_common::dropdown::field_half_width(&mut measure, &model_words, fit),
+            FIELD_HALF_HEIGHT * fit,
+        ];
+        let over_half = [
+            nice_common::dropdown::field_half_width(&mut measure, &over_words, fit),
+            FIELD_HALF_HEIGHT * fit,
+        ];
         let variant_at = [
             -w / 2.0 + edge + title_w + 26.0 * fit + variant_half[0],
             y_title,
@@ -1215,9 +1259,11 @@ impl Process for DistUi {
             );
         }
         // The two fields on the header line with their captions above, as
-        // the echo's header fields wear theirs. The oversampling's own `OS`
-        // word is gone with its caption's arrival — the plate under the
-        // pointer cycles, and the arrow in the field is what says so.
+        // the echo's header fields wear theirs — and with the echo's own
+        // boxes: `draw_field` for the model, since a press opens its menu,
+        // and the oversampling drawn the field's way by hand because a
+        // press there advances the mode rather than opening anything, so
+        // it wears the turn-arrow where the field's caret would stand.
         self.text(
             ctx,
             variant_at[0],
@@ -1226,25 +1272,15 @@ impl Process for DistUi {
             12.0 * fit,
             MUTED,
         );
-        ctx.rectangle(
-            variant_at[0],
-            variant_at[1],
-            variant_half[0],
-            variant_half[1],
-            knob::PANEL,
-            0.48,
-        );
-        self.text(
+        draw_field(
             ctx,
-            variant_at[0],
-            variant_at[1],
-            format!("{} ▾", self.variant(&params).label()),
-            14.0 * fit,
-            if hover == Some(Hover::Variant) || self.variant_open {
-                knob::AMBER
-            } else {
-                TEXT
-            },
+            &self.font,
+            variant_at,
+            variant_half,
+            fit,
+            0.48,
+            self.variant(&params).label().into(),
+            MODEL_FIELD_SIZE * fit,
         );
         self.text(
             ctx,
@@ -1266,9 +1302,19 @@ impl Process for DistUi {
             ctx,
             over_at[0],
             over_at[1],
-            format!("{} ↻", self.oversampling(&params).label()),
-            13.0 * fit,
+            self.oversampling(&params).label().into(),
+            OVER_FIELD_SIZE * fit,
             TEXT,
+        );
+        // The turn-arrow where `draw_field` puts its caret: nine of fit in
+        // from the box's edge, on the field's own centre line.
+        self.text(
+            ctx,
+            over_at[0] + over_half[0] - 9.0 * fit,
+            over_at[1],
+            "\u{21bb}".into(),
+            OVER_FIELD_SIZE * fit,
+            MUTED,
         );
         for (i, kind) in Knob::ALL.iter().enumerate() {
             let value = self.knob_value(&params, *kind);
@@ -1656,7 +1702,7 @@ mod tests {
         assert_eq!(turn(Knob::Drive, 0.5, 0.62).label(), "DRIVE 62%");
         assert_eq!(turn(Knob::Tone, 0.62, 0.0).label(), "TONE 0%");
         assert_eq!(turn(Knob::Output, 0.0, 1.0).label(), "LEVEL 100%");
-        assert_eq!(model(0, 5).label(), "MODEL Nice Clone");
+        assert_eq!(model(0, 5).label(), "MODEL Clone");
         assert_eq!(quality(3, 2).label(), "OS 4×");
         // A position the pill does not have — from a settings file, say — is
         // still a step, and still names the control it belongs to. Which model it
@@ -1781,7 +1827,15 @@ mod tests {
             // generous bound puts the pills further right than they are,
             // which is the direction that makes the claim harder.
             let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 10.0 * (25.0 / 12.0) * fit;
-            let pills_right = title_end + 26.0 * fit + 60.0 * fit + 16.0 * fit + 130.0 * fit;
+            // The fields are measured now, so the witness bounds the
+            // measurement the same generous way: five glyphs is the longest
+            // model name and three the longest ratio, each on its own
+            // field's size, halved, padded by the fifteen of fit
+            // nice-common's law reserves for the caret's reach.
+            let model_half = 5.0 * 10.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let over_half = 3.0 * 10.0 * (OVER_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let pills_right =
+                title_end + 26.0 * fit + 2.0 * model_half + 16.0 * fit + 2.0 * over_half;
             assert!(
                 pills_right + 8.0 * fit < load[0] - arrows.touch,
                 "the four-icon corner stands on the pills at {w} x {h}: the pills \

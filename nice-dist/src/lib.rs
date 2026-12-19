@@ -381,7 +381,7 @@ impl Plugin for DistPlugin {
 impl ClapPlugin for DistPlugin {
     const CLAP_ID: &'static str = "com.frost.nice-dist";
     const CLAP_DESCRIPTION: Option<&'static str> = Some(
-        "Independent BS808, BS9, OH-1, SH-1, CAT and Nice Clone overdrives; no manufacturer affiliation",
+        "Independent BS808, BS9, OH-1, SH-1, CAT and Clone overdrives; no manufacturer affiliation",
     );
     const CLAP_MANUAL_URL: Option<&'static str> =
         Some("https://github.com/perlindgren/frost/blob/main/docs/plugin-inspiration.md");

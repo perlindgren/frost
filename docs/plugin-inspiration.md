@@ -18,7 +18,7 @@ we link to drawings/manuals rather than package their images or scans.
 | Nice Dist / SH-1 | BOSS SD-1 | 2 |
 | Nice Dist / OH-1 | BOSS OD-1 | 3 |
 | Nice Dist / CAT | Pro Co RAT / RAT2 circuit literature | 4 |
-| Nice Dist / Nice Clone | Klon Centaur circuit literature; Behringer Centaur control descriptions | 5 in Nice Dist |
+| Nice Dist / Clone | Klon Centaur circuit literature; Behringer Centaur control descriptions | 5 in Nice Dist |
 | Nice Echo / Tape | Roland RE-201 Space Echo descriptions and service literature | echo_type 0 (default) |
 | Nice Echo / Drum | Binson Echorec magnetic-drum/four-head architecture; timings and coloration are independent approximations | echo_type 1 |
 | Nice Pi Face | Mu-Tron Bi-Phase manual and service-document notes | unchanged |
@@ -33,7 +33,7 @@ Drum (1). Nice Ecomplex and the separate Nice Clone plugin are retired; old
 instances are not automatically migrated. Clone remains model 5 in Nice Dist.
 The retired source and historical measurements remain in Git history.
 
-## Distortion family and Nice Clone
+## Distortion family and Clone
 
 These links were already cited by the implementation READMEs:
 
@@ -50,7 +50,7 @@ These links were already cited by the implementation READMEs:
 - [Texas Instruments LM110 application note](https://www.ti.com/jp/lit/pdf/snoa684):
   the LM308 comparison information cited by CAT's simplified amplifier model.
 - [Martin Chittum's corrected Centaur trace, April 2009, hosted by Aion FX](https://aionfx.com/app/files/schematics/klon-centaur-schematic.png):
-  topology/component reference for the project-owned shared Nice Clone DSP.
+  topology/component reference for the project-owned shared Clone DSP.
 - [Behringer Centaur quick-start guide, hosted by device.report](https://device.report/m/3c0da66d0014aa9bd88f7b0df9d63e48fb6b2a01470f90098acef8c5f8f544d8.pdf):
   control descriptions/specifications, not evidence of a measured match.
 - [Texas Instruments TL072 information](https://www.ti.com/product/TL072):

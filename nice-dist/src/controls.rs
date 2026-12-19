@@ -61,7 +61,7 @@ impl Variant {
             Self::Sh1 => "SH-1",
             Self::Oh1 => "OH-1",
             Self::Cat => "CAT",
-            Self::Clone => "Nice Clone",
+            Self::Clone => "Clone",
         }
     }
 }
@@ -80,6 +80,10 @@ impl Variant {
                     ("SD-1", Self::Sh1),
                     ("OD-1", Self::Oh1),
                     ("RAT", Self::Cat),
+                    // The label this model wore until it was shortened for the
+                    // panel's field; a host or a settings file written then
+                    // still names the same circuit.
+                    ("Nice Clone", Self::Clone),
                 ]
                 .into_iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(text))
@@ -98,7 +102,7 @@ mod naming_tests {
             ("SD-1", "SH-1", 2),
             ("OD-1", "OH-1", 3),
             ("RAT", "CAT", 4),
-            ("Nice Clone", "Nice Clone", 5),
+            ("Nice Clone", "Clone", 5),
         ] {
             let model = Variant::from_index(index);
             assert_eq!(model.label(), label);
