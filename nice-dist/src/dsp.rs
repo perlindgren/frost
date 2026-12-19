@@ -278,7 +278,10 @@ fn feedback_voltage(current: f64, g: f64, variant: Variant) -> f64 {
     v.copysign(current)
 }
 
-struct Circuit {
+/// The four Tube-Screamer-family signal paths, each one hand-stamped
+/// network. Boxes that are not screamers own a module instead; the enum
+/// below chooses between them.
+struct Screamer {
     input: Filter,
     coupling: Filter,
     ground_cap: f64,
@@ -291,25 +294,18 @@ struct Circuit {
     level: Network<5, 2>,
     output: Filter,
     od_tone: Filter,
-    cat: Option<cat::Cat>,
-    clone: Option<nice_common::clone_drive::Circuit>,
 }
-impl Circuit {
+impl Screamer {
     fn new(rate: f64, c: [f64; 3], variant: Variant) -> Self {
         let oh1 = variant == Variant::Oh1;
         let sh1 = matches!(variant, Variant::Sh1 | Variant::Oh1);
         let (series, shunt, output_cap) = match variant {
             Variant::Bs808 => (100.0, 10_000.0, 10e-6),
             Variant::Bs9 => (470.0, 100_000.0, 10e-6),
-            Variant::Sh1 | Variant::Oh1 | Variant::Cat | Variant::Clone => {
-                (1_000.0, 100_000.0, 1e-6)
-            }
+            _ => (1_000.0, 100_000.0, 1e-6),
         };
         let mut circuit = Self {
             variant,
-            clone: (variant == Variant::Clone)
-                .then(|| nice_common::clone_drive::Circuit::new(rate, c)),
-            cat: (variant == Variant::Cat).then(|| cat::Cat::new(rate, c)),
             // OH-1 R7=R8=10k, C4=18nF: inverting unity-gain low pass.
             od_tone: {
                 let k = 2.0 * rate * 10_000.0 * 18e-9;
@@ -369,14 +365,6 @@ impl Circuit {
         circuit
     }
     fn tune(&mut self, [drive, tone, level]: [f64; 3]) {
-        if let Some(clone) = &mut self.clone {
-            clone.tune([drive, tone, level]);
-            return;
-        }
-        if let Some(cat) = &mut self.cat {
-            cat.tune([drive, tone, level]);
-            return;
-        }
         let oh1 = self.variant == Variant::Oh1;
         let sh1 = matches!(self.variant, Variant::Sh1 | Variant::Oh1);
         self.resistance = if sh1 {
@@ -418,12 +406,6 @@ impl Circuit {
         self.level.finish();
     }
     fn tick(&mut self, x: f64) -> f64 {
-        if let Some(clone) = &mut self.clone {
-            return clone.tick(x);
-        }
-        if let Some(cat) = &mut self.cat {
-            return cat.tick(x);
-        }
         let x = self.input.tick(x).clamp(-3.0, 3.0);
         let x = self.coupling.tick(x);
         let grounded =
@@ -447,6 +429,44 @@ impl Circuit {
         let nodes = self.level.solve([toned, 0.0]);
         self.level.commit(&nodes, [toned, 0.0]);
         self.output.tick(nodes[4].clamp(-3.0, 3.0))
+    }
+}
+
+/// The machine's signal path is one circuit, chosen by the model: the four
+/// Screamers share their machinery, and every other box owns a module that
+/// takes the whole tick. A new model adds an arm here; it does not add a
+/// field that every other circuit builds and never reads.
+// The boxes differ in size by design. Boxing the largest would put a pointer
+// hop on a solve that runs every sample, and building the box would touch the
+// heap at a model switch — which tests/no_alloc.rs exists to forbid, cycling
+// every model through it.
+#[allow(clippy::large_enum_variant)]
+enum Circuit {
+    Screamer(Screamer),
+    Cat(cat::Cat),
+    Clone(nice_common::clone_drive::Circuit),
+}
+impl Circuit {
+    fn new(rate: f64, c: [f64; 3], variant: Variant) -> Self {
+        match variant {
+            Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
+            Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
+            _ => Self::Screamer(Screamer::new(rate, c, variant)),
+        }
+    }
+    fn tune(&mut self, c: [f64; 3]) {
+        match self {
+            Self::Screamer(circuit) => circuit.tune(c),
+            Self::Cat(circuit) => circuit.tune(c),
+            Self::Clone(circuit) => circuit.tune(c),
+        }
+    }
+    fn tick(&mut self, x: f64) -> f64 {
+        match self {
+            Self::Screamer(circuit) => circuit.tick(x),
+            Self::Cat(circuit) => circuit.tick(x),
+            Self::Clone(circuit) => circuit.tick(x),
+        }
     }
 }
 
