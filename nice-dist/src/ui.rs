@@ -52,6 +52,13 @@ pub(crate) const DESIGN_H: f32 = 440.0;
 /// The smallest `fit` this panel draws at: `MIN_SIZE`'s readability floor
 /// on the design canvas — the equaliser's derivation, the same 0.85.
 const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
+/// The band the meter row takes along the bottom edge: the numerals stand
+/// twelve of fit clear of the edge, printing the shared widget's house
+/// twenty-six of fit under the bar — nice-eq's border distance.
+const METER_BAND: f32 = 38.0;
+/// The knobs' spacing, which is also what caps their size: two neighbouring
+/// sweep rings and the air a pointer needs between them must fit inside it.
+const KNOB_PITCH: f32 = 250.0;
 
 /// How the corner's chrome — the two arrows, the two preset icons they
 /// carry, and the cog — scales at a given `fit`. The tuner's toolbar law:
@@ -868,9 +875,6 @@ impl Process for DistUi {
         }
         let (w, h) = ctx.size();
         let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
-        let radius = 43.0 * fit;
-        let x = |i: usize| (i as f32 - 1.0) * 190.0 * fit;
-        let y = 5.0 * fit;
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
         // The header follows nice-echo's law: the wordmark stands at the
         // left margin on the top line, the two fields ride that line after
@@ -893,6 +897,21 @@ impl Process for DistUi {
             variant_at[0] + variant_half[0] + 16.0 * fit + over_half[0],
             y_title,
         ];
+        // The meters take the bottom band now, so the knob row is what is
+        // left between them and the credit's line — and the knobs are as
+        // big as that room, which is how nice-eq sizes its rows: from the
+        // height the panel actually has. The row wears forty-four of fit of
+        // air under the credit and thirty-seven above the bars (half of what
+        // this panel used to leave empty); a dial's sweep ring reaches 1.22
+        // of its radius and its readout prints thirty of fit under the
+        // dial's edge, so the radius solves out of the remainder. The pitch
+        // has the last word, because a window dragged taller than its ratio
+        // must not end with two rings over one another.
+        let meter_y = -h / 2.0 + METER_BAND * fit;
+        let room = (y_credit - meter_y - (44.0 + 37.0 + 30.0 + 1.0) * fit) / 2.22;
+        let radius = room.min(KNOB_PITCH * fit / 2.5).max(30.0 * fit);
+        let y = meter_y + (37.0 + 30.0) * fit + radius;
+        let x = |i: usize| (i as f32 - 1.0) * KNOB_PITCH * fit;
         // The corner chrome by the toolbar law: the family's fixed 28-on-42
         // is the minimum window's size and the corner grows from there, so
         // it keeps pace with the knobs and plates it stands above.
@@ -1293,7 +1312,6 @@ impl Process for DistUi {
         let half = wanted.min(available).max(0.0);
         let left = -w / 2.0 + edge;
         let right = w / 2.0 - edge;
-        let meter_y = -h / 2.0 + 77.0 * fit;
         self.text(
             ctx,
             left + in_w / 2.0,
@@ -1663,6 +1681,23 @@ mod tests {
         assert_eq!(quality(0, 1).gesture(), None);
     }
 
+    /// The vertical face as the panel works it out: the credit's line, the
+    /// bottom band, and the knobs sized by what lies between them.
+    fn face(w: f32, h: f32) -> (f32, f32, f32, f32) {
+        // (radius, dial centre, meter bar, credit baseline)
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+        let y_credit = h / 2.0 - 44.0 * fit - 28.0 * fit;
+        let meter_y = -h / 2.0 + METER_BAND * fit;
+        let room = (y_credit - meter_y - (44.0 + 37.0 + 30.0 + 1.0) * fit) / 2.22;
+        let radius = room.min(KNOB_PITCH * fit / 2.5).max(30.0 * fit);
+        (
+            radius,
+            meter_y + (37.0 + 30.0) * fit + radius,
+            meter_y,
+            y_credit,
+        )
+    }
+
     /// The corner as the panel places it, so the test argues about the same
     /// numbers the drawing does.
     fn corner(w: f32, h: f32) -> ([f32; 2], Pair) {
@@ -1753,9 +1788,12 @@ mod tests {
                  end at {pills_right}, the load's box begins at {}",
                 load[0] - arrows.touch
             );
-            // And above the knobs' grab boxes, which are a knob's radius and the
-            // four pixels of forgiveness a round target is given.
-            let knob_top = 5.0 * fit + 43.0 * fit + 4.0;
+            // And above the knobs' grab boxes, which are a knob's radius and
+            // the four pixels of forgiveness a round target is given — and
+            // the knobs are as big as the panel's height makes them, so the
+            // claim asks `face` what size they ended up.
+            let (radius, dial, _, _) = face(w, h);
+            let knob_top = dial + radius + 4.0 * fit;
             assert!(
                 arrows.at[1] - arrows.touch > knob_top,
                 "the pair reaches down into the knobs at {w} x {h}: its floor is {}, \
@@ -1809,7 +1847,7 @@ mod tests {
             right - numeral - half,
             half,
             numeral,
-            -h / 2.0 + 77.0 * fit,
+            -h / 2.0 + METER_BAND * fit,
         )
     }
 
@@ -1847,20 +1885,76 @@ mod tests {
                 in_bar + half < out_bar - half,
                 "the two bars collide across the middle at {w} x {h}"
             );
-            // The scale's numerals ride the house twenty-six of fit under
-            // the bar; with their glyph tops bounded generously below that,
-            // they must still sit on the panel, not off its bottom edge.
+            // The numerals print the shared widget's house twenty-six of fit
+            // under the bar, and the row was measured so that their baseline
+            // then stands twelve of fit clear of the bottom edge — nice-eq's
+            // border distance, and not one pixel of it left over.
             assert!(
-                meter_y - 26.0 * fit - 12.0 * fit > -h / 2.0,
-                "the scale's numerals fall off the bottom at {w} x {h}: their floor \
-                 is {}",
-                meter_y - 38.0 * fit
+                (meter_y - 26.0 * fit - (-h / 2.0 + 12.0 * fit)).abs() < 0.01 * fit,
+                "the scale's numerals stand at {} of fit above the edge at {w} x {h}, \
+                 not the twelve the band was measured for",
+                meter_y - 26.0 * fit + h / 2.0
             );
             // A bar of nothing is a meter nobody reads: the row keeps a
             // length worth painting even at the trip wire.
             assert!(
                 half >= 50.0 * fit,
                 "the bars shrink to {half} at {w} x {h}, below what reads"
+            );
+        }
+    }
+
+    /// The two gaps the panel was redrawn to wear, and the room between two
+    /// neighbouring dials. Pinned at the floor, the canvas and a doubled
+    /// window: the knobs are sized from the height the window has, so the
+    /// claim has to hold wherever the locked ratio takes them.
+    #[test]
+    fn the_face_keeps_the_gaps_it_was_measured_with() {
+        let sizes = [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (DESIGN_W, DESIGN_H),
+            (2.0 * DESIGN_W, 2.0 * DESIGN_H),
+        ];
+        for (w, h) in sizes {
+            let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+            let (radius, dial, meter_y, y_credit) = face(w, h);
+            // Under the credit's line to the sweep ring's top: forty-four of
+            // fit, half of what this panel used to leave empty. The ring
+            // reaches 1.22 of a knob's radius, plus the half-width of the
+            // two-point line it is drawn with.
+            let ring_top = dial + 1.22 * radius + 1.0 * fit;
+            assert!(
+                (y_credit - ring_top - 44.0 * fit).abs() < 0.01 * fit,
+                "the credit leaves {} of fit above the knobs at {w} x {h}, not \
+                 forty-four",
+                y_credit - ring_top
+            );
+            // And between the readout and the bars, thirty-seven of fit —
+            // half again. The readout prints thirty of fit under the dial's
+            // own edge, which is nice-common's knob saying so.
+            let readout = dial - radius - 30.0 * fit;
+            assert!(
+                (readout - meter_y - 37.0 * fit).abs() < 0.01 * fit,
+                "the readout leaves {} of fit above the meters at {w} x {h}, not \
+                 thirty-seven",
+                readout - meter_y
+            );
+            // The knobs grew into the room those halves left them, so the
+            // claim that they still stand apart is worth stating outright:
+            // two neighbouring sweep rings against the pitch.
+            assert!(
+                2.0 * 1.22 * radius <= KNOB_PITCH * fit,
+                "neighbouring rings meet at {w} x {h}: a dial reaches {} of fit and \
+                 the pitch is {}",
+                1.22 * radius,
+                KNOB_PITCH * fit
+            );
+            // And the outermost dial keeps its ring, ticks and all, inside
+            // the window.
+            assert!(
+                KNOB_PITCH * fit + 1.3 * radius < w / 2.0,
+                "the outer dial's ring leaves the window at {w} x {h}: it reaches {}",
+                KNOB_PITCH * fit + 1.3 * radius
             );
         }
     }
