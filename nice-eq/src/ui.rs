@@ -689,8 +689,9 @@ impl AxisCache {
 /// so the row reads in the direction the signal travels: what came in under the
 /// left hand, what this panel sends on under the right.
 struct Meters {
-    /// The bar's own y. A `PeakMeter` draws its numerals 34 * `fit` below this
-    /// and its ticks 4 * `fit` above, which is what sets the band it lives in.
+    /// The bar's own y. A `PeakMeter` draws its numerals on the house row,
+    /// 16 * `fit` below this, and its ticks 4 * `fit` above, which is what
+    /// sets the band it lives in.
     y: f32,
     /// Half a bar, the same for both so the pair reads on one scale. Wide on
     /// purpose: the scale prints a numeral at every 6 dB across the bar, at a
@@ -699,8 +700,8 @@ struct Meters {
     half: f32,
     /// From a label to the bar it labels, from the label's centre to the bar's
     /// left end. A label stands level with the bar, and the scale's numerals run
-    /// on their own line centred 26 * `fit` below it, so what the gap has to
-    /// clear is the word's own ink, not the numbers.
+    /// on their own line centred on the house row below it, so what the gap has
+    /// to clear is the word's own ink, not the numbers.
     label_gap: f32,
     /// The centre of each bar.
     input: f32,
@@ -767,11 +768,12 @@ impl Layout {
         // and a few pixels of axis off a picture is nothing, while a fader's
         // travel is what the ear aims with. Inside the band the bar sits 20 *
         // fit below its top, which is the 4 * fit of ticks it draws above itself
-        // and nothing else; the numerals, 34 * fit below the bar, then stand 12 *
-        // fit clear of the bottom edge. The axis's own numerals take the band
-        // above this one, so the picture's floor is `axis_band` clear of the
-        // meters' ticks and the two lines of small type never share a row.
-        let meter_band = 66.0 * fit;
+        // and nothing else; the numerals, on the house row 16 * fit under the
+        // bar, then stand 12 * fit clear of the bottom edge. The axis's own
+        // numerals take the band above this one, so the picture's floor is
+        // `axis_band` clear of the meters' ticks and the two lines of small
+        // type never share a row.
+        let meter_band = 48.0 * fit;
         // Wide, because the scale prints a numeral at every 6 dB across the
         // bar: a narrower one puts those nine numbers shoulder to shoulder.
         let meter_half = (w * 0.17).min(240.0 * fit);
@@ -2087,7 +2089,7 @@ impl Process for EqUi {
             [meters.input, meters.y],
             meters.half,
             fit,
-            GREEN,
+            nice_common::meter::INCOMING,
         );
         self.text(
             ctx,
@@ -2103,7 +2105,7 @@ impl Process for EqUi {
             [meters.output, meters.y],
             meters.half,
             fit,
-            AMBER,
+            nice_common::meter::OUTGOING,
         );
 
         // The cog, last of the chrome: the icon on its own, as the two
@@ -3313,9 +3315,10 @@ mod tests {
         // The two meters are the ends of the signal this panel sits between, so
         // the row belongs under the analyser — in under the left end, out under
         // the right — rather than beside the title, and the faders keep their
-        // travel to the band it takes. A `PeakMeter` draws its numerals 34 * fit
-        // below its bar and its ticks 4 * fit above, so both edges are what has
-        // to clear the plot's floor and the window's own bottom.
+        // travel to the band it takes. A `PeakMeter` draws its numerals on the
+        // house row, 16 * fit under its bar, and its ticks 4 * fit above, so
+        // both edges are what has to clear the plot's floor and the window's
+        // own bottom.
         for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
             let Layout {
                 fit, plot, meters, ..
@@ -3347,10 +3350,14 @@ mod tests {
                 axis_line + 6.0 * fit < plot.bottom,
                 "the frequency numerals are inside the picture they name"
             );
+            // The house row hangs the baseline 16 * fit under the bar, and a
+            // numeral prints eight more of itself under the line it rides on:
+            // the deepest ink must still stand inside the window, which at the
+            // closed band leaves it twelve clear of the edge.
             assert!(
-                meters.y - 34.0 * fit > -h / 2.0,
+                meters.y - (16.0 + 8.0) * fit > -h / 2.0,
                 "a meter's numerals left the window: {} of {}",
-                meters.y - 34.0 * fit,
+                meters.y - 24.0 * fit,
                 -h / 2.0
             );
             assert!(

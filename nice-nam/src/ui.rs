@@ -712,11 +712,22 @@ impl Process for NamUi {
             .tick(&mut self.input_meter, &mut self.output_meter, now);
         let meter_y = -h / 2.0 + 48.0 * fit;
         let half = w * 0.20;
-        let input_hover =
-            self.input_meter
-                .draw(ctx, &self.font, [-w / 4.0, meter_y], half, fit, GREEN);
-        self.output_meter
-            .draw(ctx, &self.font, [w / 4.0, meter_y], half, fit, GREEN);
+        let input_hover = self.input_meter.draw(
+            ctx,
+            &self.font,
+            [-w / 4.0, meter_y],
+            half,
+            fit,
+            nice_common::meter::INCOMING,
+        );
+        self.output_meter.draw(
+            ctx,
+            &self.font,
+            [w / 4.0, meter_y],
+            half,
+            fit,
+            nice_common::meter::OUTGOING,
+        );
         for (x, label) in [(-w / 4.0, "INPUT"), (w / 4.0, "OUTPUT")] {
             ctx.text(
                 x,

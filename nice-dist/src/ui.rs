@@ -7,7 +7,7 @@ use nice_common::dropdown::{FIELD_HALF_HEIGHT, Placement, draw_dropdown, draw_fi
 use nice_common::history::buttons::{Ink, Pair};
 use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
-use nice_common::meter::PeakMeter;
+use nice_common::meter::{INCOMING, NUMERALS_BELOW, OUTGOING, PeakMeter};
 use nice_common::oversample::Oversampling;
 use nice_plug::context::gui::GuiContext;
 use nice_plugin::controls;
@@ -34,7 +34,6 @@ const OVERSAMPLING_ID: &str = "oversampling";
 // The palette collects the colours now: the panel's ground is the family's
 // `STAGE`, and the meters and ink are the roles every other panel draws with.
 const BG: Color = nice_common::style::STAGE;
-const GREEN: Color = nice_common::style::GREEN;
 const TEXT: Color = nice_common::style::TEXT;
 const MUTED: Color = nice_common::style::MUTED;
 
@@ -62,18 +61,11 @@ pub(crate) const DESIGN_H: f32 = 440.0;
 /// The smallest `fit` this panel draws at: `MIN_SIZE`'s readability floor
 /// on the design canvas — the equaliser's derivation, the same 0.85.
 const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
-/// The drop of the scale's numerals under the bar. The shared widget's house
-/// row hangs twenty-six of fit, which floats the digits far under the ticks
-/// in a row this close to the edge; the echo's drum row hangs them sixteen
-/// to join its trim's readout, and sixteen is the family's proven close
-/// setting — the bar walks down to its numerals rather than the digits
-/// moving down toward the edge.
-const NUMERALS_BELOW: f32 = 16.0;
-/// The band the meter row takes along the bottom edge: the digits print
-/// `NUMERALS_BELOW` of fit under the bar and their baseline then stands
-/// twelve of fit clear of the edge — nice-eq's border distance, kept to the
-/// pixel while the bar itself comes down by the ten of fit the close row
-/// no longer needs above them.
+/// The band the meter row takes along the bottom edge: the digits print the
+/// shared widget's house row (`NUMERALS_BELOW`, the close drop nice-echo's
+/// drum panel proved) under the bar, and their baseline then stands twelve
+/// of fit clear of the edge — nice-eq's border distance, kept to the pixel
+/// while the bar itself sits close above its numerals.
 const METER_BAND: f32 = 12.0 + NUMERALS_BELOW;
 /// The knobs' spacing, which is also what caps their size: two neighbouring
 /// sweep rings and the air a pointer needs between them must fit inside it.
@@ -1387,7 +1379,7 @@ impl Process for DistUi {
             [left + in_w + gap + numeral + half, meter_y],
             half,
             fit,
-            GREEN,
+            INCOMING,
             NUMERALS_BELOW,
         );
         self.text(
@@ -1404,7 +1396,7 @@ impl Process for DistUi {
             [right - numeral - half, meter_y],
             half,
             fit,
-            GREEN,
+            OUTGOING,
             NUMERALS_BELOW,
         );
         if hover == Some(Hover::Variant) && !self.variant_open {

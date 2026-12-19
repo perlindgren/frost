@@ -29,6 +29,24 @@
 #[cfg(feature = "widgets")]
 pub mod feed;
 
+/// The house drop of the scale's numerals under the bar, in fit units: the
+/// close row nice-echo's drum panel proved and nice-dist's corners adopted,
+/// where a digit's top stands just clear of the tick it names. A caller
+/// whose geometry hangs on a looser row says so through
+/// [`PeakMeter::draw_at`] — the tuner's bottom margin is measured *through*
+/// the drop, which is why that panel states its twenty-six outright.
+pub const NUMERALS_BELOW: f32 = 16.0;
+
+#[cfg(feature = "widgets")]
+/// The colour of the meter that watches what arrives. Every panel in the
+/// family speaks the same sign language: incoming green, outgoing amber
+/// ([`OUTGOING`]), so the pair of rails at a panel's foot reads the same in
+/// any of them.
+pub const INCOMING: frost::Color = crate::style::GREEN;
+#[cfg(feature = "widgets")]
+/// The colour of the meter that watches what leaves; see [`INCOMING`].
+pub const OUTGOING: frost::Color = crate::style::AMBER;
+
 /// Peak-hold level meter. All inputs are dBFS.
 #[derive(Clone, Copy, Debug)]
 pub struct PeakMeter {
@@ -209,8 +227,9 @@ impl PeakMeter {
         }
     }
 
-    /// Draw the input RMS bar, peak hold and -48..0 dBFS scale. Returns whether
-    /// the pointer is over the bar or its scale, for a caller's gate control.
+    /// Draw the input RMS bar, peak hold and -48..0 dBFS scale, the scale's
+    /// numerals on the house row ([`NUMERALS_BELOW`]). Returns whether the
+    /// pointer is over the bar or its scale, for a caller's gate control.
     pub fn draw(
         &self,
         ctx: &mut frost::Context,
@@ -220,15 +239,15 @@ impl PeakMeter {
         fit: f32,
         main: frost::Color,
     ) -> bool {
-        self.draw_at(ctx, font, center, half_width, fit, main, 26.0)
+        self.draw_at(ctx, font, center, half_width, fit, main, NUMERALS_BELOW)
     }
 
     /// [`Self::draw`] with the scale's numeral row placed `numerals_below`
-    /// fit-units under the bar instead of the house 26. A caller whose meter
-    /// shares its strip with another widget's hanging text — a knob's readout,
-    /// say — can put the two text rows on one line without moving either
-    /// widget; the bar, ticks and marker stay exactly where [`Self::draw`]
-    /// puts them.
+    /// fit-units under the bar instead of the house [`NUMERALS_BELOW`]. A
+    /// caller whose strip hangs on the digits' line — a bottom margin
+    /// measured through the drop, say — keeps its own row without moving
+    /// either widget; the bar, ticks and marker stay exactly where
+    /// [`Self::draw`] puts them.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in `knob::draw`
     pub fn draw_at(
         &self,
@@ -284,9 +303,25 @@ impl PeakMeter {
             ctx.rectangle(cx + px, y, 1.5 * fit, 6.0 * fit, c.marker, 0.08);
         }
 
-        ctx.mouse_position().is_some_and(|[mx, my]| {
-            (mx - cx).abs() <= half && (my - (y - 13.0 * fit)).abs() <= 17.0 * fit
-        })
+        Self::over_scale(ctx.mouse_position(), cx, y, half, numerals_below, fit)
+    }
+
+    /// Whether a point is over the bar or the numerals hanging
+    /// `numerals_below` under it: a band centred between the two lines and
+    /// reaching a little past each, so a meter acknowledges its clip (or
+    /// gates its control) wherever its scale is read from — whatever drop
+    /// that scale hangs at.
+    fn over_scale(
+        mouse: Option<[f32; 2]>,
+        cx: f32,
+        y: f32,
+        half: f32,
+        numerals_below: f32,
+        fit: f32,
+    ) -> bool {
+        let mid = y - numerals_below / 2.0 * fit;
+        let span = (numerals_below / 2.0 + 4.0) * fit;
+        mouse.is_some_and(|[mx, my]| (mx - cx).abs() <= half && (my - mid).abs() <= span)
     }
 }
 // The meter's draw palette is palette roles now: the rail under the bar is a
@@ -663,5 +698,62 @@ mod colour {
             direct.colors(crate::knob::GREEN),
             rearmed.colors(crate::knob::GREEN)
         );
+    }
+}
+
+/// The house row and the family's sign language, tested rather than looked
+/// at: the colours name their direction, the close row is what `draw`
+/// answers with, and a meter's click band spans bar and numerals whatever
+/// drop the caller hangs its scale at — the rack acknowledges a clip by
+/// pointing where the scale is read, so the band must follow the digits.
+#[cfg(all(test, feature = "widgets"))]
+mod house_row {
+    use super::*;
+
+    #[test]
+    fn incoming_is_green_and_outgoing_is_amber() {
+        assert_eq!(INCOMING, crate::style::GREEN);
+        assert_eq!(OUTGOING, crate::style::AMBER);
+        assert_ne!(INCOMING, OUTGOING, "the pair must read as a pair");
+    }
+
+    #[test]
+    fn the_house_row_is_the_close_one() {
+        // The looser row the older panels hung printed the numerals far
+        // under the ticks; the house row sits tight against them. The
+        // tuner's twenty-six is that: an exception, stated in its own
+        // panel, where the bottom margin is measured through the drop.
+        let legacy = std::hint::black_box(26.0f32);
+        assert!(NUMERALS_BELOW < legacy, "the house row drifted loose");
+    }
+
+    #[test]
+    fn the_click_band_spans_whatever_row_the_scale_hangs_at() {
+        for (drop, fit) in [
+            (NUMERALS_BELOW, 1.0f32),
+            (26.0, 1.0),
+            (34.0, 2.0),
+            (16.0, 0.45),
+        ] {
+            // On the bar line and on the numerals' baseline: both answer.
+            for touch in [0.0, -drop * fit] {
+                assert!(
+                    PeakMeter::over_scale(Some([0.0, touch]), 0.0, 0.0, 100.0, drop, fit),
+                    "a meter at drop {drop} x {fit} does not answer on its line {touch}"
+                );
+            }
+            // And a hand's width under the digits is nobody's meter.
+            assert!(
+                !PeakMeter::over_scale(
+                    Some([0.0, -(drop + 10.0) * fit]),
+                    0.0,
+                    0.0,
+                    100.0,
+                    drop,
+                    fit
+                ),
+                "the band overshoots the numerals at drop {drop} x {fit}"
+            );
+        }
     }
 }

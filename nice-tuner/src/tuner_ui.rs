@@ -1918,8 +1918,19 @@ impl Process for TunerUi {
         // reach, the rail takes the rest of it, and the ruler's own middle —
         // −24 dB — stands on the face's centre line, because the widget draws
         // the bar and its ruler symmetrically about the rail's centre.
-        self.meter
-            .draw(ctx, font, [0.0, meter_y], METER_HALF * fit, fit, GREEN);
+        self.meter.draw_at(
+            ctx,
+            font,
+            [0.0, meter_y],
+            METER_HALF * fit,
+            fit,
+            nice_common::meter::INCOMING,
+            // The one stated exception to the house row: this panel's bottom
+            // margin is measured *through* the drop — crest, ring, gauge, rail
+            // and numerals hang on one chain of gaps, closed at twenty-six by
+            // the witness in this file. The row stays the tuner's, and says so.
+            26.0,
+        );
         // The mute truth lives in one quiet word outboard of the rail's
         // right end: `out` in the caption's ink while the output answers,
         // `muted` in the amber of the silence it makes. The word is the

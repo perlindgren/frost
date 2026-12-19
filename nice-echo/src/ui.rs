@@ -3129,18 +3129,18 @@ impl Process for EchoUi {
         };
         self.text(ctx, row.in_label, y_meter, in_label.into(), scale, MUTED);
         // The meters now ride 44·fit under the knob's centre; the trim's dB
-        // readout hangs 60·fit under it. Ask the widget for the difference,
-        // 16·fit under the bar, and the `-48..0` rows stay on the readout's
-        // line — while tape, whose bar sits where it always has, keeps the
-        // house row 26·fit under its own.
-        let numerals_below = if drum { 16.0 } else { 26.0 };
+        // readout hangs 60·fit under it. The house row — sixteen of fit
+        // under the bar, the drop this drum row taught the family — puts the
+        // `-48..0` numerals on the readout's line for free, and the tape's
+        // bar, where it has always stood, now wears the same close row.
+        let numerals_below = nice_common::meter::NUMERALS_BELOW;
         self.input_meter.draw_at(
             ctx,
             &self.font,
             [row.in_bar, y_meter],
             row.half,
             fit,
-            GREEN,
+            nice_common::meter::INCOMING,
             numerals_below,
         );
         self.text(ctx, row.out_label, y_meter, out_label.into(), scale, MUTED);
@@ -3150,7 +3150,7 @@ impl Process for EchoUi {
             [row.out_bar, y_meter],
             row.half,
             fit,
-            AMBER,
+            nice_common::meter::OUTGOING,
             numerals_below,
         );
 

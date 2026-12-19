@@ -153,10 +153,10 @@ const RELEASE_LABEL_Y: f32 = -96.0;
 const VALUE_CY: f32 = LEVER_Y;
 const VALUE_HALF: f32 = 40.0;
 
-// The vertical law, checked where it is written. The rail hangs the
-// same twenty-six under the glass that the meters now hang under the
-// rail — one spacing, stated once and true twice, and `DESIGN_H` is
-// what the shared meter foot (`40` above the bottom border) makes of
+// The vertical law, checked where it is written. The lever hangs
+// twenty-six under the glass, and the meters ride the shared foot
+// (`40` above the bottom border) with their numerals on the house row
+// under the rails — `DESIGN_H` is what that chain of hangs makes of
 // it. The field stands in the strip above the rail, its caption above
 // it, clear of the knob's swing.
 const _: () = {
@@ -1644,26 +1644,26 @@ impl Process for GateUi {
         }
 
         // The meters at the foot: IN and OUT reading inward from the
-        // borders, on the shared rails every nice panel runs.
+        // borders, on the shared rails every nice panel runs, in the
+        // family's sign language — green for what arrives, amber for what
+        // leaves — and the scale's numerals on the house row under them.
         self.glyph_line(ctx, in_label, meter_y, "IN", meter_size, MUTED);
         self.glyph_line(ctx, out_label, meter_y, "OUT", meter_size, MUTED);
-        self.input_meter.draw_at(
+        self.input_meter.draw(
             ctx,
             &self.font,
             [in_rail, meter_y],
             rail_half,
             fit,
-            GREEN,
-            26.0,
+            nice_common::meter::INCOMING,
         );
-        self.output_meter.draw_at(
+        self.output_meter.draw(
             ctx,
             &self.font,
             [out_rail, meter_y],
             rail_half,
             fit,
-            AMBER,
-            26.0,
+            nice_common::meter::OUTGOING,
         );
 
         // The two arrows, last of the chrome and first to answer a press:

@@ -6057,12 +6057,22 @@ impl RackUi {
         }
         let fit = (w / 1000.0).clamp(0.45, 1.0);
         let y = -h / 2.0 + 58.0;
-        let over_input = self
-            .input
-            .draw(ctx, &self.font, [-w / 4.0, y], w * 0.20, fit, LEVEL);
-        let over_output = self
-            .output
-            .draw(ctx, &self.font, [w / 4.0, y], w * 0.20, fit, LEVEL);
+        let over_input = self.input.draw(
+            ctx,
+            &self.font,
+            [-w / 4.0, y],
+            w * 0.20,
+            fit,
+            nice_common::meter::INCOMING,
+        );
+        let over_output = self.output.draw(
+            ctx,
+            &self.font,
+            [w / 4.0, y],
+            w * 0.20,
+            fit,
+            nice_common::meter::OUTGOING,
+        );
         // The two master meters take part in the same acknowledgement rule as
         // the wire meters: the input one is upstream of every card, so
         // acknowledging it clears the rack end to end, and the output one is

@@ -1101,8 +1101,14 @@ impl Process for PiFaceUi {
             self.text_width(ctx, "-48", 16.0 * fit) / 2.0,
         );
         self.text(ctx, row.in_label, y_meter, in_label.into(), scale, MUTED);
-        self.input_meter
-            .draw(ctx, &self.font, [row.in_bar, y_meter], row.half, fit, GREEN);
+        self.input_meter.draw(
+            ctx,
+            &self.font,
+            [row.in_bar, y_meter],
+            row.half,
+            fit,
+            nice_common::meter::INCOMING,
+        );
         self.text(ctx, row.out_label, y_meter, out_label.into(), scale, MUTED);
         self.output_meter.draw(
             ctx,
@@ -1110,7 +1116,7 @@ impl Process for PiFaceUi {
             [row.out_bar, y_meter],
             row.half,
             fit,
-            AMBER,
+            nice_common::meter::OUTGOING,
         );
 
         for (index, head) in GROUPS.iter().enumerate() {

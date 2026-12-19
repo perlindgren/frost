@@ -1337,10 +1337,22 @@ impl Process for PhaseUi {
         // the centre out, the way either shape leaves its midpoint.
         let meter_half = (w * 0.17).min(165.0 * fit);
         let meter_x = w / 2.0 - 24.0 * fit - meter_half;
-        self.input_meter
-            .draw(ctx, &self.font, [-meter_x, y_meter], meter_half, fit, GREEN);
-        self.output_meter
-            .draw(ctx, &self.font, [meter_x, y_meter], meter_half, fit, GREEN);
+        self.input_meter.draw(
+            ctx,
+            &self.font,
+            [-meter_x, y_meter],
+            meter_half,
+            fit,
+            nice_common::meter::INCOMING,
+        );
+        self.output_meter.draw(
+            ctx,
+            &self.font,
+            [meter_x, y_meter],
+            meter_half,
+            fit,
+            nice_common::meter::OUTGOING,
+        );
         self.text(
             ctx,
             -meter_x,
