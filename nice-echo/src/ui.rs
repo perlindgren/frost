@@ -2165,7 +2165,12 @@ impl Layout {
     }
 
     fn meter_y(&self, height: f32) -> f32 {
-        -height / 2.0 + 45.0 * self.fit
+        // The family's foot — the drum row's own number, since the trim
+        // caption put the drum's bars here too: the bar stands twenty-eight
+        // of fit above the bottom edge, the house numerals hang sixteen
+        // under it, and their baseline keeps the twelve of border that
+        // nice-eq's law keeps everywhere else.
+        -height / 2.0 + 28.0 * self.fit
     }
 
     fn drum_meter_y(&self) -> f32 {

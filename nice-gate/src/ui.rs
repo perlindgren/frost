@@ -154,15 +154,20 @@ const VALUE_CY: f32 = LEVER_Y;
 const VALUE_HALF: f32 = 40.0;
 
 // The vertical law, checked where it is written. The lever hangs
-// twenty-six under the glass, and the meters ride the shared foot
-// (`40` above the bottom border) with their numerals on the house row
-// under the rails — `DESIGN_H` is what that chain of hangs makes of
-// it. The field stands in the strip above the rail, its caption above
-// it, clear of the knob's swing.
+// twenty-six under the glass — one spacing, stated once — and the
+// meters ride the family's foot, `28` of fit above the bottom border,
+// nice-echo's drum row's own number, their numerals on the house row
+// under the rails and twelve clear of the edge. `DESIGN_H` is what
+// that chain of hangs makes of it. The field stands in the strip above
+// the rail, its caption above it, clear of the knob's swing.
 const _: () = {
     assert!(
-        CRT_BOTTOM - LEVER_Y == LEVER_Y - (40.0 - DESIGN_H / 2.0),
-        "the meters sit as far under the rail as the rail under the glass"
+        CRT_BOTTOM - LEVER_Y == 26.0,
+        "the rail hangs twenty-six under the glass"
+    );
+    assert!(
+        LEVER_Y - (28.0 - DESIGN_H / 2.0) == 38.0,
+        "the family's foot hangs thirty-eight under the rail"
     );
     assert!(
         VALUE_CY == LEVER_Y,
@@ -1045,7 +1050,7 @@ impl Process for GateUi {
         // The meter row, reading inward from the borders like the family's:
         // word, air, rail — mirrored. Every width is the glyph count times
         // the cell; the shaper is never asked.
-        let meter_y = -h / 2.0 + 40.0 * s;
+        let meter_y = -h / 2.0 + 28.0 * s;
         let meter_size = 13.0 * s;
         let rail_edge_l = border;
         let rail_edge_r = w / 2.0 - MARGIN * s;

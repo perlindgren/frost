@@ -6056,7 +6056,12 @@ impl RackUi {
             );
         }
         let fit = (w / 1000.0).clamp(0.45, 1.0);
-        let y = -h / 2.0 + 58.0;
+        // The master pair rides the family's foot like every panel's
+        // meters: the bar at twenty-eight of fit above the edge, the
+        // house numerals under it. The parameter overlay's message keeps
+        // its own bottom line — its scrim hides these rails while it
+        // speaks, so the two never share the row.
+        let y = -h / 2.0 + 28.0 * fit;
         let over_input = self.input.draw(
             ctx,
             &self.font,

@@ -710,7 +710,11 @@ impl Process for NamUi {
         self.shared
             .meters
             .tick(&mut self.input_meter, &mut self.output_meter, now);
-        let meter_y = -h / 2.0 + 48.0 * fit;
+        // The family's foot: the bar at twenty-eight of fit above the edge,
+        // the house numerals under it, the INPUT and OUTPUT words riding
+        // above — the same row nice-echo's drum proved and every other
+        // panel's meters now stand on.
+        let meter_y = -h / 2.0 + 28.0 * fit;
         let half = w * 0.20;
         let input_hover = self.input_meter.draw(
             ctx,
