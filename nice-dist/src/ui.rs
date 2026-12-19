@@ -62,13 +62,28 @@ pub(crate) const DESIGN_H: f32 = 440.0;
 /// The smallest `fit` this panel draws at: `MIN_SIZE`'s readability floor
 /// on the design canvas — the equaliser's derivation, the same 0.85.
 const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
-/// The band the meter row takes along the bottom edge: the numerals stand
-/// twelve of fit clear of the edge, printing the shared widget's house
-/// twenty-six of fit under the bar — nice-eq's border distance.
-const METER_BAND: f32 = 38.0;
+/// The drop of the scale's numerals under the bar. The shared widget's house
+/// row hangs twenty-six of fit, which floats the digits far under the ticks
+/// in a row this close to the edge; the echo's drum row hangs them sixteen
+/// to join its trim's readout, and sixteen is the family's proven close
+/// setting — the bar walks down to its numerals rather than the digits
+/// moving down toward the edge.
+const NUMERALS_BELOW: f32 = 16.0;
+/// The band the meter row takes along the bottom edge: the digits print
+/// `NUMERALS_BELOW` of fit under the bar and their baseline then stands
+/// twelve of fit clear of the edge — nice-eq's border distance, kept to the
+/// pixel while the bar itself comes down by the ten of fit the close row
+/// no longer needs above them.
+const METER_BAND: f32 = 12.0 + NUMERALS_BELOW;
 /// The knobs' spacing, which is also what caps their size: two neighbouring
 /// sweep rings and the air a pointer needs between them must fit inside it.
-const KNOB_PITCH: f32 = 250.0;
+/// The close meter band leaves the row a radius of just over one hundred and
+/// two of fit on the design canvas, and a cap the row would hit there would
+/// park the freed air back under the credit — so the pitch is what lets the
+/// room keep its authority on the locked ratio, while in a window dragged
+/// taller than its ratio it is still the cap, and two rings keep six of fit
+/// between them.
+const KNOB_PITCH: f32 = 260.0;
 
 /// How the corner's chrome — the two arrows, the two preset icons they
 /// carry, and the cog — scales at a given `fit`. The tuner's toolbar law:
@@ -1366,13 +1381,14 @@ impl Process for DistUi {
             scale,
             MUTED,
         );
-        self.input_meter.draw(
+        self.input_meter.draw_at(
             ctx,
             &self.font,
             [left + in_w + gap + numeral + half, meter_y],
             half,
             fit,
             GREEN,
+            NUMERALS_BELOW,
         );
         self.text(
             ctx,
@@ -1382,13 +1398,14 @@ impl Process for DistUi {
             scale,
             MUTED,
         );
-        self.output_meter.draw(
+        self.output_meter.draw_at(
             ctx,
             &self.font,
             [right - numeral - half, meter_y],
             half,
             fit,
             GREEN,
+            NUMERALS_BELOW,
         );
         if hover == Some(Hover::Variant) && !self.variant_open {
             let model = self.variant(&params);
@@ -1939,15 +1956,16 @@ mod tests {
                 in_bar + half < out_bar - half,
                 "the two bars collide across the middle at {w} x {h}"
             );
-            // The numerals print the shared widget's house twenty-six of fit
-            // under the bar, and the row was measured so that their baseline
-            // then stands twelve of fit clear of the bottom edge — nice-eq's
-            // border distance, and not one pixel of it left over.
+            // The numerals print `NUMERALS_BELOW` of fit under the bar — the
+            // close row the echo's drum panel hangs — and the band was
+            // measured so that their baseline then stands twelve of fit clear
+            // of the bottom edge: nice-eq's border distance, and not one
+            // pixel of it left over.
             assert!(
-                (meter_y - 26.0 * fit - (-h / 2.0 + 12.0 * fit)).abs() < 0.01 * fit,
+                (meter_y - NUMERALS_BELOW * fit - (-h / 2.0 + 12.0 * fit)).abs() < 0.01 * fit,
                 "the scale's numerals stand at {} of fit above the edge at {w} x {h}, \
                  not the twelve the band was measured for",
-                meter_y - 26.0 * fit + h / 2.0
+                meter_y - NUMERALS_BELOW * fit + h / 2.0
             );
             // A bar of nothing is a meter nobody reads: the row keeps a
             // length worth painting even at the trip wire.
