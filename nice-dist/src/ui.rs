@@ -24,6 +24,13 @@ const TEXT_WEIGHT: f32 = 700.0;
 const KNOB_TRAVEL: f32 = knob::TRAVEL;
 const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 
+/// The ids the host sees the two pills under. The same strings name them in
+/// a saved preset's picture, so a preset's `variant` and the plugin state's
+/// `variant` can only ever mean one thing — and both spell the index the
+/// parameter carries, the host's own word for a position.
+const VARIANT_ID: &str = "variant";
+const OVERSAMPLING_ID: &str = "oversampling";
+
 // The palette collects the colours now: the panel's ground is the family's
 // `STAGE`, and the meters and ink are the roles every other panel draws with.
 const BG: Color = nice_common::style::STAGE;
@@ -113,6 +120,17 @@ impl Knob {
     /// machine to ask which model that is.
     fn word(self) -> &'static str {
         self.label(Variant::Bs808)
+    }
+    /// The id the host sees this knob under — and so does a saved
+    /// preset, which spells its picture the way an automation lane
+    /// spells its moves. `Output` spells `level`, the way the parameter
+    /// has always been called.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Drive => "drive",
+            Self::Tone => "tone",
+            Self::Output => "level",
+        }
     }
 }
 
@@ -220,6 +238,23 @@ pub struct DistUi {
     /// is the whole of what keeps an undo from recording itself and then
     /// offering the undo of the undo as a step.
     replaying: bool,
+    /// The two preset icons, their lists and the name field. The whole
+    /// behaviour is the shared module's (see nice-common's presets docs),
+    /// and this panel only hands it the picture and, on a save, its
+    /// emptied undo stack.
+    saver: nice_common::presets::Saver,
+    save_hot: bool,
+    load_hot: bool,
+    /// A/B against the picture the panel last kept: Space walks out to it
+    /// and home, Escape and Enter belong to the away leg — nice-common's
+    /// presets docs own the whole behaviour.
+    compare: nice_common::presets::Compare,
+    was_space: bool,
+    /// The preset flow's news for the caption — `Saved preset X` and its
+    /// two siblings. The standalone's amber line hears the same words
+    /// through [`Self::set_status`]; a hosted build speaks them through the
+    /// window's caption instead.
+    status: Option<String>,
     #[cfg(feature = "standalone")]
     message: String,
     #[cfg(feature = "standalone")]
@@ -253,6 +288,12 @@ impl DistUi {
             history: Default::default(),
             chords: Arc::new(Chords::new()),
             replaying: false,
+            saver: nice_common::presets::Saver::new("nice-dist-presets.ron"),
+            save_hot: false,
+            load_hot: false,
+            compare: nice_common::presets::Compare::default(),
+            was_space: false,
+            status: None,
             #[cfg(feature = "standalone")]
             message: String::new(),
             #[cfg(feature = "standalone")]
@@ -312,6 +353,7 @@ impl DistUi {
     /// then one value, and one door is the only place a step can be written
     /// down without one kind of write going unrecorded.
     fn set_oversampling(&mut self, params: &DistParams, mode: Oversampling) {
+        self.maybe_depart(params);
         let from = self.oversampling(params).index();
         let to = mode.index();
         controls::set(self.context.as_ref(), &params.oversampling, to, |_| {});
@@ -324,6 +366,7 @@ impl DistUi {
         self.set_oversampling(params, mode);
     }
     fn set_variant(&mut self, params: &DistParams, mode: Variant) {
+        self.maybe_depart(params);
         let from = self.variant(params).index();
         let to = mode.index();
         controls::set(self.context.as_ref(), &params.variant, to, |_| {});
@@ -412,6 +455,9 @@ impl DistUi {
             settings.oversampling =
                 Some(Oversampling::from_index(shared.oversampling.load()).factor() as u32);
             settings.variant = Some(Variant::from_index(shared.variant.load()).number());
+            if let Some(params) = self.params.as_ref() {
+                settings.current_preset = self.stored_preset(params);
+            }
             if let Err(error) = settings.save() {
                 self.message = error;
             }
@@ -573,7 +619,8 @@ impl DistUi {
     /// value a step has to be written down as: the one the pointer asked for may
     /// never have existed on the parameter, and a step holding it would move the
     /// knob somewhere the control cannot go.
-    fn write_knob(&self, params: &DistParams, kind: Knob, value: f32) -> f32 {
+    fn write_knob(&mut self, params: &DistParams, kind: Knob, value: f32) -> f32 {
+        self.maybe_depart(params);
         controls::write(self.context.as_ref(), kind.param(params), value, |value| {
             kind.cell(&self.shared).store(value)
         })
@@ -583,6 +630,7 @@ impl DistUi {
     /// gesture opened and closed around it as a hand's press and release would,
     /// and the step written down — unless the walk itself is what is writing.
     fn set_knob(&mut self, params: &DistParams, kind: Knob, value: f32) {
+        self.maybe_depart(params);
         let from = self.knob_value(params, kind);
         let to = controls::set(self.context.as_ref(), kind.param(params), value, |value| {
             kind.cell(&self.shared).store(value)
@@ -594,10 +642,185 @@ impl DistUi {
         });
         self.save_preferences();
     }
+
+    /// The panel's whole picture, in the vocabulary a preset is written
+    /// in: every knob at its plain value and both pills at their position,
+    /// each under the id the host sees — and `apply_picture` below is the
+    /// same vocabulary read back. The pills spell the index the parameter
+    /// carries, which is the host's own word for a position; the settings
+    /// file keeps spelling its older numbers, because those files predate
+    /// this module and must keep reading.
+    fn capture_picture(&self, params: &DistParams) -> nice_common::presets::Values {
+        let mut values: nice_common::presets::Values = Knob::ALL
+            .iter()
+            .map(|knob| (knob.id().to_owned(), self.knob_value(params, *knob) as f64))
+            .collect();
+        values.push((VARIANT_ID.to_owned(), self.variant(params).index() as f64));
+        values.push((
+            OVERSAMPLING_ID.to_owned(),
+            self.oversampling(params).index() as f64,
+        ));
+        values
+    }
+
+    /// What the load list's `Default` row means on this face: every
+    /// control at the place it starts from — the same half-turn of every
+    /// knob and the circuit the box is built around. The presets module
+    /// docs' rule, this panel's numbers.
+    fn default_picture() -> nice_common::presets::Values {
+        let born = DistParams::default();
+        Knob::ALL
+            .iter()
+            .map(|knob| (knob.id().to_owned(), knob.param(&born).value() as f64))
+            .chain([
+                (VARIANT_ID.to_owned(), born.variant.value() as f64),
+                (OVERSAMPLING_ID.to_owned(), born.oversampling.value() as f64),
+            ])
+            .collect()
+    }
+
+    fn load_default(&mut self, params: &DistParams) {
+        let picture = Self::default_picture();
+        self.apply_picture(params, &picture);
+    }
+
+    /// What the `Default` row is worth to the player, in the few words a
+    /// news line has room for. On this face the defaults are exactly how
+    /// the machine was built, which is the honest thing to answer a reset
+    /// with.
+    fn default_tidings(&self) -> String {
+        "As this machine was built".to_owned()
+    }
+
+    /// Write a whole picture in one go — a load, or either leg of the A/B
+    /// comparison. Every control travels the same door an operator edit
+    /// uses, so the host hears each parameter move; the panel records no
+    /// undo steps for a jump across the whole board and saves its
+    /// preferences once, at the end. Ids it does not own it leaves alone,
+    /// and a position a pill does not have is clamped by the parameter on
+    /// the way in, never trusted.
+    fn apply_picture(&mut self, params: &DistParams, values: &nice_common::presets::Values) {
+        self.replaying = true;
+        for (id, value) in values {
+            if let Some(knob) = Knob::ALL.iter().find(|knob| knob.id() == id) {
+                controls::set(
+                    self.context.as_ref(),
+                    knob.param(params),
+                    *value as f32,
+                    |value| knob.cell(&self.shared).store(value),
+                );
+            } else if id == VARIANT_ID {
+                controls::set(
+                    self.context.as_ref(),
+                    &params.variant,
+                    *value as i32,
+                    |value| self.shared.variant.store(value),
+                );
+            } else if id == OVERSAMPLING_ID {
+                controls::set(
+                    self.context.as_ref(),
+                    &params.oversampling,
+                    *value as i32,
+                    |value| self.shared.oversampling.store(value),
+                );
+            }
+        }
+        self.replaying = false;
+        self.save_preferences();
+    }
+
+    /// The comparison's memory is the picture the panel gave up, and an
+    /// edit is one of the two ways a panel gives one up: the first touch
+    /// after a settle writes down the untouched picture it is walking
+    /// away from, before that touch lands. Later touches in the same
+    /// excursion say nothing — the picture given up was the one the first
+    /// touch left — and while a remembered picture is being shown an edit
+    /// belongs to that picture, which the comparison keeps on its own
+    /// side of the step.
+    fn maybe_depart(&mut self, params: &DistParams) {
+        if self.replaying || self.compare.anchored() {
+            return;
+        }
+        let abandoned = self.stored_preset(params);
+        let values = self.capture_picture(params);
+        self.compare.replaced(abandoned, values);
+    }
+
+    /// The slot name the plugin's state carries: a DAW or the rack
+    /// restored it with the session, the standalone seeded it from the
+    /// settings file. `None` until the first save or load — the panel
+    /// belongs to no slot.
+    fn stored_preset(&self, params: &DistParams) -> Option<String> {
+        match params.current_preset.read() {
+            Ok(name) => name.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Say which slot this picture is kept under, where the host can
+    /// save it.
+    fn store_preset(&self, params: &DistParams, name: Option<String>) {
+        match params.current_preset.write() {
+            Ok(mut slot) => *slot = name,
+            Err(poisoned) => *poisoned.into_inner() = name,
+        }
+    }
+
+    /// The preset flow's news: to the caption on every build, and to the
+    /// standalone's amber line too.
+    fn set_status(&mut self, news: Option<String>) {
+        #[cfg(feature = "standalone")]
+        {
+            self.message = news.clone().unwrap_or_default();
+        }
+        self.status = news;
+    }
+
+    /// The caption this panel would like, preset first and news behind
+    /// it: `Hot Hair`, or `Hot Hair - Saved preset Hot Hair`, with a
+    /// picture belonging to no slot under the module's live word — the
+    /// family rule nice-echo keeps. `nice-plugin` reads it back through
+    /// the window state's `title_suffix` (see `editor.rs`), renames the
+    /// standalone's window from it, and offers the same words to a host
+    /// that owns the frame instead.
+    fn caption(&self) -> String {
+        let name = self
+            .params
+            .as_ref()
+            .and_then(|params| self.stored_preset(params.as_ref()))
+            .unwrap_or_else(|| nice_common::presets::LIVE.to_owned());
+        match &self.status {
+            None => name,
+            Some(news) => {
+                let news: String = news.chars().take(75).collect();
+                format!("{name} - {news}")
+            }
+        }
+    }
+
+    /// Say this panel's caption out loud, by leaving it where the window
+    /// layer reads it.
+    fn state_caption(&self) {
+        let suffix = self.caption();
+        let mut title = self.shared.window_title.lock().unwrap();
+        if title.as_deref() != Some(suffix.as_str()) {
+            *title = Some(suffix);
+        }
+    }
+
+    /// The width a word would have drawn at `base`, the size the design
+    /// canvas spells it in, scaled to this window. Positions measured from
+    /// text take this and never the engine's answer at the scaled size:
+    /// the engine bakes every font at the whole physical pixel nearest the
+    /// size asked for, so measured widths step where positions must flow —
+    /// nice-eq's law, learned one dragged window at a time.
+    fn fit_width(&self, ctx: &Context, text: &str, base: f32, fit: f32) -> f32 {
+        ctx.text_width(&self.font, text, base, TEXT_WEIGHT) * fit
+    }
 }
 
 impl Process for DistUi {
-    fn process(&mut self, ctx: &mut Context, _dt: f32) {
+    fn process(&mut self, ctx: &mut Context, dt: f32) {
         #[cfg(feature = "standalone")]
         if let Some(error) = crate::standalone::control::take_error() {
             self.message = error;
@@ -622,10 +845,19 @@ impl Process for DistUi {
             return;
         };
         // One step, if the operator asked for one — by the chord the window
-        // heard on its event stream, or by a click on the arrows beside the cog.
+        // heard on its event stream, or by a click on the arrows beside the
+        // cog. A preset list, a name field or an A/B step owns the panel
+        // outright: a chord spent there would spend a step of the stack the
+        // excursion promised to leave untouched — and the name field owns
+        // its keystrokes, chords included.
         // It runs here, above everything the frame reads, so the picture drawn
         // below is the picture after the walk. Requests are handled in event order.
-        let ask = self.chords.take();
+        let ask = if self.saver.active() || self.compare.comparing() {
+            self.chords.clear();
+            None
+        } else {
+            self.chords.take()
+        };
         let replayed = ask.is_some();
         if let Some(direction) = ask {
             self.apply_history(&params, direction);
@@ -667,7 +899,15 @@ impl Process for DistUi {
         arrows.size *= icons;
         arrows.touch *= icons;
         let menu_was_open = self.variant_open;
-        let mouse = ctx.mouse_position();
+        // The preset list and its name field hold the panel exactly as the
+        // model menu holds it: nothing behind them answers a press. The
+        // module reads the pointer itself from the context, so its own
+        // flows keep running.
+        let mouse = if self.saver.active() {
+            None
+        } else {
+            ctx.mouse_position()
+        };
         let down = self
             .replay_pointer
             .down(ctx.mouse_button_down(frost::MouseButton::Left));
@@ -722,6 +962,79 @@ impl Process for DistUi {
             // through the same door the chord uses.
             self.chords.note(direction);
         }
+
+        // The icons answer next: the disk only while there is work to keep,
+        // the folder always — there is always a picture to come back to. Both
+        // open the module's list, and the module runs everything after that
+        // — the naming, the file, the contract. The pointer is already
+        // suppressed while a list is up, and the pair's own rule keeps them
+        // quiet while the model menu has the pointer, so neither press can
+        // fire into the thing that opened it.
+        if pressed
+            && !menu_was_open
+            && self.history.can_undo()
+            && let Some(at) = mouse
+            && nice_common::presets::Saver::save_hit(&arrows, at)
+        {
+            self.saver.open();
+        } else if pressed
+            && !menu_was_open
+            && let Some(at) = mouse
+            && nice_common::presets::Saver::load_hit(&arrows, at)
+        {
+            self.saver.open_load();
+        }
+
+        // The A/B comparison. Space walks between the live picture and the
+        // one the panel last kept — by a save, a load, or the first touch
+        // after a settle; Escape, while away, returns to the live one; Enter
+        // settles the shown one down as current, with a load's contract: the
+        // undo stack goes with the road travelled. None of the three belongs
+        // to the panel while a list, the model menu or a drag has the frame —
+        // and a space typed into a half-named preset belongs to the name,
+        // not to the comparison.
+        let space = ctx.key_down(frost::KeyCode::Space);
+        if !self.saver.active() && !self.variant_open && self.drag.is_none() {
+            if space && !self.was_space {
+                let live = self.capture_picture(&params);
+                let name = self.stored_preset(&params);
+                // The memory's payload can only be this panel's own tongue:
+                // a snapshot written through this same door was numbers.
+                if let Some(nice_common::presets::Payload::Values(values)) =
+                    self.compare.toggle(name, live)
+                {
+                    self.apply_picture(&params, &values);
+                }
+            } else if ctx.key_down(frost::KeyCode::Enter) && self.compare.comparing() {
+                // Enter on a remembered picture: it becomes the current one,
+                // under its own name, and the comparison settles — the load's
+                // contract, discharged the load's way.
+                if let Some(name) = self.compare.commit() {
+                    self.store_preset(&params, name.clone());
+                    self.history = History::default();
+                    self.set_status(name.as_ref().map(|name| format!("Selected preset {name}")));
+                }
+            } else if ctx.key_down(frost::KeyCode::Escape) && self.compare.comparing() {
+                // Escape is a way back, not a way out: the current picture
+                // goes on the controls and the memory stays for the next
+                // step, carrying whatever was edited while it was shown.
+                let live = self.capture_picture(&params);
+                if let Some(nice_common::presets::Payload::Values(values)) =
+                    self.compare.escape(live)
+                {
+                    self.apply_picture(&params, &values);
+                }
+            }
+        }
+        self.was_space = space;
+
+        // The two icons hear the pointer too — the disk only while there is
+        // work to keep, which is also the way it is painted.
+        self.save_hot = self.history.can_undo()
+            && !self.saver.active()
+            && mouse.is_some_and(|at| nice_common::presets::Saver::save_hit(&arrows, at));
+        self.load_hot = !self.saver.active()
+            && mouse.is_some_and(|at| nice_common::presets::Saver::load_hit(&arrows, at));
         if pressed {
             self.armed = hover;
             if let (Some(Hover::Knob(kind)), Some([_, my])) = (hover, mouse) {
@@ -809,6 +1122,27 @@ impl Process for DistUi {
             "NICE DIST".into(),
             25.0 * fit,
             TEXT,
+        );
+        // The slot this picture wears, in the room between the title's own
+        // right edge and the corner's icons — and while comparing, both
+        // names with the side not on the controls dimmed. What cannot fit
+        // ends in dots (nice-common's `draw_name`). The title is measured
+        // at its design size, so the boundary flows with the window and
+        // never steps against it.
+        let title_w = self.fit_width(ctx, "NICE DIST", 25.0, fit);
+        nice_common::presets::draw_name(
+            ctx,
+            &self.font,
+            title_w / 2.0 + 16.0 * fit,
+            arrows.at[0] - 2.0 * arrows.pitch - 14.0 * icons,
+            h / 2.0 - 44.0 * fit,
+            0.5,
+            13.0 * fit,
+            &self
+                .stored_preset(&params)
+                .unwrap_or_else(|| nice_common::presets::LIVE.to_owned()),
+            self.compare.sides(),
+            self.compare.showing_b(),
         );
         self.text(
             ctx,
@@ -983,13 +1317,95 @@ impl Process for DistUi {
         // far has a thing to point at. While the model menu is up the selector
         // has the pointer, so the pair is drawn unlit — a thing that would only
         // answer nothing is a message, not a button.
-        nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(
             ctx,
             &self.icon_font,
             &self.history,
             if self.variant_open { None } else { mouse },
         );
+
+        // The save chrome, last of all so its list and its name field stand
+        // over every control on the panel. The picture is read on the frames
+        // the save is on offer; a save writes it away, and the panel then
+        // discharges the module's contract itself: the kept picture ends the
+        // road taken to it, so the undo stack goes with it and the icon
+        // darkens with the emptied stack. The current slot lives in the
+        // plugin's state — a DAW or the rack saves it with the parameters,
+        // the standalone with the settings — and the lists read it back from
+        // there, so a restored panel opens knowing its own name.
+        self.saver.remember(self.stored_preset(&params));
+        let picture = if self.saver.active() {
+            self.capture_picture(&params)
+        } else {
+            Vec::new()
+        };
+        let outcome = self.saver.chrome(
+            ctx,
+            &self.font,
+            &self.icon_font,
+            [w, h],
+            fit,
+            &arrows,
+            self.history.can_undo(),
+            self.save_hot,
+            self.load_hot,
+            pressed,
+            dt,
+            move || nice_common::presets::Payload::Values(picture),
+        );
+        match outcome {
+            Some(nice_common::presets::Outcome::Saved { name }) => {
+                // The contract, discharged by the panel: the picture is
+                // kept, the road to it is behind the player — and it is the
+                // B side for the next spacebar.
+                self.history = History::default();
+                self.store_preset(&params, Some(name.clone()));
+                // The picture just saved IS the current one: nothing was
+                // given up, so there is nothing to remember — the panel
+                // settles, and the first edit after this starts the memory.
+                self.compare.settled();
+                self.set_status(Some(format!("Saved preset {name}")));
+            }
+            Some(nice_common::presets::Outcome::Loaded { name, payload }) => {
+                // A load is a save read backwards; the Default row carries
+                // neither name nor numbers, and the panel's own default
+                // picture answers — as it answers any picture this panel
+                // cannot wear, a document among its numbers being the one
+                // case. The picture this load displaces is the one the space
+                // bar will recall: read it while the controls still hold it.
+                let displaced_name = self.stored_preset(&params);
+                let displaced = self.capture_picture(&params);
+                let worn = match &payload {
+                    nice_common::presets::Payload::Values(values) if !values.is_empty() => {
+                        Some(values)
+                    }
+                    _ => None,
+                };
+                match worn {
+                    Some(values) => self.apply_picture(&params, values),
+                    None => self.load_default(&params),
+                }
+                self.history = History::default();
+                let stored = name
+                    .clone()
+                    .filter(|_| worn.is_some())
+                    .unwrap_or_else(|| nice_common::presets::DEFAULT.to_owned());
+                self.store_preset(&params, Some(stored));
+                self.compare.replaced(displaced_name, displaced);
+                let news = match (worn, &name) {
+                    (Some(_), Some(name)) => Some(format!("Loaded preset {name}")),
+                    // The name row reads `Default` by then, so what the news
+                    // adds is what that word turns out to mean here.
+                    _ => Some(self.default_tidings()),
+                };
+                self.set_status(news);
+            }
+            None => {}
+        }
+
+        // The caption says this frame's slot and news; the window layer
+        // renames the standalone from it and offers it to the host.
+        self.state_caption();
     }
 }
 
@@ -1324,5 +1740,124 @@ mod tests {
             1.0,
             "below the floor it holds, not shrinks"
         );
+    }
+
+    #[test]
+    fn the_host_state_carries_the_current_preset_name() {
+        // The name in the title line must survive the only persistence a
+        // DAW or the rack has: the plugin's own state, fields included.
+        use nice_plug::prelude::Params;
+
+        let plugin = crate::DistPlugin::default();
+        let ui = DistUi::new(plugin.shared.clone(), Arc::from([]));
+        assert_eq!(ui.stored_preset(&plugin.params), None);
+        ui.store_preset(&plugin.params, Some("warm".into()));
+        let fields = plugin.params.serialize_fields();
+        assert_eq!(
+            fields.get("current_preset").map(String::as_str),
+            Some("\"warm\""),
+            "the name must ride in the host's state"
+        );
+
+        // And a restored instance wakes knowing its own name, as the host
+        // hands state back after deserialize_fields.
+        let again = crate::DistPlugin::default();
+        let mut restored = std::collections::BTreeMap::new();
+        restored.insert(
+            "current_preset".to_owned(),
+            fields["current_preset"].clone(),
+        );
+        again.params.deserialize_fields(&restored);
+        assert_eq!(
+            again.params.current_preset.read().unwrap().as_deref(),
+            Some("warm")
+        );
+    }
+
+    #[test]
+    fn an_applied_picture_moves_every_control_it_names() {
+        let plugin = crate::DistPlugin::default();
+        let mut ui = DistUi::new(plugin.shared.clone(), Arc::from([]));
+        let picture: nice_common::presets::Values = vec![
+            ("drive".to_owned(), 0.75),
+            ("tone".to_owned(), 0.25),
+            ("level".to_owned(), 0.9),
+            ("variant".to_owned(), 4.0),
+            ("oversampling".to_owned(), 9.0),
+            ("no_such_control".to_owned(), 0.5),
+        ];
+        ui.apply_picture(&plugin.params, &picture);
+        let shared = &plugin.shared;
+        assert!((shared.drive.load() - 0.75).abs() < 1e-6);
+        assert!((shared.tone.load() - 0.25).abs() < 1e-6);
+        assert!((shared.output.load() - 0.9).abs() < 1e-6);
+        assert_eq!(shared.variant.load(), 4);
+        // A position the pill does not have is clamped by the parameter on
+        // the way in, never trusted: the table runs to 3, and there it stops.
+        assert_eq!(shared.oversampling.load(), 3);
+        // Ids the panel does not own are left alone, not guessed at.
+        let stray: nice_common::presets::Values = vec![("no_such_thing".to_owned(), 0.5)];
+        ui.apply_picture(&plugin.params, &stray);
+        assert!((shared.drive.load() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_default_picture_is_the_way_the_machine_was_born() {
+        let plugin = crate::DistPlugin::default();
+        let ui = DistUi::new(plugin.shared.clone(), Arc::from([]));
+        let born = DistUi::default_picture();
+        // A fresh box and the reset offer are the same numbers: the knobs
+        // where they start and the circuit the box is built around.
+        assert_eq!(ui.capture_picture(&plugin.params), born);
+        let at = |id: &str| {
+            born.iter()
+                .find(|(name, _)| name == id)
+                .map(|(_, value)| *value)
+                .expect("the born picture names every control")
+        };
+        assert_eq!(at("drive"), 0.5);
+        assert_eq!(at("level"), 0.5);
+        assert_eq!(
+            at("variant"),
+            crate::controls::Variant::Bs808.index() as f64
+        );
+    }
+
+    #[test]
+    fn the_first_touch_after_a_settle_remembers_the_picture_it_leaves() {
+        let plugin = crate::DistPlugin::default();
+        let mut ui = DistUi::new(plugin.shared.clone(), Arc::from([]));
+        ui.store_preset(&plugin.params, Some("warm".into()));
+        assert!(!ui.compare.anchored(), "a fresh panel has given up nothing");
+
+        ui.set_knob(&plugin.params, Knob::Drive, 0.8);
+        assert!(
+            ui.compare.anchored(),
+            "the first edit remembers the picture it walked away from"
+        );
+
+        // Later edits belong to the same excursion: a space steps onto the
+        // untouched picture, the drive back where it was born.
+        ui.set_knob(&plugin.params, Knob::Drive, 0.3);
+        ui.set_variant(&plugin.params, crate::controls::Variant::Cat);
+        let live = ui.capture_picture(&plugin.params);
+        let back = ui
+            .compare
+            .toggle(Some("warm".into()), live)
+            .expect("the untouched picture is remembered");
+        let nice_common::presets::Payload::Values(back) = back else {
+            panic!("the panel remembers its own tongue");
+        };
+        let drive = back
+            .iter()
+            .find(|(id, _)| id == "drive")
+            .map(|(_, value)| *value)
+            .expect("the picture names its knobs by id");
+        assert_eq!(drive, 0.5);
+
+        // Enter settles it: the shown picture is the current one and the
+        // next touch starts a fresh memory.
+        assert_eq!(ui.compare.commit(), Some(Some("warm".into())));
+        assert!(!ui.compare.anchored());
     }
 }

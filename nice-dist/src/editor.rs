@@ -42,6 +42,9 @@ impl nice_plugin::WindowState for DistSharedState {
     fn maximized_changed(&self, maximized: bool) {
         self.editor_maximized.store(maximized, Ordering::Relaxed);
     }
+    fn title_suffix(&self) -> Option<String> {
+        self.window_title.lock().unwrap().clone()
+    }
     fn resized(&self, size: nice_plugin::WindowSize) {
         self.logical_size.store(size.logical.cast());
         self.scale_factor.store(size.scale_factor);

@@ -27,7 +27,6 @@ use std::sync::{
 
 #[cfg(feature = "standalone")]
 pub use nice_common::devices;
-#[cfg(feature = "standalone")]
 use std::sync::Mutex;
 
 /// Standalone owns the shared control cells; a plugin host owns the parameters.
@@ -90,6 +89,11 @@ pub struct DistSharedState {
     /// editor.rs reads this; nice-plugin writes it through
     /// `WindowState::maximized_changed`.
     editor_maximized: AtomicBool,
+    /// The caption suffix this panel asked for last frame — the slot's
+    /// name and the news behind it — which the window layer reads through
+    /// `WindowState::title_suffix`, renames the standalone window from, and
+    /// offers to the host when a host owns the frame instead.
+    window_title: Mutex<Option<String>>,
     #[cfg(feature = "standalone")]
     window_pos: Mutex<Option<(i32, i32)>>,
     #[cfg(feature = "standalone")]
@@ -134,6 +138,15 @@ pub struct DistParams {
     pub variant: IntParam,
     #[id = "oversampling"]
     pub oversampling: IntParam,
+
+    /// The slot this panel last saved into or loaded from — the name the
+    /// title line shows. Not a parameter no host turns: it is the plugin's
+    /// own state, written down beside the parameters by every DAW and the
+    /// rack and brought back with the session, so a reopened panel opens
+    /// knowing its own name. The standalone keeps the same name in its
+    /// settings file.
+    #[persist = "current_preset"]
+    pub current_preset: std::sync::RwLock<Option<String>>,
 }
 impl Default for DistParams {
     fn default() -> Self {
@@ -152,6 +165,7 @@ impl Default for DistParams {
                     controls::Variant::parse_label(text).map(|mode| mode.index())
                 }))
                 .non_automatable(),
+            current_preset: std::sync::RwLock::new(None),
         }
     }
 }
@@ -189,6 +203,14 @@ pub(crate) fn seed_standalone_params(
             .variant
             .store(controls::Variant::from_number(factor).index());
     }
+    // The preset's name is state rather than a control: nothing to seed in
+    // the cells, only the name for the title line to show.
+    if let Some(name) = prefs.current_preset.clone() {
+        *params
+            .current_preset
+            .write()
+            .expect("Poisoned RwLock on write") = Some(name);
+    }
 }
 
 impl Default for DistPlugin {
@@ -207,6 +229,7 @@ impl Default for DistPlugin {
             scale_factor: AtomicCell::new(1.0),
             open: AtomicBool::new(false),
             editor_maximized: AtomicBool::new(false),
+            window_title: Mutex::new(None),
             #[cfg(feature = "standalone")]
             window_pos: Mutex::new(None),
             #[cfg(feature = "standalone")]

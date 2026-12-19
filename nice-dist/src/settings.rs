@@ -12,6 +12,10 @@ pub struct DistPreferences {
     pub variant: Option<u32>,
     /// 1 (Off), 2, 4 or 8; defaults to 8x.
     pub oversampling: Option<u32>,
+    /// The slot the panel last saved into or loaded from. A name rather
+    /// than a control — but a saved move all the same, so a settings file
+    /// that carries one has been touched.
+    pub current_preset: Option<String>,
 }
 impl nice_common::Preferences for DistPreferences {
     const FILE_NAME: &'static str = "nice-dist-settings.ron";
@@ -22,6 +26,7 @@ impl nice_common::Preferences for DistPreferences {
             && self.output.is_none()
             && self.variant.is_none()
             && self.oversampling.is_none()
+            && self.current_preset.is_none()
     }
 }
 
@@ -38,6 +43,7 @@ mod tests {
                     output: Some(0.6),
                     variant: Some(variant.number()),
                     oversampling: Some(8),
+                    current_preset: Some("warm".into()),
                 },
                 ..Default::default()
             };
@@ -52,6 +58,12 @@ mod tests {
             assert_eq!(plugin.shared.tone.load(), 0.8);
             assert_eq!(plugin.shared.output.load(), 0.6);
             assert_eq!(plugin.shared.variant.load(), variant.index());
+            // The slot's name seeds with the rest: a reopened app wakes
+            // knowing what it was called.
+            assert_eq!(
+                plugin.params.current_preset.read().unwrap().as_deref(),
+                Some("warm")
+            );
         }
     }
 }
