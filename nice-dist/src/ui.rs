@@ -31,6 +31,28 @@ const GREEN: Color = nice_common::style::GREEN;
 const TEXT: Color = nice_common::style::TEXT;
 const MUTED: Color = nice_common::style::MUTED;
 
+/// The panel's design canvas: the size every constant below is spelled in,
+/// the default window, the resize hint's locked ratio, and the size a
+/// measured word is measured at (nice-eq's arrangement — proportions live
+/// in one place so a layout change moves the window with the drawing
+/// instead of letterboxing it).
+pub(crate) const DESIGN_W: f32 = 860.0;
+pub(crate) const DESIGN_H: f32 = 440.0;
+/// The smallest `fit` this panel draws at: `MIN_SIZE`'s readability floor
+/// on the design canvas — the equaliser's derivation, the same 0.85.
+const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
+
+/// How the corner's chrome — the two arrows, the two preset icons they
+/// carry, and the cog — scales at a given `fit`. The tuner's toolbar law:
+/// the family's constants, a 28 px glyph on a 42 px pitch, are the
+/// *minimum* window's size, and past the minimum the corner grows with the
+/// window like every fit-scaled number on the panel. Floored at 1.0: a
+/// panel that somehow finds itself under the minimum keeps the family size
+/// rather than shrinking below it.
+fn icon_scale(fit: f32) -> f32 {
+    (fit / FIT_MIN).max(1.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knob {
     Drive,
@@ -402,7 +424,7 @@ impl DistUi {
             return;
         };
         let (w, h) = ctx.size();
-        let fit = (w / 860.0).min(h / 440.0).clamp(0.45, 1.5);
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
         let mouse = ctx.mouse_position();
         let down = ctx.mouse_button_down(frost::MouseButton::Left);
         let pressed = down && !self.was_down;
@@ -609,16 +631,30 @@ impl Process for DistUi {
             self.apply_history(&params, direction);
         }
         let (w, h) = ctx.size();
-        let fit = (w / 860.0).min(h / 440.0).clamp(0.45, 1.5);
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
         let radius = 43.0 * fit;
         let x = |i: usize| (i as f32 - 1.0) * 190.0 * fit;
         let y = 5.0 * fit;
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
         let variant_at = [80.0 * fit, h / 2.0 - 85.0 * fit];
         let variant_half = [60.0 * fit, 15.0 * fit];
-        // Shared Rack-sized icons; Load/Save inherit these dimensions too.
-        let arrows = Pair::toolbar(
-            [cog_at[0] - 20.0 * fit - 42.0 - 18.0 - 8.0, cog_at[1]],
+        // The corner chrome by the toolbar law: the family's fixed 28-on-42
+        // is the minimum window's size and the corner grows from there, so
+        // it keeps pace with the knobs and plates it stands above.
+        // Load/Save inherit these dimensions from the pair. The pair counts
+        // back from the cog's own target, so the two read as one group of
+        // window tools at every size — the redo's box stops four short of
+        // the cog's, which is the press the pair must not steal.
+        let icons = icon_scale(fit);
+        let mut arrows = Pair::toolbar(
+            [
+                cog_at[0]
+                    - 20.0 * fit
+                    - 4.0
+                    - nice_common::fonts::TOOLBAR_ICON_TOUCH * icons
+                    - nice_common::fonts::TOOLBAR_ICON_PITCH * icons,
+                cog_at[1],
+            ],
             Ink {
                 // Where the chrome of this panel is drawn, so the arrows sit
                 // with the cog and the captions rather than under the plates
@@ -627,6 +663,9 @@ impl Process for DistUi {
                 ..Default::default()
             },
         );
+        arrows.pitch *= icons;
+        arrows.size *= icons;
+        arrows.touch *= icons;
         let menu_was_open = self.variant_open;
         let mouse = ctx.mouse_position();
         let down = self
@@ -785,7 +824,7 @@ impl Process for DistUi {
                 cog_at[1],
                 &self.icon_font,
                 "\u{f6aa}",
-                nice_common::fonts::TOOLBAR_ICON_SIZE,
+                nice_common::fonts::TOOLBAR_ICON_SIZE * icons,
                 TEXT_WEIGHT,
                 TEXT,
                 0.5,
@@ -1147,47 +1186,73 @@ mod tests {
         assert_eq!(quality(0, 1).gesture(), None);
     }
 
-    /// The pair as the panel places it, so the test argues about the same numbers
-    /// the drawing does.
-    fn arrows(w: f32, h: f32, fit: f32) -> Pair {
+    /// The corner as the panel places it, so the test argues about the same
+    /// numbers the drawing does.
+    fn corner(w: f32, h: f32) -> ([f32; 2], Pair) {
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+        let icons = icon_scale(fit);
         let cog = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
-        Pair::toolbar(
-            [cog[0] - 20.0 * fit - 42.0 - 18.0 - 8.0, cog[1]],
+        let mut arrows = Pair::toolbar(
+            [
+                cog[0]
+                    - 20.0 * fit
+                    - 4.0
+                    - nice_common::fonts::TOOLBAR_ICON_TOUCH * icons
+                    - nice_common::fonts::TOOLBAR_ICON_PITCH * icons,
+                cog[1],
+            ],
             Ink::default(),
-        )
+        );
+        arrows.pitch *= icons;
+        arrows.size *= icons;
+        arrows.touch *= icons;
+        (cog, arrows)
+    }
+
+    /// Where the preset icons stand, as the shared module places them:
+    /// Load two pitches left of Undo, Save one.
+    fn load_icon(arrows: &Pair) -> [f32; 2] {
+        [arrows.at[0] - 2.0 * arrows.pitch, arrows.at[1]]
     }
 
     #[test]
     fn the_arrows_stand_beside_the_cog_the_panel_has() {
-        // Two glyphs the size of the cog's own mark, on a panel that scales and
-        // a pair that does not: the place has to hold at every size the window
-        // can be resized to. Those are the three here — the smallest window
-        // there is, the one it opens at, and one far past the ceiling `fit`
-        // clamps at.
+        // Three windows on the locked diagonal: the floor, the canvas, and
+        // a doubled one. The chrome scales with the window and so does
+        // everything it must clear, so each distance below is argued once
+        // in design units and holds at all three.
         let sizes = [
             (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
-            (crate::DEFAULT_SIZE.width, crate::DEFAULT_SIZE.height),
-            (1_600.0f32, 1_000.0f32),
+            (DESIGN_W, DESIGN_H),
+            (2.0 * DESIGN_W, 2.0 * DESIGN_H),
         ];
         for (w, h) in sizes {
-            let fit = (w / 860.0).min(h / 440.0).clamp(0.45, 1.5);
-            let cog = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
-            let arrows = arrows(w, h, fit);
-            // Inside the window, with its click box and not just its ink: a
+            let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+            let (cog, arrows) = corner(w, h);
+            let load = load_icon(&arrows);
+            // Inside the window, with click boxes and not just ink: a
             // target hanging off an edge is a target the pointer leaves.
+            // Four icons now share the corner — Load and Save beside the
+            // pair — so the leftmost joins the rightmost in the claim.
             assert!(
                 arrows.redo()[0] + arrows.touch < w / 2.0,
                 "the redo's box leaves the window at {w} x {h}: it ends at {}",
                 arrows.redo()[0] + arrows.touch
             );
             assert!(
+                load[0] - arrows.touch > -w / 2.0,
+                "the load's box leaves the window at {w} x {h}: it begins at {}",
+                load[0] - arrows.touch
+            );
+            assert!(
                 arrows.at[1] + arrows.touch < h / 2.0,
                 "the box hangs over the top edge at {w} x {h}: it tops out at {}",
                 arrows.at[1] + arrows.touch
             );
-            // Short of the cog's target, which is the press the pair must not
-            // steal: the cog's plate answers within twenty of fit of its own
-            // centre on this same line, and the pair's box stops four short.
+            // Short of the cog's target, which is the press the pair must
+            // not steal: the cog's plate answers within twenty of fit of
+            // its own centre on this same line, and the pair's box stops
+            // four short — the four is the placement formula's own term.
             assert!(
                 arrows.redo()[0] + arrows.touch <= cog[0] - 20.0 * fit - 3.9,
                 "the pair's box reaches the cog's target at {w} x {h}: it ends at \
@@ -1205,8 +1270,9 @@ mod tests {
                 arrows.at[1] - arrows.touch,
                 knob_top
             );
-            // And above the row the model pill and the oversampling pill share,
-            // which is the last clickable thing between here and the title.
+            // And above the row the model pill and the oversampling pill
+            // share, which is the last clickable thing between here and the
+            // title.
             let pill_row_top = h / 2.0 - 85.0 * fit + 15.0 * fit;
             assert!(
                 arrows.at[1] - arrows.touch > pill_row_top,
@@ -1215,19 +1281,48 @@ mod tests {
                 arrows.at[1] - arrows.touch,
                 pill_row_top
             );
-            // And clear of the title, the only other thing on this part of the
-            // panel. It is centred on the panel's axis, so its right end is half
-            // its width from the middle; it is measured with the metric the
-            // family's geometry tests state — seven pixels to a glyph of twelve —
-            // scaled to the size the title prints at.
+            // And clear of the title, the only other thing on this part of
+            // the panel — including the leftmost of the four icons, the one
+            // nearest the middle. The title is centred on the panel's axis,
+            // so its right end is half its width from the middle; it is
+            // measured with the metric the family's geometry tests state —
+            // seven pixels to a glyph of twelve — scaled to the size the
+            // title prints at.
             let glyph = 7.0 * (25.0 / 12.0) * fit;
             let title_end = "NICE DIST".len() as f32 * glyph / 2.0;
             assert!(
-                arrows.at[0] - arrows.touch > title_end + 16.0 * fit,
-                "the pair stands on the title at {w} x {h}: the title ends at \
-                 {title_end}, the undo's box begins at {}",
-                arrows.at[0] - arrows.touch
+                load[0] - arrows.touch > title_end + 16.0 * fit,
+                "the four-icon corner stands on the title at {w} x {h}: the title \
+                 ends at {title_end}, the load's box begins at {}",
+                load[0] - arrows.touch
             );
         }
+    }
+
+    #[test]
+    fn the_corner_chrome_is_the_family_size_at_the_minimum_window() {
+        use nice_common::fonts::{TOOLBAR_ICON_PITCH, TOOLBAR_ICON_SIZE, TOOLBAR_ICON_TOUCH};
+        // The tuner's law: today's fixed pixels are the floor's size, so at
+        // `FIT_MIN` glyph, pitch and target are exactly the rack's — and the
+        // hit box follows, since `Pair` answers clicks on the touched field.
+        let at_min = icon_scale(FIT_MIN);
+        assert_eq!(
+            TOOLBAR_ICON_SIZE * at_min,
+            TOOLBAR_ICON_SIZE,
+            "the floor's glyph is the family's"
+        );
+        assert_eq!(TOOLBAR_ICON_PITCH * at_min, TOOLBAR_ICON_PITCH);
+        assert_eq!(TOOLBAR_ICON_TOUCH * at_min, TOOLBAR_ICON_TOUCH);
+        // Past the floor the chrome rides the window: the design canvas
+        // grows the corner by the floor's own ratio, a doubled window
+        // doubles it, and nothing shrinks it below the family — the same
+        // trip wire as `fit`'s own floor.
+        assert!((icon_scale(1.0) - 1.0 / FIT_MIN).abs() < 1e-5);
+        assert!((icon_scale(2.0 * FIT_MIN) - 2.0).abs() < 1e-5);
+        assert_eq!(
+            icon_scale(0.5 * FIT_MIN),
+            1.0,
+            "below the floor it holds, not shrinks"
+        );
     }
 }

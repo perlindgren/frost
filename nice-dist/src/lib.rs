@@ -33,9 +33,40 @@ use std::sync::Mutex;
 /// Standalone owns the shared control cells; a plugin host owns the parameters.
 pub static STANDALONE_MODE: AtomicBool = AtomicBool::new(false);
 
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(560.0, 380.0);
-const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(860.0, 440.0);
-const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_SIZE);
+/// The narrowest window the distortion accepts — the type's floor. The editor
+/// is aspect-locked to the design canvas, so the height follows from the
+/// width, and this width is the one at which the panel's `fit` bottoms at
+/// 0.85: the smallest numerals on it (the knobs' readouts, fourteen canvas
+/// units) print at 11.9 px and the smallest words — the meter captions,
+/// eleven units — at 9.35. Below that the type turns to texture, which is
+/// the only thing a minimum exists to prevent. The equaliser's floor, the
+/// same 0.85 of the design canvas and the same reasoning.
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(731.0, 731.0 * ui::DESIGN_H / ui::DESIGN_W);
+const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(ui::DESIGN_W, ui::DESIGN_H);
+/// The editor keeps the design canvas's proportions: standalone windows hold
+/// the ratio (a native drag lock where the platform wrapper offers it, an
+/// after-the-fact correction everywhere else), hosted resize negotiation gets
+/// the same constraint through nice-plug, and a native maximize lifts the lock
+/// for as long as it lasts (`WindowState::resize_hint` in editor.rs).
+const RESIZE_HINT: ResizeHint = ResizeHint {
+    preserve_aspect_ratio: true,
+    ..ResizeHint::resizable()
+        .with_min_logical_size(MIN_SIZE)
+        .with_aspect_ratio(ui::DESIGN_W as u32, ui::DESIGN_H as u32)
+};
+
+/// The size a stored width asks for on restart: the width is the player's
+/// decision and survives (clamped to what the face can be drawn in), the
+/// height is derived from the canvas's own ratio. A stored height is
+/// history — the window may have been maximized, or predates the lock,
+/// when it was written — and a window that OPENS off the locked ratio
+/// gives every resize the window answers a previous to argue with, which
+/// is the noise. nice-tuner's law, the equaliser's, this panel's numbers.
+#[cfg(feature = "standalone")]
+pub(crate) fn restored_editor_size(width: f32, _height: f32) -> LogicalSize<f32> {
+    let width = width.max(MIN_SIZE.width);
+    LogicalSize::new(width, width * ui::DESIGN_H / ui::DESIGN_W)
+}
 
 use nice_plug::prelude::*;
 
@@ -53,6 +84,12 @@ pub struct DistSharedState {
     logical_size: AtomicCell<LogicalSize<f32>>,
     scale_factor: AtomicCell<f64>,
     open: AtomicBool,
+    /// Whether the standalone window is currently natively maximized. A
+    /// maximize owns the outer rectangle, so the aspect lock lifts for as
+    /// long as it lasts and a restore puts it back — `resize_hint` in
+    /// editor.rs reads this; nice-plugin writes it through
+    /// `WindowState::maximized_changed`.
+    editor_maximized: AtomicBool,
     #[cfg(feature = "standalone")]
     window_pos: Mutex<Option<(i32, i32)>>,
     #[cfg(feature = "standalone")]
@@ -169,6 +206,7 @@ impl Default for DistPlugin {
             logical_size: AtomicCell::new(DEFAULT_SIZE),
             scale_factor: AtomicCell::new(1.0),
             open: AtomicBool::new(false),
+            editor_maximized: AtomicBool::new(false),
             #[cfg(feature = "standalone")]
             window_pos: Mutex::new(None),
             #[cfg(feature = "standalone")]
@@ -352,5 +390,45 @@ mod parameter_tests {
             .collect();
         ids.sort();
         assert_eq!(ids, ["drive", "level", "oversampling", "tone", "variant"]);
+    }
+
+    #[test]
+    fn the_window_is_locked_to_the_design_canvas_ratio() {
+        // The panel's proportions live in one place: `DESIGN_W`/`DESIGN_H`
+        // are the default size, the resize hint's ratio, and the ratio the
+        // minimum height is derived from, so a layout change moves the
+        // window's proportions with the canvas instead of letterboxing it.
+        const { assert!(RESIZE_HINT.preserve_aspect_ratio) };
+        assert_eq!(
+            (
+                RESIZE_HINT.aspect_ratio_width,
+                RESIZE_HINT.aspect_ratio_height
+            ),
+            (ui::DESIGN_W as u32, ui::DESIGN_H as u32)
+        );
+        assert_eq!(
+            (DEFAULT_SIZE.width, DEFAULT_SIZE.height),
+            (ui::DESIGN_W, ui::DESIGN_H)
+        );
+        let ratio = ui::DESIGN_W / ui::DESIGN_H;
+        assert!((MIN_SIZE.height - MIN_SIZE.width / ratio).abs() < 1e-3);
+    }
+
+    /// The saved width is a decision and survives the restart; the saved
+    /// height is history — a maximized window, or one from before the lock,
+    /// wrote it. Restoration keeps the first and derives the second from the
+    /// locked ratio, so the window opens already wearing the shape every
+    /// later resize assumes and no correction has a previous to fight.
+    #[cfg(feature = "standalone")]
+    #[test]
+    fn a_restored_window_reopens_on_the_locked_ratio() {
+        let at = restored_editor_size(1_000.0, 20.0);
+        assert_eq!((at.width, at.height), (1_000.0, 1_000.0 * 440.0 / 860.0));
+        let small = restored_editor_size(300.0, 2.0);
+        assert_eq!(small.width, MIN_SIZE.width, "the floor survives");
+        assert!(
+            (small.height - MIN_SIZE.width / (ui::DESIGN_W / ui::DESIGN_H)).abs() < 1e-3,
+            "and the height is derived, never restored"
+        );
     }
 }
