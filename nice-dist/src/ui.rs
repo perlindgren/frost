@@ -38,6 +38,10 @@ const GREEN: Color = nice_common::style::GREEN;
 const TEXT: Color = nice_common::style::TEXT;
 const MUTED: Color = nice_common::style::MUTED;
 
+/// The wordmark and the size the design canvas prints it at.
+const TITLE: &str = "NICE DIST";
+const TITLE_SIZE: f32 = 25.0;
+
 /// The panel's design canvas: the size every constant below is spelled in,
 /// the default window, the resize hint's locked ratio, and the size a
 /// measured word is measured at (nice-eq's arrangement — proportions live
@@ -868,8 +872,27 @@ impl Process for DistUi {
         let x = |i: usize| (i as f32 - 1.0) * 190.0 * fit;
         let y = 5.0 * fit;
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
-        let variant_at = [80.0 * fit, h / 2.0 - 85.0 * fit];
+        // The header follows nice-echo's law: the wordmark stands at the
+        // left margin on the top line, the two fields ride that line after
+        // it with their captions above, and the line below belongs to the
+        // credit for what inspired this machine — with the slot's name at
+        // the right margin, under the icons. `edge` is the family's margin,
+        // the same one the meters keep at the bottom of the panel.
+        let edge = 22.0 * fit;
+        let y_title = h / 2.0 - 44.0 * fit;
+        let y_credit = y_title - 28.0 * fit;
+        let title_w = self.fit_width(ctx, TITLE, TITLE_SIZE, fit);
+        let title_at = [-w / 2.0 + edge + title_w / 2.0, y_title];
         let variant_half = [60.0 * fit, 15.0 * fit];
+        let over_half = [65.0 * fit, 15.0 * fit];
+        let variant_at = [
+            -w / 2.0 + edge + title_w + 26.0 * fit + variant_half[0],
+            y_title,
+        ];
+        let over_at = [
+            variant_at[0] + variant_half[0] + 16.0 * fit + over_half[0],
+            y_title,
+        ];
         // The corner chrome by the toolbar law: the family's fixed 28-on-42
         // is the minimum window's size and the corner grows from there, so
         // it keeps pace with the knobs and plates it stands above.
@@ -941,8 +964,8 @@ impl Process for DistUi {
         }
         if !menu_was_open
             && mouse.is_some_and(|at| {
-                (at[0] + 260.0 * fit).abs() <= 65.0 * fit
-                    && (at[1] - variant_at[1]).abs() <= 15.0 * fit
+                (at[0] - over_at[0]).abs() <= over_half[0]
+                    && (at[1] - over_at[1]).abs() <= over_half[1]
             })
         {
             hover = Some(Hover::Oversampling);
@@ -1117,40 +1140,48 @@ impl Process for DistUi {
         self.was_down = down;
         self.text(
             ctx,
-            0.0,
-            h / 2.0 - 44.0 * fit,
-            "NICE DIST".into(),
-            25.0 * fit,
+            title_at[0],
+            title_at[1],
+            TITLE.into(),
+            TITLE_SIZE * fit,
             TEXT,
         );
-        // The slot this picture wears, in the room between the title's own
-        // right edge and the corner's icons — and while comparing, both
-        // names with the side not on the controls dimmed. What cannot fit
-        // ends in dots (nice-common's `draw_name`). The title is measured
-        // at its design size, so the boundary flows with the window and
-        // never steps against it.
-        let title_w = self.fit_width(ctx, "NICE DIST", 25.0, fit);
+        // The credit, upper left, on the line under the wordmark: what this
+        // machine was built after, in the model's own words (the same the
+        // tooltip speaks) and in the panel's uppercase. nice-echo's
+        // arrangement, measured at the design size so the line flows with
+        // the window instead of stepping against it.
+        let credit = format!(
+            "INSPIRED BY THE {}",
+            self.variant(&params).inspiration().to_uppercase()
+        );
+        let credit_w = self.fit_width(ctx, &credit, 16.0, fit);
+        self.text(
+            ctx,
+            -w / 2.0 + edge + credit_w / 2.0,
+            y_credit,
+            credit,
+            16.0 * fit,
+            MUTED,
+        );
+        // The slot this picture wears, riding the credit's baseline to the
+        // right margin — under the corner's icons, on the line the credit
+        // owns. While comparing, both names with the side not on the
+        // controls dimmed, and whatever cannot fit between the credit and
+        // the margin ends in dots (nice-common's `draw_name`).
         nice_common::presets::draw_name(
             ctx,
             &self.font,
-            title_w / 2.0 + 16.0 * fit,
-            arrows.at[0] - 2.0 * arrows.pitch - 14.0 * icons,
-            h / 2.0 - 44.0 * fit,
+            -w / 2.0 + edge + credit_w + 14.0 * fit,
+            w / 2.0 - edge,
+            y_credit,
             0.5,
-            13.0 * fit,
+            16.0 * fit,
             &self
                 .stored_preset(&params)
                 .unwrap_or_else(|| nice_common::presets::LIVE.to_owned()),
             self.compare.sides(),
             self.compare.showing_b(),
-        );
-        self.text(
-            ctx,
-            0.0,
-            -h / 2.0 + 28.0 * fit,
-            "GERMANIUM OVERDRIVE".into(),
-            12.0 * fit,
-            MUTED,
         );
         {
             ctx.text(
@@ -1164,10 +1195,14 @@ impl Process for DistUi {
                 0.5,
             );
         }
+        // The two fields on the header line with their captions above, as
+        // the echo's header fields wear theirs. The oversampling's own `OS`
+        // word is gone with its caption's arrival — the plate under the
+        // pointer cycles, and the arrow in the field is what says so.
         self.text(
             ctx,
-            -70.0 * fit,
-            variant_at[1],
+            variant_at[0],
+            y_title + 22.0 * fit,
             "MODEL".into(),
             12.0 * fit,
             MUTED,
@@ -1192,19 +1227,27 @@ impl Process for DistUi {
                 TEXT
             },
         );
+        self.text(
+            ctx,
+            over_at[0],
+            y_title + 22.0 * fit,
+            "OVERSAMPLING".into(),
+            12.0 * fit,
+            MUTED,
+        );
         ctx.rectangle(
-            -260.0 * fit,
-            variant_at[1],
-            65.0 * fit,
-            15.0 * fit,
+            over_at[0],
+            over_at[1],
+            over_half[0],
+            over_half[1],
             knob::PANEL,
             0.48,
         );
         self.text(
             ctx,
-            -260.0 * fit,
-            variant_at[1],
-            format!("OS {} ↻", self.oversampling(&params).label()),
+            over_at[0],
+            over_at[1],
+            format!("{} ↻", self.oversampling(&params).label()),
             13.0 * fit,
             TEXT,
         );
@@ -1232,38 +1275,56 @@ impl Process for DistUi {
         self.shared
             .meters
             .tick(&mut self.input_meter, &mut self.output_meter, now);
+        // The meters ride the two bottom corners by nice-echo's row law:
+        // the family's margin at each edge, `IN` standing where the panel's
+        // first line starts, the bar following its label and the `−48` that
+        // reaches half a numeral past the bar's end, and the right bar
+        // mirrored inward from the other edge. A window too narrow for the
+        // strip it wants takes the difference out of both bars, never over
+        // the edge.
+        let (in_label, out_label) = ("IN", "OUT");
+        let scale = 12.0 * fit;
+        let in_w = self.fit_width(ctx, in_label, 12.0, fit);
+        let out_w = self.fit_width(ctx, out_label, 12.0, fit);
+        let numeral = self.fit_width(ctx, "-48", 16.0, fit) / 2.0;
+        let gap = 16.0 * fit;
+        let wanted = w / 4.0 - 100.0 * fit;
+        let available = (w - 2.0 * edge - 3.0 * gap - in_w - out_w - 4.0 * numeral) / 4.0;
+        let half = wanted.min(available).max(0.0);
+        let left = -w / 2.0 + edge;
+        let right = w / 2.0 - edge;
         let meter_y = -h / 2.0 + 77.0 * fit;
+        self.text(
+            ctx,
+            left + in_w / 2.0,
+            meter_y,
+            in_label.into(),
+            scale,
+            MUTED,
+        );
         self.input_meter.draw(
             ctx,
             &self.font,
-            [-190.0 * fit, meter_y],
-            120.0 * fit,
+            [left + in_w + gap + numeral + half, meter_y],
+            half,
             fit,
             GREEN,
+        );
+        self.text(
+            ctx,
+            right - 2.0 * numeral - 2.0 * half - gap - out_w / 2.0,
+            meter_y,
+            out_label.into(),
+            scale,
+            MUTED,
         );
         self.output_meter.draw(
             ctx,
             &self.font,
-            [190.0 * fit, meter_y],
-            120.0 * fit,
+            [right - numeral - half, meter_y],
+            half,
             fit,
             GREEN,
-        );
-        self.text(
-            ctx,
-            -190.0 * fit,
-            meter_y + 18.0 * fit,
-            "INPUT".into(),
-            11.0 * fit,
-            MUTED,
-        );
-        self.text(
-            ctx,
-            190.0 * fit,
-            meter_y + 18.0 * fit,
-            "OUTPUT".into(),
-            11.0 * fit,
-            MUTED,
         );
         if hover == Some(Hover::Variant) && !self.variant_open {
             let model = self.variant(&params);
@@ -1676,7 +1737,23 @@ mod tests {
                 arrows.redo()[0] + arrows.touch,
                 cog[0] - 20.0 * fit
             );
-            // Above the knobs' grab boxes, which are a knob's radius and the
+            // The header line is shared now — title, pills, icons — so the
+            // claim on it is horizontal: the four icons' leftmost click box
+            // stops clear of the rightmost pill's plate. The title's width
+            // is bounded generously (ten pixels to a glyph where the family
+            // metric says seven), because the panel places its pills after
+            // a word it *measured* and this witness can only bound it; a
+            // generous bound puts the pills further right than they are,
+            // which is the direction that makes the claim harder.
+            let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 10.0 * (25.0 / 12.0) * fit;
+            let pills_right = title_end + 26.0 * fit + 60.0 * fit + 16.0 * fit + 130.0 * fit;
+            assert!(
+                pills_right + 8.0 * fit < load[0] - arrows.touch,
+                "the four-icon corner stands on the pills at {w} x {h}: the pills \
+                 end at {pills_right}, the load's box begins at {}",
+                load[0] - arrows.touch
+            );
+            // And above the knobs' grab boxes, which are a knob's radius and the
             // four pixels of forgiveness a round target is given.
             let knob_top = 5.0 * fit + 43.0 * fit + 4.0;
             assert!(
@@ -1684,33 +1761,106 @@ mod tests {
                 "the pair reaches down into the knobs at {w} x {h}: its floor is {}, \
                  the tallest knob ends at {}",
                 arrows.at[1] - arrows.touch,
-                knob_top
+                knob_top,
             );
-            // And above the row the model pill and the oversampling pill
-            // share, which is the last clickable thing between here and the
-            // title.
-            let pill_row_top = h / 2.0 - 85.0 * fit + 15.0 * fit;
+            // The credit has the line under the header to itself, and the
+            // name rides it at the right margin — under these icons. So the
+            // icons' floor must clear the credit's glyph tops: the longest
+            // inspiration in the table (28 glyphs, bounded generously) must
+            // not reach the margin the name ends at...
+            let longest_credit = 28.0 * 10.0 * (16.0 / 12.0) * fit;
             assert!(
-                arrows.at[1] - arrows.touch > pill_row_top,
-                "the pair stands on the pill row at {w} x {h}: its floor is {}, the \
-                 row ends at {}",
-                arrows.at[1] - arrows.touch,
-                pill_row_top
+                -w / 2.0 + 22.0 * fit + longest_credit < w / 2.0 - 22.0 * fit,
+                "the credit reaches the name's margin at {w} x {h}: it ends at {}",
+                -w / 2.0 + 22.0 * fit + longest_credit
             );
-            // And clear of the title, the only other thing on this part of
-            // the panel — including the leftmost of the four icons, the one
-            // nearest the middle. The title is centred on the panel's axis,
-            // so its right end is half its width from the middle; it is
-            // measured with the metric the family's geometry tests state —
-            // seven pixels to a glyph of twelve — scaled to the size the
-            // title prints at.
-            let glyph = 7.0 * (25.0 / 12.0) * fit;
-            let title_end = "NICE DIST".len() as f32 * glyph / 2.0;
+            // ...and the icons, whose touched field reaches this far below
+            // the header line, must stay clear of the same line's tops
+            // (twelve of fit bounds a sixteen-point glyph generously).
             assert!(
-                load[0] - arrows.touch > title_end + 16.0 * fit,
-                "the four-icon corner stands on the title at {w} x {h}: the title \
-                 ends at {title_end}, the load's box begins at {}",
-                load[0] - arrows.touch
+                cog[1] - arrows.touch > h / 2.0 - 72.0 * fit + 12.0 * fit,
+                "the icons stand on the credit's line at {w} x {h}: their floor is \
+                 {}, the line tops out at {}",
+                cog[1] - arrows.touch,
+                h / 2.0 - 60.0 * fit
+            );
+        }
+    }
+
+    /// The meter row as the panel lays it — with the same generous bounds
+    /// for its words as the corner witness uses. Bounds generous this way
+    /// are conservative for the claim: a wider word leaves a shorter bar,
+    /// and every claim proven for a shorter bar inside the same edges holds
+    /// for the real one.
+    fn meter_row(w: f32, h: f32) -> (f32, f32, f32, f32, f32) {
+        // (in_bar, out_bar, half, numeral, meter_y)
+        let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+        let glyph = |size: f32| 10.0 * (size / 12.0) * fit;
+        let (in_w, out_w) = (2.0 * glyph(12.0), 3.0 * glyph(12.0));
+        let numeral = 3.0 * glyph(16.0) / 2.0;
+        let gap = 16.0 * fit;
+        let wanted = w / 4.0 - 100.0 * fit;
+        let available = (w - 2.0 * 22.0 * fit - 3.0 * gap - in_w - out_w - 4.0 * numeral) / 4.0;
+        let half = wanted.min(available).max(0.0);
+        let left = -w / 2.0 + 22.0 * fit;
+        let right = w / 2.0 - 22.0 * fit;
+        (
+            left + in_w + gap + numeral + half,
+            right - numeral - half,
+            half,
+            numeral,
+            -h / 2.0 + 77.0 * fit,
+        )
+    }
+
+    #[test]
+    fn the_meters_stand_in_the_two_corners() {
+        // The floor, the canvas, a doubled window, and the trip wire a host
+        // that ignores the resize negotiation altogether lands on. The row
+        // law: the family margin at each edge, the bars between, and what
+        // cannot fit taken out of the bars rather than the margin.
+        let sizes = [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (DESIGN_W, DESIGN_H),
+            (2.0 * DESIGN_W, 2.0 * DESIGN_H),
+            (400.0, 300.0),
+        ];
+        for (w, h) in sizes {
+            let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+            let (in_bar, out_bar, half, numeral, meter_y) = meter_row(w, h);
+            // Each bar whole inside its corner — and the end numeral the
+            // widget paints reaches half a numeral past the bar, which is
+            // why the row paid for it.
+            assert!(
+                in_bar - half - numeral > -w / 2.0,
+                "the input's scale leaves the window at {w} x {h}: it begins at {}",
+                in_bar - half - numeral
+            );
+            assert!(
+                out_bar + half + numeral < w / 2.0,
+                "the output's scale leaves the window at {w} x {h}: it ends at {}",
+                out_bar + half + numeral
+            );
+            // And the two bars never meet: whatever is left of the middle
+            // is margin, not overlap.
+            assert!(
+                in_bar + half < out_bar - half,
+                "the two bars collide across the middle at {w} x {h}"
+            );
+            // The scale's numerals ride the house twenty-six of fit under
+            // the bar; with their glyph tops bounded generously below that,
+            // they must still sit on the panel, not off its bottom edge.
+            assert!(
+                meter_y - 26.0 * fit - 12.0 * fit > -h / 2.0,
+                "the scale's numerals fall off the bottom at {w} x {h}: their floor \
+                 is {}",
+                meter_y - 38.0 * fit
+            );
+            // A bar of nothing is a meter nobody reads: the row keeps a
+            // length worth painting even at the trip wire.
+            assert!(
+                half >= 50.0 * fit,
+                "the bars shrink to {half} at {w} x {h}, below what reads"
             );
         }
     }
