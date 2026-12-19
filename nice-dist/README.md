@@ -1,9 +1,11 @@
 # Nice Dist
 
 Independent overdrive/distortion approximations with a Frost editor, CLAP/VST3
-exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**, **SH-1**, **CAT**, and **Clone**. They are inspired by the
-TS808, TS9, OD-1, SD-1, RAT and Klon Centaur respectively; no manufacturer
-affiliation or endorsement is claimed. The OS selector controls oversampling.
+exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**,
+**SH-1**, **CAT**, **Clone** and **Small Bluff**. They are inspired by the
+TS808, TS9, OD-1, SD-1, RAT, Klon Centaur and the classic American silicon
+fuzz respectively; no manufacturer affiliation or endorsement is claimed. The
+OS selector controls oversampling.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
 Model indices, parameter IDs and numeric saved settings are unchanged. Historical
@@ -106,7 +108,8 @@ completed macOS bundles after installing license resources.
 `tests/reference/ac_reference.py` independently solves the linearized circuit
 in complex frequency using the bilinear frequency substitution. Its CSV is
 checked against settled, low-level time-domain responses at several drive/tone
-positions and frequencies for all six models. Additional tests cover nonlinear
+positions and frequencies for all six solver models (Clone is instead checked
+against the project-owned Clone DSP). Additional tests cover nonlinear
 Kirchhoff residuals, distortion, level attenuation, folded-harmonic suppression,
 reset equivalence, invalid inputs, rate/quality switching,
 allocation-free processing/reset and the actual plugin block adapter. The alias
@@ -279,6 +282,36 @@ latency alignment. See [Clone's circuit documentation](docs/clone-circuit.md)
 for component values, reference measurements and modelling limitations.
 The separate Nice Clone package is retired; Clone remains model 5 in Nice Dist.
 Historical timing tables above predate this sixth model.
+
+### Small Bluff fuzz model
+
+Small Bluff is inspired by the classic American silicon four-transistor fuzz;
+the name, like the others, identifies our model and no manufacturer's product,
+and no affiliation or endorsement is claimed. It is host index 6 / settings
+number 7; its knobs are captioned SUSTAIN / TONE / VOLUME over the same
+drive / tone / level parameter IDs, so existing automation and saved states of
+the other models are untouched. Like every other model here it runs at the
+selected oversampling rate — its clipping stages are solved at the
+oversampling rate's own clock, not with a fixed-angle shaper — and switching
+to or from it fades and reinitializes exactly like the others.
+
+It models the published circuit: four inverting stages with the published
+gains (9.6, 26, 30, 4.5), two of them clipping through a 1 µF series capacitor
+with an antiparallel diode pair across 470 k, so conduction level sets a hard
+collector limit near ±0.6 V and gain beyond it becomes output current —
+sustain without rail-limited dynamics. The tone control is the published
+stack: one linear pot panning between a 4 n/22 k low-pass leg and a 10 n/39 k
+bass leg, solved as a loaded network behind the clipping stage's real
+collector resistance; its two published corners leave the mid scoop the
+circuit is known for, which the knob pans between but cannot dial flat. The
+junctions are solved as sub-threshold diodes (zero-bias branch conductance
+2·I_S/nV_T), which is what lets the small-signal gains stay exactly published.
+Circuit values, modelling choices and limitations, including what the
+published sources disagree on, are laid out in
+[fuzz-faces.md](docs/fuzz-faces.md). The independent Python fixture covers its
+linear response; witnesses cover the scoop, the clamp, sustain-into-squares,
+mute, reset and allocation-free running. Two further fuzz circuits are planned
+for this family; nothing about them is implemented or claimed yet.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone

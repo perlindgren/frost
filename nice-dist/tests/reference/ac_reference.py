@@ -46,6 +46,36 @@ def response(f, drive, tone, level, model):
     sd1 = model in (2,3)
     z = cmath.exp(-2j*cmath.pi*f/RATE)
     s = 2*RATE*(1-z)/(1+z)
+    if model == 7:
+        # Independent complex small-signal Muff, parts as stamped by the Rust
+        # model: four published-gain inverters, the 470p lag and the 1uF
+        # series capacitor as trapezoidal companions, and the junctions at
+        # zero bias carrying the house nominal conductance 2*IS/NVT.
+        gd = 2*2.52e-9/.045
+        hp = lambda c, rs, rl: s*c*rl / (1+s*c*(rs+rl))
+        gain = hp(1e-6, 39000, 20400)
+        gain *= -9.6/(1+s*470000*470e-12)
+        gain *= hp(100e-9, 9000, 101000)
+        bottom = max(1000.0, 100000*drive)
+        top = max(.1, 100000*(1-drive))
+        r1 = top*bottom/(top+bottom) + 1000 + 10000
+        def stage(amp, r):
+            edges = [(0,-1,1/100000),(0,2,1/470000+s*470e-12),
+                     (0,1,gd),(1,2,s*1e-6)]
+            return network(3,edges,[(0,1/r)],[amp,0,1])[2]
+        gain *= (bottom/(top+bottom))*stage(26,r1)
+        gain *= hp(100e-9, 9800, 110000)
+        gain *= stage(30,19800)
+        # Treble path: 4n into the pot top, 22k holding the node down. Bass
+        # path: 39k into the pot bottom, 10n shunting it. The pot pans; the
+        # 14.5k ahead of it is the clipping stage's collector.
+        edges = [(0,1,s*4e-9),(0,2,1/39000),(1,-1,1/22000),(2,-1,s*10e-9),
+                 (1,3,1/max(.1,100000*(1-tone))),(3,2,1/max(.1,100000*tone)),
+                 (3,-1,1/1e6)]
+        gain *= -4.5*network(4,edges,[(0,1/14500)])[3]
+        low = max(.1,100000*level)
+        to_load = 1/(1/low+1/1e6)
+        return gain*to_load/(max(.1,100000*(1-level))+to_load)
     if model == 4:
         # Independent complex small-signal RAT, including backward-Euler op-amp pole.
         gain = network(2, [(0,-1,1/1e6),(0,1,1/1000),(1,-1,s*1e-9)], [(0,s*22e-9)])[1]
@@ -87,10 +117,10 @@ def response(f, drive, tone, level, model):
     load = 1/(1/shunt+1/1000000)
     return gain*hp(1e-6 if sd1 else 10e-6,series,load)
 
-with Path(__file__).with_name('ac.csv').open('w') as file:
-    w = csv.writer(file)
+with Path(__file__).with_name('ac.csv').open('w', newline='') as file:
+    w = csv.writer(file, lineterminator='\n')
     w.writerow(['frequency','drive','tone','level','model','real','imag'])
-    for model in [0,1,2,3,4]:
+    for model in [0,1,2,3,4,7]:
         for drive,tone in [(0,.2),(.5,.5),(1,.8)]:
             for f in [375,1500,6000]:
                 h = response(f,drive,tone,.7,model)

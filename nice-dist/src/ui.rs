@@ -111,6 +111,13 @@ impl Knob {
                 Self::Output => "VOLUME",
             };
         }
+        if model == Variant::Muff {
+            return match self {
+                Self::Drive => "SUSTAIN",
+                Self::Tone => "TONE",
+                Self::Output => "VOLUME",
+            };
+        }
         match self {
             Self::Drive => "DRIVE",
             Self::Tone => "TONE",

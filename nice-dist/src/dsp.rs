@@ -4,6 +4,8 @@
 #![allow(clippy::needless_range_loop)]
 #[path = "dsp/cat.rs"]
 mod cat;
+#[path = "dsp/muff.rs"]
+mod muff;
 use crate::controls::Variant;
 use nice_common::oversample::{Oversampling, Resampler, TAPS, fir};
 const CONTACT: f64 = 0.1;
@@ -195,6 +197,19 @@ impl Filter {
             b0,
             b1: -b0,
             a1: (1.0 - k * (series + load)) / denominator,
+            ..Self::default()
+        }
+    }
+    /// One RC low pass — the shape of a lag capacitor across a buffered
+    /// resistor. Capacitor histories survive retuning because only the
+    /// coefficients move, the same rule `highpass` follows.
+    fn lowpass(rate: f64, res: f64, cap: f64) -> Self {
+        let k = 2.0 * rate * res * cap;
+        let denominator = 1.0 + k;
+        Self {
+            b0: 1.0 / denominator,
+            b1: 1.0 / denominator,
+            a1: (1.0 - k) / denominator,
             ..Self::default()
         }
     }
@@ -445,12 +460,14 @@ enum Circuit {
     Screamer(Screamer),
     Cat(cat::Cat),
     Clone(nice_common::clone_drive::Circuit),
+    Muff(muff::Muff),
 }
 impl Circuit {
     fn new(rate: f64, c: [f64; 3], variant: Variant) -> Self {
         match variant {
             Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
             Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
+            Variant::Muff => Self::Muff(muff::Muff::new(rate, c)),
             _ => Self::Screamer(Screamer::new(rate, c, variant)),
         }
     }
@@ -459,6 +476,7 @@ impl Circuit {
             Self::Screamer(circuit) => circuit.tune(c),
             Self::Cat(circuit) => circuit.tune(c),
             Self::Clone(circuit) => circuit.tune(c),
+            Self::Muff(circuit) => circuit.tune(c),
         }
     }
     fn tick(&mut self, x: f64) -> f64 {
@@ -466,6 +484,7 @@ impl Circuit {
             Self::Screamer(circuit) => circuit.tick(x),
             Self::Cat(circuit) => circuit.tick(x),
             Self::Clone(circuit) => circuit.tick(x),
+            Self::Muff(circuit) => circuit.tick(x),
         }
     }
 }

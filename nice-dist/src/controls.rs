@@ -8,14 +8,18 @@ pub enum Variant {
     Oh1 = 3,
     Cat = 4,
     Clone = 5,
+    // 6 is reserved for the Fuzz Face model that follows in this series; a
+    // saved 7 must never have meant anything else.
+    Muff = 7,
 }
 impl Variant {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Bs808,
         Self::Bs9,
         Self::Oh1,
         Self::Sh1,
         Self::Cat,
+        Self::Muff,
         Self::Clone,
     ];
     pub fn from_index(index: i32) -> Self {
@@ -25,6 +29,7 @@ impl Variant {
             3 => Self::Oh1,
             4 => Self::Cat,
             5 => Self::Clone,
+            7 => Self::Muff,
             _ => Self::Bs808,
         }
     }
@@ -38,6 +43,7 @@ impl Variant {
             4 => Self::Oh1,
             5 => Self::Cat,
             6 => Self::Clone,
+            8 => Self::Muff,
             _ => Self::Bs808,
         }
     }
@@ -52,6 +58,7 @@ impl Variant {
             Self::Oh1 => "BOSS OD-1",
             Self::Cat => "Pro Co RAT",
             Self::Clone => "Klon Centaur",
+            Self::Muff => "Electro-Harmonix Big Muff Pi",
         }
     }
     pub fn label(self) -> &'static str {
@@ -62,6 +69,7 @@ impl Variant {
             Self::Oh1 => "OH-1",
             Self::Cat => "CAT",
             Self::Clone => "Clone",
+            Self::Muff => "Small Bluff",
         }
     }
 }
@@ -103,6 +111,9 @@ mod naming_tests {
             ("OD-1", "OH-1", 3),
             ("RAT", "CAT", 4),
             ("Nice Clone", "Clone", 5),
+            // A model added later, tested the same way: its number is the
+            // saved one, and there is no old name to keep accepting.
+            ("Small Bluff", "Small Bluff", 7),
         ] {
             let model = Variant::from_index(index);
             assert_eq!(model.label(), label);
