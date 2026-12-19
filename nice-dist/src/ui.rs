@@ -251,6 +251,9 @@ pub struct DistUi {
     variant_open: bool,
     variant_scroll: f32,
     variant_dragging: bool,
+    over_open: bool,
+    over_scroll: f32,
+    over_dragging: bool,
     settings_page: bool,
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin, because it is the hand at this window's controls that is
@@ -312,6 +315,9 @@ impl DistUi {
             variant_open: false,
             variant_scroll: 0.0,
             variant_dragging: false,
+            over_open: false,
+            over_scroll: 0.0,
+            over_dragging: false,
             settings_page: false,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
@@ -376,10 +382,10 @@ impl DistUi {
             || self.shared.oversampling.load(),
         ))
     }
-    /// The oversampling write, which the pill's cycle and the history both come
-    /// through: the value the circuit runs and the value the step carries are
-    /// then one value, and one door is the only place a step can be written
-    /// down without one kind of write going unrecorded.
+    /// The oversampling write, which the selector's pick and the history both
+    /// come through: the value the circuit runs and the value the step carries
+    /// are then one value, and one door is the only place a step can be
+    /// written down without one kind of write going unrecorded.
     fn set_oversampling(&mut self, params: &DistParams, mode: Oversampling) {
         self.maybe_depart(params);
         let from = self.oversampling(params).index();
@@ -388,10 +394,6 @@ impl DistUi {
         self.shared.oversampling.store(to);
         self.record(Step::Quality { from, to });
         self.save_preferences();
-    }
-    fn cycle_oversampling(&mut self, params: &DistParams) {
-        let mode = Oversampling::ALL[(self.oversampling(params).index() as usize + 1) % 4];
-        self.set_oversampling(params, mode);
     }
     fn set_variant(&mut self, params: &DistParams, mode: Variant) {
         self.maybe_depart(params);
@@ -991,7 +993,7 @@ impl Process for DistUi {
         arrows.pitch *= icons;
         arrows.size *= icons;
         arrows.touch *= icons;
-        let menu_was_open = self.variant_open;
+        let menu_was_open = self.variant_open || self.over_open;
         // The preset list and its name field hold the panel exactly as the
         // model menu holds it: nothing behind them answers a press. The
         // module reads the pointer itself from the context, so its own
@@ -1087,7 +1089,7 @@ impl Process for DistUi {
         // and a space typed into a half-named preset belongs to the name,
         // not to the comparison.
         let space = ctx.key_down(frost::KeyCode::Space);
-        if !self.saver.active() && !self.variant_open && self.drag.is_none() {
+        if !self.saver.active() && !self.variant_open && !self.over_open && self.drag.is_none() {
             if space && !self.was_space {
                 let live = self.capture_picture(&params);
                 let name = self.stored_preset(&params);
@@ -1167,7 +1169,7 @@ impl Process for DistUi {
             }
             let clicked = self.armed.take().filter(|armed| Some(*armed) == hover);
             if clicked == Some(Hover::Oversampling) {
-                self.cycle_oversampling(&params);
+                self.over_open = true;
             }
             if clicked == Some(Hover::Variant) {
                 self.variant_open = true;
@@ -1175,6 +1177,7 @@ impl Process for DistUi {
             if clicked == Some(Hover::Cog) {
                 self.settings_page = true;
                 self.variant_open = false;
+                self.over_open = false;
                 #[cfg(feature = "standalone")]
                 {
                     self.panel = None;
@@ -1266,11 +1269,10 @@ impl Process for DistUi {
             );
         }
         // The two fields on the header line with their captions above, as
-        // the echo's header fields wear theirs — and with the echo's own
-        // boxes: `draw_field` for the model, since a press opens its menu,
-        // and the oversampling drawn the field's way by hand because a
-        // press there advances the mode rather than opening anything, so
-        // it wears the turn-arrow where the field's caret would stand.
+        // the echo's header fields wear theirs — and both wear the family's
+        // box from the shared widget: a press on either opens a menu, the
+        // model's variants and the oversampling table's ratios, so both
+        // answer with `draw_field` and the caret it draws.
         self.text(
             ctx,
             variant_at[0],
@@ -1297,31 +1299,15 @@ impl Process for DistUi {
             12.0 * fit,
             MUTED,
         );
-        ctx.rectangle(
-            over_at[0],
-            over_at[1],
-            over_half[0],
-            over_half[1],
-            knob::PANEL,
-            0.48,
-        );
-        self.text(
+        draw_field(
             ctx,
-            over_at[0],
-            over_at[1],
+            &self.font,
+            over_at,
+            over_half,
+            fit,
+            0.48,
             self.oversampling(&params).label().into(),
             OVER_FIELD_SIZE * fit,
-            TEXT,
-        );
-        // The turn-arrow where `draw_field` puts its caret: nine of fit in
-        // from the box's edge, on the field's own centre line.
-        self.text(
-            ctx,
-            over_at[0] + over_half[0] - 9.0 * fit,
-            over_at[1],
-            "\u{21bb}".into(),
-            OVER_FIELD_SIZE * fit,
-            MUTED,
         );
         for (i, kind) in Knob::ALL.iter().enumerate() {
             let value = self.knob_value(&params, *kind);
@@ -1445,17 +1431,54 @@ impl Process for DistUi {
                 self.variant_open = false;
             }
         }
+        // The oversampling table, opened the same way by the field's own
+        // press: the shared selector with the same manners, hanging from the
+        // box that opened it and writing through the same door the history
+        // already knows. The two menus are mutually exclusive because a press
+        // arms nothing while either is open.
+        if self.over_open {
+            let items: Vec<_> = Oversampling::ALL
+                .iter()
+                .map(|mode| (mode.label().to_owned(), mode.index().to_string()))
+                .collect();
+            let response = draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                Placement::Row(over_at, over_half),
+                0.9,
+                pressed,
+                &items,
+                self.oversampling(&params).index().max(0) as usize,
+                "",
+                "Oversampling",
+                false,
+                &mut self.over_scroll,
+                &mut self.over_dragging,
+            );
+            if let Some(index) = response.picked {
+                self.set_oversampling(&params, Oversampling::ALL[index]);
+                self.over_open = false;
+            } else if (pressed && !response.consumed) || ctx.key_down(frost::KeyCode::Escape) {
+                self.over_open = false;
+            }
+        }
         // The two arrows, last of everything so that neither a plate nor an open
         // menu comes over them: what the keyboard does with a chord, this panel
         // also offers to the pointer, so that a player who pushed the drive too
-        // far has a thing to point at. While the model menu is up the selector
-        // has the pointer, so the pair is drawn unlit — a thing that would only
+        // far has a thing to point at. While either menu is up the selector has
+        // the pointer, so the pair is drawn unlit — a thing that would only
         // answer nothing is a message, not a button.
         arrows.draw(
             ctx,
             &self.icon_font,
             &self.history,
-            if self.variant_open { None } else { mouse },
+            if self.variant_open || self.over_open {
+                None
+            } else {
+                mouse
+            },
         );
 
         // The save chrome, last of all so its list and its name field stand
@@ -1572,7 +1595,7 @@ mod tests {
         Step::Model { from, to }
     }
 
-    /// A click on the oversampling pill.
+    /// A pick from the oversampling selector.
     fn quality(from: i32, to: i32) -> Step {
         Step::Quality { from, to }
     }
