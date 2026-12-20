@@ -542,14 +542,24 @@ impl Context {
 /// committed microseconds of current away from the node equations about
 /// once a cycle. That is the crack the ledger caught: audible spit on
 /// exactly those notes, and the meter pinned at the cap for as long as
-/// the note rang. Measured with the cap borrowed at a thousand, those
-/// tones settle: the hardest driven here — a bent note through the pad at
-/// 768 kHz — took 171 passes, no tone out of twenty-one needed two
-/// hundred fifty-six, and the run means never left 2.2 steps. So the cap
-/// is 256: the crawl finishes its arithmetic instead of signing an
-/// unfinished one, and a tick that somehow still runs out keeps the
-/// previous solution exactly as the old cap did.
-pub const MAX_PASSES: u32 = 256;
+/// the note rang.
+///
+/// The size of the repair is a measured tail, not a sample. A sweep of
+/// fuzz, tone and level by a logarithmic frequency sweep, line level
+/// through the pad and drive through the jack, at 384 and 768 kHz, with
+/// the cap borrowed at eight thousand: every configuration settles. The
+/// unpadded box never asked for more than 42 passes. The padded one's
+/// marathons are rare and bimodal — four ticks in three seconds of
+/// sweeps, all in one fuzz-full setting near the bottom of the range,
+/// each wanting over a thousand steps — and the worst of them wanted
+/// 1173. The first cap of 256 was chosen against a narrower sample and
+/// this sweep caught it cutting those very ticks off, which is how the
+/// tail got measured properly. So the cap is 2048: every tick this
+/// box's own arithmetic has ever demanded is allowed to finish, the
+/// marathons cost microseconds paid once in millions, and a tick that
+/// somehow still runs out keeps the previous solution exactly as the
+/// old cap did.
+pub const MAX_PASSES: u32 = 2048;
 
 /// The damped Newton pass shared by the sample loop and the power-up solve:
 /// no node may move further than half a volt at once, and any step that
@@ -1127,18 +1137,18 @@ mod tests {
         let micros = start.elapsed().as_micros() as f64 / 48_000.0;
         eprintln!("{micros:.2} us per sample");
         assert!(micros < 25.0, "{micros} us per sample");
-        // And the drive that makes the solver work hardest — line level
-        // through the pad at the frequencies this box's gate stalls at,
-        // plus the bend through it — measured at the eight-times rate the
-        // oversampled session actually runs. The rare marathon tick is
-        // what the bigger cap lets finish; the mean is what pays the
-        // rent, and two and a half microseconds a tick says a solver that
-        // averages near two steps keeps the eighth-of-a-block budget with
-        // room for the host's own work.
+        // And the drive the sweep found hardest: line level through the
+        // pad at full fuzz, tone up — the setting whose ticks the tail
+        // measurement caught wanting eleven hundred passes — at the
+        // eight-times rate the oversampled session actually runs. The
+        // marathon ticks are rare; the mean is what pays the rent, and
+        // two and a half microseconds a tick says a solver that averages
+        // near two steps keeps the eighth-of-a-block budget with room
+        // for the host's own work.
         use std::f64::consts::TAU;
         let rate = 384_000.0;
         let dt = 1.0 / rate;
-        let mut padded = Face::with_build(rate, [0.5, 0.5, 0.5], Build::GERMANIUM, Pad::Pad);
+        let mut padded = Face::with_build(rate, [1.0, 0.7, 1.0], Build::GERMANIUM, Pad::Pad);
         let start = std::time::Instant::now();
         let mut phase = 0.0f64;
         for i in 0..(2.0 * rate) as usize {

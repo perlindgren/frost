@@ -161,7 +161,7 @@ pub const PUBLISHED_SOLVER_PEAK: &str = "Solver peak";
 /// Dist that disagree on it read the peak off by their ratio — which is
 /// why this one is a published constant rather than a factor inside one
 /// `mul` somewhere.
-pub const SOLVER_PASS_CAP: f64 = 256.0;
+pub const SOLVER_PASS_CAP: f64 = 2048.0;
 
 /// Written by hand rather than derived, so the one preference that does not
 /// start at zero has one place that says what it starts at. `Default` is also
