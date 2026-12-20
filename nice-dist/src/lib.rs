@@ -157,14 +157,28 @@ impl Default for DistParams {
             oversampling: IntParam::new("Oversampling", 3, IntRange::Linear { min: 0, max: 3 })
                 .with_value_to_string(Arc::new(|i| Oversampling::from_index(i).label().into()))
                 .non_automatable(),
-            variant: IntParam::new("Model", 0, IntRange::Linear { min: 0, max: 5 })
-                .with_value_to_string(Arc::new(|index| {
-                    controls::Variant::from_index(index).label().into()
-                }))
-                .with_string_to_value(Arc::new(|text| {
-                    controls::Variant::parse_label(text).map(|mode| mode.index())
-                }))
-                .non_automatable(),
+            // The model parameter carries the saved indices, and this series
+            // has a deliberate hole (index 6 arrives later); the range must
+            // reach the highest index in ALL, not count its rows.
+            variant: IntParam::new(
+                "Model",
+                0,
+                IntRange::Linear {
+                    min: 0,
+                    max: controls::Variant::ALL
+                        .iter()
+                        .map(|model| model.index())
+                        .max()
+                        .unwrap_or(0),
+                },
+            )
+            .with_value_to_string(Arc::new(|index| {
+                controls::Variant::from_index(index).label().into()
+            }))
+            .with_string_to_value(Arc::new(|text| {
+                controls::Variant::parse_label(text).map(|mode| mode.index())
+            }))
+            .non_automatable(),
             current_preset: std::sync::RwLock::new(None),
         }
     }
@@ -413,6 +427,28 @@ mod parameter_tests {
             .collect();
         ids.sort();
         assert_eq!(ids, ["drive", "level", "oversampling", "tone", "variant"]);
+    }
+
+    #[test]
+    fn the_model_parameter_reaches_every_model() {
+        // A model must be selectable through the host-facing parameter, not
+        // just visible in the panel's lists: Small Bluff's saved index 7
+        // outran the old literal 0..5 range, and every write through the
+        // panel's own clamp — `int_bounds` below, the very bound `set`
+        // constrains against — folded the pick into Clone without a word.
+        // The range now follows ALL, and this keeps it there for every model
+        // that appends.
+        let params = DistParams::default();
+        let (min, max) = nice_plugin::controls::int_bounds(&params.variant);
+        assert_eq!(min, 0);
+        for model in controls::Variant::ALL {
+            assert!(
+                model.index() <= max,
+                "{} asks for index {} but the parameter ends at {max}",
+                model.label(),
+                model.index()
+            );
+        }
     }
 
     #[test]
