@@ -2,9 +2,10 @@
 
 Independent overdrive/distortion approximations with a Frost editor, CLAP/VST3
 exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**,
-**SH-1**, **CAT**, **Clone** and **Small Bluff**. They are inspired by the
-TS808, TS9, OD-1, SD-1, RAT, Klon Centaur and the classic American silicon
-fuzz respectively; no manufacturer affiliation or endorsement is claimed. The
+**SH-1**, **CAT**, **Clone**, **Small Bluff** and **Shit Face**. They are
+inspired by the TS808, TS9, OD-1, SD-1, RAT, Klon Centaur, the classic American
+silicon fuzz and the classic two-germanium fuzz respectively; no manufacturer
+affiliation or endorsement is claimed. The
 OS selector controls oversampling.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
@@ -108,7 +109,7 @@ completed macOS bundles after installing license resources.
 `tests/reference/ac_reference.py` independently solves the linearized circuit
 in complex frequency using the bilinear frequency substitution. Its CSV is
 checked against settled, low-level time-domain responses at several drive/tone
-positions and frequencies for all six solver models (Clone is instead checked
+positions and frequencies for all seven solver models (Clone is instead checked
 against the project-owned Clone DSP). Additional tests cover nonlinear
 Kirchhoff residuals, distortion, level attenuation, folded-harmonic suppression,
 reset equivalence, invalid inputs, rate/quality switching,
@@ -122,8 +123,8 @@ They were taken against the two-lane stereo model that preceded the mono one;
 the box now runs one circuit per block instead of one per lane, so the figures
 stand here as history rather than current cost.
 A later run with the SD-1 model added measured about 11.1% of one core at
-8x for SD-1, versus 13.6–13.8% for the TS models on this host. The cost example
-now reports all six models.
+8x for SD-1, versus 13.6-13.8% for the TS models on this host. The cost example
+now reports all eight models.
 The benchmark prints best-of-three mono DSP costs with stable controls; it
 does not measure the GUI, device transport or worst-case scheduling.
 
@@ -287,8 +288,8 @@ Historical timing tables above predate this sixth model.
 
 Small Bluff is inspired by the classic American silicon four-transistor fuzz;
 the name, like the others, identifies our model and no manufacturer's product,
-and no affiliation or endorsement is claimed. It is host index 6 / settings
-number 7; its knobs are captioned SUSTAIN / TONE / VOLUME over the same
+and no affiliation or endorsement is claimed. It is host index 7 / settings
+number 8; its knobs are captioned SUSTAIN / TONE / VOLUME over the same
 drive / tone / level parameter IDs, so existing automation and saved states of
 the other models are untouched. Like every other model here it runs at the
 selected oversampling rate — its clipping stages are solved at the
@@ -310,8 +311,38 @@ Circuit values, modelling choices and limitations, including what the
 published sources disagree on, are laid out in
 [fuzz-faces.md](docs/fuzz-faces.md). The independent Python fixture covers its
 linear response; witnesses cover the scoop, the clamp, sustain-into-squares,
-mute, reset and allocation-free running. Two further fuzz circuits are planned
-for this family; nothing about them is implemented or claimed yet.
+mute, reset and allocation-free running. One further fuzz circuit is planned
+for this family; nothing about it is implemented or claimed yet.
+
+### Shit Face fuzz model
+
+Shit Face is inspired by the classic two-germanium-transistor fuzz; the name,
+like the others, identifies our model and no manufacturer's product, and no
+affiliation or endorsement is claimed. It is host index 6 / settings number 7;
+its knobs are captioned FUZZ / TONE / VOLUME over the same drive / tone / level
+parameter IDs, and like every other model it runs at the selected oversampling
+rate — its four-node transistor system is solved at the oversampling rate's own
+clock — and switching to or from it fades and reinitializes exactly like the
+others.
+
+Unlike Small Bluff, nothing about its working point is stamped: two published
+germanium devices and eleven passive parts are solved as one simultaneous
+system every sub-sample, and the published rest voltages — first collector a
+little over half a volt, second near half the nine-volt rail — fall out of the
+solve as its first witness. The reverse beta of the published device tables is
+what turns clipping into junction behavior with a soft edge; the FUZZ pot is
+modeled as the frequency-splitting emitter degeneration it physically is; the
+volume knob is an ordinary pot whose bias-independence is witnessed, with the
+box's famously low input impedance emerging from the equations; and the TONE
+knob carries the modding literature's one agreed axis — the output capacitor,
+ten to a hundred nanofarads, witnessed lifting bass while the midband stands
+still. The published silicon-build table is compiled in under the test
+configuration and held to the same witnesses; the panel presents the germanium
+build, and a build selector is a later follow-up. Sources, the declared
+readings and the limits are laid out in
+[fuzz-faces.md](docs/fuzz-faces.md); the independent Python fixture covers its
+linear response, and it is allocation-free and within the audio-rate solve
+budget like its siblings.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone

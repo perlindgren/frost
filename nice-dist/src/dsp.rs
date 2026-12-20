@@ -4,6 +4,8 @@
 #![allow(clippy::needless_range_loop)]
 #[path = "dsp/cat.rs"]
 mod cat;
+#[path = "dsp/face.rs"]
+mod face;
 #[path = "dsp/muff.rs"]
 mod muff;
 use crate::controls::Variant;
@@ -460,6 +462,7 @@ enum Circuit {
     Screamer(Screamer),
     Cat(cat::Cat),
     Clone(nice_common::clone_drive::Circuit),
+    Face(face::Face),
     Muff(muff::Muff),
 }
 impl Circuit {
@@ -467,6 +470,7 @@ impl Circuit {
         match variant {
             Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
             Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
+            Variant::Face => Self::Face(face::Face::new(rate, c)),
             Variant::Muff => Self::Muff(muff::Muff::new(rate, c)),
             _ => Self::Screamer(Screamer::new(rate, c, variant)),
         }
@@ -476,6 +480,7 @@ impl Circuit {
             Self::Screamer(circuit) => circuit.tune(c),
             Self::Cat(circuit) => circuit.tune(c),
             Self::Clone(circuit) => circuit.tune(c),
+            Self::Face(circuit) => circuit.tune(c),
             Self::Muff(circuit) => circuit.tune(c),
         }
     }
@@ -484,6 +489,7 @@ impl Circuit {
             Self::Screamer(circuit) => circuit.tick(x),
             Self::Cat(circuit) => circuit.tick(x),
             Self::Clone(circuit) => circuit.tick(x),
+            Self::Face(circuit) => circuit.tick(x),
             Self::Muff(circuit) => circuit.tick(x),
         }
     }

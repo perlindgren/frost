@@ -19,7 +19,8 @@ we link to drawings/manuals rather than package their images or scans.
 | Nice Dist / OH-1 | BOSS OD-1 | 3 |
 | Nice Dist / CAT | Pro Co RAT / RAT2 circuit literature | 4 |
 | Nice Dist / Clone | Klon Centaur circuit literature; Behringer Centaur control descriptions | 5 in Nice Dist |
-| Nice Dist / Small Bluff | Classic American silicon four-transistor fuzz, as described by published third-party circuit analyses: the Electrosmash analysis (live mirror at mas-effects), the Guitar Player 1993 analysis reprinted at Gerald's Guitars, and Big Muff Page's version list with its Electrosmash summaries; our parts and realization, no schematic or art copied | 6 |
+| Nice Dist / Small Bluff | Classic American silicon four-transistor fuzz, as described by published third-party circuit analyses: the Electrosmash analysis (live mirror at mas-effects), the Guitar Player 1993 analysis reprinted at Gerald's Guitars, and Big Muff Page's version list with its Electrosmash summaries; our parts and realization, no schematic or art copied | 7 |
+| Nice Dist / Shit Face | Classic two-germanium-transistor fuzz, as described by published third-party circuit analyses: Mitchell A. Buchanan's circuit-technology article (Internet Archive), the Electrosmash analysis (Internet Archive), and the General Guitar Gadgets FF5 germanium parts list; our words describe our own model, no schematic or art copied | 6 |
 | Nice Echo / Tape | Roland RE-201 Space Echo descriptions and service literature | echo_type 0 (default) |
 | Nice Echo / Drum | Binson Echorec magnetic-drum/four-head architecture; timings and coloration are independent approximations | echo_type 1 |
 | Nice Pi Face | Mu-Tron Bi-Phase manual and service-document notes | unchanged |
