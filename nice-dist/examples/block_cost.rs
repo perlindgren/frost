@@ -3,7 +3,7 @@
 //! metering, device callbacks, resampling between devices, or GUI rendering.
 use nice_common::oversample::Oversampling;
 use nice_dist::{
-    controls::{Pad, Variant},
+    controls::{Build, Pad, Variant},
     dsp::{Controls, Dist},
 };
 use std::hint::black_box;
@@ -11,7 +11,13 @@ const FRAMES: usize = 64;
 const RATE: f32 = 48_000.0;
 const BLOCKS: usize = 8192;
 fn block(effect: &mut Dist, variant: Variant, controls: &Controls, input: &[f32; FRAMES]) {
-    effect.set_controls(black_box(controls), variant, Oversampling::X8, Pad::Guitar);
+    effect.set_controls(
+        black_box(controls),
+        variant,
+        Oversampling::X8,
+        Pad::Guitar,
+        Build::Germanium,
+    );
     let mut output = [0.0; FRAMES];
     for (out, sample) in output.iter_mut().zip(black_box(input)) {
         *out = effect.process(*sample);
@@ -29,7 +35,14 @@ fn main() {
         "model,frames,sample_rate,oversampling,blocks,min_us,median_us,p95_us,p99_us,max_us,median_budget_percent,p95_budget_percent"
     );
     for variant in Variant::ALL {
-        let mut effect = Dist::new(RATE, &controls, variant, Oversampling::X8, Pad::Guitar);
+        let mut effect = Dist::new(
+            RATE,
+            &controls,
+            variant,
+            Oversampling::X8,
+            Pad::Guitar,
+            Build::Germanium,
+        );
         for _ in 0..512 {
             block(&mut effect, variant, &controls, &input);
         }

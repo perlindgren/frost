@@ -191,11 +191,17 @@ gains are; they fall out of the solve, which is the model's first witness.
   the plugin's third knob carries the one axis the modding literature agrees
   on: C3 from the stock 10 nF to the celebrated 100 nF. The witness shows
   sixty hertz climbing while the upper midband does not move at all.
-- **The silicon-build table** (330 Ω tap resistor, the house nominal silicon
-  junction at the published high-β output pairing, 100 nF stock capacitor) is
-  compiled into the model under the test configuration and held to the same
-  bias and asymmetry witnesses; the panel presents the germanium build, and
-  a build selector is a later follow-up, not this model.
+- **The silicon-build table ships.** The published silicon reprint of the
+  same netlist (330 Ω tap resistor, the house nominal silicon junction at
+  the published high-β output pairing, 100 nF stock capacitor) is compiled
+  in beside the first-release germanium table and held to the same bias and
+  asymmetry witnesses, and the panel's TRANSISTOR field — a fourth field,
+  shown only on this box — picks which one it wears. One of the reprint's
+  stock parts is the celebrated capacitor the TONE knob carries as a mod on
+  the germanium build, so on silicon that knob's expression has no range
+  left, and the panel leaves the dial off there by the same honesty that
+  took the other dead dials off; the parameter goes on existing for the
+  host and for presets, unread, exactly as the other dead dials do.
 - **The INPUT selector — a declared, anachronistic pad.** A third field
   beside the model and oversampling pills puts an 8.2 kΩ series, 1 kΩ shunt
   L-pad in front of C1; the original box had no such switch. It is here
@@ -251,6 +257,9 @@ any particular pedal and no claim to sound identical to one.
   box away stays linear through the pad, by the odd-order tell.
 - `the_pad_touches_only_the_boxes_built_for_a_bare_pickup` — every other
   circuit answers the selector bit for bit with what it answered the jack.
+- `the_build_choice_reaches_only_the_face` — the one model with two tables
+  answers them differently; every other model is one circuit with one table
+  and answers the pick bit for bit with what it answered the default with.
 - `the_pair_biases_where_the_published_analyses_measure_it` — both device
   tables settle at rest with the first collector under two volts and the
   second near half the rail, in the active region, before any note arrives.
@@ -265,6 +274,10 @@ any particular pedal and no claim to sound identical to one.
   table matches the germanium one at whisper level and separates from it in
   odd-order content when driven, exactly the published difference in the
   output pair's β.
+- `the_silicon_build_ships_where_the_germanium_tone_knob_ends` — on the
+  silicon table every TONE position is bit-identical to the knob at nothing:
+  the output-capacitor mod is the reprint's stock part, which is why the
+  panel leaves the dial off the silicon Face.
 - `the_fuzz_pot_raises_the_gain_as_it_frees_the_emitter`,
   `the_tone_knob_adds_bass_and_touches_nothing_else`,
   `the_volume_knob_turns_the_real_pot` and

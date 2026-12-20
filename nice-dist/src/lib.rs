@@ -81,6 +81,9 @@ pub struct DistSharedState {
     /// `controls::Pad` as saved: 0 guitar, 1 pad. Only the boxes built for
     /// a bare pickup read it.
     pub pad: AtomicCell<i32>,
+    /// `controls::Build` as saved: 0 germanium, 1 silicon. Only the Face
+    /// has two transistor tables to pick between and reads it.
+    pub build: AtomicCell<i32>,
     pub buffer_frames: AtomicU32,
     pub dropped: AtomicU64,
     logical_size: AtomicCell<LogicalSize<f32>>,
@@ -126,6 +129,7 @@ impl DistSharedState {
         self.variant.store(params.variant.value());
         self.oversampling.store(params.oversampling.value());
         self.pad.store(params.pad.value());
+        self.build.store(params.build.value());
     }
 }
 
@@ -144,6 +148,8 @@ pub struct DistParams {
     pub oversampling: IntParam,
     #[id = "pad"]
     pub pad: IntParam,
+    #[id = "build"]
+    pub build: IntParam,
 
     /// The slot this panel last saved into or loaded from — the name the
     /// title line shows. Not a parameter no host turns: it is the plugin's
@@ -171,6 +177,16 @@ impl Default for DistParams {
                         .copied()
                         .find(|p| p.label().eq_ignore_ascii_case(text.trim()))
                         .map(|p| p.index())
+                }))
+                .non_automatable(),
+            build: IntParam::new("Transistor Build", 0, IntRange::Linear { min: 0, max: 1 })
+                .with_value_to_string(Arc::new(|i| controls::Build::from_index(i).label().into()))
+                .with_string_to_value(Arc::new(|text| {
+                    controls::Build::ALL
+                        .iter()
+                        .copied()
+                        .find(|b| b.label().eq_ignore_ascii_case(text.trim()))
+                        .map(|b| b.index())
                 }))
                 .non_automatable(),
             // The model parameter carries the saved indices, and this series
@@ -236,6 +252,9 @@ pub(crate) fn seed_standalone_params(
     if let Some(index) = prefs.pad {
         shared.pad.store(index.min(1) as i32);
     }
+    if let Some(index) = prefs.build {
+        shared.build.store(index.min(1) as i32);
+    }
     // The preset's name is state rather than a control: nothing to seed in
     // the cells, only the name for the title line to show.
     if let Some(name) = prefs.current_preset.clone() {
@@ -257,6 +276,7 @@ impl Default for DistPlugin {
             variant: AtomicCell::new(params.variant.value()),
             oversampling: AtomicCell::new(params.oversampling.value()),
             pad: AtomicCell::new(params.pad.value()),
+            build: AtomicCell::new(params.build.value()),
             buffer_frames: AtomicU32::new(0),
             dropped: AtomicU64::new(0),
             logical_size: AtomicCell::new(DEFAULT_SIZE),
@@ -283,6 +303,7 @@ impl Default for DistPlugin {
             controls::Variant::from_index(shared.variant.load()),
             Oversampling::from_index(shared.oversampling.load()),
             controls::Pad::from_index(shared.pad.load()),
+            controls::Build::from_index(shared.build.load()),
         );
         Self {
             params,
@@ -345,6 +366,7 @@ impl Plugin for DistPlugin {
             controls::Variant::from_index(self.shared.variant.load()),
             Oversampling::from_index(self.shared.oversampling.load()),
             controls::Pad::from_index(self.shared.pad.load()),
+            controls::Build::from_index(self.shared.build.load()),
         );
         context.set_latency_samples(self.effect.latency());
         true
@@ -356,6 +378,7 @@ impl Plugin for DistPlugin {
             controls::Variant::from_index(self.shared.variant.load()),
             Oversampling::from_index(self.shared.oversampling.load()),
             controls::Pad::from_index(self.shared.pad.load()),
+            controls::Build::from_index(self.shared.build.load()),
         );
         self.effect.reset();
         for meter in self.tp_in.iter_mut().chain(self.tp_out.iter_mut()) {
@@ -377,6 +400,7 @@ impl Plugin for DistPlugin {
             controls::Variant::from_index(self.shared.variant.load()),
             Oversampling::from_index(self.shared.oversampling.load()),
             controls::Pad::from_index(self.shared.pad.load()),
+            controls::Build::from_index(self.shared.build.load()),
         );
         let channels = buffer.channels();
         let mut input = [[0.0f32; BLOCK]; 2];
@@ -452,7 +476,15 @@ mod parameter_tests {
         ids.sort();
         assert_eq!(
             ids,
-            ["drive", "level", "oversampling", "pad", "tone", "variant"]
+            [
+                "build",
+                "drive",
+                "level",
+                "oversampling",
+                "pad",
+                "tone",
+                "variant"
+            ]
         );
     }
 

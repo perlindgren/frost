@@ -1,13 +1,20 @@
 //! Informational standalone DSP benchmark; no audio device or window required.
 use nice_common::oversample::Oversampling;
 use nice_dist::{
-    controls::{Pad, Variant},
+    controls::{Build, Pad, Variant},
     dsp::{Controls, Dist},
 };
 fn main() {
     for variant in Variant::ALL {
         for mode in Oversampling::ALL {
-            let mut effect = Dist::new(48000.0, &Controls::default(), variant, mode, Pad::Guitar);
+            let mut effect = Dist::new(
+                48000.0,
+                &Controls::default(),
+                variant,
+                mode,
+                Pad::Guitar,
+                Build::Germanium,
+            );
             let samples: Vec<_> = (0..48000)
                 .map(|i| 0.3 * (std::f32::consts::TAU * 750.0 * i as f32 / 48000.0).sin())
                 .collect();

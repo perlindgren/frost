@@ -10,7 +10,7 @@ mod face;
 mod fz1;
 #[path = "dsp/muff.rs"]
 mod muff;
-use crate::controls::{Pad, Variant};
+use crate::controls::{Build, Pad, Variant};
 use nice_common::oversample::{Oversampling, Resampler, TAPS, fir};
 const CONTACT: f64 = 0.1;
 const IS: f64 = 2.52e-9; // nominal silicon pair, not a measured pedal fit
@@ -471,12 +471,14 @@ enum Circuit {
 impl Circuit {
     /// `pad` engages the input attenuator on the boxes that were built for
     /// a bare pickup — both germanium ones; every other circuit is wired
-    /// straight to the jack and never reads it.
-    fn new(rate: f64, c: [f64; 3], variant: Variant, pad: Pad) -> Self {
+    /// straight to the jack and never reads it. `build` picks which of the
+    /// Face's two documented transistor tables the box wears; every other
+    /// circuit is one table and never reads that either.
+    fn new(rate: f64, c: [f64; 3], variant: Variant, pad: Pad, build: Build) -> Self {
         match variant {
             Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
             Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
-            Variant::Face => Self::Face(face::Face::new(rate, c, pad)),
+            Variant::Face => Self::Face(face::Face::new(rate, c, pad, build)),
             Variant::Muff => Self::Muff(muff::Muff::new(rate, c)),
             Variant::Fz1 => Self::Fz1(fz1::Fz1::new(rate, c, pad)),
             _ => Self::Screamer(Screamer::new(rate, c, variant)),
@@ -515,6 +517,8 @@ pub struct Dist {
     requested_variant: Variant,
     pad: Pad,
     requested_pad: Pad,
+    build: Build,
+    requested_build: Build,
     circuit: Circuit,
     resampler: Resampler,
     taps: [f64; TAPS],
@@ -523,7 +527,14 @@ pub struct Dist {
     cursor: usize,
 }
 impl Dist {
-    pub fn new(rate: f32, c: &Controls, variant: Variant, mode: Oversampling, pad: Pad) -> Self {
+    pub fn new(
+        rate: f32,
+        c: &Controls,
+        variant: Variant,
+        mode: Oversampling,
+        pad: Pad,
+        build: Build,
+    ) -> Self {
         let rate = f64::from(rate);
         assert!(rate.is_finite() && rate >= 8_000.0);
         let values = [position(c.drive), position(c.tone), position(c.level)];
@@ -538,7 +549,9 @@ impl Dist {
             requested_variant: variant,
             pad,
             requested_pad: pad,
-            circuit: Circuit::new(rate * mode.factor() as f64, values, variant, pad),
+            build,
+            requested_build: build,
+            circuit: Circuit::new(rate * mode.factor() as f64, values, variant, pad, build),
             resampler: Resampler::new(),
             taps: fir(mode),
             fade: 1.0,
@@ -549,11 +562,19 @@ impl Dist {
     pub fn latency(&self) -> u32 {
         LATENCY
     }
-    pub fn set_controls(&mut self, c: &Controls, variant: Variant, mode: Oversampling, pad: Pad) {
+    pub fn set_controls(
+        &mut self,
+        c: &Controls,
+        variant: Variant,
+        mode: Oversampling,
+        pad: Pad,
+        build: Build,
+    ) {
         self.targets = [position(c.drive), position(c.tone), position(c.level)];
         self.requested = mode;
         self.requested_variant = variant;
         self.requested_pad = pad;
+        self.requested_build = build;
     }
     pub fn reset(&mut self) {
         let controls = Controls {
@@ -567,6 +588,7 @@ impl Dist {
             self.requested_variant,
             self.requested,
             self.requested_pad,
+            self.requested_build,
         );
     }
     /// Push one sample of one signal through one circuit. The plugin hands
@@ -576,17 +598,20 @@ impl Dist {
         if self.requested != self.mode
             || self.requested_variant != self.variant
             || self.requested_pad != self.pad
+            || self.requested_build != self.build
         {
             self.fade = (self.fade - 1.0 / 64.0).max(0.0);
             if self.fade == 0.0 {
                 self.mode = self.requested;
                 self.variant = self.requested_variant;
                 self.pad = self.requested_pad;
+                self.build = self.requested_build;
                 self.circuit = Circuit::new(
                     self.rate * self.mode.factor() as f64,
                     self.controls,
                     self.variant,
                     self.pad,
+                    self.build,
                 );
                 self.resampler = Resampler::new();
                 self.taps = fir(self.mode);
@@ -648,7 +673,14 @@ mod tests {
                 tone: 0.3,
                 level: 0.8,
             };
-            let mut family = Dist::new(48000.0, &c, Variant::Clone, mode, Pad::Guitar);
+            let mut family = Dist::new(
+                48000.0,
+                &c,
+                Variant::Clone,
+                mode,
+                Pad::Guitar,
+                Build::Germanium,
+            );
             let mut original = nice_common::clone_drive::CloneDrive::with_oversampling(
                 48000.0,
                 &nice_common::clone_drive::Controls {
@@ -672,9 +704,27 @@ mod tests {
     }
     #[test]
     fn oh1_tone_is_fixed_and_differs_from_sh1() {
-        let mut a = Circuit::new(384000.0, [0.5, 0.0, 0.7], Variant::Oh1, Pad::Guitar);
-        let mut b = Circuit::new(384000.0, [0.5, 1.0, 0.7], Variant::Oh1, Pad::Guitar);
-        let mut sd = Circuit::new(384000.0, [0.5, 0.5, 0.7], Variant::Sh1, Pad::Guitar);
+        let mut a = Circuit::new(
+            384000.0,
+            [0.5, 0.0, 0.7],
+            Variant::Oh1,
+            Pad::Guitar,
+            Build::Germanium,
+        );
+        let mut b = Circuit::new(
+            384000.0,
+            [0.5, 1.0, 0.7],
+            Variant::Oh1,
+            Pad::Guitar,
+            Build::Germanium,
+        );
+        let mut sd = Circuit::new(
+            384000.0,
+            [0.5, 0.5, 0.7],
+            Variant::Sh1,
+            Pad::Guitar,
+            Build::Germanium,
+        );
         let mut difference = 0.0;
         for i in 0..32768 {
             let x = 0.2 * (i as f64 * std::f64::consts::TAU * 750.0 / 384000.0).sin();
@@ -714,13 +764,17 @@ mod tests {
             let p: Vec<f64> = line.split(',').map(|x| x.parse().unwrap()).collect();
             // Rows may carry an eighth field — the input pad engaged for
             // that measurement — and every row written before the pad
-            // exists means `Guitar` by not having it.
+            // exists means `Guitar` by not having it. Every Face row was
+            // measured on the germanium build, as is every row before the
+            // TRANSISTOR selector shipped; a silicon row would need its
+            // own field and its own reference passes.
             let pad = Pad::from_index(p.get(7).copied().unwrap_or(0.0) as i32);
             let mut c = Circuit::new(
                 384000.0,
                 [p[1], p[2], p[3]],
                 Variant::from_index(p[4] as i32),
                 pad,
+                Build::Germanium,
             );
             let (mut re, mut im) = (0.0, 0.0);
             let n = 32768;
@@ -745,12 +799,14 @@ mod tests {
         for mode in Oversampling::ALL {
             let c = Controls::default();
             for variant in Variant::ALL {
-                let mut effect = Dist::new(48000.0, &c, variant, mode, Pad::Guitar);
+                let mut effect =
+                    Dist::new(48000.0, &c, variant, mode, Pad::Guitar, Build::Germanium);
                 for _ in 0..1000 {
                     effect.process(0.5);
                 }
                 effect.reset();
-                let mut fresh = Dist::new(48000.0, &c, variant, mode, Pad::Guitar);
+                let mut fresh =
+                    Dist::new(48000.0, &c, variant, mode, Pad::Guitar, Build::Germanium);
                 for _ in 0..512 {
                     let out = effect.process(0.25);
                     assert_eq!(out, fresh.process(0.25));
@@ -762,8 +818,9 @@ mod tests {
     }
     #[test]
     fn the_pad_touches_only_the_boxes_built_for_a_bare_pickup() {
-        // The selector stands on the panel for every circuit, but only the
-        // boxes whose published input was a bare germanium pickup are wired
+        // The selector stands on the panel only where the netlist wires it,
+        // and this is the netlist's half of the same fact: the two boxes
+        // whose published input was a bare germanium pickup are wired
         // to it. Every other circuit must answer a pad with bit for bit the
         // same signal it answers the jack with — and the two germanium
         // boxes, each at its own input impedance's arithmetic, must answer
@@ -771,8 +828,20 @@ mod tests {
         // the divider a twenty-seventh, the follower's published megohm a
         // ninth.
         for variant in Variant::ALL {
-            let mut bare = Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, Pad::Guitar);
-            let mut padded = Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, Pad::Pad);
+            let mut bare = Circuit::new(
+                48_000.0,
+                [0.6, 0.5, 0.7],
+                variant,
+                Pad::Guitar,
+                Build::Germanium,
+            );
+            let mut padded = Circuit::new(
+                48_000.0,
+                [0.6, 0.5, 0.7],
+                variant,
+                Pad::Pad,
+                Build::Germanium,
+            );
             let (mut bare_power, mut padded_power) = (0.0, 0.0);
             let mut differs = false;
             // A millivolt note: every circuit here, both fuzzes included,
@@ -815,6 +884,43 @@ mod tests {
         }
     }
     #[test]
+    fn the_build_choice_reaches_only_the_face() {
+        // Two transistor tables are documented for one circuit. The Face
+        // wears whichever the selector picks — germanium's leaky pair and
+        // 470 Ω tap, or the silicon reprint's hot junctions and 330 Ω —
+        // and every other model is a single circuit with a single table,
+        // which must answer a build pick with bit for bit the signal it
+        // answers the default with.
+        for variant in Variant::ALL {
+            let mut ge = Circuit::new(
+                48_000.0,
+                [0.6, 0.5, 0.7],
+                variant,
+                Pad::Guitar,
+                Build::Germanium,
+            );
+            let mut si = Circuit::new(
+                48_000.0,
+                [0.6, 0.5, 0.7],
+                variant,
+                Pad::Guitar,
+                Build::Silicon,
+            );
+            let mut differs = false;
+            for i in 0..4_000 {
+                let x = 0.001 * (i as f64 * 0.017).sin();
+                let (a, b) = (ge.tick(x), si.tick(x));
+                assert!(a.is_finite() && b.is_finite());
+                differs |= a.to_bits() != b.to_bits();
+            }
+            if variant == Variant::Face {
+                assert!(differs, "both Face tables answered identically");
+            } else {
+                assert!(!differs, "{variant:?} noticed a build it never has");
+            }
+        }
+    }
+    #[test]
     fn moving_controls_and_quality_switches_stay_finite() {
         for rate in [8000.0, 44100.0, 48000.0, 96000.0, 192000.0] {
             let mut effect = Dist::new(
@@ -823,6 +929,7 @@ mod tests {
                 Variant::Bs808,
                 Oversampling::X8,
                 Pad::Guitar,
+                Build::Germanium,
             );
             for i in 0..4096 {
                 if i % 256 == 0 {
@@ -835,6 +942,7 @@ mod tests {
                         Variant::ALL[(i / 256) % Variant::ALL.len()],
                         Oversampling::ALL[(i / 256) % 4],
                         Pad::ALL[(i / 768) % 2],
+                        Build::ALL[(i / 512) % 2],
                     );
                 }
                 let input = match i % 7 {
@@ -861,7 +969,7 @@ mod signal_tests {
         amplitude: f64,
         bins: &[f64],
     ) -> Vec<f64> {
-        let mut effect = Dist::new(48000.0, &c, variant, mode, Pad::Guitar);
+        let mut effect = Dist::new(48000.0, &c, variant, mode, Pad::Guitar, Build::Germanium);
         let mut sums = vec![(0.0, 0.0); bins.len()];
         for i in 0..16384 {
             let t = i as f64 / 48000.0;

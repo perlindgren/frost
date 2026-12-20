@@ -11,13 +11,22 @@ OS selector controls oversampling, and the INPUT selector switches the boxes
 built for a bare pickup between the bare guitar jack and a declared input pad
 (≈−30 dB into Shit Face's low input, about a ninth into Fizz Tune's megohm);
 the selector is shown only on those two boxes, and every other circuit
-ignores the pad bit for bit. Dials a model's circuit does not wire — the
+ignores the pad bit for bit. The TRANSISTOR selector is shown only on Shit
+Face, which is documented in two transistor tables — the first-release
+germanium teardown and the published silicon reprint of the same netlist —
+and picks which one the box wears; the silicon reprint carries the output-
+capacitor mod the TONE knob stands for on germanium as its stock part, so
+that dial is not drawn there either. Dials a model's circuit does not wire - the
 OD-1 revision's tone and the Fuzz Tune's tone — are not drawn at all, and
-every dial and INPUT field the panel shows carries a per-model tooltip
-saying what that control does in that circuit.
+every dial and every selector field the panel shows carries a per-model
+tooltip saying what that control does in that circuit.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
-Model indices, parameter IDs and numeric saved settings are unchanged. Historical
+Model indices, parameter IDs and numeric saved settings are unchanged, with
+the two exceptions the selector fields themselves are: the host IDs `pad` and
+`build` and the standalone settings fields of the same names came in with
+them, and a state or file that predates one reads it as its first position —
+guitar input, germanium build. Historical
 names below identify reference hardware or earlier benchmark rows. Old host-text
 labels remain accepted on input; current output labels use the names above.
 
@@ -44,9 +53,10 @@ the Command key answers for Control. The two arrows beside the settings cog do t
 same two things for a pointer, and an arrow is dim when there is nothing that way
 to take. One act is one step: a drag across a knob, however far it went, and a run
 of wheel notches on one knob, are each a single step back to where the knob was
-before you touched it, while every click on the model pill, the OS pill and the
-INPUT pill is a step of its own. What the record holds is these three knobs and
-those three pills and nothing else — not the window's size, not which device the app is
+before you touched it, while every click on the model pill, the OS pill, the
+INPUT pill and the TRANSISTOR pill is a step of its own. What the record holds
+is these three knobs and
+those four pills and nothing else — not the window's size, not which device the app is
 listening to — and it is kept in memory only, so a new window starts with nothing
 to undo.
 
@@ -344,9 +354,12 @@ volume knob is an ordinary pot whose bias-independence is witnessed, with the
 box's famously low input impedance emerging from the equations; and the TONE
 knob carries the modding literature's one agreed axis — the output capacitor,
 ten to a hundred nanofarads, witnessed lifting bass while the midband stands
-still. The published silicon-build table is compiled in under the test
-configuration and held to the same witnesses; the panel presents the germanium
-build, and a build selector is a later follow-up. Sources, the declared
+still. The published silicon-build table is compiled in beside the germanium
+one and held to the same witnesses, and the panel's TRANSISTOR field picks
+which table the box wears; a witness holds every other model bit-for-bit
+indifferent to the pick, and another sees that the silicon table ships the
+celebrated capacitor as stock — there the knob's mod is already in the box,
+so the panel leaves the dial off. Sources, the declared
 readings and the limits are laid out in
 [fuzz-faces.md](docs/fuzz-faces.md); the independent Python fixture covers its
 linear response, and it is allocation-free and within the audio-rate solve

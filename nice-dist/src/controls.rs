@@ -82,6 +82,14 @@ impl Variant {
     pub fn wires_pad(self) -> bool {
         matches!(self, Self::Face | Self::Fz1)
     }
+    /// Whether the model is documented in two transistor tables and so has
+    /// a build to choose. Only the Face is: the fuzz-faces doc carries the
+    /// first-release germanium teardown and the published silicon reprint
+    /// of the same netlist, both witnessed; every other model is one
+    /// circuit, one table, no choice to show.
+    pub fn shows_build(self) -> bool {
+        matches!(self, Self::Face)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Bs808 => "BS808",
@@ -151,6 +159,39 @@ impl Pad {
         match self {
             Self::Guitar => "GUITAR",
             Self::Pad => "PAD",
+        }
+    }
+}
+
+/// Which transistor table the Face wears: the first-release germanium
+/// teardown's parts, or the published silicon reprint of the same netlist
+/// (330 Ω collector tap, the house nominal silicon junction at the
+/// silicon output transistor's published high β, 100 nF stock output
+/// capacitor). The two tables and the witness that holds them to the same
+/// bias and asymmetry rules live in the Face module and the fuzz-faces
+/// doc; this is the pick of which one the box runs on. Every other model
+/// is one circuit with one table and never reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Build {
+    #[default]
+    Germanium = 0,
+    Silicon = 1,
+}
+impl Build {
+    pub const ALL: [Self; 2] = [Self::Germanium, Self::Silicon];
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Silicon,
+            _ => Self::Germanium,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Germanium => "GERMANIUM",
+            Self::Silicon => "SILICON",
         }
     }
 }

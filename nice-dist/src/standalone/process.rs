@@ -25,6 +25,7 @@ mod tests {
             crate::controls::Variant::Bs808,
             nice_common::oversample::Oversampling::X8,
             crate::controls::Pad::Guitar,
+            crate::controls::Build::Germanium,
         );
         let mut context = Context::new(48_000.0);
         let mut planar = plugin_buffer::PlanarBuffer::<{ 6 * BLOCK }>::new(1, 3 * BLOCK);

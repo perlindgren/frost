@@ -16,6 +16,9 @@ pub struct DistPreferences {
     pub oversampling: Option<u32>,
     /// 0 = guitar straight in, 1 = the pad. Missing selects guitar.
     pub pad: Option<u32>,
+    /// 0 = the germanium table, 1 = the silicon reprint. Missing selects
+    /// germanium, the first release. Only the Face reads it, as ever.
+    pub build: Option<u32>,
     /// The slot the panel last saved into or loaded from. A name rather
     /// than a control — but a saved move all the same, so a settings file
     /// that carries one has been touched.
@@ -48,6 +51,7 @@ mod tests {
                     variant: Some(variant.number()),
                     oversampling: Some(8),
                     pad: Some(1),
+                    build: Some(1),
                     current_preset: Some("warm".into()),
                 },
                 ..Default::default()
@@ -64,6 +68,7 @@ mod tests {
             assert_eq!(plugin.shared.output.load(), 0.6);
             assert_eq!(plugin.shared.variant.load(), variant.index());
             assert_eq!(plugin.shared.pad.load(), 1);
+            assert_eq!(plugin.shared.build.load(), 1);
             // The slot's name seeds with the rest: a reopened app wakes
             // knowing what it was called.
             assert_eq!(

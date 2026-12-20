@@ -85,7 +85,6 @@ impl Build {
         tap: 470.0,
         stock_cap: 10e-9,
     };
-    #[cfg(test)]
     pub(super) const SILICON: Self = Self {
         first_is: IS,
         second_is: IS,
@@ -100,6 +99,9 @@ impl Build {
     /// capacitor is: from the germanium table's stock ten nanofarads up to
     /// the celebrated hundred, the box's bass edge. Half a turn is the
     /// capacitor; the caption stays TONE because that is what it does.
+    /// The silicon table ships at the celebrated hundred already, so on
+    /// that build the expression has no range and the panel leaves the
+    /// dial off — the mod the knob carries is already in the box.
     pub(super) fn output_cap(self, tone: f64) -> f64 {
         self.stock_cap + tone * (100e-9 - self.stock_cap)
     }
@@ -205,8 +207,21 @@ pub(super) struct Face {
 }
 
 impl Face {
-    pub(super) fn new(rate: f64, controls: [f64; 3], pad: Pad) -> Self {
-        Self::with_build(rate, controls, Build::GERMANIUM, pad)
+    /// The box at one of its two documented builds, at one sensitivity.
+    /// The panel's TRANSISTOR field picks which table; every other door
+    /// to this module (witnesses, references) reaches `with_build`
+    /// directly.
+    pub(super) fn new(
+        rate: f64,
+        controls: [f64; 3],
+        pad: Pad,
+        build: crate::controls::Build,
+    ) -> Self {
+        let table = match build {
+            crate::controls::Build::Germanium => Build::GERMANIUM,
+            crate::controls::Build::Silicon => Build::SILICON,
+        };
+        Self::with_build(rate, controls, table, pad)
     }
 
     /// The box as one build wired at one sensitivity. `Pad::Guitar` is the
@@ -759,7 +774,12 @@ mod tests {
         // Four coupled nodes solved every sample: a release build must keep
         // the pair's solve inside the same twenty-five microseconds the
         // Muff's two stage solves are held to.
-        let mut face = Face::new(48_000.0, [1.0, 0.5, 0.9], Pad::Guitar);
+        let mut face = Face::new(
+            48_000.0,
+            [1.0, 0.5, 0.9],
+            Pad::Guitar,
+            crate::controls::Build::Germanium,
+        );
         let start = std::time::Instant::now();
         for i in 0..48_000 {
             face.tick((i as f64 * 0.004).sin());
@@ -788,6 +808,24 @@ mod tests {
         }
         assert!(bass(0.5) > 1.1 * bass(0.0));
         assert!(bass(1.0) >= bass(0.5));
+    }
+
+    #[test]
+    fn the_silicon_build_ships_where_the_germanium_tone_knob_ends() {
+        // The silicon reprint carries the celebrated hundred nanofarads as
+        // its stock part, so on that build the tone knob's expression has
+        // no range at all: every position is bit-identical to the knob at
+        // nothing — the mod is already in the box, which is why the panel
+        // leaves the dial off the silicon Face.
+        for tone in [0.0, 0.5, 1.0] {
+            for frequency in [60.0, 1_000.0, 5_000.0] {
+                assert_eq!(
+                    gain([0.5, tone, 0.9], Build::SILICON, frequency),
+                    gain([0.5, 0.0, 0.9], Build::SILICON, frequency),
+                    "silicon tone at {tone} moved {frequency} Hz",
+                );
+            }
+        }
     }
 
     #[test]

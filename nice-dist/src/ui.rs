@@ -1,4 +1,4 @@
-use crate::controls::{Pad, Variant};
+use crate::controls::{Build, Pad, Variant};
 use crate::{DistParams, DistSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
@@ -31,6 +31,7 @@ const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 const VARIANT_ID: &str = "variant";
 const OVERSAMPLING_ID: &str = "oversampling";
 const PAD_ID: &str = "pad";
+const BUILD_ID: &str = "build";
 
 // The palette collects the colours now: the panel's ground is the family's
 // `STAGE`, and the meters and ink are the roles every other panel draws with.
@@ -52,6 +53,7 @@ const MODEL_FIELD_SIZE: f32 = 14.0;
 const SETTINGS_FIELD_SIZE: f32 = 16.0;
 const OVER_FIELD_SIZE: f32 = 13.0;
 const PAD_FIELD_SIZE: f32 = 13.0;
+const BUILD_FIELD_SIZE: f32 = 13.0;
 
 /// The panel's design canvas: the size every constant below is spelled in,
 /// the default window, the resize hint's locked ratio, and the size a
@@ -189,20 +191,27 @@ impl Knob {
             Self::Output => "level",
         }
     }
-    /// Whether this model wires the dial to anything at all. Two models
+    /// Whether this model wires the dial to anything at all. Three models
     /// have a knob in their row that their circuit never reads: the OD-1
     /// revision's low-pass is fixed in the schematic and "Tone has no
-    /// effect in OD-1 mode" is the README's own sentence, and the FZ1-A
-    /// never had a tone control — `fz1` reads the control and moves
-    /// nothing (`the_tone_knob_moves_nothing_the_pedal_never_had`). Those
-    /// dials used to stand in the row with a caption and nothing behind
-    /// them; a dial wired to nothing is a decoy, so the row leaves it off
-    /// outright. The parameter itself is unchanged — the host still sees
-    /// it, presets still carry it, and history can still be walked back
-    /// through a turn of it — and the circuit goes on ignoring it exactly
-    /// as long and as honestly as before.
-    fn active(self, model: Variant) -> bool {
-        !(self == Self::Tone && matches!(model, Variant::Oh1 | Variant::Fz1))
+    /// effect in OD-1 mode" is the README's own sentence; the FZ1-A never
+    /// had a tone control — `fz1` reads the control and moves nothing
+    /// (`the_tone_knob_moves_nothing_the_pedal_never_had`); and the Face's
+    /// TONE knob carries the output-capacitance mod, which the silicon
+    /// reprint ships as stock — `the_silicon_build_ships_where_the_germanium_
+    /// tone_knob_ends` says its expression has no range left. Those dials
+    /// used to stand in the row with a caption and nothing behind them; a
+    /// dial wired to nothing is a decoy, so the row leaves it off outright.
+    /// The parameter itself is unchanged — the host still sees it, presets
+    /// still carry it, and history can still be walked back through a turn
+    /// of it — and the circuit goes on ignoring it exactly as long and as
+    /// honestly as before.
+    fn active(self, model: Variant, build: Build) -> bool {
+        self != Self::Tone
+            || !matches!(
+                (model, build),
+                (Variant::Oh1, _) | (Variant::Fz1, _) | (Variant::Face, Build::Silicon)
+            )
     }
     /// The sentence the tooltip speaks for this dial on this model: what
     /// the pot actually does in this circuit, in the panel's own words.
@@ -285,6 +294,23 @@ fn pad_hint(model: Variant, pad: Pad) -> &'static str {
     }
 }
 
+/// The sentence the TRANSISTOR field speaks on the one box with two
+/// documented tables: which parts the box wears, in the numbers the Face
+/// module and the fuzz-faces doc carry. Both halves are witnessed — the
+/// silicon table is held to the same bias and asymmetry witnesses as the
+/// germanium one, and the harder square it is said to make is the published
+/// high-β output pairing doing the silicon junction's work.
+fn build_hint(build: Build) -> &'static str {
+    match build {
+        Build::Germanium => {
+            "the first release's teardown: leaky junctions, 470-ohm tap, 10 nF output cap"
+        }
+        Build::Silicon => {
+            "the published reprint: 330-ohm tap, silicon junctions at a hot output beta, squares harder"
+        }
+    }
+}
+
 /// One thing the operator did to one control, in the two values that describe
 /// it: what the control held before, and what it holds now.
 ///
@@ -299,15 +325,16 @@ fn pad_hint(model: Variant, pad: Pad) -> &'static str {
 /// A knob is a continuous thing — a drag is one act however many frames the
 /// pointer took, and so is a run of wheel notches — so a [`Step::Turn`] names
 /// the act it belongs to and the stack folds the frames of one act into one
-/// step to take back. The model pill and the oversampling pill have positions
+/// step to take back. The four pills have positions
 /// and no travel: every click is an act of its own, and every step back walks
-/// one position, which is why the other two variants name nothing.
+/// one position, which is why the other variants name nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     Turn { knob: Knob, from: f32, to: f32 },
     Model { from: i32, to: i32 },
     Quality { from: i32, to: i32 },
     Pad { from: i32, to: i32 },
+    Build { from: i32, to: i32 },
 }
 
 impl Command for Step {
@@ -319,15 +346,19 @@ impl Command for Step {
             Step::Model { to, .. } => format!("MODEL {}", Variant::from_index(*to).label()),
             Step::Quality { to, .. } => format!("OS {}", Oversampling::from_index(*to).label()),
             // The pad's two positions are already whole words; the box
-            // prints one and the step says it back the same way.
+            // prints one and the step says it back the same way. So the
+            // build's two — which table the Face wears is the whole act.
             Step::Pad { to, .. } => Pad::from_index(*to).label().to_owned(),
+            Step::Build { to, .. } => Build::from_index(*to).label().to_owned(),
         }
     }
 
     fn gesture(&self) -> Option<(u8, u64, u64)> {
         match self {
             Step::Turn { knob, .. } => Some((0, knob.column(), 0)),
-            Step::Model { .. } | Step::Quality { .. } | Step::Pad { .. } => None,
+            Step::Model { .. } | Step::Quality { .. } | Step::Pad { .. } | Step::Build { .. } => {
+                None
+            }
         }
     }
 
@@ -337,6 +368,7 @@ impl Command for Step {
             (Step::Model { to, .. }, Step::Model { to: last, .. }) => *to = *last,
             (Step::Quality { to, .. }, Step::Quality { to: last, .. }) => *to = *last,
             (Step::Pad { to, .. }, Step::Pad { to: last, .. }) => *to = *last,
+            (Step::Build { to, .. }, Step::Build { to: last, .. }) => *to = *last,
             _ => {}
         }
     }
@@ -344,9 +376,10 @@ impl Command for Step {
     fn is_void(&self) -> bool {
         match self {
             Step::Turn { from, to, .. } => from == to,
-            Step::Model { from, to } | Step::Quality { from, to } | Step::Pad { from, to } => {
-                from == to
-            }
+            Step::Model { from, to }
+            | Step::Quality { from, to }
+            | Step::Pad { from, to }
+            | Step::Build { from, to } => from == to,
         }
     }
 }
@@ -358,6 +391,7 @@ enum Hover {
     Variant,
     Oversampling,
     Pad,
+    Build,
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +422,9 @@ pub struct DistUi {
     pad_open: bool,
     pad_scroll: f32,
     pad_dragging: bool,
+    build_open: bool,
+    build_scroll: f32,
+    build_dragging: bool,
     settings_page: bool,
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin, because it is the hand at this window's controls that is
@@ -455,6 +492,9 @@ impl DistUi {
             pad_open: false,
             pad_scroll: 0.0,
             pad_dragging: false,
+            build_open: false,
+            build_scroll: 0.0,
+            build_dragging: false,
             settings_page: false,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
@@ -527,6 +567,14 @@ impl DistUi {
             || self.shared.pad.load(),
         ))
     }
+
+    fn build(&self, params: &DistParams) -> Build {
+        Build::from_index(controls::value(
+            &params.build,
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || self.shared.build.load(),
+        ))
+    }
     /// The oversampling write, which the selector's pick and the history both
     /// come through: the value the circuit runs and the value the step carries
     /// are then one value, and one door is the only place a step can be
@@ -556,6 +604,19 @@ impl DistUi {
         controls::set(self.context.as_ref(), &params.pad, to, |_| {});
         self.shared.pad.store(to);
         self.record(Step::Pad { from, to });
+        self.save_preferences();
+    }
+
+    /// The build's own door, the pad's shape: the pick is one click, so
+    /// one step, and the value the circuit runs and the value the step
+    /// carries come out of the same door.
+    fn set_build(&mut self, params: &DistParams, mode: Build) {
+        self.maybe_depart(params);
+        let from = self.build(params).index();
+        let to = mode.index();
+        controls::set(self.context.as_ref(), &params.build, to, |_| {});
+        self.shared.build.store(to);
+        self.record(Step::Build { from, to });
         self.save_preferences();
     }
 
@@ -627,6 +688,12 @@ impl DistUi {
                 self.set_pad(params, Pad::from_index(from))
             }
             (Step::Pad { to, .. }, Direction::Redo) => self.set_pad(params, Pad::from_index(to)),
+            (Step::Build { from, .. }, Direction::Undo) => {
+                self.set_build(params, Build::from_index(from))
+            }
+            (Step::Build { to, .. }, Direction::Redo) => {
+                self.set_build(params, Build::from_index(to))
+            }
         }
         self.replaying = false;
         self.history.commit(direction);
@@ -644,6 +711,7 @@ impl DistUi {
                 Some(Oversampling::from_index(shared.oversampling.load()).factor() as u32);
             settings.variant = Some(Variant::from_index(shared.variant.load()).number());
             settings.pad = Some(Pad::from_index(shared.pad.load()).index() as u32);
+            settings.build = Some(Build::from_index(shared.build.load()).index() as u32);
             if let Some(params) = self.params.as_ref() {
                 settings.current_preset = self.stored_preset(params);
             }
@@ -861,6 +929,7 @@ impl DistUi {
             self.oversampling(params).index() as f64,
         ));
         values.push((PAD_ID.to_owned(), self.pad(params).index() as f64));
+        values.push((BUILD_ID.to_owned(), self.build(params).index() as f64));
         values
     }
 
@@ -877,6 +946,7 @@ impl DistUi {
                 (VARIANT_ID.to_owned(), born.variant.value() as f64),
                 (OVERSAMPLING_ID.to_owned(), born.oversampling.value() as f64),
                 (PAD_ID.to_owned(), born.pad.value() as f64),
+                (BUILD_ID.to_owned(), born.build.value() as f64),
             ])
             .collect()
     }
@@ -929,6 +999,13 @@ impl DistUi {
                 controls::set(self.context.as_ref(), &params.pad, *value as i32, |value| {
                     self.shared.pad.store(value)
                 });
+            } else if id == BUILD_ID {
+                controls::set(
+                    self.context.as_ref(),
+                    &params.build,
+                    *value as i32,
+                    |value| self.shared.build.store(value),
+                );
             }
         }
         self.replaying = false;
@@ -1128,6 +1205,29 @@ impl Process for DistUi {
             over_at[0] + over_half[0] + 16.0 * fit + pad_half[0],
             y_title,
         ];
+        // The TRANSISTOR field hangs under the INPUT field rather than
+        // standing at the end of the header chain. The chain's right bound
+        // is what `the_arrows_stand_beside_the_cog_the_panel_has` measures
+        // against the corner's icon group, and a GERMANIUM box would push
+        // that past the load icon's click box on every walk into and out
+        // of the one model that has the field. Hung under INPUT instead,
+        // the measured row keeps the three fields it was measured with.
+        // The line for the fourth is the panel's one band of true air —
+        // between the credit's line and the dials' rings, and it is a
+        // band as high as a field and not much more, so the caption rides
+        // beside the pill, where INPUT's rides above its own. The pick
+        // sits centred in the band: `the_transistor_line_clears_the_
+        // credit_and_the_dials` holds it there. Only the one model with
+        // two transistor tables to choose between shows any of it.
+        let build_words: Vec<(&str, f32)> = Build::ALL
+            .iter()
+            .map(|b| (b.label(), BUILD_FIELD_SIZE * fit))
+            .collect();
+        let build_half = [
+            nice_common::dropdown::field_half_width(&mut measure, &build_words, fit),
+            FIELD_HALF_HEIGHT * fit,
+        ];
+        let build_at = [pad_at[0], y_title - 55.0 * fit];
         // The meters take the bottom band now, so the knob row is what is
         // left between them and the credit's line — and the knobs are as
         // big as that room, which is how nice-eq sizes its rows: from the
@@ -1147,12 +1247,16 @@ impl Process for DistUi {
         // demoted to a gap in the row, it is left off the panel, and the
         // survivors keep their pitch and take the middle. Two dials at
         // half a pitch each side sit exactly as far apart as three did.
+        // Which dials are wired depends on the table a Face wears, so the
+        // build is read before the row is.
+        let build = self.build(&params);
         let row: Vec<Knob> = Knob::ALL
             .iter()
             .copied()
-            .filter(|kind| kind.active(model))
+            .filter(|kind| kind.active(model, build))
             .collect();
         let pad_shown = model.wires_pad();
+        let build_shown = model.shows_build();
         let x = |i: usize| (i as f32 - (row.len() as f32 - 1.0) / 2.0) * KNOB_PITCH * fit;
         // The corner chrome by the toolbar law: the family's fixed 28-on-42
         // is the minimum window's size and the corner grows from there, so
@@ -1182,7 +1286,7 @@ impl Process for DistUi {
         arrows.pitch *= icons;
         arrows.size *= icons;
         arrows.touch *= icons;
-        let menu_was_open = self.variant_open || self.over_open || self.pad_open;
+        let menu_was_open = self.variant_open || self.over_open || self.pad_open || self.build_open;
         // The preset list and its name field hold the panel exactly as the
         // model menu holds it: nothing behind them answers a press. The
         // module reads the pointer itself from the context, so its own
@@ -1239,6 +1343,15 @@ impl Process for DistUi {
         {
             hover = Some(Hover::Pad);
         }
+        if build_shown
+            && !menu_was_open
+            && mouse.is_some_and(|at| {
+                (at[0] - build_at[0]).abs() <= build_half[0]
+                    && (at[1] - build_at[1]).abs() <= build_half[1]
+            })
+        {
+            hover = Some(Hover::Build);
+        }
         // An arrow takes the pointer first: a press that meant the undo should
         // not have to be aimed past the control under the cursor, and the pair
         // stands clear of every other hit box on this panel — see
@@ -1290,6 +1403,7 @@ impl Process for DistUi {
             && !self.variant_open
             && !self.over_open
             && !self.pad_open
+            && !self.build_open
             && self.drag.is_none()
         {
             if space && !self.was_space {
@@ -1379,11 +1493,15 @@ impl Process for DistUi {
             if clicked == Some(Hover::Pad) {
                 self.pad_open = true;
             }
+            if clicked == Some(Hover::Build) {
+                self.build_open = true;
+            }
             if clicked == Some(Hover::Cog) {
                 self.settings_page = true;
                 self.variant_open = false;
                 self.over_open = false;
                 self.pad_open = false;
+                self.build_open = false;
                 #[cfg(feature = "standalone")]
                 {
                     self.panel = None;
@@ -1540,6 +1658,34 @@ impl Process for DistUi {
                 PAD_FIELD_SIZE * fit,
             );
         }
+        // The TRANSISTOR field, on the one box with two tables to choose
+        // between, hung on its own line under INPUT — see `build_at` for
+        // why not in the chain above. Like the pad, the pick is not reset
+        // when the field goes off with the model: the parameter carries it
+        // through, and walking back to the Face brings back the build the
+        // operator left there.
+        if build_shown {
+            let caption = "TRANSISTOR";
+            let caption_w = self.fit_width(ctx, caption, 12.0, fit);
+            self.text(
+                ctx,
+                build_at[0] + build_half[0] + 12.0 * fit + caption_w / 2.0,
+                build_at[1],
+                caption.into(),
+                12.0 * fit,
+                MUTED,
+            );
+            draw_field(
+                ctx,
+                &self.font,
+                build_at,
+                build_half,
+                fit,
+                0.48,
+                self.build(&params).label().into(),
+                BUILD_FIELD_SIZE * fit,
+            );
+        }
         for (i, kind) in row.iter().enumerate() {
             let value = self.knob_value(&params, *kind);
             let touched = hover == Some(Hover::Knob(*kind))
@@ -1651,6 +1797,15 @@ impl Process for DistUi {
                 fit,
             );
         }
+        if hover == Some(Hover::Build) && !self.build_open {
+            let build = self.build(&params);
+            nice_common::tooltip::draw(
+                ctx,
+                &self.font,
+                &format!("{}: {}", build.label(), build_hint(build)),
+                fit,
+            );
+        }
         // Shared selector draws over the panel and owns all pointer/wheel input
         // while open.
         if self.variant_open {
@@ -1758,6 +1913,42 @@ impl Process for DistUi {
                 self.pad_open = false;
             }
         }
+        // The build selector, opened the same way by its own press, with
+        // the same loose end tied the same knot: an undo can walk the
+        // model out from under an open menu, and a menu off a field that
+        // is no longer drawn closes with it — nothing picked, nothing
+        // recorded.
+        if self.build_open && !build_shown {
+            self.build_open = false;
+        }
+        if self.build_open {
+            let items: Vec<_> = Build::ALL
+                .iter()
+                .map(|b| (b.label().to_owned(), b.index().to_string()))
+                .collect();
+            let response = draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                Placement::Row(build_at, build_half),
+                0.9,
+                pressed,
+                &items,
+                self.build(&params).index().max(0) as usize,
+                "",
+                "Transistor",
+                false,
+                &mut self.build_scroll,
+                &mut self.build_dragging,
+            );
+            if let Some(index) = response.picked {
+                self.set_build(&params, Build::ALL[index]);
+                self.build_open = false;
+            } else if (pressed && !response.consumed) || ctx.key_down(frost::KeyCode::Escape) {
+                self.build_open = false;
+            }
+        }
         // The two arrows, last of everything so that neither a plate nor an open
         // menu comes over them: what the keyboard does with a chord, this panel
         // also offers to the pointer, so that a player who pushed the drive too
@@ -1768,7 +1959,7 @@ impl Process for DistUi {
             ctx,
             &self.icon_font,
             &self.history,
-            if self.variant_open || self.over_open || self.pad_open {
+            if self.variant_open || self.over_open || self.pad_open || self.build_open {
                 None
             } else {
                 mouse
@@ -2051,6 +2242,10 @@ mod tests {
         );
         assert_eq!(model(0, 1).gesture(), None);
         assert_eq!(quality(0, 1).gesture(), None);
+        // The build's two positions are whole words, and a click on that
+        // field is an act of its own, like the other pills'.
+        assert_eq!(Step::Build { from: 0, to: 1 }.label(), "SILICON");
+        assert_eq!(Step::Build { from: 1, to: 0 }.gesture(), None);
     }
 
     #[test]
@@ -2070,24 +2265,54 @@ mod tests {
     }
 
     #[test]
-    fn a_dial_the_model_wires_to_nothing_is_left_off_the_row() {
-        // The row the panel draws, model by model. The two dead TONE
-        // captions — the OD-1 revision's fixed low-pass, the Fuzz-Tone's
-        // tone control the patent never drew — leave the row rather than
-        // stand on it wired to nothing; every other model wears all
-        // three, and no model is ever left with fewer than two dials.
+    fn the_transistor_field_stands_only_on_the_box_with_two_tables() {
+        // The panel shows TRANSISTOR exactly where the model has two
+        // documented transistor tables — the Face's germanium teardown
+        // and silicon reprint, both witnessed in `face` — and nowhere
+        // else: every other model is one circuit with one table, so the
+        // field would answer nothing on it. `the_build_choice_reaches_
+        // only_the_face` holds the other half: that routing in `Circuit::
+        // new` agrees.
         for variant in Variant::ALL {
-            let row: Vec<Knob> = Knob::ALL
-                .iter()
-                .copied()
-                .filter(|kind| kind.active(variant))
-                .collect();
-            let expected: Vec<Knob> = if matches!(variant, Variant::Oh1 | Variant::Fz1) {
-                vec![Knob::Drive, Knob::Output]
-            } else {
-                Knob::ALL.to_vec()
-            };
-            assert_eq!(row, expected, "{:?} wears the wrong row", variant);
+            assert_eq!(
+                variant.shows_build(),
+                variant == Variant::Face,
+                "{:?} shows or hides the TRANSISTOR field wrongly",
+                variant
+            );
+        }
+    }
+
+    #[test]
+    fn a_dial_the_model_wires_to_nothing_is_left_off_the_row() {
+        // The row the panel draws, model by model and — since the Face
+        // can wear either table — build by build. The dead TONE captions
+        // leave the row rather than stand on it wired to nothing: the
+        // OD-1 revision's fixed low-pass, the Fuzz-Tone's tone control
+        // the patent never drew, and the Face on silicon, whose output
+        // capacitor mod the reprint ships as stock
+        // (`the_silicon_build_ships_where_the_germanium_tone_knob_ends`).
+        // Every other model wears all three, and no model is ever left
+        // with fewer than two dials.
+        for variant in Variant::ALL {
+            for build in Build::ALL {
+                let row: Vec<Knob> = Knob::ALL
+                    .iter()
+                    .copied()
+                    .filter(|kind| kind.active(variant, build))
+                    .collect();
+                let expected: Vec<Knob> = if matches!(variant, Variant::Oh1 | Variant::Fz1)
+                    || (variant == Variant::Face && build == Build::Silicon)
+                {
+                    vec![Knob::Drive, Knob::Output]
+                } else {
+                    Knob::ALL.to_vec()
+                };
+                assert_eq!(
+                    row, expected,
+                    "{variant:?} on {build:?} wears the wrong row"
+                );
+            }
         }
     }
 
@@ -2110,6 +2335,12 @@ mod tests {
                 for pad in Pad::ALL {
                     let hint = pad_hint(variant, pad);
                     assert!(!hint.is_empty(), "{variant:?}'s {pad:?} says nothing");
+                }
+            }
+            if variant.shows_build() {
+                for build in Build::ALL {
+                    let hint = build_hint(build);
+                    assert!(!hint.is_empty(), "{variant:?}'s {build:?} says nothing");
                 }
             }
         }
@@ -2270,6 +2501,69 @@ mod tests {
                  {}, the line tops out at {}",
                 cog[1] - arrows.touch,
                 h / 2.0 - 60.0 * fit
+            );
+        }
+    }
+
+    #[test]
+    fn the_transistor_line_clears_the_credit_and_the_dials() {
+        // The band the TRANSISTOR field hangs in is the panel's one strip
+        // of true air: the credit's line above (whose right half the
+        // preset's name rides all the way to the margin, so the claim is
+        // against the line's glyphs, generously bounded at twelve of fit
+        // like the corner witness bounds them) and the dials' rings below
+        // (a sweep ring reaches 1.22 of the radius, and `face` answers
+        // what the radius ended up at this size). The pill is centred
+        // between, with four of fit of the same forgiveness the corner
+        // witness gives a round target; its caption rides beside it, and
+        // the longest of them must not reach the edge the name ends at.
+        let sizes = [
+            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
+            (DESIGN_W, DESIGN_H),
+            (2.0 * DESIGN_W, 2.0 * DESIGN_H),
+        ];
+        for (w, h) in sizes {
+            let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+            let (radius, dial, _, y_credit) = face(w, h);
+            let y_title = y_credit + 28.0 * fit;
+            let build_y = y_title - 55.0 * fit;
+            assert!(
+                build_y - FIELD_HALF_HEIGHT * fit >= dial + 1.22 * radius + 4.0 * fit,
+                "the TRANSISTOR pill stands on the dials at {w} x {h}: its floor is \
+                 {}, the tallest ring ends at {}",
+                build_y - FIELD_HALF_HEIGHT * fit,
+                dial + 1.22 * radius,
+            );
+            assert!(
+                build_y + FIELD_HALF_HEIGHT * fit <= y_credit - 12.0 * fit,
+                "the TRANSISTOR pill stands on the credit's line at {w} x {h}: its top \
+                 is {}, the line's glyphs bottom out at {}",
+                build_y + FIELD_HALF_HEIGHT * fit,
+                y_credit - 12.0 * fit,
+            );
+            // The pill's own column is the INPUT's, so the corner
+            // witness's generous measuring of the header chain is this
+            // witness's starting point: same bounds, same direction of
+            // making the claim harder than it is.
+            let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 10.0 * (25.0 / 12.0) * fit;
+            let model_half = 11.0 * 10.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let over_half = 3.0 * 10.0 * (OVER_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let pad_half = 6.0 * 10.0 * (PAD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let pills_right = title_end
+                + 26.0 * fit
+                + 2.0 * model_half
+                + 16.0 * fit
+                + 2.0 * over_half
+                + 16.0 * fit
+                + 2.0 * pad_half;
+            let build_at = pills_right - pad_half;
+            let build_half = 9.0 * 10.0 * (BUILD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let caption_right =
+                build_at + build_half + 12.0 * fit + 10.0 * 10.0 * (12.0 / 12.0) * fit;
+            assert!(
+                caption_right < w / 2.0 - 22.0 * fit,
+                "the TRANSISTOR caption reaches the name's margin at {w} x {h}: it \
+                 ends at {caption_right}",
             );
         }
     }
