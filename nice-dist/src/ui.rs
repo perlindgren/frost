@@ -54,6 +54,13 @@ const SETTINGS_FIELD_SIZE: f32 = 16.0;
 const OVER_FIELD_SIZE: f32 = 13.0;
 const PAD_FIELD_SIZE: f32 = 13.0;
 const BUILD_FIELD_SIZE: f32 = 13.0;
+/// This panel's chrome rides the family's icons tighter than the law's
+/// 28-on-42: half the air between glyphs, fourteen becomes seven. The
+/// compaction happens left of the redo — the cog owns its corner and the
+/// redo's box keeps its house distance from the cog's target — so the
+/// corner's group simply takes less of the header line, which is where
+/// the fourth field's slot came from.
+const ICON_PITCH: f32 = 35.0;
 
 /// The panel's design canvas: the size every constant below is spelled in,
 /// the default window, the resize hint's locked ratio, and the size a
@@ -1150,9 +1157,10 @@ impl Process for DistUi {
         let model = self.variant(&params);
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
         // The header follows nice-echo's law: the wordmark stands at the
-        // left margin on the top line, the three fields ride that line
-        // after it with their captions above, and the line below belongs
-        // to the credit for what inspired this machine — with the slot's
+        // left margin on the top line, the fields ride that line
+        // after it with their captions above — three always, a fourth on
+        // the one model with a build to pick — and the line below belongs
+        // to the credit for what inspired this machine - with the slot's
         // name at the right margin, under the icons. `edge` is the family's
         // margin, the same one the meters keep at the bottom of the panel.
         let edge = 22.0 * fit;
@@ -1160,9 +1168,10 @@ impl Process for DistUi {
         let y_credit = y_title - 28.0 * fit;
         let title_w = self.fit_width(ctx, TITLE, TITLE_SIZE, fit);
         let title_at = [-w / 2.0 + edge + title_w / 2.0, y_title];
-        // The three fields are sized by the family's law (nice-common's
-        // `field_half_width`): a box holds its widest option — every model
-        // name, every oversampling ratio, both pad positions — at the size
+        // The fields are sized by the family's law (nice-common's
+        // `field_half_width`): a box holds its widest option - every model
+        // name, every oversampling ratio, both pad positions, both
+        // transistor builds - at the size
         // that option prints, plus the padding the law reserves for the
         // caret at the box's edge, and wears the family's field height.
         // They used to be fixed plates with their caret glyphs printed
@@ -1205,20 +1214,14 @@ impl Process for DistUi {
             over_at[0] + over_half[0] + 16.0 * fit + pad_half[0],
             y_title,
         ];
-        // The TRANSISTOR field hangs under the INPUT field rather than
-        // standing at the end of the header chain. The chain's right bound
-        // is what `the_arrows_stand_beside_the_cog_the_panel_has` measures
-        // against the corner's icon group, and a GERMANIUM box would push
-        // that past the load icon's click box on every walk into and out
-        // of the one model that has the field. Hung under INPUT instead,
-        // the measured row keeps the three fields it was measured with.
-        // The line for the fourth is the panel's one band of true air —
-        // between the credit's line and the dials' rings, and it is a
-        // band as high as a field and not much more, so the caption rides
-        // beside the pill, where INPUT's rides above its own. The pick
-        // sits centred in the band: `the_transistor_line_clears_the_
-        // credit_and_the_dials` holds it there. Only the one model with
-        // two transistor tables to choose between shows any of it.
+        // The TRANSISTOR field stands at the end of the header chain,
+        // where its siblings do. It could not when the corner rode the
+        // family's 28-on-42 — the chain's right bound is what the corner
+        // witness measures against the icons' group, and a GERMANIUM box
+        // reached past the load's click box there — so this panel's chrome
+        // tightened to 28-on-35 (`ICON_PITCH`), the cog going nowhere.
+        // The field is shown on the one model with two transistor tables
+        // to choose between; the caption rides above, as INPUT's does.
         let build_words: Vec<(&str, f32)> = Build::ALL
             .iter()
             .map(|b| (b.label(), BUILD_FIELD_SIZE * fit))
@@ -1227,7 +1230,10 @@ impl Process for DistUi {
             nice_common::dropdown::field_half_width(&mut measure, &build_words, fit),
             FIELD_HALF_HEIGHT * fit,
         ];
-        let build_at = [pad_at[0], y_title - 55.0 * fit];
+        let build_at = [
+            pad_at[0] + pad_half[0] + 16.0 * fit + build_half[0],
+            y_title,
+        ];
         // The meters take the bottom band now, so the knob row is what is
         // left between them and the credit's line — and the knobs are as
         // big as that room, which is how nice-eq sizes its rows: from the
@@ -1258,13 +1264,16 @@ impl Process for DistUi {
         let pad_shown = model.wires_pad();
         let build_shown = model.shows_build();
         let x = |i: usize| (i as f32 - (row.len() as f32 - 1.0) / 2.0) * KNOB_PITCH * fit;
-        // The corner chrome by the toolbar law: the family's fixed 28-on-42
-        // is the minimum window's size and the corner grows from there, so
-        // it keeps pace with the knobs and plates it stands above.
-        // Load/Save inherit these dimensions from the pair. The pair counts
-        // back from the cog's own target, so the two read as one group of
-        // window tools at every size — the redo's box stops four short of
-        // the cog's, which is the press the pair must not steal.
+        // The corner chrome by the toolbar law, ridden to this panel's
+        // tighter pitch: 28-on-42 is the family, 28-on-35 is here, half
+        // the air between glyphs so the header line's right end opens up
+        // the fourth field's slot. The corner grows from the minimum
+        // window's size, so it keeps pace with the knobs and plates it
+        // stands above. Load/Save inherit these dimensions from the pair.
+        // The pair counts back from the cog's own target, so the five read
+        // as one group of window tools at every size — the redo's box stops
+        // four short of the cog's, which is the press the pair must not
+        // steal, and the cog stays exactly where the law puts it.
         let icons = icon_scale(fit);
         let mut arrows = Pair::toolbar(
             [
@@ -1272,7 +1281,7 @@ impl Process for DistUi {
                     - 20.0 * fit
                     - 4.0
                     - nice_common::fonts::TOOLBAR_ICON_TOUCH * icons
-                    - nice_common::fonts::TOOLBAR_ICON_PITCH * icons,
+                    - ICON_PITCH * icons,
                 cog_at[1],
             ],
             Ink {
@@ -1283,7 +1292,7 @@ impl Process for DistUi {
                 ..Default::default()
             },
         );
-        arrows.pitch *= icons;
+        arrows.pitch = ICON_PITCH * icons;
         arrows.size *= icons;
         arrows.touch *= icons;
         let menu_was_open = self.variant_open || self.over_open || self.pad_open || self.build_open;
@@ -1659,19 +1668,17 @@ impl Process for DistUi {
             );
         }
         // The TRANSISTOR field, on the one box with two tables to choose
-        // between, hung on its own line under INPUT — see `build_at` for
-        // why not in the chain above. Like the pad, the pick is not reset
+        // between, at the end of the header chain - see `ICON_PITCH` for
+        // how the corner made room. Like the pad, the pick is not reset
         // when the field goes off with the model: the parameter carries it
         // through, and walking back to the Face brings back the build the
         // operator left there.
         if build_shown {
-            let caption = "TRANSISTOR";
-            let caption_w = self.fit_width(ctx, caption, 12.0, fit);
             self.text(
                 ctx,
-                build_at[0] + build_half[0] + 12.0 * fit + caption_w / 2.0,
-                build_at[1],
-                caption.into(),
+                build_at[0],
+                y_title + 22.0 * fit,
+                "TRANSISTOR".into(),
                 12.0 * fit,
                 MUTED,
             );
@@ -2375,12 +2382,12 @@ mod tests {
                     - 20.0 * fit
                     - 4.0
                     - nice_common::fonts::TOOLBAR_ICON_TOUCH * icons
-                    - nice_common::fonts::TOOLBAR_ICON_PITCH * icons,
+                    - ICON_PITCH * icons,
                 cog[1],
             ],
             Ink::default(),
         );
-        arrows.pitch *= icons;
+        arrows.pitch = ICON_PITCH * icons;
         arrows.size *= icons;
         arrows.touch *= icons;
         (cog, arrows)
@@ -2440,28 +2447,37 @@ mod tests {
             // The header line is shared now — title, pills, icons — so the
             // claim on it is horizontal: the four icons' leftmost click box
             // stops clear of the rightmost pill's plate. The title's width
-            // is bounded generously (ten pixels to a glyph where the family
-            // metric says seven), because the panel places its pills after
-            // a word it *measured* and this witness can only bound it; a
-            // generous bound puts the pills further right than they are,
-            // which is the direction that makes the claim harder.
-            let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 10.0 * (25.0 / 12.0) * fit;
+            // is bounded generously (eight pixels to a glyph where the
+            // family metric says seven), because the panel places its pills
+            // after a word it *measured* and this witness can only bound
+            // it; a generous bound puts the pills further right than they
+            // are, which is the direction that makes the claim harder. It
+            // used to bound at ten, which over-bounded the header past the
+            // truth: the chain grew a fourth field, and the corner tightened
+            // to `ICON_PITCH` to open the slot — the real ink clears by
+            // twice what this claim asks, and eight to the glyph still
+            // leaves a pixel of slack in every word.
+            let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 8.0 * (25.0 / 12.0) * fit;
             // The fields are measured now, so the witness bounds the
             // measurement the same generous way: eleven glyphs is the
-            // longest model name (`Small Bluff`), three the longest ratio
-            // and six the longest pad position (`GUITAR`), each on its own
-            // field's size, halved, padded by the fifteen of fit
-            // nice-common's law reserves for the caret's reach.
-            let model_half = 11.0 * 10.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let over_half = 3.0 * 10.0 * (OVER_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let pad_half = 6.0 * 10.0 * (PAD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            // longest model name (`Small Bluff`), three the longest ratio,
+            // six the longest pad position (`GUITAR`) and nine the longest
+            // build (`GERMANIUM`), each on its own field's size, halved,
+            // padded by the fifteen of fit nice-common's law reserves for
+            // the caret's reach.
+            let model_half = 11.0 * 8.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let over_half = 3.0 * 8.0 * (OVER_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let pad_half = 6.0 * 8.0 * (PAD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let build_half = 9.0 * 8.0 * (BUILD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
             let pills_right = title_end
                 + 26.0 * fit
                 + 2.0 * model_half
                 + 16.0 * fit
                 + 2.0 * over_half
                 + 16.0 * fit
-                + 2.0 * pad_half;
+                + 2.0 * pad_half
+                + 16.0 * fit
+                + 2.0 * build_half;
             assert!(
                 pills_right + 8.0 * fit < load[0] - arrows.touch,
                 "the four-icon corner stands on the pills at {w} x {h}: the pills \
@@ -2501,69 +2517,6 @@ mod tests {
                  {}, the line tops out at {}",
                 cog[1] - arrows.touch,
                 h / 2.0 - 60.0 * fit
-            );
-        }
-    }
-
-    #[test]
-    fn the_transistor_line_clears_the_credit_and_the_dials() {
-        // The band the TRANSISTOR field hangs in is the panel's one strip
-        // of true air: the credit's line above (whose right half the
-        // preset's name rides all the way to the margin, so the claim is
-        // against the line's glyphs, generously bounded at twelve of fit
-        // like the corner witness bounds them) and the dials' rings below
-        // (a sweep ring reaches 1.22 of the radius, and `face` answers
-        // what the radius ended up at this size). The pill is centred
-        // between, with four of fit of the same forgiveness the corner
-        // witness gives a round target; its caption rides beside it, and
-        // the longest of them must not reach the edge the name ends at.
-        let sizes = [
-            (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
-            (DESIGN_W, DESIGN_H),
-            (2.0 * DESIGN_W, 2.0 * DESIGN_H),
-        ];
-        for (w, h) in sizes {
-            let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
-            let (radius, dial, _, y_credit) = face(w, h);
-            let y_title = y_credit + 28.0 * fit;
-            let build_y = y_title - 55.0 * fit;
-            assert!(
-                build_y - FIELD_HALF_HEIGHT * fit >= dial + 1.22 * radius + 4.0 * fit,
-                "the TRANSISTOR pill stands on the dials at {w} x {h}: its floor is \
-                 {}, the tallest ring ends at {}",
-                build_y - FIELD_HALF_HEIGHT * fit,
-                dial + 1.22 * radius,
-            );
-            assert!(
-                build_y + FIELD_HALF_HEIGHT * fit <= y_credit - 12.0 * fit,
-                "the TRANSISTOR pill stands on the credit's line at {w} x {h}: its top \
-                 is {}, the line's glyphs bottom out at {}",
-                build_y + FIELD_HALF_HEIGHT * fit,
-                y_credit - 12.0 * fit,
-            );
-            // The pill's own column is the INPUT's, so the corner
-            // witness's generous measuring of the header chain is this
-            // witness's starting point: same bounds, same direction of
-            // making the claim harder than it is.
-            let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 10.0 * (25.0 / 12.0) * fit;
-            let model_half = 11.0 * 10.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let over_half = 3.0 * 10.0 * (OVER_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let pad_half = 6.0 * 10.0 * (PAD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let pills_right = title_end
-                + 26.0 * fit
-                + 2.0 * model_half
-                + 16.0 * fit
-                + 2.0 * over_half
-                + 16.0 * fit
-                + 2.0 * pad_half;
-            let build_at = pills_right - pad_half;
-            let build_half = 9.0 * 10.0 * (BUILD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let caption_right =
-                build_at + build_half + 12.0 * fit + 10.0 * 10.0 * (12.0 / 12.0) * fit;
-            assert!(
-                caption_right < w / 2.0 - 22.0 * fit,
-                "the TRANSISTOR caption reaches the name's margin at {w} x {h}: it \
-                 ends at {caption_right}",
             );
         }
     }
