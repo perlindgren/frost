@@ -196,6 +196,23 @@ gains are; they fall out of the solve, which is the model's first witness.
   compiled into the model under the test configuration and held to the same
   bias and asymmetry witnesses; the panel presents the germanium build, and
   a build selector is a later follow-up, not this model.
+- **The INPUT selector — a declared, anachronistic pad.** A third field
+  beside the model and oversampling pills puts an 8.2 kΩ series, 1 kΩ shunt
+  L-pad in front of C1; the original box had no such switch. It is here
+  because the box was scaled for a bare germanium pickup and a modern
+  player feeds it everything else, and the modern reissues of exactly this
+  kind of fuzz ship the sensitivity switch for exactly that reason. The
+  parts are declared, not period-correct; the pad stands in front of C1, so
+  C1 blocks its DC and the bias witness proves the quiescent point does not
+  move by a single bit. The divider alone is a ninth (about −19 dB); into
+  the box's own published few-hundred-ohm input impedance the pad's 891 Ω of
+  output impedance joins the divider and the whole thing measures about
+  twenty-sevenfold — roughly −29 dB — flat across the note band, with the
+  sixty-hertz end dimmed least because C1 charges through the pad's
+  impedance instead of the source's, pulling the input corner down and
+  filling part of the famous hole. With the pad the jack is loaded by
+  roughly 8.5 kΩ instead of a few hundred ohms. Every other circuit on the
+  panel reads the selector and ignores it, bit for bit.
 
 ### What is not
 
@@ -217,7 +234,23 @@ any particular pedal and no claim to sound identical to one.
   checked against `tests/reference/ac_reference.py`, which solves the bias by
   its own Newton pass and the small signal by its own nodal stamping, with no
   shared code. (It found a real error in the reference's reverse-junction
-  slope; the witness caught it at two hundred times too small.)
+  slope; the witness caught it at two hundred times too small.) Since the
+  pad, the same table carries nine pad rows, stamped in the reference as the
+  divider's Thevenin companion; matching them found a real error on the
+  Rust side — the solver's picoampere stop sat above the padded witness
+  signal itself and froze the nodes near the previous sample, so the loop
+  now takes at least one step on any tick that moved anything.
+- `the_pad_cannot_reach_past_the_input_capacitor` — from bare jack to pad,
+  every rest node arrives at the same bits and silence stays silence; the
+  declared deviation's DC-blindness proof.
+- `the_pad_dims_the_box_by_the_divider_it_claims` — between two hundred
+  hertz and six, dimmed between twenty and thirty-fivefold, and the bass
+  hole measured shallower with the pad in, as the Thevenin algebra says it
+  must be.
+- `the_pad_buys_the_loud_note_headroom` — the note that squares the bare
+  box away stays linear through the pad, by the odd-order tell.
+- `the_pad_touches_only_the_boxes_built_for_a_bare_pickup` — every other
+  circuit answers the selector bit for bit with what it answered the jack.
 - `the_pair_biases_where_the_published_analyses_measure_it` — both device
   tables settle at rest with the first collector under two volts and the
   second near half the rail, in the active region, before any note arrives.

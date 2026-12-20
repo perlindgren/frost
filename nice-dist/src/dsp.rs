@@ -8,7 +8,7 @@ mod cat;
 mod face;
 #[path = "dsp/muff.rs"]
 mod muff;
-use crate::controls::Variant;
+use crate::controls::{Pad, Variant};
 use nice_common::oversample::{Oversampling, Resampler, TAPS, fir};
 const CONTACT: f64 = 0.1;
 const IS: f64 = 2.52e-9; // nominal silicon pair, not a measured pedal fit
@@ -466,11 +466,14 @@ enum Circuit {
     Muff(muff::Muff),
 }
 impl Circuit {
-    fn new(rate: f64, c: [f64; 3], variant: Variant) -> Self {
+    /// `pad` engages the input attenuator on the boxes that were built for
+    /// a bare pickup; every other circuit is wired straight to the jack
+    /// and never reads it.
+    fn new(rate: f64, c: [f64; 3], variant: Variant, pad: Pad) -> Self {
         match variant {
             Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
             Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
-            Variant::Face => Self::Face(face::Face::new(rate, c)),
+            Variant::Face => Self::Face(face::Face::new(rate, c, pad)),
             Variant::Muff => Self::Muff(muff::Muff::new(rate, c)),
             _ => Self::Screamer(Screamer::new(rate, c, variant)),
         }
@@ -504,6 +507,8 @@ pub struct Dist {
     requested: Oversampling,
     variant: Variant,
     requested_variant: Variant,
+    pad: Pad,
+    requested_pad: Pad,
     circuit: Circuit,
     resampler: Resampler,
     taps: [f64; TAPS],
@@ -512,7 +517,7 @@ pub struct Dist {
     cursor: usize,
 }
 impl Dist {
-    pub fn new(rate: f32, c: &Controls, variant: Variant, mode: Oversampling) -> Self {
+    pub fn new(rate: f32, c: &Controls, variant: Variant, mode: Oversampling, pad: Pad) -> Self {
         let rate = f64::from(rate);
         assert!(rate.is_finite() && rate >= 8_000.0);
         let values = [position(c.drive), position(c.tone), position(c.level)];
@@ -525,7 +530,9 @@ impl Dist {
             requested: mode,
             variant,
             requested_variant: variant,
-            circuit: Circuit::new(rate * mode.factor() as f64, values, variant),
+            pad,
+            requested_pad: pad,
+            circuit: Circuit::new(rate * mode.factor() as f64, values, variant, pad),
             resampler: Resampler::new(),
             taps: fir(mode),
             fade: 1.0,
@@ -536,10 +543,11 @@ impl Dist {
     pub fn latency(&self) -> u32 {
         LATENCY
     }
-    pub fn set_controls(&mut self, c: &Controls, variant: Variant, mode: Oversampling) {
+    pub fn set_controls(&mut self, c: &Controls, variant: Variant, mode: Oversampling, pad: Pad) {
         self.targets = [position(c.drive), position(c.tone), position(c.level)];
         self.requested = mode;
         self.requested_variant = variant;
+        self.requested_pad = pad;
     }
     pub fn reset(&mut self) {
         let controls = Controls {
@@ -552,21 +560,27 @@ impl Dist {
             &controls,
             self.requested_variant,
             self.requested,
+            self.requested_pad,
         );
     }
     /// Push one sample of one signal through one circuit. The plugin hands
     /// this the mono input directly; the pedal never folds channels together,
     /// because width is the host's work, not the pedal's.
     pub fn process(&mut self, input: f32) -> f32 {
-        if self.requested != self.mode || self.requested_variant != self.variant {
+        if self.requested != self.mode
+            || self.requested_variant != self.variant
+            || self.requested_pad != self.pad
+        {
             self.fade = (self.fade - 1.0 / 64.0).max(0.0);
             if self.fade == 0.0 {
                 self.mode = self.requested;
                 self.variant = self.requested_variant;
+                self.pad = self.requested_pad;
                 self.circuit = Circuit::new(
                     self.rate * self.mode.factor() as f64,
                     self.controls,
                     self.variant,
+                    self.pad,
                 );
                 self.resampler = Resampler::new();
                 self.taps = fir(self.mode);
@@ -628,7 +642,7 @@ mod tests {
                 tone: 0.3,
                 level: 0.8,
             };
-            let mut family = Dist::new(48000.0, &c, Variant::Clone, mode);
+            let mut family = Dist::new(48000.0, &c, Variant::Clone, mode, Pad::Guitar);
             let mut original = nice_common::clone_drive::CloneDrive::with_oversampling(
                 48000.0,
                 &nice_common::clone_drive::Controls {
@@ -652,9 +666,9 @@ mod tests {
     }
     #[test]
     fn oh1_tone_is_fixed_and_differs_from_sh1() {
-        let mut a = Circuit::new(384000.0, [0.5, 0.0, 0.7], Variant::Oh1);
-        let mut b = Circuit::new(384000.0, [0.5, 1.0, 0.7], Variant::Oh1);
-        let mut sd = Circuit::new(384000.0, [0.5, 0.5, 0.7], Variant::Sh1);
+        let mut a = Circuit::new(384000.0, [0.5, 0.0, 0.7], Variant::Oh1, Pad::Guitar);
+        let mut b = Circuit::new(384000.0, [0.5, 1.0, 0.7], Variant::Oh1, Pad::Guitar);
+        let mut sd = Circuit::new(384000.0, [0.5, 0.5, 0.7], Variant::Sh1, Pad::Guitar);
         let mut difference = 0.0;
         for i in 0..32768 {
             let x = 0.2 * (i as f64 * std::f64::consts::TAU * 750.0 / 384000.0).sin();
@@ -692,10 +706,15 @@ mod tests {
     fn small_signal_matches_independent_complex_nodal_reference() {
         for line in include_str!("../tests/reference/ac.csv").lines().skip(1) {
             let p: Vec<f64> = line.split(',').map(|x| x.parse().unwrap()).collect();
+            // Rows may carry an eighth field — the input pad engaged for
+            // that measurement — and every row written before the pad
+            // exists means `Guitar` by not having it.
+            let pad = Pad::from_index(p.get(7).copied().unwrap_or(0.0) as i32);
             let mut c = Circuit::new(
                 384000.0,
                 [p[1], p[2], p[3]],
                 Variant::from_index(p[4] as i32),
+                pad,
             );
             let (mut re, mut im) = (0.0, 0.0);
             let n = 32768;
@@ -720,12 +739,12 @@ mod tests {
         for mode in Oversampling::ALL {
             let c = Controls::default();
             for variant in Variant::ALL {
-                let mut effect = Dist::new(48000.0, &c, variant, mode);
+                let mut effect = Dist::new(48000.0, &c, variant, mode, Pad::Guitar);
                 for _ in 0..1000 {
                     effect.process(0.5);
                 }
                 effect.reset();
-                let mut fresh = Dist::new(48000.0, &c, variant, mode);
+                let mut fresh = Dist::new(48000.0, &c, variant, mode, Pad::Guitar);
                 for _ in 0..512 {
                     let out = effect.process(0.25);
                     assert_eq!(out, fresh.process(0.25));
@@ -736,10 +755,55 @@ mod tests {
         }
     }
     #[test]
+    fn the_pad_touches_only_the_boxes_built_for_a_bare_pickup() {
+        // The selector stands on the panel for every circuit, but only the
+        // boxes whose published input was a bare germanium grid are wired
+        // to it. Every other circuit must answer a pad with bit for bit
+        // the same signal it answers the jack with — and the Face, at
+        // least, must answer with something else.
+        for variant in Variant::ALL {
+            let mut bare = Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, Pad::Guitar);
+            let mut padded = Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, Pad::Pad);
+            let (mut bare_power, mut padded_power) = (0.0, 0.0);
+            let mut differs = false;
+            // A millivolt note: every circuit here, the Face included, is
+            // under its own clipping knee at this level, so the padded
+            // one's energy must answer the divider's arithmetic and the
+            // unpadded ones must answer bit for bit.
+            for i in 0..4_000 {
+                let x = 0.001 * (i as f64 * 0.017).sin();
+                let (a, b) = (bare.tick(x), padded.tick(x));
+                assert!(a.is_finite() && b.is_finite());
+                differs |= a.to_bits() != b.to_bits();
+                bare_power += a * a;
+                padded_power += b * b;
+            }
+            if variant == Variant::Face {
+                assert!(differs, "the pad left the Face alone");
+                // The divider is a twenty-seventh in amplitude and this
+                // box is linear at a millivolt: two orders of magnitude
+                // of energy off the top, with room in the witness for
+                // the bass corner's share.
+                assert!(
+                    padded_power < 0.1 * bare_power,
+                    "the pad left {} of the energy",
+                    padded_power / bare_power
+                );
+            } else {
+                assert!(!differs, "{variant:?} noticed a pad it was never wired to");
+            }
+        }
+    }
+    #[test]
     fn moving_controls_and_quality_switches_stay_finite() {
         for rate in [8000.0, 44100.0, 48000.0, 96000.0, 192000.0] {
-            let mut effect =
-                Dist::new(rate, &Controls::default(), Variant::Bs808, Oversampling::X8);
+            let mut effect = Dist::new(
+                rate,
+                &Controls::default(),
+                Variant::Bs808,
+                Oversampling::X8,
+                Pad::Guitar,
+            );
             for i in 0..4096 {
                 if i % 256 == 0 {
                     effect.set_controls(
@@ -750,6 +814,7 @@ mod tests {
                         },
                         Variant::ALL[(i / 256) % Variant::ALL.len()],
                         Oversampling::ALL[(i / 256) % 4],
+                        Pad::ALL[(i / 768) % 2],
                     );
                 }
                 let input = match i % 7 {
@@ -776,7 +841,7 @@ mod signal_tests {
         amplitude: f64,
         bins: &[f64],
     ) -> Vec<f64> {
-        let mut effect = Dist::new(48000.0, &c, variant, mode);
+        let mut effect = Dist::new(48000.0, &c, variant, mode, Pad::Guitar);
         let mut sums = vec![(0.0, 0.0); bins.len()];
         for i in 0..16384 {
             let t = i as f64 / 48000.0;

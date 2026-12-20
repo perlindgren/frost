@@ -35,7 +35,10 @@ standalone application, built from its `src/main.rs`.
 
 `nice-dist` combines TS808, TS9, OD-1, SD-1, RAT, Clone, Small Bluff and Shit
 Face models, the last two inspired by the classic American silicon
-four-transistor fuzz and the classic two-germanium fuzz.
+four-transistor fuzz and the classic two-germanium fuzz. An INPUT selector
+gives the boxes built for a bare pickup a declared ≈−30 dB input pad, like
+the sensitivity switches their modern reissues carry; every other circuit
+ignores it.
 The Clone circuit lives in `nice-common::clone_drive`; its separate plugin is retired.
 Nice Echo now contains Tape and Drum models; the separate nice-ecomplex plugin is retired.
 `nice-eq` is the graphic equaliser: seven

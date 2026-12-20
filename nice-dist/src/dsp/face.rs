@@ -23,6 +23,21 @@
 //! damped Newton: analytic Jacobian, step limits, and backtracking whenever
 //! a step grows the residual, the multi-variable cousin of the bracketed
 //! scalar solves elsewhere in this plugin.
+//!
+//! The input arrives as a guitar or through the selector's pad — the
+//! sensitivity switch the modern reissues of this kind of box carry, since
+//! a bare pickup and a line level are forty decibels apart and the box
+//! was scaled for the pickup. The pad is an 8k2 series, 1k shunt L-pad in
+//! front of C1: declared parts, not period ones. Standing in front of the
+//! input capacitor, it cannot touch the transistors' DC — C1 blocks it —
+//! and the bias witness proves that. What it changes is the level: the
+//! divider alone is a ninth, and the box's own famous few-hundred-ohm
+//! input impedance set against the pad's 891 ohms makes the whole thing
+//! twenty-sevenfold at the mids, about thirty decibels; the jack's load
+//! rises to roughly 8.5 kΩ; and C1, charging through the pad's output
+//! impedance instead of the bare jack's near-zero one, pulls its corner
+//! down instead of up — the pad fills part of the hole the input network
+//! famously cuts, and the witnesses below measure exactly that.
 use super::*;
 
 const RAIL: f64 = 9.0; // the box runs on one nine-volt battery
@@ -34,6 +49,11 @@ const FEEDBACK: f64 = 100_000.0; // emitter to first base, the bias loop
 const FIRST_LOAD: f64 = 33_000.0; // Q1's collector resistor
 const INPUT_CAP: f64 = 2.2e-6; // C1, into a base with no other DC path
 const BYPASS_CAP: f64 = 20e-6; // C2, across the FUZZ pot's lower leg
+
+/// The pad's L-pad, declared: about −30 dB into the box's published input
+/// impedance, and roughly 8.5 kΩ of load at the jack either way.
+const PAD_SERIES: f64 = 8_200.0;
+const PAD_SHUNT: f64 = 1_000.0;
 
 /// One build's parts and devices: the two historical boxes are the same
 /// circuit wearing different values, exactly as the published write-ups
@@ -167,6 +187,13 @@ pub(super) struct Face {
     rate: f64,
     fuzz: f64,
     level: f64,
+    /// The pad as a source transformation: the input reaches C1's left
+    /// plate at `pad_share` of the jack's voltage, behind `pad_z` of
+    /// source impedance. Guitar, the default, is exactly one and zero —
+    /// and dividing the companion by `1 + 0·g` is an exact no-op, so the
+    /// unpadded box runs the bit-identical arithmetic it always ran.
+    pad_share: f64,
+    pad_z: f64,
     input: Link,
     bypass: Link,
     output: Link,
@@ -178,16 +205,27 @@ pub(super) struct Face {
 }
 
 impl Face {
-    pub(super) fn new(rate: f64, controls: [f64; 3]) -> Self {
-        Self::with_build(rate, controls, Build::GERMANIUM)
+    pub(super) fn new(rate: f64, controls: [f64; 3], pad: Pad) -> Self {
+        Self::with_build(rate, controls, Build::GERMANIUM, pad)
     }
 
-    pub(super) fn with_build(rate: f64, controls: [f64; 3], build: Build) -> Self {
+    /// The box as one build wired at one sensitivity. `Pad::Guitar` is the
+    /// bare jack; `Pad::Pad` hangs the declared L-pad in front of C1.
+    pub(super) fn with_build(rate: f64, controls: [f64; 3], build: Build, pad: Pad) -> Self {
+        let (pad_share, pad_z) = match pad {
+            Pad::Guitar => (1.0, 0.0),
+            Pad::Pad => (
+                PAD_SHUNT / (PAD_SERIES + PAD_SHUNT),
+                PAD_SERIES * PAD_SHUNT / (PAD_SERIES + PAD_SHUNT),
+            ),
+        };
         let mut this = Self {
             build,
             rate,
             fuzz: 0.5,
             level: 0.5,
+            pad_share,
+            pad_z,
             input: Link::new(rate, INPUT_CAP),
             bypass: Link::new(rate, BYPASS_CAP),
             output: Link::new(rate, build.stock_cap),
@@ -288,10 +326,21 @@ impl Face {
         let tap_g = self.build.tap.recip();
         let tap_total = SPLIT.recip() + tap_g + fold;
 
+        // The pad, if on, sits between the jack and C1's left plate: a
+        // divider (pad_share) behind a source impedance (pad_z). The
+        // capacitor companion is a resistor of 1/g in series with a
+        // history source, so folding the pad in is exact series algebra —
+        // one bigger resistor, one dimmer history, one quieter drive — and
+        // the four-node system below never learns the pad exists.
+        let pad_load = 1.0 + self.pad_z * self.input.conductance;
+        let in_g = self.input.conductance / pad_load;
+        let in_h = self.input.history / pad_load;
+        let drive = self.pad_share * x;
+
         let context = Context {
-            x,
-            in_g: self.input.conductance,
-            in_h: self.input.history,
+            x: drive,
+            in_g,
+            in_h,
             feedback: FEEDBACK.recip(),
             first_load: FIRST_LOAD.recip(),
             emitter_load,
@@ -321,7 +370,11 @@ impl Face {
         let tap = (u[3] * SPLIT.recip() + RAIL * tap_g - source) / tap_total;
         let pot_top = (tap * out_g + self.output.history) / (out_g + volume_g);
         let signal = pot_top * wiper_bottom / (wiper_top + wiper_bottom);
-        self.input.commit(x, u[0]);
+        // The companion commits against the pad node's settled voltage —
+        // the divider's own terminal, which sags by the very current the
+        // capacitor carried. With no pad this is the jack, exactly.
+        let plate = drive - self.pad_z * (in_g * (drive - u[0]) + in_h);
+        self.input.commit(plate, u[0]);
         self.bypass.commit(wiper, 0.0);
         self.output.commit(tap, pot_top);
         self.base = u[0];
@@ -427,8 +480,22 @@ impl Context {
 fn newton(context: &Context, u: &mut [f64; 4]) {
     let mut f = [0.0; 4];
     let mut residual = context.nodes(*u, &mut f);
-    for _ in 0..32 {
-        if residual < 1e-12 {
+    // The picoampere threshold below which a mismatch is a round-off
+    // nothing, and one exception written as a shape of the loop rather
+    // than a size: a tick that moved anything gets at least one step.
+    // The pad's twenty-sevenfold attenuation leaves a small-signal tick
+    // starting *inside* a picoampere at the input node, and a loop that
+    // tested its threshold first would freeze the nodes wherever the
+    // previous sample left them — an error of the threshold's own
+    // making, and a full third of the attenuated signal. One damped step
+    // from a settled node lands on the root for problems this smooth, so
+    // a driven sample pays what it always paid — and a tick at perfect
+    // rest, residual exactly nil, pays nothing at all.
+    if residual == 0.0 {
+        return;
+    }
+    for pass in 0..32 {
+        if pass > 0 && residual < 1e-12 {
             break;
         }
         let mut j = [[0.0; 4]; 4];
@@ -501,7 +568,11 @@ mod tests {
     use super::*;
 
     fn gain(controls: [f64; 3], build: Build, frequency: f64) -> f64 {
-        let mut face = Face::with_build(384_000.0, controls, build);
+        gain_at(controls, build, Pad::Guitar, frequency)
+    }
+
+    fn gain_at(controls: [f64; 3], build: Build, pad: Pad, frequency: f64) -> f64 {
+        let mut face = Face::with_build(384_000.0, controls, build, pad);
         let (mut re, mut im) = (0.0, 0.0);
         for i in 0..32_768 {
             let phase = std::f64::consts::TAU * frequency * i as f64 / 384_000.0;
@@ -515,15 +586,24 @@ mod tests {
     }
 
     /// Odd and even harmonic amplitudes relative to the fundamental, at one
-    /// knob setting and one input level.
+    /// knob setting and one input level. The measure window spans a whole
+    /// number of the note's periods (nine hundred sixty samples at four
+    /// hundred hertz on this rate), because a fractional period leaks the
+    /// fundamental into every harmonic bin and the leak sets the floor:
+    /// a whisper's harmonics measured through a leaky window are the leak,
+    /// not the box.
     fn harmonics(controls: [f64; 3], build: Build, amplitude: f64) -> (f64, f64) {
-        let mut face = Face::with_build(384_000.0, controls, build);
+        harmonics_at(controls, build, Pad::Guitar, amplitude)
+    }
+
+    fn harmonics_at(controls: [f64; 3], build: Build, pad: Pad, amplitude: f64) -> (f64, f64) {
+        let mut face = Face::with_build(384_000.0, controls, build, pad);
         let mut re = [0.0; 3];
         let mut im = [0.0; 3];
         for i in 0..16_384 {
             let phase = std::f64::consts::TAU * 400.0 * i as f64 / 384_000.0;
             let y = face.tick(amplitude * phase.sin());
-            if i > 8_192 {
+            if i >= 16_384 - 7_680 {
                 for (order, slot) in [1.0, 2.0, 3.0].into_iter().zip(0..3) {
                     re[slot] += y * (phase * order).cos();
                     im[slot] -= y * (phase * order).sin();
@@ -541,7 +621,7 @@ mod tests {
         // nine-volt rail. Both builds must sit there, in the active region,
         // before a note ever arrives.
         for build in [Build::GERMANIUM, Build::SILICON] {
-            let face = Face::with_build(384_000.0, [0.5, 0.5, 0.5], build);
+            let face = Face::with_build(384_000.0, [0.5, 0.5, 0.5], build, Pad::Guitar);
             assert!(face.shared > 0.3 && face.shared < 1.8, "first collector");
             assert!(face.emitter > 0.05 && face.emitter < face.shared);
             assert!(
@@ -557,7 +637,7 @@ mod tests {
         // companions to it, so the very first silent sample must already sit
         // at the settled bias — no power-up transient for a note to fall
         // into. Settling here means a hundred thousand silent samples.
-        let mut face = Face::with_build(48_000.0, [0.5, 0.5, 0.8], Build::GERMANIUM);
+        let mut face = Face::with_build(48_000.0, [0.5, 0.5, 0.8], Build::GERMANIUM, Pad::Guitar);
         let built = [face.base, face.shared, face.emitter, face.collector];
         face.tick(0.0);
         let one = [face.base, face.shared, face.emitter, face.collector];
@@ -615,9 +695,20 @@ mod tests {
         let si = harmonics([0.5, 0.5, 0.9], Build::SILICON, 0.1);
         assert!((ge.0 - si.0).abs() < 0.25, "loud even {ge:?} {si:?}");
         assert!((ge.1 - si.1).abs() > 0.1, "loud odd {ge:?} {si:?}");
+        // Measured through a leak-free window, "nearly indistinguishable"
+        // means both builds leave a whisper on the straight part of the
+        // curve — a hundredth of the fundamental of even-order content
+        // or less — and neither makes more than two and a half times the
+        // other's. (The old bound, fifteen percent of the larger, was a
+        // leak artifact: the leak's floor was bigger than the difference
+        // it could see.)
         let quiet = |build| harmonics([0.5, 0.5, 0.9], build, 0.001).0;
         let (ge, si) = (quiet(Build::GERMANIUM), quiet(Build::SILICON));
-        assert!((ge - si).abs() < 0.15 * ge.max(si), "quiet {ge} {si}");
+        assert!(ge.max(si) < 0.02, "quiet {ge} {si}");
+        assert!(
+            (ge - si).abs() < 1.5 * ge.min(si),
+            "quiet builds differ: {ge} {si}"
+        );
     }
 
     #[test]
@@ -637,7 +728,8 @@ mod tests {
         // An ordinary pot behind an ordinary capacitor: from full mute to
         // full level, the transistors' shared working point must not notice.
         for volume in [0.0, 0.5, 1.0] {
-            let mut face = Face::with_build(48_000.0, [0.5, 0.5, volume], Build::GERMANIUM);
+            let mut face =
+                Face::with_build(48_000.0, [0.5, 0.5, volume], Build::GERMANIUM, Pad::Guitar);
             for _ in 0..200_000 {
                 face.tick(0.0);
             }
@@ -649,8 +741,8 @@ mod tests {
     #[test]
     fn finite_inputs_stay_finite_and_muted_output_is_quiet() {
         for build in [Build::GERMANIUM, Build::SILICON] {
-            let mut muted = Face::with_build(384_000.0, [1.0, 0.5, 0.0], build);
-            let mut loud = Face::with_build(384_000.0, [1.0, 0.5, 1.0], build);
+            let mut muted = Face::with_build(384_000.0, [1.0, 0.5, 0.0], build, Pad::Guitar);
+            let mut loud = Face::with_build(384_000.0, [1.0, 0.5, 1.0], build, Pad::Guitar);
             for i in 0..4_096 {
                 let x = 3.0 * (i as f64 * 0.013).sin();
                 let y = muted.tick(x);
@@ -667,7 +759,7 @@ mod tests {
         // Four coupled nodes solved every sample: a release build must keep
         // the pair's solve inside the same twenty-five microseconds the
         // Muff's two stage solves are held to.
-        let mut face = Face::new(48_000.0, [1.0, 0.5, 0.9]);
+        let mut face = Face::new(48_000.0, [1.0, 0.5, 0.9], Pad::Guitar);
         let start = std::time::Instant::now();
         for i in 0..48_000 {
             face.tick((i as f64 * 0.004).sin());
@@ -696,5 +788,84 @@ mod tests {
         }
         assert!(bass(0.5) > 1.1 * bass(0.0));
         assert!(bass(1.0) >= bass(0.5));
+    }
+
+    #[test]
+    fn the_pad_cannot_reach_past_the_input_capacitor() {
+        // C1 stands between the pad and both transistors, so the declared
+        // deviation must be provably blind at the quiescent point: from
+        // bare jack to pad, every rest node and every companion history
+        // arrives at the same bits, and silence at the pad stays exactly
+        // the silence it was before the selector existed.
+        for build in [Build::GERMANIUM, Build::SILICON] {
+            let guitar = Face::with_build(48_000.0, [0.5, 0.5, 0.5], build, Pad::Guitar);
+            let mut padded = Face::with_build(48_000.0, [0.5, 0.5, 0.5], build, Pad::Pad);
+            let rest = [
+                ("base", guitar.base, padded.base),
+                ("shared", guitar.shared, padded.shared),
+                ("emitter", guitar.emitter, padded.emitter),
+                ("collector", guitar.collector, padded.collector),
+            ];
+            for (node, a, b) in rest {
+                assert_eq!(a.to_bits(), b.to_bits(), "{node} moved on a pad: {a} {b}");
+            }
+            // Silence through a divider is still silence: a hundred
+            // thousand silent samples may fold the companion's history
+            // through the pad's algebra, but they must not carry a
+            // picovolt of it to the output or the nodes.
+            for _ in 0..100_000 {
+                assert!(padded.tick(0.0).abs() < 1e-9);
+            }
+            assert!((padded.base - guitar.base).abs() < 1e-9);
+            assert!((padded.collector - guitar.collector).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn the_pad_dims_the_box_by_the_divider_it_claims() {
+        // 8k2 series, 1k shunt in front of C1: the divider alone is a
+        // ninth. Measured into the box's own working input it is more —
+        // the published few-hundred-ohm load set against the pad's 891
+        // ohms joins the divider — and the panel's promise is the whole
+        // of it: about thirty decibels less everywhere a note lives.
+        let at = |pad, frequency| gain_at([0.5, 0.5, 0.9], Build::GERMANIUM, pad, frequency);
+        for frequency in [200.0, 375.0, 1_500.0, 2_000.0, 6_000.0] {
+            let dimming = at(Pad::Guitar, frequency) / at(Pad::Pad, frequency);
+            assert!(
+                dimming > 20.0 && dimming < 35.0,
+                "{frequency}: dimmed by {dimming}, asked for about thirty decibels"
+            );
+        }
+        // And the famous bass hole, measured where C1 cuts it: the pad
+        // dims the sixty-hertz end less than the two-kilohertz middle
+        // (the pad's source impedance joins the resistance C1 charges
+        // through, pulling its corner down), so the selector fills part
+        // of the hole rather than deepening it.
+        let (hole_guitar, hole_pad) = (
+            at(Pad::Guitar, 2_000.0) / at(Pad::Guitar, 60.0),
+            at(Pad::Pad, 2_000.0) / at(Pad::Pad, 60.0),
+        );
+        assert!(hole_pad < 0.8 * hole_guitar, "{hole_guitar} vs {hole_pad}");
+    }
+
+    #[test]
+    fn the_pad_buys_the_loud_note_headroom() {
+        // The reason the reissues carry the switch at all. This box at
+        // half fuzz squares off a ten-millivolt note — that is its
+        // published character, and the user's ears have confirmed it —
+        // and the very same note through the pad arrives a twenty-seventh
+        // as large and stays on the straight part of the curve. Odd-order
+        // content is the tell: squared off it is a third of the
+        // fundamental, linear it is two hundredths.
+        let (_, bare_odd) = harmonics_at([0.5, 0.5, 0.9], Build::GERMANIUM, Pad::Guitar, 0.01);
+        let (_, padded_odd) = harmonics_at([0.5, 0.5, 0.9], Build::GERMANIUM, Pad::Pad, 0.01);
+        assert!(
+            bare_odd > 0.15,
+            "the bare box at {bare_odd} is not squared off"
+        );
+        assert!(
+            padded_odd < 0.02 && padded_odd < 0.15 * bare_odd,
+            "the pad left {padded_odd} of {bare_odd}"
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! Run in release; stdout is CSV. Not a broadband or hardware measurement.
 use nice_common::oversample::Oversampling;
 use nice_dist::{
-    controls::Variant,
+    controls::{Pad, Variant},
     dsp::{Controls, Dist},
 };
 const RATE: f64 = 48_000.0;
@@ -14,7 +14,7 @@ fn measure(variant: Variant, mode: Oversampling) -> [f64; 4] {
         tone: 1.0,
         level: 0.8,
     };
-    let mut effect = Dist::new(RATE as f32, &controls, variant, mode);
+    let mut effect = Dist::new(RATE as f32, &controls, variant, mode, Pad::Guitar);
     // A 9 kHz sine at 48 kHz repeats every 16 samples. Reuse exactly one
     // period to avoid accumulating oscillator error or spectral leakage.
     let period: [f32; 16] = std::array::from_fn(|i| {

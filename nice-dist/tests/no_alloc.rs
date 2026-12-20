@@ -13,6 +13,7 @@ fn processing_switching_and_reset_do_not_allocate_or_free() {
         &dsp::Controls::default(),
         controls::Variant::Bs808,
         Oversampling::X8,
+        controls::Pad::Guitar,
     );
     let count = allocation_counter::measure(|| {
         for i in 0..2048 {
@@ -25,6 +26,7 @@ fn processing_switching_and_reset_do_not_allocate_or_free() {
                     },
                     controls::Variant::ALL[(i / 256) % controls::Variant::ALL.len()],
                     Oversampling::ALL[(i / 256) % 4],
+                    controls::Pad::ALL[(i / 256) % 2],
                 );
             }
             std::hint::black_box(effect.process(0.3));

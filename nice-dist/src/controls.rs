@@ -1,4 +1,5 @@
-//! Saved circuit selection.
+//! Saved circuit selection, and the input-sensitivity selection the
+//! sixties boxes offer beside it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Variant {
     #[default]
@@ -105,6 +106,39 @@ impl Variant {
             })
     }
 }
+/// What feeds the box: a guitar straight in, or the same guitar through
+/// the sensitivity switch the modern reissues of the sixties fuzzes carry.
+/// The pad is wired into the boxes that were designed for a bare pickup;
+/// every circuit that does not wire it in reads `Guitar` and behaves
+/// exactly as if the selector did not exist. The pad itself is declared,
+/// not period: an 8k2 series, 1k shunt L-pad in front of the input
+/// capacitor, about −30 dB into the germanium boxes' published low input
+/// impedance, lifting the jack's load to roughly 8.5 kΩ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pad {
+    #[default]
+    Guitar = 0,
+    Pad = 1,
+}
+impl Pad {
+    pub const ALL: [Self; 2] = [Self::Guitar, Self::Pad];
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Pad,
+            _ => Self::Guitar,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Guitar => "GUITAR",
+            Self::Pad => "PAD",
+        }
+    }
+}
+
 #[cfg(test)]
 mod naming_tests {
     use super::*;

@@ -6,7 +6,9 @@ exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**,
 inspired by the TS808, TS9, OD-1, SD-1, RAT, Klon Centaur, the classic American
 silicon fuzz and the classic two-germanium fuzz respectively; no manufacturer
 affiliation or endorsement is claimed. The
-OS selector controls oversampling.
+OS selector controls oversampling, and the INPUT selector switches the boxes
+built for a bare pickup between the bare guitar jack and a declared ≈−30 dB
+input pad; every other circuit ignores the pad bit for bit.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
 Model indices, parameter IDs and numeric saved settings are unchanged. Historical
@@ -36,9 +38,9 @@ the Command key answers for Control. The two arrows beside the settings cog do t
 same two things for a pointer, and an arrow is dim when there is nothing that way
 to take. One act is one step: a drag across a knob, however far it went, and a run
 of wheel notches on one knob, are each a single step back to where the knob was
-before you touched it, while every click on the model pill and every click on the
-OS pill is a step of its own. What the record holds is these three knobs and those
-two pills and nothing else — not the window's size, not which device the app is
+before you touched it, while every click on the model pill, the OS pill and the
+INPUT pill is a step of its own. What the record holds is these three knobs and
+those three pills and nothing else — not the window's size, not which device the app is
 listening to — and it is kept in memory only, so a new window starts with nothing
 to undo.
 
@@ -343,6 +345,15 @@ readings and the limits are laid out in
 [fuzz-faces.md](docs/fuzz-faces.md); the independent Python fixture covers its
 linear response, and it is allocation-free and within the audio-rate solve
 budget like its siblings.
+
+The INPUT pill is a declared anachronism in the same open spirit as the
+readings above: an 8.2k series, 1k shunt pad in front of the input
+capacitor, like the sensitivity switch the modern reissues of this fuzz
+carry. The original box had no such part. It sits behind C1's DC block, so
+the transistors' published rest point is the same bits either way, and the
+witnesses prove that, prove the ~−30 dB of level the panel promises, and
+prove every circuit that does not wire the pad in answers the selector bit
+for bit with what it answered the bare jack with.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone

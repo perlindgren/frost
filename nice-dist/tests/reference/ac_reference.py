@@ -41,7 +41,7 @@ def network(size, edges, sources, constraint=None):
         b[-1] = 0
     return solve(a,b)
 
-def response(f, drive, tone, level, model):
+def response(f, drive, tone, level, model, pad=0):
     od1 = model == 3
     sd1 = model in (2,3)
     z = cmath.exp(-2j*cmath.pi*f/RATE)
@@ -161,8 +161,19 @@ def response(f, drive, tone, level, model):
                 a[i][i] += g
                 if j >= 0:
                     a[i][j] -= g
-        a[0][0] += s * 2.2e-6
-        rhs[0] += s * 2.2e-6
+        # The declared pad: an 8k2 series, 1k shunt L-pad in front of C1,
+        # which stands as a Thevenin source k behind an impedance zo. The
+        # trapezoidal capacitor in series with a resistance folds to one
+        # companion of its own — the same algebra the Rust model folds.
+        if pad:
+            k = 1000.0 / 9200.0
+            zo = 8200.0 * 1000.0 / 9200.0
+            y = s * 2.2e-6 / (1.0 + zo * s * 2.2e-6)
+            a[0][0] += y
+            rhs[0] += y * k
+        else:
+            a[0][0] += s * 2.2e-6
+            rhs[0] += s * 2.2e-6
         for k, (be, bc, ce, cr) in enumerate(slopes):
             if k == 0:
                 base, coll, emit = 0, 1, None
@@ -231,3 +242,10 @@ with Path(__file__).with_name('ac.csv').open('w', newline='') as file:
             for f in [375,1500,6000]:
                 h = response(f,drive,tone,.7,model)
                 w.writerow([f,drive,tone,.7,model,h.real,h.imag])
+    # The pad rows, appended so every row written before the selector
+    # existed keeps its exact bytes: the same nine Face settings through
+    # the 8k2/1k divider, spelled by the eighth field.
+    for drive,tone in [(0,.2),(.5,.5),(1,.8)]:
+        for f in [375,1500,6000]:
+            h = response(f,drive,tone,.7,6,1)
+            w.writerow([f,drive,tone,.7,6,h.real,h.imag,1])

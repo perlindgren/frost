@@ -8,10 +8,14 @@ pub struct DistPreferences {
     pub drive: Option<f32>,
     pub tone: Option<f32>,
     pub output: Option<f32>,
-    /// Circuit number: 1 = BS808, 2 = BS9, 3 = SH-1, 4 = OH-1, 5 = CAT, 6 = Clone. Missing selects BS808.
+    /// Circuit number, spelled the old one-based way: 1 = BS808, 2 = BS9,
+    /// 3 = SH-1, 4 = OH-1, 5 = CAT, 6 = Clone, 7 = Shit Face, 8 = Small
+    /// Bluff. Missing selects BS808.
     pub variant: Option<u32>,
     /// 1 (Off), 2, 4 or 8; defaults to 8x.
     pub oversampling: Option<u32>,
+    /// 0 = guitar straight in, 1 = the pad. Missing selects guitar.
+    pub pad: Option<u32>,
     /// The slot the panel last saved into or loaded from. A name rather
     /// than a control — but a saved move all the same, so a settings file
     /// that carries one has been touched.
@@ -43,6 +47,7 @@ mod tests {
                     output: Some(0.6),
                     variant: Some(variant.number()),
                     oversampling: Some(8),
+                    pad: Some(1),
                     current_preset: Some("warm".into()),
                 },
                 ..Default::default()
@@ -58,6 +63,7 @@ mod tests {
             assert_eq!(plugin.shared.tone.load(), 0.8);
             assert_eq!(plugin.shared.output.load(), 0.6);
             assert_eq!(plugin.shared.variant.load(), variant.index());
+            assert_eq!(plugin.shared.pad.load(), 1);
             // The slot's name seeds with the rest: a reopened app wakes
             // knowing what it was called.
             assert_eq!(

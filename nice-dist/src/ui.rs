@@ -1,4 +1,4 @@
-use crate::controls::Variant;
+use crate::controls::{Pad, Variant};
 use crate::{DistParams, DistSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
@@ -24,12 +24,13 @@ const TEXT_WEIGHT: f32 = 700.0;
 const KNOB_TRAVEL: f32 = knob::TRAVEL;
 const KNOB_TRAVEL_FINE: f32 = knob::TRAVEL_FINE;
 
-/// The ids the host sees the two pills under. The same strings name them in
-/// a saved preset's picture, so a preset's `variant` and the plugin state's
-/// `variant` can only ever mean one thing — and both spell the index the
-/// parameter carries, the host's own word for a position.
+/// The ids the host sees the three pills under. The same strings name them
+/// in a saved preset's picture, so a preset's `variant` and the plugin
+/// state's `variant` can only ever mean one thing — and all three spell the
+/// index the parameter carries, the host's own word for a position.
 const VARIANT_ID: &str = "variant";
 const OVERSAMPLING_ID: &str = "oversampling";
+const PAD_ID: &str = "pad";
 
 // The palette collects the colours now: the panel's ground is the family's
 // `STAGE`, and the meters and ink are the roles every other panel draws with.
@@ -50,6 +51,7 @@ const TITLE_SIZE: f32 = 25.0;
 const MODEL_FIELD_SIZE: f32 = 14.0;
 const SETTINGS_FIELD_SIZE: f32 = 16.0;
 const OVER_FIELD_SIZE: f32 = 13.0;
+const PAD_FIELD_SIZE: f32 = 13.0;
 
 /// The panel's design canvas: the size every constant below is spelled in,
 /// the default window, the resize hint's locked ratio, and the size a
@@ -198,6 +200,7 @@ enum Step {
     Turn { knob: Knob, from: f32, to: f32 },
     Model { from: i32, to: i32 },
     Quality { from: i32, to: i32 },
+    Pad { from: i32, to: i32 },
 }
 
 impl Command for Step {
@@ -208,13 +211,16 @@ impl Command for Step {
             // the model's case, one string in the oversampling's.
             Step::Model { to, .. } => format!("MODEL {}", Variant::from_index(*to).label()),
             Step::Quality { to, .. } => format!("OS {}", Oversampling::from_index(*to).label()),
+            // The pad's two positions are already whole words; the box
+            // prints one and the step says it back the same way.
+            Step::Pad { to, .. } => Pad::from_index(*to).label().to_owned(),
         }
     }
 
     fn gesture(&self) -> Option<(u8, u64, u64)> {
         match self {
             Step::Turn { knob, .. } => Some((0, knob.column(), 0)),
-            Step::Model { .. } | Step::Quality { .. } => None,
+            Step::Model { .. } | Step::Quality { .. } | Step::Pad { .. } => None,
         }
     }
 
@@ -223,6 +229,7 @@ impl Command for Step {
             (Step::Turn { to, .. }, Step::Turn { to: last, .. }) => *to = *last,
             (Step::Model { to, .. }, Step::Model { to: last, .. }) => *to = *last,
             (Step::Quality { to, .. }, Step::Quality { to: last, .. }) => *to = *last,
+            (Step::Pad { to, .. }, Step::Pad { to: last, .. }) => *to = *last,
             _ => {}
         }
     }
@@ -230,7 +237,9 @@ impl Command for Step {
     fn is_void(&self) -> bool {
         match self {
             Step::Turn { from, to, .. } => from == to,
-            Step::Model { from, to } | Step::Quality { from, to } => from == to,
+            Step::Model { from, to } | Step::Quality { from, to } | Step::Pad { from, to } => {
+                from == to
+            }
         }
     }
 }
@@ -241,6 +250,7 @@ enum Hover {
     Cog,
     Variant,
     Oversampling,
+    Pad,
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +278,9 @@ pub struct DistUi {
     over_open: bool,
     over_scroll: f32,
     over_dragging: bool,
+    pad_open: bool,
+    pad_scroll: f32,
+    pad_dragging: bool,
     settings_page: bool,
     /// What this window can take back. The stack belongs to the window and not
     /// to the plugin, because it is the hand at this window's controls that is
@@ -332,6 +345,9 @@ impl DistUi {
             over_open: false,
             over_scroll: 0.0,
             over_dragging: false,
+            pad_open: false,
+            pad_scroll: 0.0,
+            pad_dragging: false,
             settings_page: false,
             history: Default::default(),
             chords: Arc::new(Chords::new()),
@@ -396,6 +412,14 @@ impl DistUi {
             || self.shared.oversampling.load(),
         ))
     }
+
+    fn pad(&self, params: &DistParams) -> Pad {
+        Pad::from_index(controls::value(
+            &params.pad,
+            crate::STANDALONE_MODE.load(Ordering::Relaxed),
+            || self.shared.pad.load(),
+        ))
+    }
     /// The oversampling write, which the selector's pick and the history both
     /// come through: the value the circuit runs and the value the step carries
     /// are then one value, and one door is the only place a step can be
@@ -416,6 +440,15 @@ impl DistUi {
         controls::set(self.context.as_ref(), &params.variant, to, |_| {});
         self.shared.variant.store(to);
         self.record(Step::Model { from, to });
+        self.save_preferences();
+    }
+    fn set_pad(&mut self, params: &DistParams, mode: Pad) {
+        self.maybe_depart(params);
+        let from = self.pad(params).index();
+        let to = mode.index();
+        controls::set(self.context.as_ref(), &params.pad, to, |_| {});
+        self.shared.pad.store(to);
+        self.record(Step::Pad { from, to });
         self.save_preferences();
     }
 
@@ -483,6 +516,10 @@ impl DistUi {
             (Step::Quality { to, .. }, Direction::Redo) => {
                 self.set_oversampling(params, Oversampling::from_index(to))
             }
+            (Step::Pad { from, .. }, Direction::Undo) => {
+                self.set_pad(params, Pad::from_index(from))
+            }
+            (Step::Pad { to, .. }, Direction::Redo) => self.set_pad(params, Pad::from_index(to)),
         }
         self.replaying = false;
         self.history.commit(direction);
@@ -499,6 +536,7 @@ impl DistUi {
             settings.oversampling =
                 Some(Oversampling::from_index(shared.oversampling.load()).factor() as u32);
             settings.variant = Some(Variant::from_index(shared.variant.load()).number());
+            settings.pad = Some(Pad::from_index(shared.pad.load()).index() as u32);
             if let Some(params) = self.params.as_ref() {
                 settings.current_preset = self.stored_preset(params);
             }
@@ -559,7 +597,7 @@ impl DistUi {
             ctx,
             0.0,
             -30.0 * fit,
-            "BS808 / BS9 / OH-1 / SH-1 / CAT / CLONE — oversampled circuit models.".into(),
+            "BS808 / BS9 / OH-1 / SH-1 / CAT / Clone / Shit Face / Small Bluff — oversampled circuit models.".into(),
             12.0 * fit,
             MUTED,
         );
@@ -715,6 +753,7 @@ impl DistUi {
             OVERSAMPLING_ID.to_owned(),
             self.oversampling(params).index() as f64,
         ));
+        values.push((PAD_ID.to_owned(), self.pad(params).index() as f64));
         values
     }
 
@@ -730,6 +769,7 @@ impl DistUi {
             .chain([
                 (VARIANT_ID.to_owned(), born.variant.value() as f64),
                 (OVERSAMPLING_ID.to_owned(), born.oversampling.value() as f64),
+                (PAD_ID.to_owned(), born.pad.value() as f64),
             ])
             .collect()
     }
@@ -778,6 +818,10 @@ impl DistUi {
                     *value as i32,
                     |value| self.shared.oversampling.store(value),
                 );
+            } else if id == PAD_ID {
+                controls::set(self.context.as_ref(), &params.pad, *value as i32, |value| {
+                    self.shared.pad.store(value)
+                });
             }
         }
         self.replaying = false;
@@ -921,24 +965,24 @@ impl Process for DistUi {
         let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
         // The header follows nice-echo's law: the wordmark stands at the
-        // left margin on the top line, the two fields ride that line after
-        // it with their captions above, and the line below belongs to the
-        // credit for what inspired this machine — with the slot's name at
-        // the right margin, under the icons. `edge` is the family's margin,
-        // the same one the meters keep at the bottom of the panel.
+        // left margin on the top line, the three fields ride that line
+        // after it with their captions above, and the line below belongs
+        // to the credit for what inspired this machine — with the slot's
+        // name at the right margin, under the icons. `edge` is the family's
+        // margin, the same one the meters keep at the bottom of the panel.
         let edge = 22.0 * fit;
         let y_title = h / 2.0 - 44.0 * fit;
         let y_credit = y_title - 28.0 * fit;
         let title_w = self.fit_width(ctx, TITLE, TITLE_SIZE, fit);
         let title_at = [-w / 2.0 + edge + title_w / 2.0, y_title];
-        // The two fields are sized by the family's law (nice-common's
+        // The three fields are sized by the family's law (nice-common's
         // `field_half_width`): a box holds its widest option — every model
-        // name, every oversampling ratio — at the size that option prints,
-        // plus the padding the law reserves for the caret at the box's edge,
-        // and wears the family's field height. They used to be fixed plates
-        // with their caret glyphs printed inline, which sized a field to
-        // nothing: `CAT` got the box `BS808` needs, and the caret went
-        // wherever the string happened to end.
+        // name, every oversampling ratio, both pad positions — at the size
+        // that option prints, plus the padding the law reserves for the
+        // caret at the box's edge, and wears the family's field height.
+        // They used to be fixed plates with their caret glyphs printed
+        // inline, which sized a field to nothing: `CAT` got the box `BS808`
+        // needs, and the caret went wherever the string happened to end.
         let mut measure = |text: &str, size: f32| self.fit_width(ctx, text, size / fit, fit);
         let model_words: Vec<(&str, f32)> = Variant::ALL
             .iter()
@@ -948,6 +992,10 @@ impl Process for DistUi {
             .iter()
             .map(|o| (o.label(), OVER_FIELD_SIZE * fit))
             .collect();
+        let pad_words: Vec<(&str, f32)> = Pad::ALL
+            .iter()
+            .map(|p| (p.label(), PAD_FIELD_SIZE * fit))
+            .collect();
         let variant_half = [
             nice_common::dropdown::field_half_width(&mut measure, &model_words, fit),
             FIELD_HALF_HEIGHT * fit,
@@ -956,12 +1004,20 @@ impl Process for DistUi {
             nice_common::dropdown::field_half_width(&mut measure, &over_words, fit),
             FIELD_HALF_HEIGHT * fit,
         ];
+        let pad_half = [
+            nice_common::dropdown::field_half_width(&mut measure, &pad_words, fit),
+            FIELD_HALF_HEIGHT * fit,
+        ];
         let variant_at = [
             -w / 2.0 + edge + title_w + 26.0 * fit + variant_half[0],
             y_title,
         ];
         let over_at = [
             variant_at[0] + variant_half[0] + 16.0 * fit + over_half[0],
+            y_title,
+        ];
+        let pad_at = [
+            over_at[0] + over_half[0] + 16.0 * fit + pad_half[0],
             y_title,
         ];
         // The meters take the bottom band now, so the knob row is what is
@@ -1007,7 +1063,7 @@ impl Process for DistUi {
         arrows.pitch *= icons;
         arrows.size *= icons;
         arrows.touch *= icons;
-        let menu_was_open = self.variant_open || self.over_open;
+        let menu_was_open = self.variant_open || self.over_open || self.pad_open;
         // The preset list and its name field hold the panel exactly as the
         // model menu holds it: nothing behind them answers a press. The
         // module reads the pointer itself from the context, so its own
@@ -1056,6 +1112,13 @@ impl Process for DistUi {
         {
             hover = Some(Hover::Oversampling);
         }
+        if !menu_was_open
+            && mouse.is_some_and(|at| {
+                (at[0] - pad_at[0]).abs() <= pad_half[0] && (at[1] - pad_at[1]).abs() <= pad_half[1]
+            })
+        {
+            hover = Some(Hover::Pad);
+        }
         // An arrow takes the pointer first: a press that meant the undo should
         // not have to be aimed past the control under the cursor, and the pair
         // stands clear of every other hit box on this panel — see
@@ -1103,7 +1166,12 @@ impl Process for DistUi {
         // and a space typed into a half-named preset belongs to the name,
         // not to the comparison.
         let space = ctx.key_down(frost::KeyCode::Space);
-        if !self.saver.active() && !self.variant_open && !self.over_open && self.drag.is_none() {
+        if !self.saver.active()
+            && !self.variant_open
+            && !self.over_open
+            && !self.pad_open
+            && self.drag.is_none()
+        {
             if space && !self.was_space {
                 let live = self.capture_picture(&params);
                 let name = self.stored_preset(&params);
@@ -1188,10 +1256,14 @@ impl Process for DistUi {
             if clicked == Some(Hover::Variant) {
                 self.variant_open = true;
             }
+            if clicked == Some(Hover::Pad) {
+                self.pad_open = true;
+            }
             if clicked == Some(Hover::Cog) {
                 self.settings_page = true;
                 self.variant_open = false;
                 self.over_open = false;
+                self.pad_open = false;
                 #[cfg(feature = "standalone")]
                 {
                     self.panel = None;
@@ -1323,6 +1395,24 @@ impl Process for DistUi {
             self.oversampling(&params).label().into(),
             OVER_FIELD_SIZE * fit,
         );
+        self.text(
+            ctx,
+            pad_at[0],
+            y_title + 22.0 * fit,
+            "INPUT".into(),
+            12.0 * fit,
+            MUTED,
+        );
+        draw_field(
+            ctx,
+            &self.font,
+            pad_at,
+            pad_half,
+            fit,
+            0.48,
+            self.pad(&params).label().into(),
+            PAD_FIELD_SIZE * fit,
+        );
         for (i, kind) in Knob::ALL.iter().enumerate() {
             let value = self.knob_value(&params, *kind);
             let touched = hover == Some(Hover::Knob(*kind))
@@ -1448,8 +1538,8 @@ impl Process for DistUi {
         // The oversampling table, opened the same way by the field's own
         // press: the shared selector with the same manners, hanging from the
         // box that opened it and writing through the same door the history
-        // already knows. The two menus are mutually exclusive because a press
-        // arms nothing while either is open.
+        // already knows. The menus are mutually exclusive because a press
+        // arms nothing while any of them is open.
         if self.over_open {
             let items: Vec<_> = Oversampling::ALL
                 .iter()
@@ -1478,6 +1568,40 @@ impl Process for DistUi {
                 self.over_open = false;
             }
         }
+        // The input selector, third of the header's fields and opened the
+        // same way: two positions, one door. The box is drawn even on the
+        // circuits that do not wire the pad in — the choice stands ready
+        // for the moment the operator turns to a germanium box — and the
+        // two menus it closes with its pick are the same doors the oversampling
+        // selector and the model selector answer to.
+        if self.pad_open {
+            let items: Vec<_> = Pad::ALL
+                .iter()
+                .map(|p| (p.label().to_owned(), p.index().to_string()))
+                .collect();
+            let response = draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                Placement::Row(pad_at, pad_half),
+                0.9,
+                pressed,
+                &items,
+                self.pad(&params).index().max(0) as usize,
+                "",
+                "Input",
+                false,
+                &mut self.pad_scroll,
+                &mut self.pad_dragging,
+            );
+            if let Some(index) = response.picked {
+                self.set_pad(&params, Pad::ALL[index]);
+                self.pad_open = false;
+            } else if (pressed && !response.consumed) || ctx.key_down(frost::KeyCode::Escape) {
+                self.pad_open = false;
+            }
+        }
         // The two arrows, last of everything so that neither a plate nor an open
         // menu comes over them: what the keyboard does with a chord, this panel
         // also offers to the pointer, so that a player who pushed the drive too
@@ -1488,7 +1612,7 @@ impl Process for DistUi {
             ctx,
             &self.icon_font,
             &self.history,
-            if self.variant_open || self.over_open {
+            if self.variant_open || self.over_open || self.pad_open {
                 None
             } else {
                 mouse
@@ -1874,14 +1998,21 @@ mod tests {
             // which is the direction that makes the claim harder.
             let title_end = -w / 2.0 + 22.0 * fit + TITLE.len() as f32 * 10.0 * (25.0 / 12.0) * fit;
             // The fields are measured now, so the witness bounds the
-            // measurement the same generous way: five glyphs is the longest
-            // model name and three the longest ratio, each on its own
+            // measurement the same generous way: eleven glyphs is the
+            // longest model name (`Small Bluff`), three the longest ratio
+            // and six the longest pad position (`GUITAR`), each on its own
             // field's size, halved, padded by the fifteen of fit
             // nice-common's law reserves for the caret's reach.
-            let model_half = 5.0 * 10.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let model_half = 11.0 * 10.0 * (MODEL_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
             let over_half = 3.0 * 10.0 * (OVER_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
-            let pills_right =
-                title_end + 26.0 * fit + 2.0 * model_half + 16.0 * fit + 2.0 * over_half;
+            let pad_half = 6.0 * 10.0 * (PAD_FIELD_SIZE / 12.0) * fit / 2.0 + 15.0 * fit;
+            let pills_right = title_end
+                + 26.0 * fit
+                + 2.0 * model_half
+                + 16.0 * fit
+                + 2.0 * over_half
+                + 16.0 * fit
+                + 2.0 * pad_half;
             assert!(
                 pills_right + 8.0 * fit < load[0] - arrows.touch,
                 "the four-icon corner stands on the pills at {w} x {h}: the pills \
