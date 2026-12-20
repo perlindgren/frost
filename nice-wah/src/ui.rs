@@ -636,7 +636,10 @@ impl WahUi {
                 self.applied.clone(),
                 saved,
                 !Settings::exists(),
-            );
+            )
+            // This app opens its device through `audio_io::open`, which is
+            // where the fixed cushion's road forks: the panel may ask.
+            .cushioned();
             panel.refresh();
             panel.note = (!self.message.is_empty()).then(|| self.message.clone());
             panel

@@ -25,9 +25,21 @@ pub enum Field {
     /// monitor's cushion, the input freshness limit, and the dropout
     /// re-prime depth. If a user accepts 10 ms, the pipeline may queue 10 ms.
     Latency,
+    /// Single-clock roads only, and only where an application's transport
+    /// rides [`crate::audio_io::open`]: how many device blocks stand in the
+    /// output ring as a cushion while the chain runs on a thread of the
+    /// application's own. It replaces [`Self::Latency`] on a page whose
+    /// device is one clock — there the seconds ask about a rubber the road
+    /// no longer has, and the frames answer states one.
+    Cushion,
+    /// The readout under [`Self::Cushion`]: the latency the chosen cushion
+    /// buys on this driver, in milliseconds. A row with nothing to choose
+    /// and nothing to type, so the operator can read the price of each
+    /// step without picking one.
+    OutputLatency,
     Extra(usize),
 }
-const AUDIO_ROWS: [(&str, Field); 12] = [
+const AUDIO_ROWS: [(&str, Field); 14] = [
     ("Backend", Field::Backend),
     ("Input device", Field::Input),
     ("Input channel", Field::InputCh),
@@ -40,6 +52,8 @@ const AUDIO_ROWS: [(&str, Field); 12] = [
     ("Input sample rate", Field::Rate),
     ("Output sample rate", Field::OutputRate),
     ("Input latency", Field::Latency),
+    ("Output cushion", Field::Cushion),
+    ("Output latency", Field::OutputLatency),
 ];
 /// Which half of a device's settings one page shows.
 ///
@@ -101,6 +115,11 @@ impl PageScope {
                     | Field::SecondOutput
                     | Field::OutputBuffer
                     | Field::OutputRate
+                    // The cushion stands between the chain's thread and
+                    // the playback, so where halves divide the work it is
+                    // the playback side's row to own.
+                    | Field::Cushion
+                    | Field::OutputLatency
             ),
             // Not one of them. This page has no device to speak of: see
             // [`PageScope::Preferences`].
@@ -152,6 +171,12 @@ pub struct AudioPanel<P> {
     /// Which half of the device this page shows. Whole pages are the default,
     /// so an application that never mentions it is unaffected.
     pub scope: PageScope,
+    /// Whether this application's transport forks on [`Field::Cushion`] —
+    /// which is to say, opens its device through [`crate::audio_io::open`],
+    /// where the cushion's road is decided. Off by default: an application
+    /// with a transport of its own may not be asked to honour a row it
+    /// would only ignore, so the host that keeps the promise says so here.
+    pub cushion_offered: bool,
     pending: Option<Pending<P>>,
     open_dropdown: Option<Field>,
     list_scroll: f32,
@@ -187,6 +212,7 @@ pub fn audio_equal<P>(a: &Settings<P>, b: &Settings<P>) -> bool {
         && a.period_size == b.period_size
         && a.output_period_size == b.output_period_size
         && a.input_latency == b.input_latency
+        && a.output_cushion == b.output_cushion
 }
 impl<P: Preferences + PartialEq> AudioPanel<P> {
     pub fn new(draft: Settings<P>, applied: Settings<P>, saved: Settings<P>, cold: bool) -> Self {
@@ -200,6 +226,7 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             live_frames: None,
             cold,
             scope: PageScope::default(),
+            cushion_offered: false,
             pending: None,
             open_dropdown: None,
             list_scroll: 0.0,
@@ -212,6 +239,13 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
     /// are controlled live by the main view and must not enable Apply.
     pub fn audio_dirty(&self) -> bool {
         !audio_equal(&self.saved, &self.draft) || !audio_equal(&self.applied, &self.draft)
+    }
+    /// Offer the cushion road's rows: the frame-counted dropdown and the
+    /// latency it buys, for an application whose device is opened through
+    /// [`crate::audio_io::open`] and therefore forks on the setting.
+    pub fn cushioned(mut self) -> Self {
+        self.cushion_offered = true;
+        self
     }
 
     fn cancel_audio_draft(&mut self) {
@@ -363,6 +397,7 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
     /// The second value is how many rows are audio, which is where the gap in
     /// front of the application rows belongs.
     fn page_rows(&self) -> (Vec<(String, Field)>, usize) {
+        let cushion_road = self.cushion_road();
         let mut rows: Vec<(String, Field)> = AUDIO_ROWS
             .iter()
             // A scoped page asks about one side of the route only; the other
@@ -374,6 +409,15 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             .filter(|(_, field)| {
                 !matches!(field, Field::SecondDevice | Field::SecondOutput)
                     || self.backend() == "asio"
+            })
+            // On a single-clock device whose transport forks on it, the
+            // frame-counted cushion replaces the seconds-declared slack:
+            // one row asks the question the road can answer, the next
+            // echoes its price.
+            .filter(|(_, field)| match field {
+                Field::Latency => !cushion_road,
+                Field::Cushion | Field::OutputLatency => cushion_road,
+                _ => true,
             })
             .map(|(label, field)| (label.to_string(), *field))
             .collect();
@@ -502,6 +546,100 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             self.snapshot.output_buffer_pref
         }
     }
+    /// Whether the page should ask for a cushion where the elastic slack
+    /// used to ask: the same one-clock promise the transport checks
+    /// ([`crate::audio_io::cushion_eligible`]), read from the draft
+    /// because the page decides what to show before anything opens. A
+    /// draft that has not picked its devices is no answer — the elastic
+    /// row keeps its place until the page can name one device both ways —
+    /// and an application whose transport does not fork on the setting
+    /// never sees the question at all.
+    fn cushion_road(&self) -> bool {
+        if !self.cushion_offered || self.backend() != "asio" {
+            return false;
+        }
+        let one_device = self.draft.input_device.as_deref().is_some_and(|input| {
+            !input.is_empty() && self.draft.output_device.as_deref() == Some(input)
+        });
+        let rates_one = match (self.draft.sample_rate, self.draft.output_sample_rate) {
+            (Some(a), Some(b)) => a == b,
+            // Both unset means both follow the one driver's preference —
+            // linked, which is what one clock does here.
+            (None, None) => self.snapshot.rates_linked,
+            _ => false,
+        };
+        let blocks_one = match (self.draft.period_size, self.draft.output_period_size) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.snapshot.buffers_linked,
+            _ => false,
+        };
+        one_device && rates_one && blocks_one
+    }
+    /// The block size a latency echo should quote: what the page's Apply
+    /// will get the driver to run at — the draft's own choice if it has
+    /// one, the live stream's frame count while the draft follows it, and
+    /// otherwise the driver's reported preference. This is the page's own
+    /// arithmetic (the dial's price, not the transport's promise), so it
+    /// reads the draft the operator is steering rather than only the
+    /// stream that happens to be running.
+    fn cushion_frames(&self) -> Option<u32> {
+        if let Some(frames) = self.draft.output_period_size.or(self.draft.period_size) {
+            return Some(frames);
+        }
+        if !self.is_applying()
+            && let Some(frames) = self.live_frames.filter(|v| *v > 0)
+        {
+            return Some(frames);
+        }
+        if self.snapshot.buffers_linked {
+            self.snapshot.buffer_pref
+        } else {
+            self.snapshot.output_buffer_pref
+        }
+    }
+    /// The wall-clock price of `blocks` standing device blocks on this
+    /// driver's own output: milliseconds, two decimals. `None` while the
+    /// page cannot yet name a block size or an output rate — a dial does
+    /// not echo a number it has not been given.
+    fn cushion_ms(&self, blocks: u32) -> Option<String> {
+        let frames = self.cushion_frames()? as f64 * blocks as f64;
+        let rate = self
+            .draft
+            .output_sample_rate
+            .or(self.draft.sample_rate)
+            .or(self.snapshot.default_output_rate)? as f64;
+        Some(format!(
+            "{:.2}",
+            (frames / rate * 1e3 * 100.0).round() / 100.0
+        ))
+    }
+    /// One row of the dropdown: the step and its price, and for ×1 the
+    /// name of the road it keeps — the chain in the driver's callback,
+    /// with no worker and no ring between it and the deadline.
+    fn cushion_label(&self, blocks: u32) -> String {
+        if blocks == 1 {
+            return match self.cushion_ms(1) {
+                Some(ms) => format!("×1 — in the driver's callback ({ms} ms)"),
+                None => "×1 — in the driver's callback".into(),
+            };
+        }
+        match self.cushion_ms(blocks) {
+            Some(ms) => format!("×{blocks} — {ms} ms"),
+            None => format!("×{blocks}"),
+        }
+    }
+    /// The echo under the dropdown: the standing queue's wall time at the
+    /// chosen step — at ×1 the driver's own block, which is the delay the
+    /// callback road carries too — and which thread owes it.
+    fn output_latency_text(&self) -> String {
+        let blocks = self.draft.output_cushion.unwrap_or(1);
+        match (blocks, self.cushion_ms(blocks)) {
+            (1, Some(ms)) => format!("{ms} ms · chain in the callback"),
+            (_, Some(ms)) => format!("{ms} ms · chain on its own thread"),
+            (1, None) => "chain in the callback".into(),
+            (_, None) => "—".into(),
+        }
+    }
     pub fn default_raw(&self, field: Field) -> String {
         match field {
             Field::Backend => None,
@@ -527,6 +665,13 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             // The application's own default, not the driver's: the row still
             // earns its "default" marker so an unset draft says so plainly.
             Field::Latency => Some(crate::settings::OUR_INPUT_LATENCY_DEFAULT.to_string()),
+            // The callback road: a `1` means the chain stays where it has
+            // always been, so the unset draft and the explicit ×1 are the
+            // same choice and land on the same row.
+            Field::Cushion => Some("1".into()),
+            // A readout has no default: its value is whatever this driver
+            // costs at the chosen step, right now.
+            Field::OutputLatency => Some(self.output_latency_text()),
             Field::InputBuffer | Field::OutputBuffer => {
                 self.buffer_default(field).map(|v| v.to_string())
             }
@@ -561,6 +706,11 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
                     (raw.parse::<f32>().unwrap_or(0.0) * 1e3).round() as u32
                 )
             });
+        }
+        if field == Field::Cushion {
+            // The default step is a road with a name, not a number: ×1 is
+            // the callback the chain has always ridden.
+            return Some(self.cushion_label(1));
         }
         let raw = self.default_raw(field);
         (!raw.is_empty()).then_some(raw)
@@ -625,6 +775,19 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
                 .into_iter()
                 .map(|v| (format!("{} ms", (v * 1e3).round() as u32), v.to_string()))
                 .collect(),
+            // The steps the transport will honour, each one labelled with
+            // the wall time it buys on this driver — and ×1 labelled for
+            // the road it is: no cushion at all, the callback as built.
+            Field::Cushion => (1..=crate::settings::CUSHION_MAX_BLOCKS)
+                .map(|blocks| (self.cushion_label(blocks), blocks.to_string()))
+                .collect(),
+            // The one-option dropdown of a row nobody picks: the option is
+            // the readout itself, so `value_text` finds its label and the
+            // `disabled` gate below keeps every click off it.
+            Field::OutputLatency => {
+                let text = self.output_latency_text();
+                vec![(text.clone(), text)]
+            }
             Field::Extra(i) => self.extras[i].options.clone(),
         };
         // The default row keeps its natural place in the snapshot order: a
@@ -671,6 +834,8 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             Field::InputBuffer => self.draft.period_size.map(|v| v.to_string()),
             Field::OutputBuffer => self.draft.output_period_size.map(|v| v.to_string()),
             Field::Latency => self.draft.input_latency.map(|v| v.to_string()),
+            Field::Cushion => self.draft.output_cushion.map(|v| v.to_string()),
+            Field::OutputLatency => Some(self.output_latency_text()),
             Field::Extra(i) => self.extras[i].current.clone(),
         }
         .unwrap_or_else(|| self.default_raw(field))
@@ -704,6 +869,10 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
     }
     pub fn disabled(&self, field: Field) -> bool {
         self.is_applying()
+            // The latency echo is a readout, not a control: its one row
+            // is computed, and a dropdown over a computed option would
+            // be theatre.
+            || field == Field::OutputLatency
             || (field == Field::InputCh && self.backend() == "jack")
             || (field == Field::Output && self.backend() == "asio")
             || (field == Field::OutputBuffer && self.snapshot.buffers_linked)
@@ -827,6 +996,11 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
                 self.draft.output_period_size = value.and_then(|v| v.parse().ok())
             }
             Field::Latency => self.draft.input_latency = value.and_then(|v| v.parse().ok()),
+            Field::Cushion => self.draft.output_cushion = value.and_then(|v| v.parse().ok()),
+            // The match's answer to a question `pick` never actually gets:
+            // the `disabled` gate below turns away every click on a row
+            // that only reads out.
+            Field::OutputLatency => {}
             Field::Extra(i) => {
                 self.open_dropdown = None;
                 self.list_scroll = 0.0;
@@ -1917,7 +2091,89 @@ mod tests {
         p.scope = PageScope::Output;
         let (rows, audio) = p.page_rows();
         assert_eq!((audio, rows.len()), (7, 7));
-        assert!(!rows.iter().any(|(_, f)| matches!(f, Field::Extra(_))));
+        assert!(
+            !rows.iter().any(|(_, f)| matches!(f, Field::Extra(_))),
+            "a scoped page keeps no application row"
+        );
+    }
+    /// On a single-clock ASIO device whose transport forks on it, the page
+    /// asks the frame-counted question in place of the seconds one, and
+    /// echoes the wall time the chosen step buys. Off that device — or in
+    /// an application whose transport never forks — the elastic row keeps
+    /// its place, because a page may not offer a choice the application
+    /// would only ignore.
+    #[test]
+    fn a_single_clock_page_asks_for_the_cushion_and_echoes_what_it_costs() {
+        let mut p = panel().cushioned();
+        p.draft.backend = Some("asio".into());
+        p.draft.input_device = Some("ONE".into());
+        p.draft.output_device = Some("ONE".into());
+        p.draft.sample_rate = Some(48000.0);
+        p.draft.output_sample_rate = Some(48000.0);
+        p.draft.period_size = Some(64);
+        p.draft.output_period_size = Some(64);
+        p.live_frames = Some(64);
+        let (rows, _) = p.page_rows();
+        assert!(
+            !rows.iter().any(|(_, f)| *f == Field::Latency),
+            "one clock has no elastic slack to declare"
+        );
+        assert!(rows.iter().any(|(_, f)| *f == Field::Cushion));
+        assert!(rows.iter().any(|(_, f)| *f == Field::OutputLatency));
+        // The unset draft sits on ×1: the callback the chain has always
+        // ridden, with the driver's own block named as its price —
+        // 64 frames at 48 kHz is 1.33 ms, whatever road carries them.
+        assert_eq!(
+            p.value_text(Field::Cushion),
+            "×1 — in the driver's callback (1.33 ms)"
+        );
+        assert_eq!(
+            p.value_text(Field::OutputLatency),
+            "1.33 ms · chain in the callback"
+        );
+        // Picking ×2 doubles the standing queue, and the echo moves with
+        // the pick rather than waiting for Apply: it is an arithmetic of
+        // the dial, not a promise from a driver.
+        let two = p
+            .rows(Field::Cushion)
+            .0
+            .iter()
+            .position(|(_, value)| value == "2")
+            .unwrap();
+        p.pick(Field::Cushion, two);
+        assert_eq!(p.draft.output_cushion, Some(2));
+        assert_eq!(
+            p.value_text(Field::OutputLatency),
+            "2.67 ms · chain on its own thread"
+        );
+        // The readout row turns away every click: it is a number with a
+        // name, not a control.
+        p.pick(Field::OutputLatency, 0);
+        assert_eq!(p.draft.output_cushion, Some(2));
+        // And a page whose clocks have parted puts the elastic row back
+        // and buries the cushion it cannot honour.
+        p.draft.output_device = Some("TWO".into());
+        let (rows, _) = p.page_rows();
+        assert!(rows.iter().any(|(_, f)| *f == Field::Latency));
+        assert!(!rows.iter().any(|(_, f)| *f == Field::Cushion));
+    }
+    /// The offer itself is the application's to make: a panel nobody has
+    /// opted in shows the elastic row on the very device that would show
+    /// the dropdown next door, because the transport behind the page —
+    /// not the device — decides whether the answer would be honoured.
+    #[test]
+    fn a_transport_that_does_not_fork_is_never_asked_to() {
+        let mut p = panel();
+        p.draft.backend = Some("asio".into());
+        p.draft.input_device = Some("ONE".into());
+        p.draft.output_device = Some("ONE".into());
+        p.draft.sample_rate = Some(48000.0);
+        p.draft.output_sample_rate = Some(48000.0);
+        p.draft.period_size = Some(64);
+        p.draft.output_period_size = Some(64);
+        let (rows, _) = p.page_rows();
+        assert!(rows.iter().any(|(_, f)| *f == Field::Latency));
+        assert!(!rows.iter().any(|(_, f)| *f == Field::Cushion));
     }
     /// A panel standing inside a host has no device to speak for, so its page is
     /// its own rows and nothing else — and no button that could ask for a stream.

@@ -4393,7 +4393,11 @@ impl RackUi {
                 Settings::load().0
             };
             let panel = self.settings.get_or_insert_with(|| {
-                let mut panel = AudioPanel::new(saved.clone(), rack.applied.clone(), saved, false);
+                let mut panel = AudioPanel::new(saved.clone(), rack.applied.clone(), saved, false)
+                    // The rack opens through `audio_io::open` and its own
+                    // graphed fork: both honour the fixed cushion, so the
+                    // page may ask for it.
+                    .cushioned();
                 panel.scope = self.settings_scope;
                 panel.refresh();
                 panel

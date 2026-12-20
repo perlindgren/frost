@@ -1287,6 +1287,7 @@ fn same_devices(one: &Settings, other: &Settings) -> bool {
         && one.period_size == other.period_size
         && one.output_period_size == other.output_period_size
         && one.input_latency == other.input_latency
+        && one.output_cushion == other.output_cushion
         && one.input_channel == other.input_channel
 }
 /// Where a rack's picture goes when it is being held by somebody else.
@@ -2314,11 +2315,20 @@ impl Runtime {
                         );
                         let resolved = snapshot.resolve_settings(&settings)?;
                         // One clock, one block, both directions: the chain
-                        // can ride the driver's callback. Anything else —
-                        // two devices, two rates — and the worker with its
-                        // rings and its resampler is the transport that
-                        // fits the settings the operator chose.
-                        let (io, line) = if nice_common::audio_io::graph_eligible(&resolved) {
+                        // can ride the driver's callback — unless the
+                        // operator has counted out a cushion, which keeps
+                        // that one clock and moves the chain to a thread
+                        // of ours with exactly that many blocks standing
+                        // between it and the driver. Anything two-clock —
+                        // different devices, different rates — and the
+                        // elastic worker is the transport that fits.
+                        let (io, line) = if let Some(blocks) =
+                            nice_common::audio_io::cushion_requested(&resolved)
+                        {
+                            let (io, endpoints) =
+                                nice_common::audio_io::open_cushioned(&resolved, blocks)?;
+                            (io, Line::Rings(endpoints))
+                        } else if nice_common::audio_io::graph_eligible(&resolved) {
                             let (io, handle) = nice_common::audio_io::open_graphed(&resolved)?;
                             (io, Line::Graph(handle))
                         } else {
@@ -3182,6 +3192,16 @@ pub fn spawn_dsp(
     route: Route,
 ) -> JoinHandle<Endpoints> {
     std::thread::spawn(move || {
+        // Ask first, before a single sample moves. The graphed road
+        // inherits the driver thread's standing; a worker that never asks
+        // runs at the same rank as the file indexer, and the whole point
+        // of leaving the callback for a cushion is to spend the ring on
+        // the marathons rather than on being preempted between them. The
+        // answer is discarded on purpose: a thread that could not get
+        // real-time priority still carries the chain, at whatever rank it
+        // was given, and the ledger's ring row will show what that rank
+        // costs.
+        let _ = nice_common::audio_io::raise_thread_priority();
         // The transport carries a two-channel frame each way, which is as
         // wide as any route the settings can describe gets. Feeding the rack
         // fewer channels than that, and reading back only what it has to

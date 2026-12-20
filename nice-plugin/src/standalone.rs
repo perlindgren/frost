@@ -86,6 +86,10 @@ fn open_session<
         std::thread::Builder::new()
             .name(format!("{} DSP", P::NAME))
             .spawn(move || {
+                // The same ask the rack's worker makes: on a cushion road
+                // this thread carries the chain, and a chain at the rank
+                // of a file indexer spends the cushion on preemption.
+                let _ = audio_io::raise_thread_priority();
                 process::pump::<P, B, BLOCK, CAPACITY>(plugin, on_buffer, endpoints, stop, rate)
             })
             .map_err(|error| error.to_string())?

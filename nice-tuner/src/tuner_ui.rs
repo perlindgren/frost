@@ -4201,6 +4201,7 @@ impl TunerUi {
             || a.period_size != s.period_size
             || a.output_period_size != s.output_period_size
             || a.input_latency != s.input_latency
+            || a.output_cushion != s.output_cushion
     }
 
     /// Anything to write at all: draft differs from the last save.
@@ -4219,6 +4220,7 @@ impl TunerUi {
             || a.period_size != s.period_size
             || a.output_period_size != s.output_period_size
             || a.input_latency != s.input_latency
+            || a.output_cushion != s.output_cushion
             || a.a4_ref != s.a4_ref
             || a.input_channel != s.input_channel
             || a.in_tune_cents != s.in_tune_cents

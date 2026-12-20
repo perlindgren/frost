@@ -83,6 +83,14 @@ impl jack::ProcessHandler for Handler {
                     done += span;
                 }
             }
+            // A JACK client is born on the server's single clock, so the
+            // cushion's precondition could be met here — but the drain
+            // was written for a driver that owes this process its own
+            // callback rhythm, which a shared server does not promise.
+            // `open_cushioned` names ASIO and stops.
+            Body::Cushioned(_) => {
+                unreachable!("the fixed cushion is an ASIO road: JACK never builds one")
+            }
         }
         self.counter.output.fetch_add(1, Ordering::Release);
         self.last_tick

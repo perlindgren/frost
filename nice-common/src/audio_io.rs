@@ -713,6 +713,12 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
                             }
                         }
                     }
+                    // Two clocks under cpal, so the fixed cushion's
+                    // one-clock promise cannot be made here at all:
+                    // `open_cushioned` refuses before any body is built.
+                    Body::Cushioned(_) => {
+                        unreachable!("the fixed cushion is an ASIO road: cpal never builds one")
+                    }
                 }
                 counter.output.fetch_add(1, Ordering::Release);
             },
@@ -722,7 +728,8 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
         .map_err(|error| error.to_string())
 }
 /// Which loop a backend's output callback carries: the worker path's
-/// resampling drain of the output ring, or a graphed chain's block run.
+/// resampling drain of the output ring, a graphed chain's block run, or —
+/// on the single-clock ASIO road only — the fixed cushion's plain drain.
 /// One enum rather than two callbacks per backend, so the route, the
 /// sample-format conversions and the counters stay written once — the
 /// difference between the two lives here, where it is read.
@@ -736,6 +743,153 @@ enum Body {
     // scratch vectors loose in the callback: one allocation when the
     // stream opens, none while it runs.
     Graphed(Box<Pull>),
+    // The fixed cushion's callback side: too small to box.
+    Cushioned(Cushioned),
+}
+/// The fixed-cushion transport's callback half: a plain output ring drained
+/// at the device's exact rate, and the count of frames the ring must hold
+/// before the drain starts. No resampler and no drift correction live here,
+/// because one clock has nothing to reconcile — what the chain pushed in
+/// order, the device plays in order, one frame per callback slot.
+///
+/// In steady state the ring's standing fill *is* the latency: chosen in
+/// device blocks at open, never renegotiated. That fill is also the
+/// cushion — when the chain's thread loses a lap to a DPC storm or a
+/// solver marathon, the callback spends the standing queue instead of the
+/// silence the worker road counts as a dropout. Silence arrives only when
+/// the whole cushion is gone, and the ledger sees it coming: the fill is
+/// reported every callback, against the cushion, in the same row that
+/// `Monitor` reports from.
+struct Cushioned {
+    drain: rtrb::Consumer<StereoFrame>,
+    counters: Arc<Counters>,
+    /// Frames the ring must hold before the first play, and forever after
+    /// the fill's denominator: the chosen cushion.
+    cushion: usize,
+    primed: bool,
+}
+impl Cushioned {
+    /// This callback slot's frame, or silence with its reason counted:
+    /// before priming the ring is still filling and nothing is owed; after
+    /// priming an empty ring means the chain fell out of the cushion, and
+    /// that is a dropout by name.
+    fn pop(&mut self) -> Option<StereoFrame> {
+        if !self.primed {
+            if self.drain.slots() < self.cushion {
+                return None;
+            }
+            self.primed = true;
+        }
+        match self.drain.pop() {
+            Ok(frame) => Some(frame),
+            Err(_) => {
+                self.counters.dropouts.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+    /// Once the block has been written: the fill the ledger's ring row
+    /// reads, against the cushion the operator chose.
+    fn report(&self) {
+        self.counters
+            .note_output_fill(self.drain.slots(), self.cushion);
+    }
+}
+/// Whether a settings' device can carry the fixed cushion: the single-clock
+/// promise [`graph_eligible`] already tests, narrowed to the ASIO transport,
+/// which is the one this drain was written for. JACK is born on one clock
+/// too, and could grow the same road; it has not.
+pub fn cushion_eligible<P: Preferences>(settings: &Settings<P>) -> bool {
+    settings.backend.as_deref() == Some("asio") && graph_eligible(settings)
+}
+/// Open the single-clock ASIO road with a fixed cushion: the chain on the
+/// application's worker thread, the callback a pure pump, and exactly
+/// `blocks` device blocks — at least one, at most
+/// [`crate::settings::CUSHION_MAX_BLOCKS`] — standing in the output ring as
+/// the chosen, deterministic latency. The answer is [`Endpoints`], which is
+/// what [`spawn_dsp`] drives on any worker road; the freshness policy
+/// re-anchors to the cushion, so a backlog that outran it skips back to
+/// the chosen latency instead of quietly becoming a longer one.
+pub fn open_cushioned<P: Preferences>(
+    settings: &Settings<P>,
+    blocks: u32,
+) -> Result<(DeviceStreams, Endpoints), String> {
+    if !cushion_eligible(settings) {
+        return Err(
+            "The fixed cushion needs one ASIO device at one rate and one block for both directions"
+                .into(),
+        );
+    }
+    if !(1..=crate::settings::CUSHION_MAX_BLOCKS).contains(&blocks) {
+        return Err(format!(
+            "The output cushion must be between 1 and {} device blocks",
+            crate::settings::CUSHION_MAX_BLOCKS
+        ));
+    }
+    open_cushioned_end(settings, blocks)
+}
+/// The cushion the settings ask for as a road, if they ask for one at all:
+/// more than one block standing, on a device that can carry it. `None`
+/// covers both meanings of absence — a `1` is the driver's callback as it
+/// has always been, and a cushion named against two clocks is a number
+/// with no meaning, so the elastic roads decide those between themselves.
+pub fn cushion_requested<P: Preferences>(settings: &Settings<P>) -> Option<u32> {
+    settings
+        .output_cushion
+        .filter(|blocks| *blocks > 1)
+        .filter(|_| cushion_eligible(settings))
+}
+#[cfg(all(windows, feature = "asio-host"))]
+fn open_cushioned_end<P: Preferences>(
+    settings: &Settings<P>,
+    blocks: u32,
+) -> Result<(DeviceStreams, Endpoints), String> {
+    match open_asio(settings, AsioBody::Cushioned { blocks })? {
+        (streams, OpenEnd::Rings(endpoints)) => Ok((streams, endpoints)),
+        _ => unreachable!("the cushion always answers rings"),
+    }
+}
+#[cfg(not(all(windows, feature = "asio-host")))]
+fn open_cushioned_end<P: Preferences>(
+    _settings: &Settings<P>,
+    _blocks: u32,
+) -> Result<(DeviceStreams, Endpoints), String> {
+    // A build without the ASIO host has no fixed drain to hand a driver,
+    // and says so rather than quietly opening a road the settings did not
+    // ask for.
+    Err(
+        "The fixed cushion is the Windows ASIO transport's road: no other backend builds one"
+            .into(),
+    )
+}
+/// Ask the calling thread for real-time audio priority, where the OS can
+/// be asked. The worker DSP thread does this once, at thread top: it is
+/// the chain's one defence against the UI, the browser and whatever else
+/// wakes on the box — the graphed road inherits the driver thread's own
+/// standing, but a worker that never asks runs at the same rank as the
+/// file indexer. Answers whether the ask succeeded; a transport that
+/// could not get priority still runs, at whatever rank it had.
+pub fn raise_thread_priority() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        // The one FFI the audio thread is allowed to make about itself,
+        // on a handle that cannot be invalid, before any audio flows.
+        // SAFETY: `GetCurrentThread` answers a pseudo-handle that always
+        // refers to this thread, and `SetThreadPriority` on it takes no
+        // ownership and touches no other object; the return is the answer,
+        // not a resource to close.
+        #[allow(unsafe_code)] // SAFETY: stated at the call.
+        {
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }.is_ok()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 /// The application-side end of an open transport: the rings for a worker,
 /// or the slot a chain gets installed into. Which one a backend hands back
@@ -798,6 +952,72 @@ pub(super) fn rings(
         monitor,
         stale_limit: target + 2 * tolerance,
         stale_keep: target,
+    })
+}
+/// The two rings of the fixed cushion, sized by the number the operator
+/// counted — device blocks standing in the output ring — rather than by
+/// the elastic road's seconds. No [`crate::resample::Monitor`] is built:
+/// one clock has nothing to reconcile, and a converter that drifted here
+/// would be inventing latency the settings dial never promised.
+///
+/// The capacity is not arbitrary. The worker pushes what it pulls, a block
+/// at a time; after a stall, [`Endpoints::trim_stale`] hands it a whole
+/// `stale_limit` of backlog to replay while the device has taken at most a
+/// callback out of the standing fill since. Twice the cushion plus eight
+/// quanta covers that worst case with room to spare — which is what makes
+/// an output ring on this road *never* fill, and what lets the worker
+/// loops' silent `let _ = push` stay silent forever.
+#[cfg(all(windows, feature = "asio-host"))]
+pub(super) struct FixedRings {
+    pub capture: rtrb::Producer<[f32; 2]>,
+    pub input: rtrb::Consumer<[f32; 2]>,
+    pub output: rtrb::Producer<StereoFrame>,
+    pub drain: rtrb::Consumer<StereoFrame>,
+    /// Frames the drain will not read before: the chosen cushion, and the
+    /// fill's denominator in the ledger's ring row forever after.
+    pub cushion: usize,
+    pub stale_limit: usize,
+    pub stale_keep: usize,
+}
+#[cfg(all(windows, feature = "asio-host"))]
+pub(super) fn fixed_rings(
+    input_frames: u32,
+    output_frames: u32,
+    blocks: u32,
+) -> Result<FixedRings, String> {
+    let (input_frames, output_frames) = (input_frames as usize, output_frames as usize);
+    if !(1..=65536).contains(&input_frames) || !(1..=65536).contains(&output_frames) {
+        return Err("Buffer sizes must be between 1 and 65536 frames".into());
+    }
+    let cushion = blocks as usize * output_frames;
+    // The quantum every burst is measured against: a callback of either
+    // direction, and one worker block. The transport does not know its
+    // application's loop — this file's own `PULL_SPAN` is the widest
+    // block any of them pushes in one lap (the rack's is a quarter of
+    // it), and the eightfold margin is not spent on guessing smaller.
+    let quantum = input_frames.max(output_frames).max(PULL_SPAN);
+    // The backlog an honest stall leaves is skipped back to nothing: on
+    // this road the agreed latency lives in the output ring, so an input
+    // backlog is pure accident and replaying any of it would only add
+    // latency the dial does not show.
+    let stale_limit = cushion + 2 * quantum;
+    let stale_keep = 0;
+    let capacity = (2 * cushion + 8 * quantum)
+        .next_power_of_two()
+        .max(2 * quantum);
+    if capacity > 4 * 1024 * 1024 {
+        return Err("Audio transport buffer budget exceeded".into());
+    }
+    let (capture, input) = rtrb::RingBuffer::new(capacity);
+    let (output, drain) = rtrb::RingBuffer::new(capacity);
+    Ok(FixedRings {
+        capture,
+        input,
+        output,
+        drain,
+        cushion,
+        stale_limit,
+        stale_keep,
     })
 }
 /// The device ends of the two rings, filled from the driver's own thread.
@@ -892,6 +1112,29 @@ impl crate::asio_io::Pump for Driver {
                     }
                 }
             }
+            // The fixed cushion's plain drain. The chain lives on a worker
+            // of the application's own, so this callback — the same
+            // `bufferSwitch` that pushed the input — only reads what is
+            // standing: silence before the ring has filled to the chosen
+            // depth, the standing queue's next frame after that, and only
+            // when the whole cushion is gone does this owe the driver a
+            // zero and the ledger a dropout.
+            Body::Cushioned(cushioned) => {
+                for frame in interleaved.chunks_exact_mut(self.outputs) {
+                    if let Some(StereoFrame([l, r])) = cushioned.pop() {
+                        match self.route {
+                            OutputChannels::Mono(channel) => {
+                                frame[channel as usize - 1] = (l + r) * 0.5
+                            }
+                            OutputChannels::Stereo([a, b]) => {
+                                frame[a as usize - 1] = l;
+                                frame[b as usize - 1] = r;
+                            }
+                        }
+                    }
+                }
+                cushioned.report();
+            }
         }
         self.counters.output.fetch_add(1, Ordering::Release);
     }
@@ -906,9 +1149,20 @@ impl crate::asio_io::Pump for Driver {
 /// to open, a 1-based output route into a count — and the rings, sized from the
 /// same four numbers before the driver starts because the pump carries them in.
 #[cfg(all(windows, feature = "asio-host"))]
+/// Which loop an ASIO open puts between the driver's callback and the
+/// application: the elastic rings' monitor drain (the worker road as it
+/// has always been), a graphed chain run in the callback itself, or the
+/// fixed cushion's plain drain with the chain on a thread of the
+/// application's own.
+enum AsioBody {
+    Rings,
+    Graphed,
+    Cushioned { blocks: u32 },
+}
+#[cfg(all(windows, feature = "asio-host"))]
 fn open_asio<P: Preferences>(
     settings: &Settings<P>,
-    graphed: bool,
+    road: AsioBody,
 ) -> Result<(DeviceStreams, OpenEnd), String> {
     let input_name = settings
         .input_device
@@ -951,20 +1205,6 @@ fn open_asio<P: Preferences>(
     if !route.fits(wanted.outputs) {
         return Err("Output route is outside the device layout".into());
     }
-    let Rings {
-        capture: capture_queue,
-        input: input_queue,
-        output: output_queue,
-        monitor,
-        stale_limit,
-        stale_keep,
-    } = rings(
-        wanted.input_rate as f64,
-        wanted.output_rate as f64,
-        wanted.input_frames,
-        wanted.output_frames,
-        settings.input_latency,
-    )?;
     let counters = Arc::new(Counters::default());
     // The pump has to know the shape of the block it will be handed, and `wanted`
     // is taken by `open` — so the two counts it implies are read out first.
@@ -973,31 +1213,98 @@ fn open_asio<P: Preferences>(
     // backend where the graphed promise is literally the hardware's: the
     // input leg and the chain run back to back inside a single
     // `bufferSwitch`, on the driver's thread, at the driver's priority.
-    let (body, end) = if graphed {
-        let (slot, finished, panicked, handle) = GraphHandle::new();
-        (
-            Body::Graphed(Box::new(Pull::new(
-                input_queue,
-                slot,
-                finished,
-                panicked,
-                counters.clone(),
+    // The cushion takes the same driver and hands the chain to a thread of
+    // the application's — the rings built below are that road's whole
+    // distance between the two, and the only elastic in it is the one the
+    // operator counted out in blocks.
+    let (capture_queue, body, end) = match road {
+        AsioBody::Graphed => {
+            // The monitor drain is built and let go: what a graphed chain
+            // needs of the rings is the capture handoff and the freshness
+            // policy, not the converter.
+            let Rings {
+                capture: capture_queue,
+                input: input_queue,
+                output: _output_queue,
+                monitor: _monitor,
                 stale_limit,
                 stale_keep,
-            ))),
-            OpenEnd::Graph(handle),
-        )
-    } else {
-        (
-            Body::Monitor(Box::new(monitor)),
-            OpenEnd::Rings(Endpoints {
+            } = rings(
+                wanted.input_rate as f64,
+                wanted.output_rate as f64,
+                wanted.input_frames,
+                wanted.output_frames,
+                settings.input_latency,
+            )?;
+            let (slot, finished, panicked, handle) = GraphHandle::new();
+            (
+                capture_queue,
+                Body::Graphed(Box::new(Pull::new(
+                    input_queue,
+                    slot,
+                    finished,
+                    panicked,
+                    counters.clone(),
+                    stale_limit,
+                    stale_keep,
+                ))),
+                OpenEnd::Graph(handle),
+            )
+        }
+        AsioBody::Rings => {
+            let Rings {
+                capture: capture_queue,
                 input: input_queue,
                 output: output_queue,
-                counters: counters.clone(),
+                monitor,
                 stale_limit,
                 stale_keep,
-            }),
-        )
+            } = rings(
+                wanted.input_rate as f64,
+                wanted.output_rate as f64,
+                wanted.input_frames,
+                wanted.output_frames,
+                settings.input_latency,
+            )?;
+            (
+                capture_queue,
+                Body::Monitor(Box::new(monitor)),
+                OpenEnd::Rings(Endpoints {
+                    input: input_queue,
+                    output: output_queue,
+                    counters: counters.clone(),
+                    stale_limit,
+                    stale_keep,
+                }),
+            )
+        }
+        AsioBody::Cushioned { blocks } => {
+            let FixedRings {
+                capture: capture_queue,
+                input: input_queue,
+                output: output_queue,
+                drain,
+                cushion,
+                stale_limit,
+                stale_keep,
+            } = fixed_rings(wanted.input_frames, wanted.output_frames, blocks)?;
+            (
+                capture_queue,
+                Body::Cushioned(Cushioned {
+                    drain,
+                    counters: counters.clone(),
+                    cushion,
+                    primed: false,
+                }),
+                OpenEnd::Rings(Endpoints {
+                    input: input_queue,
+                    output: output_queue,
+                    counters: counters.clone(),
+                    stale_limit,
+                    stale_keep,
+                }),
+            )
+        }
     };
     let stream = crate::asio_io::open(
         wanted,
@@ -1031,7 +1338,14 @@ fn open_asio<P: Preferences>(
 /// Capture selects a physical input channel and duplicates it into the rack's
 /// stereo input. The graph's stereo output is routed without mono downmixing
 /// unless an explicit mono destination is selected.
+///
+/// The fixed cushion asks for this door too — a settings' own choice of a
+/// standing queue outranks the elastic road, so the worker hosts need not
+/// know the cushion exists to honour it.
 pub fn open<P: Preferences>(settings: &Settings<P>) -> Result<(DeviceStreams, Endpoints), String> {
+    if let Some(blocks) = cushion_requested(settings) {
+        return open_cushioned(settings, blocks);
+    }
     match open_end(settings, false)? {
         (streams, OpenEnd::Rings(endpoints)) => Ok((streams, endpoints)),
         // Unreachable by construction: only `graphed` answers a graph, and
@@ -1112,7 +1426,14 @@ fn open_end<P: Preferences>(
     if backend == "asio" {
         // One driver, both directions, no cpal in the path: see `open_asio`.
         #[cfg(all(windows, feature = "asio-host"))]
-        return open_asio(settings, graphed);
+        return open_asio(
+            settings,
+            if graphed {
+                AsioBody::Graphed
+            } else {
+                AsioBody::Rings
+            },
+        );
         #[cfg(not(all(windows, feature = "asio-host")))]
         return Err("ASIO is offered by the Windows standalone build only".into());
     }
@@ -1355,6 +1676,140 @@ mod tests {
         // idea of it does not move the denominator under the readings.
         counters.note_output_fill(240, 512);
         assert_eq!(counters.out_cushion.load(Ordering::Relaxed), 256);
+    }
+    /// The fixed cushion's pre-roll is silence without blame: the chain
+    /// runs ahead of the driver while the standing queue fills, and the
+    /// dropout counting begins only once that queue exists and owes the
+    /// device a frame every callback. The fill is reported against the
+    /// cushion the operator counted, which is the denominator the ledger
+    /// ring row divides by — so a marathon that spends half the standing
+    /// queue reads as half, whatever the block sizes are.
+    #[test]
+    fn the_cushion_is_silent_until_full_and_blamed_only_when_it_runs_dry() {
+        let (mut fill, drain) = rtrb::RingBuffer::new(64);
+        let counters = Arc::new(Counters::default());
+        let mut cushioned = Cushioned {
+            drain,
+            counters: counters.clone(),
+            cushion: 4,
+            primed: false,
+        };
+        // Nothing has arrived: the first callbacks are owed nothing.
+        for _ in 0..3 {
+            assert!(cushioned.pop().is_none());
+        }
+        assert_eq!(
+            counters.dropouts.load(Ordering::Relaxed),
+            0,
+            "a filling ring is not a starving chain"
+        );
+        for frame in 1..4 {
+            fill.push(StereoFrame([frame as f32, 0.0])).unwrap();
+        }
+        assert!(cushioned.pop().is_none(), "three of four is still filling");
+        assert_eq!(counters.dropouts.load(Ordering::Relaxed), 0);
+        fill.push(StereoFrame([4.0, 0.0])).unwrap();
+        // The queue stands at its chosen depth: from here the callback
+        // plays what the chain pushed, in the order it was pushed.
+        assert_eq!(cushioned.pop().unwrap().0, [1.0, 0.0]);
+        for frame in 2..=4 {
+            assert_eq!(cushioned.pop().unwrap().0, [frame as f32, 0.0]);
+        }
+        // The queue is spent and the chain has not refilled it: that is
+        // starvation by name, one counted frame at a time.
+        assert!(cushioned.pop().is_none());
+        assert_eq!(counters.dropouts.load(Ordering::Relaxed), 1);
+        // And the ring row sees an empty drain against the full cushion —
+        // the deepest the ledger has ever seen it sag, read as the whole
+        // price of the chosen latency spent at once.
+        cushioned.report();
+        assert_eq!(counters.out_fill.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.out_cushion.load(Ordering::Relaxed), 4);
+        assert_eq!(counters.out_worst.load(Ordering::Relaxed), 0);
+    }
+    /// The fixed cushion's ring capacity is an argument, not a guess. The
+    /// worker loop's push is silent when the ring is full — a dropped
+    /// frame there would be a click inside the cushion, which the whole
+    /// road exists to prevent — so the ring is sized so that even the
+    /// worst lap cannot fill it: the standing cushion, a whole stale
+    /// backlog replayed after a stall, one worker block in progress, and
+    /// a callback of arrival jitter on top.
+    #[test]
+    #[cfg(all(windows, feature = "asio-host"))]
+    fn the_cushion_ring_cannot_be_filled_by_the_burst_it_sized_for() {
+        // Four blocks of 64 on a 48 kHz road: the settings' ×4 step.
+        let rings = fixed_rings(64, 64, 4).unwrap();
+        assert_eq!(rings.cushion, 256, "four 64-frame blocks stand filled");
+        assert_eq!(
+            rings.stale_keep, 0,
+            "the agreed latency lives in the output, so a skipped input backlog replays nothing"
+        );
+        assert!(
+            rings.stale_limit >= rings.cushion,
+            "the freshness policy must trust at least the standing queue's worth of arrival jitter"
+        );
+        // The ring's true capacity, measured the way the worker will
+        // meet it: push until it refuses and count what fit.
+        let mut producer = rings.output;
+        let mut capacity = 0;
+        while producer.push(StereoFrame([0.0, 0.0])).is_ok() {
+            capacity += 1;
+        }
+        // The worst lap named above, with both span allowances the worker
+        // loop's size could demand.
+        let worst = rings.cushion + rings.stale_limit + 2 * PULL_SPAN;
+        assert!(
+            capacity > worst,
+            "a road that drops frames at a full ring has no cushion: capacity {capacity} ≤ worst burst {worst}"
+        );
+        // And the elastic road's own guard still holds here: the ring is
+        // memory, and a dial cannot ask for more than the transport's
+        // standing budget.
+        assert!(capacity <= 4 * 1024 * 1024);
+    }
+    /// The cushion becomes a road on two promises only: one clock can
+    /// carry it, and the count is more than one. A `1` is the driver's
+    /// callback the settings would ride anyway — the unset draft and an
+    /// explicit ×1 are the same choice — and a depth named against two
+    /// clocks is a number the elastic road has no use for.
+    #[test]
+    fn the_cushion_is_a_road_only_for_one_clock_and_only_when_counted() {
+        let mut one = crate::settings::Settings::<crate::settings::NoPreferences> {
+            backend: Some("asio".into()),
+            input_device: Some("ONE".into()),
+            output_device: Some("ONE".into()),
+            sample_rate: Some(48000.0),
+            output_sample_rate: Some(48000.0),
+            period_size: Some(64),
+            output_period_size: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(
+            cushion_requested(&one),
+            None,
+            "an unset cushion is today's callback road"
+        );
+        one.output_cushion = Some(1);
+        assert_eq!(
+            cushion_requested(&one),
+            None,
+            "×1 is the callback, not a standing queue"
+        );
+        one.output_cushion = Some(4);
+        assert_eq!(cushion_requested(&one), Some(4));
+        // Two clocks: the number means nothing there, and says so by
+        // disappearing rather than by refusing.
+        one.output_device = Some("TWO".into());
+        assert_eq!(cushion_requested(&one), None);
+        one.output_device = Some("ONE".into());
+        // One block named for input, another for output, is one clock no
+        // more — the same test `graph_eligible` makes of a graph.
+        one.output_period_size = Some(128);
+        assert_eq!(cushion_requested(&one), None);
+        one.output_period_size = Some(64);
+        // And a depth past the dial's top is refused in words at the open,
+        // not clamped into silence behind the operator's back.
+        assert!(open_cushioned(&one, crate::settings::CUSHION_MAX_BLOCKS + 1).is_err());
     }
 
     #[test]

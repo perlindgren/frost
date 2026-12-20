@@ -32,6 +32,12 @@ impl Preferences for NoPreferences {
 /// device buffer sizes are queried separately.
 pub const OUR_INPUT_LATENCY_DEFAULT: f32 = 0.005;
 
+/// The widest cushion `output_cushion` may ask for, in device blocks. Ten
+/// blocks of the standing queue is already a tenth of a second at 48 kHz
+/// with a 480-frame block; past that an application is a delay line with
+/// a pedal bolted on.
+pub const CUSHION_MAX_BLOCKS: u32 = 10;
+
 /// Shared standalone audio configuration with application-owned preferences.
 /// The application resolves saved choices against queried device defaults before
 /// opening streams. Audio command-line flags are ignored. `None` means follow
@@ -67,6 +73,17 @@ pub struct Settings<P = NoPreferences> {
     /// The alignment slack, in seconds, nice-plug inserts between its
     /// independent input and output streams.
     pub input_latency: Option<f32>,
+    /// Single-clock roads only — ASIO, one device named both ways, one rate
+    /// and one block: how many device blocks the output ring stands filled
+    /// as cushion, so the chain can run on a thread of its own while the
+    /// driver's callback only drains a standing queue. `None` and `Some(1)`
+    /// both mean today's road: the chain inside the callback. `Some(m)`
+    /// with m > 1 puts the chain on a worker thread and buys m device
+    /// blocks of *deterministic* latency — no resampler and no drift
+    /// correction anywhere in the deal, because one clock has nothing to
+    /// reconcile. Where two clocks really do differ, `input_latency` still
+    /// rules the elastic rings; this number means nothing there.
+    pub output_cushion: Option<u32>,
     /// Input channel, 1-based; absent = no channel selected (or follow a
     /// backend-reported default, when available). Legacy Auto (0) loads as
     /// unset. The audio path uses its safe fallback while unset;
@@ -256,6 +273,7 @@ impl<P: Preferences> Settings<P> {
             && self.period_size.is_none()
             && self.output_period_size.is_none()
             && self.input_latency.is_none()
+            && self.output_cushion.is_none()
             && self.input_channel.is_none()
             && self.asio_second_output.is_none()
             && self.asio_second_device.is_none()
