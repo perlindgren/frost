@@ -4168,9 +4168,9 @@ impl RackUi {
             }
             self.timing_meters.entry(card.id).or_default().tick(
                 rack.timings.average_sample(card.id),
+                sample,
                 dt,
                 rack.paused(card.id.0),
-                sample.is_some_and(|time| time.total() >= 1.0),
             );
             // The worst block of the last second, per card: the lifetime
             // peak in the tooltip says what ever happened, this says what
@@ -4231,7 +4231,7 @@ impl RackUi {
         self.timing_meters
             .entry(INPUT_JACK)
             .or_default()
-            .tick(head_load, dt, false, false);
+            .tick(head_load, None, dt, false);
         // Measure the complete graph through final mixing/output copies, rather
         // than estimating it from the last plugin's cumulative timestamp.
         let master = self
@@ -4265,11 +4265,9 @@ impl RackUi {
         master.gui_line = Some(self.ui_load.ledger());
         master.tick(
             rack.timings.graph_average_sample(),
+            rack.timings.graph_sample(),
             dt,
             false,
-            rack.timings
-                .graph_sample()
-                .is_some_and(|time| time.total() >= 1.0),
         );
         let (w, h) = ctx.size();
         let mouse = ctx.mouse_position();

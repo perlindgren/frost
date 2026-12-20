@@ -1,5 +1,9 @@
 //! One block-budget meter per rack card. Purple is time already consumed;
 //! green is this card, amber is approaching the deadline, red is over budget.
+//! A peak marker rides the audio bar with the house meter's ballistics: it
+//! catches any block that beats the shown marker and sticks for a beat, then
+//! falls back to the bar — and wears red once a block has eaten the whole
+//! deadline, the one thing a bar that tops out at 100% cannot say by position.
 //! Where a frame budget is being carried, a second bar stands one step
 //! below the audio bar, clear of the card's face, stacking the way the
 //! DSP graph runs — green is the render work the chain has already spent
@@ -13,11 +17,28 @@ use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
 
+/// Seconds the peak marker stands still after a block last beat it — the
+/// stick of [`nice_common::meter::STICK_MS`], in the seconds this meter's
+/// own clock counts.
+const PEAK_STICK_S: f64 = 1.0;
+/// Marker fall rate, budget shares per second. The linear cousin of the
+/// wall meters' 24 dB/s: a marker left alone crosses the whole scale of
+/// the bar in two seconds.
+const PEAK_FALL_PER_S: f64 = 0.5;
+
 #[derive(Default)]
 pub(super) struct TimingMeter {
     value: ProcessingTime,
     live: bool,
     overload: f32,
+    /// The audio bar's peak marker, as a share of the block deadline: it
+    /// catches any raw block above the shown value at once, stands for a
+    /// beat, then falls at the house rate floored at the smoothed bar it
+    /// rides. Raw blocks, not the average — this marker exists to show the
+    /// peak load the smoothed bar is built to smooth away.
+    peak: f64,
+    /// Seconds of stick left before the marker may fall.
+    stick: f64,
     paused: bool,
     host_overhead: f64,
     pub summary: Option<nice_common::timing::Snapshot>,
@@ -74,36 +95,58 @@ pub(super) struct TimingMeter {
     pub gui_line: Option<super::thread_cpu::UiLedger>,
 }
 impl TimingMeter {
+    /// Advance one frame. `sample` is the smoothed average the bar wears;
+    /// `instant` is the last raw block's own timing, the number no average
+    /// is allowed to hide — it flags the overrun and feeds the peak marker.
     pub fn tick(
         &mut self,
         sample: Option<ProcessingTime>,
+        instant: Option<ProcessingTime>,
         dt: f32,
         paused: bool,
-        latest_overload: bool,
     ) {
         if self.paused != paused {
             self.value.added = 0.0;
             self.overload = 0.0;
+            self.peak = 0.0;
+            self.stick = 0.0;
         }
         self.paused = paused;
-        let dt = dt.clamp(0.0, 0.25);
-        self.overload = (self.overload - dt).max(0.0);
+        let dt = f64::from(dt.clamp(0.0, 0.25));
+        self.overload = (self.overload as f64 - dt).max(0.0) as f32;
         if let Some(mut value) = sample {
             self.host_overhead = if paused { value.added } else { 0.0 };
             if paused {
                 value.added = 0.0;
             }
 
-            if latest_overload || value.total() >= 1.0 {
+            if instant.is_some_and(|time| time.total() >= 1.0) || value.total() >= 1.0 {
                 self.overload = 0.5;
             }
             self.value = value;
             self.live = true;
+            // The wall meters' ballistics, in linear shares: a block that
+            // beats the SHOWN marker catches it at once and re-arms the
+            // stick; otherwise the stick burns down and, when it is out,
+            // the marker falls — floored at the bar, so it can never show
+            // less than the load it is marking.
+            let share = instant.map_or(0.0, |time| time.total());
+            if share > self.peak {
+                self.peak = share;
+                self.stick = PEAK_STICK_S;
+            } else {
+                self.stick = (self.stick - dt).max(0.0);
+                if self.stick == 0.0 {
+                    self.peak = (self.peak - PEAK_FALL_PER_S * dt).max(self.value.total());
+                }
+            }
         } else {
             self.live = false;
             self.host_overhead = 0.0;
             self.value = ProcessingTime::default();
             self.overload = 0.0;
+            self.peak = 0.0;
+            self.stick = 0.0;
         }
     }
     /// The smoothed audio-budget fraction, or `None` while there is no
@@ -139,7 +182,7 @@ impl TimingMeter {
         details: bool,
         frame_ms: f64,
     ) {
-        use nice_common::knob::{AMBER, GREEN, MUTED, PANEL, RED};
+        use nice_common::knob::{AMBER, GREEN, MUTED, PANEL, RED, TEXT};
         let at = y - 54.0;
         let left = x - width / 2.0;
         ctx.rectangle(x, at, width / 2.0, 2.0, PANEL, 0.23);
@@ -163,6 +206,16 @@ impl TimingMeter {
                     0.24,
                 );
             }
+        }
+        // The peak marker, drawn over the bar it marks: the highest block
+        // lately, falling back the way the wall meters' markers do. Once a
+        // block has eaten the whole deadline it wears red and stands at the
+        // bar's end — over budget there is no position left to stand at,
+        // so colour says what the scale cannot.
+        if self.live && self.peak > 0.0 {
+            let over = self.peak >= 1.0;
+            let at_marker = (left + self.peak.min(1.0) as f32 * width).min(x + width / 2.0 - 1.5);
+            ctx.rectangle(at_marker, at, 1.5, 3.0, if over { RED } else { TEXT }, 0.25);
         }
         if self.overload > 0.0 {
             ctx.rectangle(x + width / 2.0 - 1.5, at, 1.5, 3.0, RED, 0.25);
@@ -435,8 +488,8 @@ mod tests {
                 incoming: 0.2,
                 added: 0.1,
             }),
+            None,
             0.016,
-            false,
             false,
         );
         meter.tick(
@@ -444,13 +497,16 @@ mod tests {
                 incoming: 0.4,
                 added: 0.2,
             }),
+            Some(ProcessingTime {
+                incoming: 0.6,
+                added: 0.4,
+            }),
             0.016,
             false,
-            true,
         );
         assert!((meter.value.total() - 0.6).abs() < 1e-9);
         assert_eq!(meter.overload, 0.5);
-        meter.tick(None, 0.016, false, false);
+        meter.tick(None, None, 0.016, false);
         assert_eq!(meter.value.total(), 0.0);
         assert!(!meter.live);
         assert_eq!(meter.overload, 0.0);
@@ -464,8 +520,8 @@ mod tests {
                 incoming: 0.4,
                 added: 0.2,
             }),
+            None,
             0.016,
-            false,
             false,
         );
         assert!(
@@ -473,8 +529,165 @@ mod tests {
                 .reading()
                 .is_some_and(|total| (total - 0.6).abs() < 1e-9)
         );
-        meter.tick(None, 0.016, false, false);
+        meter.tick(None, None, 0.016, false);
         assert_eq!(meter.reading(), None);
+    }
+    /// The frame-rate clock this meter's ballistics run on: eighths of a
+    /// second, exact in binary, so every stick and fall below lands on a
+    /// countable frame.
+    const FRAME_S: f32 = 0.125;
+    fn feed(meter: &mut TimingMeter, bar: f64, frames: usize) {
+        for _ in 0..frames {
+            meter.tick(
+                Some(ProcessingTime {
+                    incoming: 0.0,
+                    added: bar,
+                }),
+                None,
+                FRAME_S,
+                false,
+            );
+        }
+    }
+    #[test]
+    fn the_peak_marker_catches_a_block_the_smoothed_bar_never_shows() {
+        let mut meter = TimingMeter::default();
+        // One loud block the average barely notices: the marker catches it
+        // the frame it arrives.
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            Some(ProcessingTime {
+                incoming: 0.2,
+                added: 0.7,
+            }),
+            FRAME_S,
+            false,
+        );
+        assert!((meter.peak - 0.9).abs() < 1e-9);
+        // Through the stick — a second of these frames, minus the one the
+        // catch itself spends arming it — the marker stands, whatever the
+        // quiet bar says.
+        feed(&mut meter, 0.05, 7);
+        assert!((meter.peak - 0.9).abs() < 1e-9);
+        // After the stick it falls at two seconds to the bottom of the
+        // scale: nine frames of fall have taken nine sixty-fourths off.
+        feed(&mut meter, 0.05, 9);
+        assert!(
+            (meter.peak - 0.3375).abs() < 1e-9,
+            "fell to {}, expected 0.3375",
+            meter.peak
+        );
+        // And it floors at the bar: a marker may never show less than the
+        // load it marks.
+        feed(&mut meter, 0.05, 24);
+        assert!((meter.peak - 0.05).abs() < 1e-9);
+    }
+    #[test]
+    fn a_beat_inside_the_stick_catches_the_marker_higher_and_rearms() {
+        let mut meter = TimingMeter::default();
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            Some(ProcessingTime {
+                incoming: 0.1,
+                added: 0.3,
+            }),
+            FRAME_S,
+            false,
+        );
+        assert!((meter.peak - 0.4).abs() < 1e-9);
+        feed(&mut meter, 0.05, 5);
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            Some(ProcessingTime {
+                incoming: 0.3,
+                added: 0.5,
+            }),
+            FRAME_S,
+            false,
+        );
+        assert!((meter.peak - 0.8).abs() < 1e-9);
+        // The re-armed stick holds the new height for its whole second.
+        feed(&mut meter, 0.05, 7);
+        assert!((meter.peak - 0.8).abs() < 1e-9);
+    }
+    #[test]
+    fn a_block_over_the_deadline_marks_red_until_the_fall_takes_it_back() {
+        let mut meter = TimingMeter::default();
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            Some(ProcessingTime {
+                incoming: 0.6,
+                added: 0.7,
+            }),
+            FRAME_S,
+            false,
+        );
+        // The red condition the drawing reads: a marker at or over the
+        // budget's top.
+        assert!(meter.peak >= 1.0);
+        assert!((meter.peak - 1.3).abs() < 1e-9);
+        // It stands red through the stick and half a second of fall —
+        // the exceedance is not allowed to flash past unread.
+        feed(&mut meter, 0.05, 11);
+        assert!(meter.peak >= 1.0);
+        // And the fall does take it back below the deadline in the end.
+        feed(&mut meter, 0.05, 10);
+        assert!(meter.peak < 1.0);
+    }
+    #[test]
+    fn the_marker_rests_when_the_meter_does() {
+        let mut meter = TimingMeter::default();
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            Some(ProcessingTime {
+                incoming: 0.4,
+                added: 0.5,
+            }),
+            FRAME_S,
+            false,
+        );
+        assert!((meter.peak - 0.9).abs() < 1e-9);
+        // Silence takes the marker with the bar.
+        meter.tick(None, None, FRAME_S, false);
+        assert_eq!(meter.peak, 0.0);
+        // And so does a change of pause state, which clears the bar too.
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            Some(ProcessingTime {
+                incoming: 0.4,
+                added: 0.5,
+            }),
+            FRAME_S,
+            false,
+        );
+        meter.tick(
+            Some(ProcessingTime {
+                incoming: 0.0,
+                added: 0.05,
+            }),
+            None,
+            FRAME_S,
+            true,
+        );
+        assert_eq!(meter.peak, 0.0);
     }
     #[test]
     fn every_card_wears_the_stack_bar_open_or_closed() {
@@ -502,8 +715,8 @@ mod paused_tests {
                 incoming: 0.3,
                 added: 0.2,
             }),
+            None,
             0.016,
-            false,
             false,
         );
         assert_eq!(meter.value.added, 0.2);
@@ -512,9 +725,9 @@ mod paused_tests {
                 incoming: 0.3,
                 added: 0.001,
             }),
+            None,
             0.016,
             true,
-            false,
         );
         assert_eq!(meter.value.added, 0.0);
         assert_eq!(meter.value.incoming, 0.3);
@@ -525,8 +738,8 @@ mod paused_tests {
                 incoming: 0.3,
                 added: 0.25,
             }),
+            None,
             0.016,
-            false,
             false,
         );
         assert!(meter.value.added > 0.0);
