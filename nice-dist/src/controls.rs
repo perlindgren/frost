@@ -72,6 +72,16 @@ impl Variant {
             Self::Fz1 => "Gibson/Maestro Fuzz-Tone FZ1-A",
         }
     }
+    /// Whether the model's netlist has the pad wired in front of its input
+    /// capacitor. Only the two boxes built for a bare pickup have it — the
+    /// routing is `Circuit::new`'s, and it hands `pad` to `Face` and `Fz1`
+    /// and to nobody else — so only those two wear the INPUT field; on every
+    /// other circuit the field would answer nothing, and a control that
+    /// answers nothing is a message, not a control. The saved choice lives
+    /// on regardless: walking to a germanium box brings the position back.
+    pub fn wires_pad(self) -> bool {
+        matches!(self, Self::Face | Self::Fz1)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Bs808 => "BS808",

@@ -121,10 +121,12 @@ impl Knob {
             };
         }
         if model == Variant::Fz1 {
-            // The pedal's own two names for its two controls; the middle
-            // knob stays captioned TONE while doing nothing, because the
-            // production box never had one and the witness below insists
-            // on nothing — the OH-1's precedent.
+            // The pedal's own two names for its two controls. The middle
+            // caption exists only to complete the table: the row leaves
+            // that dial off outright, because the production box never
+            // had one and the witness insists on nothing
+            // (`the_tone_knob_moves_nothing_the_pedal_never_had`) — see
+            // `Knob::active`.
             return match self {
                 Self::Drive => "FUZZ",
                 Self::Tone => "TONE",
@@ -186,6 +188,100 @@ impl Knob {
             Self::Tone => "tone",
             Self::Output => "level",
         }
+    }
+    /// Whether this model wires the dial to anything at all. Two models
+    /// have a knob in their row that their circuit never reads: the OD-1
+    /// revision's low-pass is fixed in the schematic and "Tone has no
+    /// effect in OD-1 mode" is the README's own sentence, and the FZ1-A
+    /// never had a tone control — `fz1` reads the control and moves
+    /// nothing (`the_tone_knob_moves_nothing_the_pedal_never_had`). Those
+    /// dials used to stand in the row with a caption and nothing behind
+    /// them; a dial wired to nothing is a decoy, so the row leaves it off
+    /// outright. The parameter itself is unchanged — the host still sees
+    /// it, presets still carry it, and history can still be walked back
+    /// through a turn of it — and the circuit goes on ignoring it exactly
+    /// as long and as honestly as before.
+    fn active(self, model: Variant) -> bool {
+        !(self == Self::Tone && matches!(model, Variant::Oh1 | Variant::Fz1))
+    }
+    /// The sentence the tooltip speaks for this dial on this model: what
+    /// the pot actually does in this circuit, in the panel's own words.
+    /// The dead dials speak too — they are merely never drawn now — so a
+    /// witness can hold every cell of the table honest at once.
+    fn hint(self, model: Variant) -> &'static str {
+        match (self, model) {
+            (Self::Drive, Variant::Face) => {
+                "starves the second transistor until it clips; this box has no diodes"
+            }
+            (Self::Tone, Variant::Face) => {
+                "the classic mod as a knob: extra capacitance across the output coupling"
+            }
+            (Self::Drive, Variant::Fz1) => {
+                "the wiper loads the last stage; full is the gate slamming on the cell's sag"
+            }
+            (Self::Tone, Variant::Fz1) => {
+                "the FZ1-A had no tone control, and neither does this circuit"
+            }
+            (Self::Tone, Variant::Oh1) => {
+                "the OD-1 revision fixes its low-pass in the schematic; this dial wires to nothing"
+            }
+            (Self::Drive, Variant::Muff) => {
+                "gain through the middle of the box — the sustain, and then the fuzz"
+            }
+            (Self::Tone, Variant::Muff) => {
+                "three RC poles between the clipping stages — the mid-range scoop"
+            }
+            (Self::Drive, Variant::Cat) => {
+                "gain around the op-amp — how far it runs into the clipping diodes"
+            }
+            (Self::Tone, Variant::Cat) => {
+                "the capacitor riding across the diodes, from a raw edge to a smooth one"
+            }
+            (Self::Drive, Variant::Clone) => {
+                "how hard the clipper is driven; its diodes are declared germanium parts"
+            }
+            (Self::Tone, Variant::Clone) => {
+                "top-end trim after the clipping, before the output trimmer"
+            }
+            (Self::Output, Variant::Clone) => {
+                "output trim after the clipped core and its clean feed-forward paths"
+            }
+            (Self::Drive, _) => {
+                "how hard the clipping pair is driven — the amount of fuzz, not its loudness"
+            }
+            (Self::Tone, _) => {
+                "the tone pot between clipper and output — rolls the top off the clipped edge"
+            }
+            (Self::Output, Variant::Fz1) => {
+                "the VOLUME pot — trim ahead of the box's built-in cable"
+            }
+            (Self::Output, Variant::Face) => "output trim, the last pot before the cable",
+            (Self::Output, Variant::Muff) => "the output trim, after the tone stack",
+            (Self::Output, Variant::Cat) => "output trim on the wiper, after the filtering",
+            (Self::Output, _) => "output trim after the clipping — loudness, not dirt",
+        }
+    }
+}
+
+/// The sentence the INPUT field speaks on the boxes that wire the pad:
+/// the declared divider, and what it does to this particular box — which
+/// is not the same sentence twice, because one box loads the pad almost
+/// not at all and the other loads it for half its dimming. Both are
+/// witnessed numbers, not figures of speech: about a ninth into the
+/// Fuzz-Tone's megohm, near twenty-seven into the Face's low input.
+fn pad_hint(model: Variant, pad: Pad) -> &'static str {
+    match (model, pad) {
+        (Variant::Face, Pad::Guitar) => "the pickup arrives at the input capacitor direct",
+        (Variant::Face, Pad::Pad) => {
+            "8k2/1k pad in front of C1: near twenty-sevenfold, half of it the box loading the pad"
+        }
+        (Variant::Fz1, Pad::Guitar) => "the pickup arrives at the input capacitor direct",
+        (Variant::Fz1, Pad::Pad) => {
+            "8k2/1k pad in front of C1: about a ninth of the level; the megohm barely loads it"
+        }
+        // Unreachable while the field follows `Variant::wires_pad`, but
+        // true of the circuit that would ask.
+        _ => "this circuit wires the jack to its input and has no pad to switch",
     }
 }
 
@@ -974,6 +1070,7 @@ impl Process for DistUi {
         }
         let (w, h) = ctx.size();
         let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
+        let model = self.variant(&params);
         let cog_at = [w / 2.0 - 30.0 * fit, h / 2.0 - 30.0 * fit];
         // The header follows nice-echo's law: the wordmark stands at the
         // left margin on the top line, the three fields ride that line
@@ -1045,7 +1142,18 @@ impl Process for DistUi {
         let room = (y_credit - meter_y - (44.0 + 37.0 + 30.0 + 1.0) * fit) / 2.22;
         let radius = room.min(KNOB_PITCH * fit / 2.5).max(30.0 * fit);
         let y = meter_y + (37.0 + 30.0) * fit + radius;
-        let x = |i: usize| (i as f32 - 1.0) * KNOB_PITCH * fit;
+        // The row carries the dials this model's circuit actually wires,
+        // centred the way three were: a dial wired to nothing is not
+        // demoted to a gap in the row, it is left off the panel, and the
+        // survivors keep their pitch and take the middle. Two dials at
+        // half a pitch each side sit exactly as far apart as three did.
+        let row: Vec<Knob> = Knob::ALL
+            .iter()
+            .copied()
+            .filter(|kind| kind.active(model))
+            .collect();
+        let pad_shown = model.wires_pad();
+        let x = |i: usize| (i as f32 - (row.len() as f32 - 1.0) / 2.0) * KNOB_PITCH * fit;
         // The corner chrome by the toolbar law: the family's fixed 28-on-42
         // is the minimum window's size and the corner grows from there, so
         // it keeps pace with the knobs and plates it stands above.
@@ -1098,7 +1206,7 @@ impl Process for DistUi {
         if let Some(at) = mouse
             && !menu_was_open
         {
-            for (i, kind) in Knob::ALL.iter().enumerate() {
+            for (i, kind) in row.iter().enumerate() {
                 if knob::contains([x(i), y], radius, at) {
                     hover = Some(Hover::Knob(*kind));
                 }
@@ -1123,7 +1231,8 @@ impl Process for DistUi {
         {
             hover = Some(Hover::Oversampling);
         }
-        if !menu_was_open
+        if pad_shown
+            && !menu_was_open
             && mouse.is_some_and(|at| {
                 (at[0] - pad_at[0]).abs() <= pad_half[0] && (at[1] - pad_at[1]).abs() <= pad_half[1]
             })
@@ -1406,25 +1515,32 @@ impl Process for DistUi {
             self.oversampling(&params).label().into(),
             OVER_FIELD_SIZE * fit,
         );
-        self.text(
-            ctx,
-            pad_at[0],
-            y_title + 22.0 * fit,
-            "INPUT".into(),
-            12.0 * fit,
-            MUTED,
-        );
-        draw_field(
-            ctx,
-            &self.font,
-            pad_at,
-            pad_half,
-            fit,
-            0.48,
-            self.pad(&params).label().into(),
-            PAD_FIELD_SIZE * fit,
-        );
-        for (i, kind) in Knob::ALL.iter().enumerate() {
+        // The INPUT field stands only on the two boxes with a pad in the
+        // netlist (`pad_shown`, by the row). The chosen position is not
+        // reset when it goes off — the parameter, the settings and the
+        // preset picture all carry it through — so walking to a germanium
+        // box brings back exactly the selector the operator left there.
+        if pad_shown {
+            self.text(
+                ctx,
+                pad_at[0],
+                y_title + 22.0 * fit,
+                "INPUT".into(),
+                12.0 * fit,
+                MUTED,
+            );
+            draw_field(
+                ctx,
+                &self.font,
+                pad_at,
+                pad_half,
+                fit,
+                0.48,
+                self.pad(&params).label().into(),
+                PAD_FIELD_SIZE * fit,
+            );
+        }
+        for (i, kind) in row.iter().enumerate() {
             let value = self.knob_value(&params, *kind);
             let touched = hover == Some(Hover::Knob(*kind))
                 || matches!(self.drag, Some(Drag::Knob(k)) if k == *kind);
@@ -1435,7 +1551,7 @@ impl Process for DistUi {
                 radius,
                 kind.param(&params).range().normalize(value),
                 touched,
-                kind.label(self.variant(&params)),
+                kind.label(model),
                 kind.readout(value),
                 fit,
             );
@@ -1501,7 +1617,6 @@ impl Process for DistUi {
             NUMERALS_BELOW,
         );
         if hover == Some(Hover::Variant) && !self.variant_open {
-            let model = self.variant(&params);
             nice_common::tooltip::draw(
                 ctx,
                 &self.font,
@@ -1510,6 +1625,29 @@ impl Process for DistUi {
                     model.label(),
                     model.inspiration()
                 ),
+                fit,
+            );
+        }
+        // A dial answers a question with its tooltip: what this pot does
+        // in this circuit, since the same pot means different things in
+        // the different boxes and the panel says so by wearing different
+        // names for it. The INPUT selector speaks the same way, and tells
+        // what its pad does to this particular box — because it is not
+        // the same sentence twice.
+        if let Some(Hover::Knob(kind)) = hover {
+            nice_common::tooltip::draw(
+                ctx,
+                &self.font,
+                &format!("{}: {}", kind.label(model), kind.hint(model)),
+                fit,
+            );
+        }
+        if hover == Some(Hover::Pad) && !self.pad_open {
+            let pad = self.pad(&params);
+            nice_common::tooltip::draw(
+                ctx,
+                &self.font,
+                &format!("{}: {}", pad.label(), pad_hint(model, pad)),
                 fit,
             );
         }
@@ -1579,12 +1717,19 @@ impl Process for DistUi {
                 self.over_open = false;
             }
         }
-        // The input selector, third of the header's fields and opened the
-        // same way: two positions, one door. The box is drawn even on the
-        // circuits that do not wire the pad in — the choice stands ready
-        // for the moment the operator turns to a germanium box — and the
-        // two menus it closes with its pick are the same doors the oversampling
-        // selector and the model selector answer to.
+        // The input selector, third of the header's fields on the boxes
+        // that wire the pad, opened the same way as its neighbours: two
+        // positions, one door. The two menus it closes with its pick are
+        // the same doors the oversampling selector and the model selector
+        // answer to. One loose end is worth naming: the chords answer
+        // while a menu is open, so an undo walked through a model step
+        // can take the field from under an open menu — and a menu hanging
+        // off a field that is no longer drawn is neither chosen nor
+        // choosable, so it closes with the field. Nobody picked anything,
+        // and nothing was recorded.
+        if self.pad_open && !pad_shown {
+            self.pad_open = false;
+        }
         if self.pad_open {
             let items: Vec<_> = Pad::ALL
                 .iter()
@@ -1906,6 +2051,68 @@ mod tests {
         );
         assert_eq!(model(0, 1).gesture(), None);
         assert_eq!(quality(0, 1).gesture(), None);
+    }
+
+    #[test]
+    fn the_input_field_stands_only_on_the_boxes_that_wire_the_pad() {
+        // The panel shows INPUT exactly where `Circuit::new` routes the
+        // pad: the two germanium boxes and nobody else. The routing and
+        // the field are one fact in two places, and this is where they
+        // are held to each other.
+        for variant in Variant::ALL {
+            assert_eq!(
+                variant.wires_pad(),
+                matches!(variant, Variant::Face | Variant::Fz1),
+                "{:?} shows or hides the INPUT field wrongly",
+                variant
+            );
+        }
+    }
+
+    #[test]
+    fn a_dial_the_model_wires_to_nothing_is_left_off_the_row() {
+        // The row the panel draws, model by model. The two dead TONE
+        // captions — the OD-1 revision's fixed low-pass, the Fuzz-Tone's
+        // tone control the patent never drew — leave the row rather than
+        // stand on it wired to nothing; every other model wears all
+        // three, and no model is ever left with fewer than two dials.
+        for variant in Variant::ALL {
+            let row: Vec<Knob> = Knob::ALL
+                .iter()
+                .copied()
+                .filter(|kind| kind.active(variant))
+                .collect();
+            let expected: Vec<Knob> = if matches!(variant, Variant::Oh1 | Variant::Fz1) {
+                vec![Knob::Drive, Knob::Output]
+            } else {
+                Knob::ALL.to_vec()
+            };
+            assert_eq!(row, expected, "{:?} wears the wrong row", variant);
+        }
+    }
+
+    #[test]
+    fn every_control_the_panel_shows_has_something_to_say() {
+        // The tooltips are the panel's only prose per model, so the whole
+        // table is checked at once: every dial it draws speaks a sentence
+        // about this circuit, and so does the INPUT field on every box
+        // that shows it, in both of its positions. The sentence is the
+        // tooltip's — it wears the control's own caption at the front,
+        // which the tooltip formats, not the hint.
+        for variant in Variant::ALL {
+            for kind in Knob::ALL {
+                assert!(
+                    !kind.hint(variant).is_empty(),
+                    "{kind:?} on {variant:?} says nothing"
+                );
+            }
+            if variant.wires_pad() {
+                for pad in Pad::ALL {
+                    let hint = pad_hint(variant, pad);
+                    assert!(!hint.is_empty(), "{variant:?}'s {pad:?} says nothing");
+                }
+            }
+        }
     }
 
     /// The vertical face as the panel works it out: the credit's line, the

@@ -10,7 +10,11 @@ affiliation or endorsement is claimed. The
 OS selector controls oversampling, and the INPUT selector switches the boxes
 built for a bare pickup between the bare guitar jack and a declared input pad
 (≈−30 dB into Shit Face's low input, about a ninth into Fizz Tune's megohm);
-every other circuit ignores the pad bit for bit.
+the selector is shown only on those two boxes, and every other circuit
+ignores the pad bit for bit. Dials a model's circuit does not wire — the
+OD-1 revision's tone and the Fuzz Tune's tone — are not drawn at all, and
+every dial and INPUT field the panel shows carries a per-model tooltip
+saying what that control does in that circuit.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
 Model indices, parameter IDs and numeric saved settings are unchanged. Historical
