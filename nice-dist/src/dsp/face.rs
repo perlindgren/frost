@@ -529,8 +529,8 @@ impl Context {
 }
 
 /// The cap on Newton steps one tick may spend: a damped pass that has not
-/// settled by now is not settling this block, and the previous solution
-/// stands as it always has. Also the denominator of the published solver
+/// settled by now is not settling this block, and the solve stops at the
+/// last point it committed. Also the denominator of the published solver
 /// numbers — a rack reading them multiplies a normalized share back by
 /// this, so the two must travel together.
 ///
@@ -549,25 +549,39 @@ impl Context {
 /// through the pad and drive through the jack, at 384 and 768 kHz, with
 /// the cap borrowed at eight thousand: every configuration settles. The
 /// unpadded box never asked for more than 42 passes. The padded one's
-/// marathons are rare and bimodal — four ticks in three seconds of
-/// sweeps, all in one fuzz-full setting near the bottom of the range,
-/// each wanting over a thousand steps — and the worst of them wanted
-/// 1173. The first cap of 256 was chosen against a narrower sample and
-/// this sweep caught it cutting those very ticks off, which is how the
-/// tail got measured properly. So the cap is 2048: every tick this
-/// box's own arithmetic has ever demanded is allowed to finish, the
-/// marathons cost microseconds paid once in millions, and a tick that
-/// somehow still runs out keeps the previous solution exactly as the
-/// old cap did.
+/// marathons are rare and bimodal, crowded in one fuzz-full setting near
+/// the bottom of the range and each wanting over a thousand steps, and
+/// the first cap of 256 — chosen against a narrower sample — was caught
+/// by this sweep cutting those very ticks off. That is how the tail got
+/// measured properly.
+///
+/// The tail was measured again after the line search learned to commit
+/// instead of abandon, because committing through uphill ground is a way
+/// of walking deeper, and because loud playing was in the field by then:
+/// amplitudes to fourteen volts through either input at the worst
+/// controls, and seeded riffing with pick attacks, decay and scrap
+/// noise, all with the cap borrowed at eight thousand. The jack still
+/// never asked past 180. The pad asked 1323 of sine and 1486 of
+/// noise-laced transients, and every tick measured exited the solver at
+/// its picoampere promise. So the cap is 2048: a third again over the
+/// most this box's arithmetic has ever demanded, every tick allowed to
+/// finish, and a tick that somehow still runs out stops where it last
+/// stood — finite, and now an exception with no known instance.
 pub const MAX_PASSES: u32 = 2048;
 
 /// The damped Newton pass shared by the sample loop and the power-up solve:
 /// no node may move further than half a volt at once, and any step that
-/// grows the worst residual is halved until it doesn't or a step outgrows
-/// its welcome — at which point the previous solution is what stands, finite
-/// thanks to the exponentials' clamp. It answers the number of steps it
-/// actually paid: the sample loop counts what its solver costs, and a rest
-/// at a settled point is honestly zero.
+/// grows the worst residual is halved eight times before it stands —
+/// halved or not, it stands, and the loop re-aims from there. Nothing
+/// stands in place of a refused step: this loop used to return the
+/// previous point when eight halvings could not improve on it, but the
+/// line search is deterministic, so every following pass redrew and
+/// refused the identical step, and the tick committed its previous
+/// sample's nodes at whatever error the transient had left there. That
+/// was this file's second solver bug; the replay that caught it solved
+/// every abandoned tick from the very same start. It answers the number
+/// of steps it actually paid: the sample loop counts what its solver
+/// costs, and a rest at a settled point is honestly zero.
 fn newton(context: &Context, u: &mut [f64; 4]) -> u32 {
     let mut f = [0.0; 4];
     let mut residual = context.nodes(*u, &mut f);
@@ -619,9 +633,17 @@ fn newton(context: &Context, u: &mut [f64; 4]) -> u32 {
             }
             improved = context.nodes(trial, &mut best);
         }
-        if improved > residual {
-            return pass + 1;
-        }
+        // The refused step stands anyway, and the loop re-aims next pass.
+        // The alternative — keep the previous point — was this loop's
+        // first solver bug, and the field found it: the line search is
+        // deterministic, so a point that refused its step will refuse the
+        // identical step every following pass, and an abandoned tick
+        // committed its previous sample's nodes at whatever error the
+        // transient left there. Under loud playing that was thousands of
+        // samples a second standing milliamps away from the node
+        // equations: the crack that outlived every cap. A committed bad
+        // step at least changes the point the next Jacobian is drawn at;
+        // every replayed tick converged once this return became a commit.
         *u = trial;
         f = best;
         residual = improved;
@@ -893,6 +915,69 @@ mod tests {
             assert!(
                 max_res < 1e-9,
                 "{label} fuzz 0: a tick signed {max_res:.1e} A of mismatch"
+            );
+        }
+    }
+
+    /// The cap witness music-shaped, because sine sweeps are how this
+    /// file found the crack once and would not have found it the second
+    /// time: raw saw notes with pick attacks, decay, scrap noise and
+    /// seeded random phrasing. Every per-sample transient is a question
+    /// to the line search, and when the search refused one the old loop
+    /// abandoned the tick and committed the previous sample's nodes —
+    /// under this input, thousands of samples a second above a hundred
+    /// microamperes of error while the pass meter read healthy. The
+    /// commit-through loop must leave no such sample: every tick inside
+    /// the cap, every exit recomputed at the picoampere promise. The
+    /// phrasing is seeded, so a regression here is reproducible to the
+    /// sample.
+    #[test]
+    fn the_solver_commits_no_unsolved_sample_under_music() {
+        use std::f64::consts::TAU;
+        let rate = 384_000.0;
+        let dt = 1.0 / rate;
+        let mut state = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for &(label, pad, amp) in &[
+            ("pad 6V", Pad::Pad, 6.0),
+            ("pad 3V", Pad::Pad, 3.0),
+            ("jack 1.6V", Pad::Guitar, 1.6),
+        ] {
+            let mut face = Face::with_build(rate, [1.0, 0.7, 1.0], Build::GERMANIUM, pad);
+            let (mut worst_steps, mut worst_res) = (0u32, 0.0f64);
+            let mut phase = 0.0f64;
+            let mut freq = 150.0f64;
+            let mut env = 0.0f64;
+            let mut note_left = 0usize;
+            let decay = (-dt * 18.0).exp();
+            for _ in 0..(0.5 * rate) as usize {
+                if note_left == 0 {
+                    freq = 80.0 + rnd() * 720.0;
+                    env = 1.0;
+                    note_left = ((0.05 + rnd() * 0.25) * rate) as usize;
+                }
+                note_left -= 1;
+                env *= decay;
+                phase += TAU * freq * dt;
+                let saw = 2.0 * (phase % TAU) / TAU - 1.0;
+                let x = amp * env * (saw + 0.15 * (rnd() * 2.0 - 1.0));
+                let _ = face.tick(x);
+                let (steps, _warm, exit, ctx) = face.probe.unwrap();
+                worst_steps = worst_steps.max(steps);
+                worst_res = worst_res.max(ctx.nodes(exit, &mut [0.0; 4]));
+            }
+            assert!(
+                worst_steps < MAX_PASSES,
+                "{label}: a tick ran the solver out at {worst_steps} steps"
+            );
+            assert!(
+                worst_res < 1e-11,
+                "{label}: a tick signed {worst_res:.1e} A of mismatch at its exit"
             );
         }
     }
