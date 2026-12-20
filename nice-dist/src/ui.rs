@@ -120,6 +120,17 @@ impl Knob {
                 Self::Output => "VOLUME",
             };
         }
+        if model == Variant::Fz1 {
+            // The pedal's own two names for its two controls; the middle
+            // knob stays captioned TONE while doing nothing, because the
+            // production box never had one and the witness below insists
+            // on nothing — the OH-1's precedent.
+            return match self {
+                Self::Drive => "FUZZ",
+                Self::Tone => "TONE",
+                Self::Output => "VOLUME",
+            };
+        }
         if model == Variant::Muff {
             return match self {
                 Self::Drive => "SUSTAIN",
@@ -597,7 +608,7 @@ impl DistUi {
             ctx,
             0.0,
             -30.0 * fit,
-            "BS808 / BS9 / OH-1 / SH-1 / CAT / Clone / Shit Face / Small Bluff — oversampled circuit models.".into(),
+            "BS808 / BS9 / OH-1 / SH-1 / CAT / Clone / Shit Face / Small Bluff / Fizz Tune — oversampled circuit models.".into(),
             12.0 * fit,
             MUTED,
         );

@@ -4,8 +4,8 @@ Nice Dist carries three fuzz circuits beside its overdrives, each modeled from
 published analyses and part lists rather than from any manufacturer's material:
 **Small Bluff** (a 1970s American silicon four-transistor clipping circuit),
 **Shit Face** (a two-germanium-transistor pedal) and **Fizz Tune** (a
-three-germanium 1.5 V fuzz). Small Bluff and Shit Face are modeled; Fizz Tune's
-section will follow with its model. None of these circuits, names or parts is
+three-germanium 1.5 V fuzz). All three are modeled, each with the section
+below. None of these circuits, names or parts is
 affiliated with, sponsored or endorsed by any manufacturer; the panel names are
 ours and identify our models, and the hardware names appear only to say what
 inspired them — see the [shared inspiration notes](../../docs/plugin-inspiration.md).
@@ -272,3 +272,171 @@ any particular pedal and no claim to sound identical to one.
   each monotone where it should be and inert where physics says it must be.
 - `finite_inputs_stay_finite_and_muted_output_is_quiet` — within the declared
   pot contact floor and ±3 V, both builds, four thousand samples.
+
+## Fizz Tune — host index 8, settings number 9
+
+Fizz Tune models the signal path of the early Gibson/Maestro Fuzz-Tone boxes,
+the first fuzz ever sold, as four third-party documents describe it: the
+inventors' own patent ([US 3,213,181](https://patents.google.com/patent/US3213181A/en)),
+which carries the topology and the bias mechanism; a bench repair write-up of
+a 1966 FZ1-A ([Coda Effects](https://www.coda-effects.com/2016/12/vintage-maestro-fuzz-tone-fz1-1966.html)),
+which reads the FZ1-A's actual parts; a traced repair log of a 1962 FZ-1
+([Rothstein Guitars](http://guitar-mod.com/rg_pedal_maestro_repair.html)),
+which reports what the box measures when it works; and a schematic compilation
+by [David Morrin](https://sites.google.com/site/davidmorrinoldsite/home/trouble/troubleeffects/maestro-fuzz-tone),
+whose traced unit corrections this model follows where it prints different
+values. The circuit reference is published; the realization, the words and the
+solver are ours, and no drawing or artwork of any original box is reproduced
+here.
+
+### The path
+
+```
+in ──jack── R 100k ──C1 10n── Q1 base ── 1M ── gnd
+             Q1 (Ge) follower: emitter ── 10k ── gnd, collector ── rail
+                └──C2 1µ── Q2 base ── 2.2k ──┬── 22k ── gnd
+                                             │   FUZZ pot 50k bridges the 22k
+                                             └── 470k ── rail
+                Q2 collector ── 10k ── rail ──C3 1µ── Q3 base ── 10k ── gnd
+                Q3 collector ── 10k ── rail ──C4 10n── plate
+             plate ── 56k ── gnd ┃ plate ─ top ─ pot 500k ─ bottom ─ gnd
+             wiper ── cable 1n (declared) ── 1M assumed load ── out
+
+rail: one 1.5 V cell, 100 Ω declared internal resistance recovering in 0.15 s
+```
+
+Three germanium PNPs on a single AA cell, solved with the house's mirrored
+convention — NPN-oriented junctions on a positive rail, the identical
+arithmetic the Shit Face module runs — so every published voltage below reads
+as a magnitude. The remarkable thing, which every source independently
+insists on, is that no stage has a base bias network in the ordinary sense.
+Q1's base leans on a 1M to ground; Q3's base bleeds through a 10k; Q2's base
+chain drains nearly everything the injection resistor supplies. With ideal
+transistors every stage sits stone cold off, and the traced repair log says
+exactly that: the box absolutely requires very leaky transistors. The
+collector leakage of each stage *is* its bias — Q1's against its 1M is even
+printed in the patent — and the gate that made the box famous, quiet notes
+staying small and hard notes exploding, is then not an algorithm here any
+more than it was in the box. It is three stages being walked across their own
+exponential curves by the note itself.
+
+### What is modeled
+
+- **The leakage-set working point is solved, not stamped.** Six unknowns —
+  the three base/emitter pairs' difference junctions plus the second and
+  third collectors — solve every sub-sample by the damped Newton pass the
+  Shit Face module also runs, with the trapezoidal capacitor companions
+  carried inside the solve. Construction iterates the cell's rest droop as a
+  fixed point, so the first silent sample is already the settled box. The
+  published rest readings the repair log reports — a follower, a second
+  collector a hair off the rail, an output base at the toe of its
+  exponential — are the model's first witness, not its input.
+- **The patent netlist wearing the FZ1-A's published deltas**: one 1.5 V
+  cell where the FZ-1 had two 1.5 V ones, 1 µF coupling capacitors where it
+  had 20 µF, 10k for the second collector resistor where it had 1.5k, and
+  the 10n output capacitor the bench teardown reads. The 56k shunt across
+  the volume pot, the 50k attack pot bridging the 22k leg of Q2's base
+  chain, the follower's 10k emitter resistor and the 100k input resistor are
+  patent parts, confirmed on the traced boards.
+- **The 470k is a declared reading.** The patent's drawing prints the
+  injection resistor as 470 Ω; Morrin's traced units correct it to 470k,
+  and this model follows the traced reading because the printed value would
+  park Q2 far outside the rest the repair logs measure. Stated here because
+  a reprint disagrees with the model on its face.
+- **The device table is declared, and it is the fitted part.**
+  Microamp-class junction saturation (2.0/0.8 µA), per-slot reverse leaks
+  (0.7/0.5/6 µA), β 85/120/85, nV_T = 25.85 mV. Leakage *is* bias here, so
+  unlike every other model in this plugin — whose bias is resistor-set and
+  cares little about the saturation current — this table is the model's most
+  fitted part, and it says so on its header. The third slot's 6 µA leak is
+  what lifts the output base onto the exponential the whole box lives on,
+  and it is exactly this slot's transistor the old repair logs tell
+  technicians to test for; the second slot's lower `is` follows the patent's
+  own near-cutoff second collector, the higher-beta half of the published
+  pair resting at a quarter of its neighbours' current.
+- **FUZZ is the attack pot it physically is**: a linear-taper 50k bridging
+  the 22k leg of Q2's base chain, no more and no less. The witness shows the
+  working point and the small signal walking monotonically across the whole
+  knob; the reference re-derives the knob's chain contribution from the
+  stamped parts.
+- **TONE moves nothing, witnessed.** The original box has no tone control,
+  so the plugin's third knob connects to no part in this circuit, and the
+  witness proves sample-for-sample equality at every knob position. The box
+  does have a voice at the bottom end — it lives in C1's 10n, C4's 10n and
+  the cable's capacitance, and a separate witness shows the bass starving at
+  exactly those capacitors.
+- **The cell is one state variable, declared**: 100 Ω of internal resistance
+  recovering through 0.15 s. Hard strumming sags the rail and rests let it
+  breathe, witnessed both ways; the clipped plateau is held never to breach
+  the sagged cell. Both values are declared, not measured.
+- **The output chain** is the 10n output capacitor into the 56k-shunted 500k
+  volume pot, and then the declared 1 nF of built-in cable into the plugin's
+  usual 1 M load. The box shipped with a cable — its tiny 10n was designed
+  to pair with that cable's capacitance — and this model assumes 1 nF, a
+  value no source states, precisely because the bass response rides on it.
+  Plate, wiper and cable fold to closed form at the collector; the
+  small-signal reference proves the fold's whole arithmetic end to end.
+- **The INPUT selector** is the same declared 8.2k/1k L-pad the Shit Face
+  module carries. Into that sibling's published few-hundred-ohm input the
+  pad is a twenty-seventh; into this follower's published megohm it is the
+  divider and little else, a ninth — which is what its witness measures, on
+  its own reference rows. Every other circuit on the panel reads the
+  selector and ignores it, bit for bit.
+
+### What is not
+
+Germanium's temperature drift and aging leakage — the real box's tuning
+instability — is out; the devices sit at their declared table. Noise, switch
+pop, battery exhaustion and current draw are out, as everywhere in this
+plugin. The transistors carry no base spreading resistance and no charge
+storage, so whatever high-frequency softening the real 2N2613/2N2614s add
+beyond the stamped capacitors is not here. The built-in cable is one declared
+1 nF lump, not a distributed line, and the amplifier's input stage that the
+real cable terminated in is the amplifier's model, not this one. A real
+guitar's pickup working against a megohm input is the guitar's model, as
+nowhere in this plugin. All of this makes Fizz Tune a circuit-derived model
+inspired by the published circuit, not a measurement of any particular pedal
+and no claim to sound identical to one.
+
+### Witnesses
+
+- `small_signal_matches_independent_complex_nodal_reference` — model 8's
+  settled low-level responses at 375/1500/6000 Hz, three knob settings, bare
+  and padded, against `tests/reference/ac_reference.py`, which solves the
+  same leakage bias by its own Newton pass and its own cell fixed point and
+  stamps the small signal as its own nine-node complex solve — six device
+  nodes, plate, wiper, and the live rail — with no shared code. It matched
+  the module to a few parts per million on every bare row and all but the
+  quietest padded ones, where the picoampere solve threshold rides a
+  1e-7-volt signal; on the way it found one real error on each side of the
+  wall: the module's
+  folded output chain carried the cable's stored charge into the collector's
+  load with the sign opposite its own committed recursion — invisible at
+  rest, where that history is zero, and only 0.2% — and the reference's rail
+  row had the sag equation's right-hand terms negated against the explicit
+  per-sample relaxation the model performs.
+- `the_box_arrives_where_its_leaky_transistors_leave_it` — the bias witness:
+  every node inside the rails, the follower's base parked by leakage in the
+  patent's lower part of the cell, the second stage near cutoff with its
+  collector within ten percent of the rail as the patent prints it, and
+  every stage carrying the current it could only get from its own leakage.
+- `a_quiet_note_stays_quiet_and_a_loud_note_fuzzes` — the gate: the
+  reputation, from the leakage bias and nothing else.
+- `the_fuzz_pot_walks_the_bias_monotonically` and
+  `the_level_knob_shunts_the_output_like_the_volume_pot_does` — the two live
+  controls' declared laws.
+- `the_tone_knob_moves_nothing_the_pedal_never_had` — bit-for-bit equality
+  at every TONE position.
+- `the_bass_starves_at_the_caps_that_make_the_tone` — the bottom end rolls
+  off at the stamped capacitors, wherever the knobs sit.
+- `the_plateau_never_breaches_the_cell` and
+  `loud_bursts_sag_the_cell_and_rests_let_it_breathe` — the hard edge snaps
+  in a sample, and the declared cell takes the hits and recovers, with
+  nothing ever crossing the sagged rail.
+- `the_pad_is_the_divider_the_megohm_input_allows` — about a ninth, flat
+  across the note band, as the megohm says it must be.
+- `finite_inputs_stay_finite_and_silence_keeps_silence` — every knob corner
+  rings down to silence within two seconds of the last input.
+- `the_solved_stages_keep_the_audio_rate_budget` — the release-build
+  wall-clock witness, held to the same 25 µs per sample as the solved
+  siblings.

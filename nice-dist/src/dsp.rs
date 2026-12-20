@@ -6,6 +6,8 @@
 mod cat;
 #[path = "dsp/face.rs"]
 mod face;
+#[path = "dsp/fz1.rs"]
+mod fz1;
 #[path = "dsp/muff.rs"]
 mod muff;
 use crate::controls::{Pad, Variant};
@@ -464,17 +466,19 @@ enum Circuit {
     Clone(nice_common::clone_drive::Circuit),
     Face(face::Face),
     Muff(muff::Muff),
+    Fz1(fz1::Fz1),
 }
 impl Circuit {
     /// `pad` engages the input attenuator on the boxes that were built for
-    /// a bare pickup; every other circuit is wired straight to the jack
-    /// and never reads it.
+    /// a bare pickup — both germanium ones; every other circuit is wired
+    /// straight to the jack and never reads it.
     fn new(rate: f64, c: [f64; 3], variant: Variant, pad: Pad) -> Self {
         match variant {
             Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
             Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
             Variant::Face => Self::Face(face::Face::new(rate, c, pad)),
             Variant::Muff => Self::Muff(muff::Muff::new(rate, c)),
+            Variant::Fz1 => Self::Fz1(fz1::Fz1::new(rate, c, pad)),
             _ => Self::Screamer(Screamer::new(rate, c, variant)),
         }
     }
@@ -485,6 +489,7 @@ impl Circuit {
             Self::Clone(circuit) => circuit.tune(c),
             Self::Face(circuit) => circuit.tune(c),
             Self::Muff(circuit) => circuit.tune(c),
+            Self::Fz1(circuit) => circuit.tune(c),
         }
     }
     fn tick(&mut self, x: f64) -> f64 {
@@ -494,6 +499,7 @@ impl Circuit {
             Self::Clone(circuit) => circuit.tick(x),
             Self::Face(circuit) => circuit.tick(x),
             Self::Muff(circuit) => circuit.tick(x),
+            Self::Fz1(circuit) => circuit.tick(x),
         }
     }
 }
@@ -757,17 +763,20 @@ mod tests {
     #[test]
     fn the_pad_touches_only_the_boxes_built_for_a_bare_pickup() {
         // The selector stands on the panel for every circuit, but only the
-        // boxes whose published input was a bare germanium grid are wired
-        // to it. Every other circuit must answer a pad with bit for bit
-        // the same signal it answers the jack with — and the Face, at
-        // least, must answer with something else.
+        // boxes whose published input was a bare germanium pickup are wired
+        // to it. Every other circuit must answer a pad with bit for bit the
+        // same signal it answers the jack with — and the two germanium
+        // boxes, each at its own input impedance's arithmetic, must answer
+        // with something else: the Face's famous few-hundred-ohm load makes
+        // the divider a twenty-seventh, the follower's published megohm a
+        // ninth.
         for variant in Variant::ALL {
             let mut bare = Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, Pad::Guitar);
             let mut padded = Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, Pad::Pad);
             let (mut bare_power, mut padded_power) = (0.0, 0.0);
             let mut differs = false;
-            // A millivolt note: every circuit here, the Face included, is
-            // under its own clipping knee at this level, so the padded
+            // A millivolt note: every circuit here, both fuzzes included,
+            // is under its own clipping knee at this level, so the padded
             // one's energy must answer the divider's arithmetic and the
             // unpadded ones must answer bit for bit.
             for i in 0..4_000 {
@@ -778,19 +787,30 @@ mod tests {
                 bare_power += a * a;
                 padded_power += b * b;
             }
-            if variant == Variant::Face {
-                assert!(differs, "the pad left the Face alone");
-                // The divider is a twenty-seventh in amplitude and this
-                // box is linear at a millivolt: two orders of magnitude
-                // of energy off the top, with room in the witness for
-                // the bass corner's share.
-                assert!(
-                    padded_power < 0.1 * bare_power,
-                    "the pad left {} of the energy",
-                    padded_power / bare_power
-                );
-            } else {
-                assert!(!differs, "{variant:?} noticed a pad it was never wired to");
+            match variant {
+                Variant::Face => {
+                    assert!(differs, "the pad left the Face alone");
+                    // The divider is a twenty-seventh in amplitude and this
+                    // box is linear at a millivolt: two orders of magnitude
+                    // of energy off the top, with room in the witness for
+                    // the bass corner's share.
+                    assert!(
+                        padded_power < 0.1 * bare_power,
+                        "the pad left {} of the energy",
+                        padded_power / bare_power
+                    );
+                }
+                Variant::Fz1 => {
+                    assert!(differs, "the pad left the Fizz Tune alone");
+                    // A ninth into the megohm, squared: a ninetieth of the
+                    // energy, with room for the input network's share.
+                    assert!(
+                        padded_power < 0.05 * bare_power,
+                        "the pad left {} of the energy",
+                        padded_power / bare_power
+                    );
+                }
+                _ => assert!(!differs, "{variant:?} noticed a pad it was never wired to"),
             }
         }
     }

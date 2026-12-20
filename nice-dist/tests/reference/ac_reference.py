@@ -193,6 +193,143 @@ def response(f, drive, tone, level, model, pad=0):
                         if q is not None:
                             a[emit][q] += g
         return solve(a, rhs)[7]
+    if model == 8:
+        # Independent complex small-signal Fuzz-Tone: the three declared
+        # germanium junctions solve the box's leakage-set bias by this
+        # reference's own Newton pass with a numeric Jacobian — and the
+        # cell's rest droop with it, three passes of the same fixed point,
+        # because the declared internal resistance sags the rail by what
+        # the resting box draws. The linearised devices are then stamped
+        # with the megohm bleed and the 100k-and-10n input behind it, the
+        # bridged base chain and its 470k, the two 1uF links, the 56k and
+        # volume pot behind the 10n, and the 1n cable into the megohm
+        # load; the tone knob is absent, as the production box had none.
+        vt = 0.02585
+        rail0 = 1.5
+        pot = max(0.1, 50000 * drive)
+        chain = 2200.0 + 22000.0 * pot / (22000.0 + pot)
+        devs = [(2.0e-6, 85.0, 0.7e-6), (0.8e-6, 120.0, 0.5e-6), (2.0e-6, 85.0, 6.0e-6)]
+        def currents(k, vbe, vbc):
+            sat, beta, back = devs[k]
+            return (sat / beta * (cmath.exp(vbe / vt) - 1.0) + back * (cmath.exp(vbc / vt) - 1.0),
+                    sat * (cmath.exp(vbe / vt) - cmath.exp(vbc / vt)) - back * (cmath.exp(vbc / vt) - 1.0))
+        def residual(u, rail):
+            b1, e1, b2, c2, b3, c3 = u
+            ib1, ic1 = currents(0, b1 - e1, b1 - rail)
+            ib2, ic2 = currents(1, b2, b2 - c2)
+            ib3, ic3 = currents(2, b3, b3 - c3)
+            return [ib1 + b1 / 1e6,
+                    -(ib1 + ic1) + e1 / 10000.0,
+                    b2 / chain + (b2 - rail) / 470000.0 + ib2,
+                    ic2 + (c2 - rail) / 10000.0,
+                    b3 / 10000.0 + ib3,
+                    ic3 + (c3 - rail) / 10000.0]
+        norm = lambda v: max(abs(x) for x in v)
+        u = [0.5, 0.3, 0.05, 1.4, 0.015, 1.45]
+        sag = 0.0
+        for _ in range(3):
+            rail = rail0 - sag
+            for _ in range(200):
+                r = residual(u, rail)
+                jac = [[0.0] * 6 for _ in range(6)]
+                for k in range(6):
+                    step = 1e-7 * max(1.0, abs(u[k]))
+                    u[k] += step
+                    up = residual(u, rail)
+                    u[k] -= 2 * step
+                    dn = residual(u, rail)
+                    u[k] += step
+                    for i in range(6):
+                        jac[i][k] = (up[i] - dn[i]) / (2 * step)
+                d = solve([[x for x in row] for row in jac], [-x for x in r])
+                m = norm(d)
+                if m > 0.25:
+                    d = [x * 0.25 / m for x in d]
+                trial = [x + y for x, y in zip(u, d)]
+                base, best = norm(r), norm(residual(trial, rail))
+                for _ in range(12):
+                    if best <= base:
+                        break
+                    d = [x * 0.5 for x in d]
+                    trial = [x + y for x, y in zip(u, d)]
+                    best = norm(residual(trial, rail))
+                u = [float(x.real) for x in trial]
+                if norm(residual(u, rail)) < 1e-16:
+                    break
+            b1, e1, b2, c2, b3, c3 = u
+            ib1, ic1 = currents(0, b1 - e1, b1 - rail)
+            sag = (ic1 + (rail - c2) / 10000.0 + (rail - c3) / 10000.0
+                   + (rail - b2) / 470000.0) * 100.0
+        rail = rail0 - sag
+        # Nine nodes: the six device nodes, the plate, the wiper, and the
+        # rail itself. The declared cell sag makes the rail a live node:
+        # it moves by minus the declared resistance times what the box
+        # draws — Q1's collector and the three resistive loads that hang
+        # off the rail — relaxed at the declared one pole, and this row
+        # spells that relaxation the way the model performs it, explicitly
+        # once per sample, in z at the sample rate rather than bilineared.
+        # The loop is real physics of a single AA, so this reference
+        # stamps it too.
+        a = [[0j] * 9 for _ in range(9)]
+        rhs = [0j] * 9
+        for p, q, g in [(0, -1, 1e-6), (1, -1, 1e-4), (2, -1, 1 / chain),
+                        (2, 8, 1 / 470000.0), (1, 2, s * 1e-6),
+                        (3, 8, 1e-4), (3, 4, s * 1e-6), (4, -1, 1e-4),
+                        (5, 8, 1e-4), (5, 6, s * 10e-9), (6, -1, 1 / 56000.0),
+                        (6, 7, 1 / max(0.1, 500000 * (1 - level))),
+                        (7, -1, 1 / max(0.1, 500000 * level))]:
+            for i, j in [(p, q), (q, p)]:
+                if i < 0:
+                    continue
+                a[i][i] += g
+                if j >= 0:
+                    a[i][j] -= g
+        # The cable: a 1n series capacitor into the megohm load, one
+        # companion branch at the wiper. The input: the pad's Thevenin
+        # source and impedance, both behind the 100k, folded through the
+        # 10n exactly as the module folds them.
+        y = s * 1e-9 / (1 + s * 1e-9 * 1e6)
+        a[7][7] += y
+        zin = 100000.0 + (8200.0 * 1000.0 / 9200.0 if pad else 0.0)
+        k = 1000.0 / 9200.0 if pad else 1.0
+        y = s * 10e-9 / (1 + zin * s * 10e-9)
+        a[0][0] += y
+        rhs[0] += y * k
+        for k, (sat, beta, back) in enumerate(devs):
+            vbe, vbc = ((b1 - e1, b1 - rail) if k == 0 else
+                        (b2, b2 - c2) if k == 1 else (b3, b3 - c3))
+            gm = sat / vt * cmath.exp(vbe / vt)
+            gb, gc = gm / beta, gm
+            gr = back / vt * cmath.exp(vbc / vt)
+            grc = -gr * (1.0 + back / sat)
+            # Base and collector currents leave their nodes into the
+            # transistor; the emitter returns their sum. A terminal tied
+            # to the rail or to ground is AC ground: its current still
+            # moves its sibling terminals' stamps, but owns no row.
+            if k == 0:
+                a[0][0] += gb + gr
+                a[0][1] -= gb
+                a[1][0] -= gb + gr + gc + grc
+                a[1][1] += gb + gc
+            else:
+                base, coll = (2, 3) if k == 1 else (4, 5)
+                a[base][base] += gb + gr
+                a[base][coll] -= gr
+                a[coll][base] += gc + grc
+                a[coll][coll] -= grc
+            if k == 0:
+                gm1, grc1 = gm, grc
+        g_rail = 1 / 470000.0 + 1e-4 + 1e-4
+        a[8][8] += (z - 1.0) * RATE * 0.15 + 1.0 + 100.0 * g_rail
+        a[8][0] -= 100.0 * (gm1 + grc1)
+        a[8][1] += 100.0 * gm1
+        a[8][2] += 100.0 / 470000.0
+        a[8][3] += 100.0 * 1e-4
+        a[8][5] += 100.0 * 1e-4
+        v = solve(a, rhs)
+        # The load sits on the far side of the 1n cable: the wiper's
+        # voltage reaches the megohm through a high-pass of its own.
+        return v[7] * s * 1e-9 * 1e6 / (1 + s * 1e-9 * 1e6)
     if model == 4:
         # Independent complex small-signal RAT, including backward-Euler op-amp pole.
         gain = network(2, [(0,-1,1/1e6),(0,1,1/1000),(1,-1,s*1e-9)], [(0,s*22e-9)])[1]
@@ -249,3 +386,14 @@ with Path(__file__).with_name('ac.csv').open('w', newline='') as file:
         for f in [375,1500,6000]:
             h = response(f,drive,tone,.7,6,1)
             w.writerow([f,drive,tone,.7,6,h.real,h.imag,1])
+    # The Fizz Tune rows join the same way, and so do its pad rows: the
+    # follower's megohm lets the divider act nearly whole, where the
+    # sibling box's low input made it mostly a load.
+    for drive,tone in [(0,.2),(.5,.5),(1,.8)]:
+        for f in [375,1500,6000]:
+            h = response(f,drive,tone,.7,8)
+            w.writerow([f,drive,tone,.7,8,h.real,h.imag])
+    for drive,tone in [(0,.2),(.5,.5),(1,.8)]:
+        for f in [375,1500,6000]:
+            h = response(f,drive,tone,.7,8,1)
+            w.writerow([f,drive,tone,.7,8,h.real,h.imag,1])

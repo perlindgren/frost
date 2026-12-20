@@ -10,7 +10,7 @@ pub struct DistPreferences {
     pub output: Option<f32>,
     /// Circuit number, spelled the old one-based way: 1 = BS808, 2 = BS9,
     /// 3 = SH-1, 4 = OH-1, 5 = CAT, 6 = Clone, 7 = Shit Face, 8 = Small
-    /// Bluff. Missing selects BS808.
+    /// Bluff, 9 = Fizz Tune. Missing selects BS808.
     pub variant: Option<u32>,
     /// 1 (Off), 2, 4 or 8; defaults to 8x.
     pub oversampling: Option<u32>,

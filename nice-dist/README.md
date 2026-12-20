@@ -2,13 +2,15 @@
 
 Independent overdrive/distortion approximations with a Frost editor, CLAP/VST3
 exports and a standalone application. Models are **BS808**, **BS9**, **OH-1**,
-**SH-1**, **CAT**, **Clone**, **Small Bluff** and **Shit Face**. They are
-inspired by the TS808, TS9, OD-1, SD-1, RAT, Klon Centaur, the classic American
-silicon fuzz and the classic two-germanium fuzz respectively; no manufacturer
+**SH-1**, **CAT**, **Clone**, **Small Bluff**, **Shit Face** and **Fizz Tune**.
+They are inspired by the TS808, TS9, OD-1, SD-1, RAT, Klon Centaur, the classic
+American silicon fuzz, the classic two-germanium fuzz and the first fuzz ever
+sold, a three-germanium 1.5 V box, respectively; no manufacturer
 affiliation or endorsement is claimed. The
 OS selector controls oversampling, and the INPUT selector switches the boxes
-built for a bare pickup between the bare guitar jack and a declared ≈−30 dB
-input pad; every other circuit ignores the pad bit for bit.
+built for a bare pickup between the bare guitar jack and a declared input pad
+(≈−30 dB into Shit Face's low input, about a ninth into Fizz Tune's megohm);
+every other circuit ignores the pad bit for bit.
 See [inspiration, references and limits](../docs/plugin-inspiration.md).
 
 Model indices, parameter IDs and numeric saved settings are unchanged. Historical
@@ -111,7 +113,7 @@ completed macOS bundles after installing license resources.
 `tests/reference/ac_reference.py` independently solves the linearized circuit
 in complex frequency using the bilinear frequency substitution. Its CSV is
 checked against settled, low-level time-domain responses at several drive/tone
-positions and frequencies for all seven solver models (Clone is instead checked
+positions and frequencies for all eight solver models (Clone is instead checked
 against the project-owned Clone DSP). Additional tests cover nonlinear
 Kirchhoff residuals, distortion, level attenuation, folded-harmonic suppression,
 reset equivalence, invalid inputs, rate/quality switching,
@@ -126,7 +128,7 @@ the box now runs one circuit per block instead of one per lane, so the figures
 stand here as history rather than current cost.
 A later run with the SD-1 model added measured about 11.1% of one core at
 8x for SD-1, versus 13.6-13.8% for the TS models on this host. The cost example
-now reports all eight models.
+now reports all nine models.
 The benchmark prints best-of-three mono DSP costs with stable controls; it
 does not measure the GUI, device transport or worst-case scheduling.
 
@@ -313,8 +315,8 @@ Circuit values, modelling choices and limitations, including what the
 published sources disagree on, are laid out in
 [fuzz-faces.md](docs/fuzz-faces.md). The independent Python fixture covers its
 linear response; witnesses cover the scoop, the clamp, sustain-into-squares,
-mute, reset and allocation-free running. One further fuzz circuit is planned
-for this family; nothing about it is implemented or claimed yet.
+mute, reset and allocation-free running. The two circuits that complete this
+family — Shit Face and Fizz Tune — follow below.
 
 ### Shit Face fuzz model
 
@@ -346,14 +348,49 @@ readings and the limits are laid out in
 linear response, and it is allocation-free and within the audio-rate solve
 budget like its siblings.
 
+### Fizz Tune fuzz model
+
+Fizz Tune is inspired by the first fuzz ever sold, a three-germanium 1.5 V
+box; the name, like the others, identifies our model and no manufacturer's
+product, and no affiliation or endorsement is claimed. It is host index 8 /
+settings number 9; its knobs are captioned FUZZ / TONE / VOLUME over the same
+drive / tone / level parameter IDs, and like every other model it runs at the
+selected oversampling rate — its six-node leakage-set system is solved at the
+oversampling rate's own clock — and switching to or from it fades and
+reinitializes exactly like the others.
+
+It models the inventors' patent circuit wearing the later model's published
+part deltas: three germanium stages on one cell, none of them biased by a
+network in the ordinary sense. The collector leakage of each stage is its
+bias — the repair literature's "absolutely requires very leaky transistors"
+is the circuit description, not a fault — so the working point is not a
+stamped voltage but a solved fixed point, the cell's own rest droop included.
+The famous gate, quiet notes staying small and hard notes exploding, is then
+not an algorithm: it is three stages being walked across their own
+exponential curves by the note itself. FUZZ is the attack pot bridging a leg
+of the second stage's base chain, witnessed walking the bias monotonically;
+TONE is wired to nothing, because the box had no tone control, and a witness
+holds the knob bit-for-bit inert for exactly that reason; the bass starves at
+the two 10 n capacitors and the declared 1 nF built-in cable the tiny output
+capacitor was designed to pair with; and the declared cell sags under hard
+strums and recovers at rest, its clipped plateau never breaching the sagged
+rail. Sources, the declared readings and the device table — the model's most
+fitted part, and stated as such — are laid out in
+[fuzz-faces.md](docs/fuzz-faces.md); the independent Python fixture covers its
+linear response including the live rail cell by cell, and it is
+allocation-free and within the audio-rate solve budget like its siblings.
+
 The INPUT pill is a declared anachronism in the same open spirit as the
 readings above: an 8.2k series, 1k shunt pad in front of the input
-capacitor, like the sensitivity switch the modern reissues of this fuzz
-carry. The original box had no such part. It sits behind C1's DC block, so
-the transistors' published rest point is the same bits either way, and the
-witnesses prove that, prove the ~−30 dB of level the panel promises, and
-prove every circuit that does not wire the pad in answers the selector bit
-for bit with what it answered the bare jack with.
+capacitor, like the sensitivity switch the modern reissues of these fuzzes
+carry. Neither original box had such a part. In both it sits behind C1's DC
+block, so the transistors' rest point is the same bits either way. Into the
+two-germanium box's published few-hundred-ohm input the pad is the ≈−30 dB
+dimming the panel states, with its bass hole partly filled by the pad's own
+impedance; into the follower-box's published megohm the divider is nearly
+whole, about a ninth, and its witness measures exactly that. The witnesses
+prove both levels, and prove every circuit that does not wire the pad in
+answers the selector bit for bit with what it answered the bare jack with.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone
