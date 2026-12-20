@@ -385,4 +385,50 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_box_at_rest_settles_to_rest_and_a_hard_hit_never_walks_off() {
+        // Sustain to ground leaves the clipping stages unbiased. Every stage
+        // there recovers through its own lag network, so the box must settle
+        // to silence on its own — and a hard hit into the unbiased stages,
+        // which is the worst case the solve ever sees, must come back down
+        // to the same silence rather than walk away with it.
+        let mut muff = Muff::new(48_000.0, [0.0, 0.5, 0.8]);
+        for _ in 0..4_800 {
+            muff.tick(0.0);
+        }
+        let mut quiet = 0.0;
+        for _ in 0..4_800 {
+            quiet += muff.tick(0.0).abs();
+        }
+        assert!(quiet / 4_800.0 < 1e-3, "{}", quiet / 4_800.0);
+        for _ in 0..2_000 {
+            assert!(muff.tick(2.5).abs() < 4.0);
+            assert!(muff.tick(-2.5).abs() < 4.0);
+        }
+        let mut settled = 0.0;
+        for _ in 0..48_000 {
+            let y = muff.tick(0.0);
+            assert!(y.is_finite() && y.abs() < 4.0, "{y}");
+            settled += y.abs();
+        }
+        assert!(settled / 48_000.0 < 1e-2, "{}", settled / 48_000.0);
+    }
+
+    #[test]
+    #[ignore = "wall-clock timing: run with --release"]
+    fn the_solved_clips_keep_the_audio_rate_budget() {
+        // The solve's whole justification is that it costs less than a
+        // sample period leaves for it: at 48 kHz, twenty-five microseconds
+        // of processing per sample with both stages clipping hard, measured
+        // in a release build.
+        let mut muff = Muff::new(48_000.0, [1.0, 0.5, 0.8]);
+        let start = std::time::Instant::now();
+        for i in 0..48_000 {
+            muff.tick((i as f64 * 0.004).sin());
+        }
+        let micros = start.elapsed().as_micros() as f64 / 48_000.0;
+        eprintln!("{micros:.2} us per sample");
+        assert!(micros < 25.0, "{micros} us per sample");
+    }
 }
