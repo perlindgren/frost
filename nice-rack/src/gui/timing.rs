@@ -8,6 +8,7 @@
 //! head of the chain is the `IN` card, wearing the rack's own canvas
 //! pass in amber; every bar downstream carries it in green, the `OUT`
 //! card ending the walk as the whole stack and nothing of its own.
+use super::ledger::Slots;
 use frost::Context;
 use nice_rack_engine::audio::ProcessingTime;
 use std::sync::Arc;
@@ -29,6 +30,23 @@ pub(super) struct TimingMeter {
     pub dropouts: Option<u64>,
     pub stale: Option<u64>,
     pub gaps: Option<u64>,
+    /// The worst block of the last second, as a share of its deadline. The
+    /// lifetime peak beside it says what ever happened; this says what has
+    /// been happening lately, which is the tense a crack in the audio is
+    /// asked about.
+    pub worst: Option<f64>,
+    /// The output ring at the end of the chain: frames queued when the
+    /// device last came around, the lowest that margin reached in the
+    /// current window, and the cushion they are read against — all in
+    /// frames. `None` while no worker-path monitor has run to answer; a
+    /// graphed chain has no such ring to report.
+    pub ring: Option<(u64, u64, u64)>,
+    /// What the hosted plugin answered when last asked about its solver:
+    /// Newton steps per tick, smoothed, and the worst tick lately — plain
+    /// passes, normalized shares unwound on the way in. `None` for every
+    /// card whose plugin carries no solver ledger, which is every plugin
+    /// but the one Face model that solves for a living.
+    pub solver: Option<(f32, f32)>,
     /// Which road the open transport runs its chain on, for the master
     /// meter's first tooltip line: in the device's callback, on the
     /// worker, or — with no transport open — not at all.
@@ -45,12 +63,15 @@ pub(super) struct TimingMeter {
     /// meter belongs. The master carries the whole chain's stack here and
     /// has no amber of its own: the rack's cost is counted once, at `IN`.
     pub editor_incoming: Option<f64>,
-    /// The UI loop's own health line — CPU share and display-rate misses,
-    /// as the load meter words them — offered only to the master meter,
-    /// so one hover over the rack's output opens the whole GUI picture:
-    /// every panel's paints, the rack's own pass, the late frames those
-    /// costs did or did not miss, all beside the audio ledger.
-    pub gui_line: Option<String>,
+    /// The UI loop's own health, on the same hover as the audio
+    /// ledger: the UI thread's CPU share, the pace its frames actually
+    /// arrived at, and the display-rate frames the load clock says
+    /// arrived late — the parts of a frame that live past every
+    /// in-process clock, met by the render line's "what we spent" with
+    /// the loop's "what we missed". The numbers as such, not a woven
+    /// sentence: this ledger's rows are laid out in fixed columns, and
+    /// a sentence measured nothing.
+    pub gui_line: Option<super::thread_cpu::UiLedger>,
 }
 impl TimingMeter {
     pub fn tick(
@@ -198,13 +219,118 @@ impl TimingMeter {
         let half = (w / 2.0 - 16.0).min(250.0);
         let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
         let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
-        // The render line rides below the three audio rows, growing the
-        // box by exactly the row it adds — and every field of the ledger
-        // is here to be read: mean and worst per frame, the share of the
-        // display's frame those means eat, and the accumulation the
-        // above-bar meter averages over. "Editor" on a card, "All render"
-        // on the master: the same ledger shape, one measured over one
-        // panel's pokes and one over the whole GUI's drawn work.
+        // Every row of this ledger is a `Slots` line: the numbers move and
+        // the columns stand still, each field reserved for the longest
+        // words it can ever wear. A box of centered sentences re-centers
+        // itself every time a digit changes, and a meter a player watches
+        // through a bend — the ring's fill, the solver's steps — cannot be
+        // read if its words dance. So the rows are left-aligned against
+        // the box's own edge, one column per field.
+        let mut rows: Vec<Slots> = Vec::new();
+        if self.paused {
+            let mut row = Slots::default();
+            row.text("PAUSED: DSP 0.0%");
+            rows.push(row);
+            let mut row = Slots::default();
+            row.text("Incoming budget: ");
+            row.field("999.9%", format!("{:.1}%", self.value.incoming * 100.0));
+            rows.push(row);
+            let mut row = Slots::default();
+            if self.live {
+                row.text("Rack overhead: ");
+                row.field("999.99%", format!("{:.2}%", self.host_overhead * 100.0));
+            } else {
+                row.text("No live processing timing");
+            }
+            rows.push(row);
+        } else if self.live {
+            let mut row = Slots::default();
+            row.text("Audio budget: ");
+            row.field("999.9%", format!("{:.1}%", self.value.total() * 100.0));
+            row.text(match self.graphed {
+                // Which road the open transport runs the chain on:
+                // the answer to "am I testing what I think I'm
+                // testing?", in the one place the ledger lives.
+                Some(true) => "% used  ·  in the callback",
+                Some(false) => "% used  ·  on the worker",
+                None => "% used",
+            });
+            rows.push(row);
+            let mut row = Slots::default();
+            row.text("Before ");
+            row.field("999.9%", format!("{:.1}%", self.value.incoming * 100.0));
+            row.text("  + card ");
+            row.field("999.9%", format!("{:.1}%", self.value.added * 100.0));
+            rows.push(row);
+            // The peak says what ever happened; the window beside it says
+            // what has been happening, which is the tense a crack in the
+            // audio is asked about. The counters after them are frames
+            // actually lost — an overrun the ring absorbed is jitter, and
+            // these are the parts that were not.
+            let mut row = Slots::default();
+            match self.summary {
+                Some(s) => {
+                    row.text("Peak ");
+                    row.field("999.9%", format!("{:.1}%", s.maximum_budget * 100.0));
+                    row.text(" | max ");
+                    row.field(
+                        "999999 us",
+                        format!("{:.0} us", s.maximum_ns as f64 / 1000.0),
+                    );
+                    row.text(" | over ");
+                    row.field("999999/999999", format!("{}/{}", s.overruns, s.calls));
+                }
+                None => row.text("100% = one audio block's deadline"),
+            }
+            if let Some(worst) = self.worst {
+                row.text(" | last second ");
+                row.field("999.9%", format!("{:.1}%", worst * 100.0));
+            }
+            if let Some(overflows) = self.overflows {
+                row.text(" | overflowed ");
+                row.field("999999999", overflows.to_string());
+            }
+            if let Some(dropouts) = self.dropouts {
+                row.text(" | dropouts ");
+                row.field("999999999", dropouts.to_string());
+            }
+            if let Some(stale) = self.stale {
+                row.text(" | stale ");
+                row.field("999999999", stale.to_string());
+            }
+            // Gaps belong to the graphed transport alone; a worker-path
+            // master keeps a quiet ledger row rather than a permanent zero.
+            if let Some(gaps) = self.gaps.filter(|gaps| *gaps > 0) {
+                row.text(" | gaps ");
+                row.field("999999999", gaps.to_string());
+            }
+            rows.push(row);
+        } else {
+            let mut row = Slots::default();
+            row.text("Audio budget");
+            rows.push(row);
+            let mut row = Slots::default();
+            row.text("No live processing timing");
+            rows.push(row);
+            let mut row = Slots::default();
+            match self.summary.filter(|s| s.calls > 0) {
+                Some(s) => {
+                    row.text("Saved peak ");
+                    row.field("999.9%", format!("{:.1}%", s.maximum_budget * 100.0));
+                    row.text("; overruns ");
+                    row.field("999999/999999", format!("{}/{}", s.overruns, s.calls));
+                }
+                None => row.text("Purple: before  |  Green: this card"),
+            }
+            rows.push(row);
+        }
+        // The render line rides below the audio rows, growing the box by
+        // exactly the row it adds — and every field of the ledger is here
+        // to be read: mean and worst per frame, the share of the display's
+        // frame those means eat, and the accumulation the above-bar meter
+        // averages over. "Editor" on a card, "All render" on the master:
+        // the same ledger shape, one measured over one panel's pokes and
+        // one over the whole GUI's drawn work.
         let paint = match (self.editor_paint, self.editor_incoming) {
             (Some(p), incoming) => {
                 let total = if p.total_ms < 1000.0 {
@@ -215,111 +341,81 @@ impl TimingMeter {
                     format!("{:.1} min", p.total_ms / 60_000.0)
                 };
                 let stacked = incoming.unwrap_or(0.0) + p.average_ms;
-                Some(format!(
-                    "Render paint: {:.2} ms avg · {:.0}% of frame · worst {:.1} ms · {total} over {} frames",
-                    stacked,
-                    100.0 * stacked / frame_ms.max(f64::EPSILON),
-                    p.peak_ms,
-                    p.frames
-                ))
+                let mut row = Slots::default();
+                row.text("Render paint: ");
+                row.field("9999.99 ms", format!("{stacked:.2} ms"));
+                row.text(" avg · ");
+                row.field(
+                    "9999%",
+                    format!("{:.0}%", 100.0 * stacked / frame_ms.max(f64::EPSILON)),
+                );
+                row.text(" of frame · worst ");
+                row.field("9999.9 ms", format!("{:.1} ms", p.peak_ms));
+                row.text(" · ");
+                row.field("99999.9 min", total);
+                row.text(" over ");
+                row.field("999999999", p.frames.to_string());
+                row.text(" frames");
+                Some(row)
             }
             // The OUT card's own line: nothing of its own to charge, so
             // the chain's stack, arrived in full, is the whole story.
-            (None, Some(incoming)) => Some(format!(
-                "Render paint: {:.2} ms avg · {:.0}% of frame (all upstream)",
-                incoming,
-                100.0 * incoming / frame_ms.max(f64::EPSILON)
-            )),
+            (None, Some(incoming)) => {
+                let mut row = Slots::default();
+                row.text("Render paint: ");
+                row.field("9999.99 ms", format!("{incoming:.2} ms"));
+                row.text(" avg · ");
+                row.field(
+                    "9999%",
+                    format!("{:.0}%", 100.0 * incoming / frame_ms.max(f64::EPSILON)),
+                );
+                row.text(" of frame (all upstream)");
+                Some(row)
+            }
             (None, None) => None,
         };
-        let extra = u8::from(paint.is_some()) + u8::from(self.gui_line.is_some());
-        let height = 52.0 + f32::from(extra) * 24.0;
+        rows.extend(paint);
+        // The ring's fill, first among the extras: on the worker road the
+        // chain and the device are separated by this queue, and how much
+        // of the cushion stood in it when the device last came around is
+        // the one number that says how close the chain came to feeding
+        // silence. Both readings are a share of the standing cushion, so
+        // the row means the same thing at every buffer size.
+        if let Some((fill, lowest, cushion)) = self.ring.filter(|(_, _, cushion)| *cushion > 0) {
+            let share = |frames: u64| 100.0 * frames as f64 / cushion as f64;
+            let mut row = Slots::default();
+            row.text("Output ring: ");
+            row.field("999999", fill.to_string());
+            row.text(" frames (");
+            row.field("9999%", format!("{:.0}%", share(fill)));
+            row.text(" of cushion) · lowest lately ");
+            row.field("999999", lowest.to_string());
+            row.text(" (");
+            row.field("9999%", format!("{:.0}%", share(lowest)));
+            row.text(")");
+            rows.push(row);
+        }
+        if let Some((mean, worst)) = self.solver {
+            let mut row = Slots::default();
+            row.text("Solver: ");
+            row.field("99.99", format!("{mean:.2}"));
+            row.text(" avg · ");
+            row.field("99", format!("{worst:.0}"));
+            row.text(" Newton passes a tick");
+            rows.push(row);
+        }
+        if let Some(ledger) = self.gui_line {
+            rows.push(super::ledger::ui_line(&ledger));
+        }
+        let height = 52.0 + 24.0 * rows.len().saturating_sub(3) as f32;
         ctx.rectangle(tx, ty, half, height, nice_common::style::FLOAT, 0.9);
-        let rows = if self.paused {
-            [
-                "PAUSED: DSP 0.0%".into(),
-                format!("Incoming budget: {:.1}%", self.value.incoming * 100.0),
-                if self.live {
-                    format!("Rack overhead: {:.2}%", self.host_overhead * 100.0)
-                } else {
-                    "No live processing timing".into()
-                },
-            ]
-        } else if self.live {
-            let mut peak = self.summary.map_or_else(
-                || "100% = one audio block's deadline".into(),
-                |s| {
-                    format!(
-                        "Peak {:.1}% | max {:.0} us | over {}/{}",
-                        s.maximum_budget * 100.0,
-                        s.maximum_ns as f64 / 1000.0,
-                        s.overruns,
-                        s.calls
-                    )
-                },
-            );
-            if let Some(overflows) = self.overflows {
-                peak.push_str(&format!(" | overflowed {overflows}"));
-            }
-            if let Some(dropouts) = self.dropouts {
-                peak.push_str(&format!(" | dropouts {dropouts}"));
-            }
-            if let Some(stale) = self.stale {
-                peak.push_str(&format!(" | stale {stale}"));
-            }
-            // Gaps belong to the graphed transport alone; a worker-path
-            // master keeps a quiet ledger row rather than a permanent zero.
-            if let Some(gaps) = self.gaps.filter(|gaps| *gaps > 0) {
-                peak.push_str(&format!(" | gaps {gaps}"));
-            }
-            [
-                format!(
-                    "Audio budget: {:.1}% used{}",
-                    self.value.total() * 100.0,
-                    match self.graphed {
-                        // Which road the open transport runs the chain on:
-                        // the answer to "am I testing what I think I'm
-                        // testing?", in the one place the ledger lives.
-                        Some(true) => "  ·  in the callback",
-                        Some(false) => "  ·  on the worker",
-                        None => "",
-                    }
-                ),
-                format!(
-                    "Before {:.1}%  + card {:.1}%",
-                    self.value.incoming * 100.0,
-                    self.value.added * 100.0
-                ),
-                peak,
-            ]
-        } else {
-            [
-                "Audio budget".into(),
-                "No live processing timing".into(),
-                self.summary.filter(|s| s.calls > 0).map_or_else(
-                    || "Purple: before  |  Green: this card".into(),
-                    |s| {
-                        format!(
-                            "Saved peak {:.1}%; overruns {}/{}",
-                            s.maximum_budget * 100.0,
-                            s.overruns,
-                            s.calls
-                        )
-                    },
-                ),
-            ]
-        };
-        for (i, row) in rows
-            .into_iter()
-            .chain(paint)
-            .chain(self.gui_line.clone())
-            .enumerate()
-        {
-            ctx.text(
-                tx,
-                ty + height / 2.0 - i as f32 * 24.0,
+        let left = tx - half + 10.0;
+        for (i, row) in rows.into_iter().enumerate() {
+            row.draw(
+                ctx,
                 font,
-                row,
+                left,
+                ty + height / 2.0 - 13.0 - i as f32 * 24.0,
                 13.0,
                 600.0,
                 if i == 0 { color } else { MUTED },
@@ -328,7 +424,6 @@ impl TimingMeter {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

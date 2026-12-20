@@ -145,6 +145,21 @@ pub const PUBLISHED_IN_WIDTH: &str = "Input width";
 pub const PUBLISHED_OUT_WIDTH: &str = "Output width";
 /// See [`PUBLISHED_IN_WIDTH`].
 pub const PUBLISHED_REVISION: &str = "Document revision";
+/// What a hosted plugin says when its DSP solves for a living: the two
+/// hidden numbers Nice Dist's Face model publishes for its Newton solver —
+/// steps per tick smoothed, and the worst tick lately — on the same
+/// hidden-and-named footing as a nested rack's widths. Any plugin may wear
+/// these names; the rack's ledger asks every card for them and shows the
+/// answer only where one answers.
+pub const PUBLISHED_SOLVER_LOAD: &str = "Solver load";
+/// See [`PUBLISHED_SOLVER_LOAD`].
+pub const PUBLISHED_SOLVER_PEAK: &str = "Solver peak";
+/// The pass cap those two numbers are normalized against: a FloatParam
+/// answers its query normalized, so the ledger multiplies by the same cap
+/// the solver itself enforces. Nice Dist calls the same number
+/// `dsp::MAX_PASSES`; the two must travel together, which is why this one
+/// is a published constant rather than a factor inside one `mul` somewhere.
+pub const SOLVER_PASS_CAP: f64 = 32.0;
 
 /// Written by hand rather than derived, so the one preference that does not
 /// start at zero has one place that says what it starts at. `Default` is also

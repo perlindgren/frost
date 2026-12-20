@@ -69,6 +69,10 @@ pub struct Monitor<F: Frame = f32> {
     starved: u64,
     /// Whether audio has ever flowed: after that, silence is a fault.
     primed: bool,
+    /// Frames readable in the ring when `begin_block` last looked. The
+    /// device asks each block how much the chain had put up against it;
+    /// this is the answer carried out for whoever publishes the ledger.
+    fill: usize,
 }
 
 impl<F: Frame> Monitor<F> {
@@ -130,13 +134,31 @@ impl<F: Frame> Monitor<F> {
             same_rate: ratio == 1.0,
             starved: 0,
             primed: false,
+            fill: 0,
         }
+    }
+
+    /// The standing cushion this monitor was built to hold: the frame count
+    /// `begin_block` steers the ring back toward. The transport's ledger
+    /// reads a fill as a share of this, so an operator sees headroom rather
+    /// than a raw count that means different things at different settings.
+    pub fn cushion(&self) -> usize {
+        self.target
+    }
+
+    /// The frames readable when the current (or last) block began. Between
+    /// one `begin_block` and the next this is the fill the callback started
+    /// the block with — the margin between the chain and the silence that
+    /// an empty ring delivers.
+    pub fn fill(&self) -> usize {
+        self.fill
     }
 
     /// Once per output callback: compensate slowly for independent hardware
     /// clocks. Leave normal callback-size jitter inside a deadband untouched.
     pub fn begin_block(&mut self) {
         let available = self.input.slots();
+        self.fill = available;
         if !self.started {
             if available < self.target {
                 return;
@@ -277,6 +299,36 @@ mod tests {
     /// one rate — the case a copy to a second device is in — interpolate instead,
     /// and building twelve of those tables to read none of them is a cost this
     /// module can state it does not pay.
+    /// What the transport's ledger publishes from a monitor: the cushion it
+    /// was built to hold, and the frames readable when the block began —
+    /// the margin between the chain and the silence an empty ring delivers.
+    #[test]
+    fn the_watch_reports_the_fill_the_block_began_with() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(1024);
+        let mut monitor = Monitor::<f32>::new(consumer, 48_000.0, 48_000.0, 256, 0);
+        assert_eq!(monitor.cushion(), 256, "the cushion is the standing target");
+        assert_eq!(monitor.fill(), 0, "an unwritten ring is empty");
+        for frame in 0..600 {
+            producer.push(frame as f32).unwrap();
+        }
+        monitor.begin_block();
+        assert_eq!(
+            monitor.fill(),
+            600,
+            "the block began with what the ring held"
+        );
+        // The reading belongs to the block it was taken for: an arrival
+        // after the device came around does not rewrite the margin it saw.
+        producer.push(600.0).unwrap();
+        assert_eq!(monitor.fill(), 600);
+        monitor.begin_block();
+        assert_eq!(
+            monitor.fill(),
+            601,
+            "and the next block reads the new standing"
+        );
+    }
+
     #[test]
     fn equal_rates_do_not_pay_for_a_table_they_never_read() {
         let (_, consumer) = rtrb::RingBuffer::new(8);

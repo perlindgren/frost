@@ -1,5 +1,6 @@
 mod flow_canvas;
 mod host_profile;
+mod ledger;
 mod thread_cpu;
 mod timing;
 use crate::{
@@ -216,6 +217,18 @@ pub struct RackUi {
     /// twice, so a leftover meter can only ever read silence.
     wire_meters: std::collections::BTreeMap<(u64, bool), WireMeter>,
     timing_meters: std::collections::BTreeMap<NodeId, TimingMeter>,
+    /// When the cards were last asked about their solvers, in the frame
+    /// clock's milliseconds. The question is a parameter query into a live
+    /// plugin — cheap, but a rescan of that plugin's parameter list, so it
+    /// rides a quarter-second beat like the nested widths, not every frame.
+    solver_asked: Option<u64>,
+    /// The ledger's two guest numbers, kept between the card loop that
+    /// polls them and the header line that wears them: the hardest-solving
+    /// card's pair, and the output ring's fill beside its cushion, in
+    /// frames. `None` says nobody answered — no solver on any card, no
+    /// watched ring on this road — and the header line keeps quiet.
+    ledger_solver: Option<(f32, f32)>,
+    ledger_ring: Option<(u64, u64, u64)>,
     /// The rack's own canvas pass, frame by frame: the cost every frame
     /// carries before any plugin paints, worn in amber by the `IN` card
     /// at the chain's head and joining every bar downstream in green.
@@ -2389,6 +2402,9 @@ pub(crate) fn canvas(
         output: PeakMeter::latching(now()),
         wire_meters: Default::default(),
         timing_meters: Default::default(),
+        solver_asked: None,
+        ledger_solver: None,
+        ledger_ring: None,
         gain_drag: None,
         gain_edit: None,
         gain_click: GainClick::default(),
@@ -4106,6 +4122,11 @@ impl RackUi {
         self.timing_meters.retain(|id, _| {
             id.0 == MASTER_WIRE_KEY || rack.cards.iter().any(|card| card.id == *id)
         });
+        // Asking a card about its solver is a parameter query into a live
+        // plugin — a rescan of its list — so it rides a quarter-second beat
+        // like the nested widths do, not every frame. A card that was not
+        // asked keeps the answer its meter already holds rather than
+        // inventing a zero nobody measured.
         for card in &rack.cards {
             let bypassed = rack.bypassed(card.id.0);
             rack.wires.set_bypassed(card.id, bypassed);
@@ -4151,7 +4172,52 @@ impl RackUi {
                 rack.paused(card.id.0),
                 sample.is_some_and(|time| time.total() >= 1.0),
             );
+            // The worst block of the last second, per card: the lifetime
+            // peak in the tooltip says what ever happened, this says what
+            // has been happening, which is the tense a crack in the audio
+            // is asked about.
+            self.timing_meters.entry(card.id).or_default().worst =
+                rack.timings.recent_worst(card.id);
         }
+        // The asking itself walks its own short list: the question borrows
+        // the whole rack, and a borrow that wants the cards it is asking
+        // about is a borrow that cannot outlive the loop over them. A
+        // bypassed card is not asked: its solver may still be processing,
+        // but it is no longer in anyone's signal path, and the meter says
+        // nothing rather than quoting a bystander.
+        if self
+            .solver_asked
+            .is_none_or(|last| now().saturating_sub(last) >= 250)
+        {
+            self.solver_asked = Some(now());
+            let mut hardest: Option<(f32, f32)> = None;
+            let ids: Vec<(NodeId, bool)> = rack
+                .cards
+                .iter()
+                .map(|card| (card.id, rack.bypassed(card.id.0)))
+                .collect();
+            for (id, bypassed) in ids {
+                let ledger = (!bypassed).then(|| rack.solver_ledger(id)).flatten();
+                if let Some(meter) = self.timing_meters.get_mut(&id) {
+                    meter.solver = ledger;
+                }
+                if let Some(solved) = ledger {
+                    // The master wears the hardest solver among its cards:
+                    // the rack's solver story is its worst card's story,
+                    // and averaging across cards would hide the one that
+                    // is actually running.
+                    hardest = Some(match hardest {
+                        Some((mean, worst)) => (mean.max(solved.0), worst.max(solved.1)),
+                        None => solved,
+                    });
+                }
+            }
+            // Said only on the beat that asked: on the frames between, the
+            // header wears the answer the last asking gave rather than a
+            // gap where no asking happened.
+            self.ledger_solver = hardest;
+        }
+        self.ledger_ring = rack.output_fill();
         // The `IN` card wears a DSP bar as its own, fed by the head card's
         // incoming: the block's own clock says how long it spent delivering
         // the input before the first plugin saw a sample. The head is the
@@ -4179,13 +4245,24 @@ impl RackUi {
         master.stale = Some(stale);
         master.gaps = Some(gaps);
         master.graphed = rack.graphed();
+        // The graph's own worst of the last second, and the ring the
+        // device last drained: the master reads the whole chain's clock,
+        // and the chain's distance from silence is the master's number
+        // before it is any card's.
+        master.worst = rack.timings.graph_recent_worst();
+        master.ring = rack.output_fill();
+        // The kept answer, not the local: the tooltip opens whenever the
+        // pointer asks, and three quarters of frames are not the frame
+        // that asked.
+        master.solver = self.ledger_solver;
         // The UI loop's own health, on the same hover as the audio
         // ledger: the UI thread's CPU share, the pace its frames actually
         // arrived at, and the display-rate frames the load clock says
         // arrived late — the parts of a frame that live past every
         // in-process clock, met by the render line's "what we spent" with
-        // the loop's "what we missed".
-        master.gui_line = Some(self.ui_load.label().to_owned());
+        // the loop's "what we missed". The numbers as such: the tooltip
+        // lays this row out in the same fixed columns the header wears.
+        master.gui_line = Some(self.ui_load.ledger());
         master.tick(
             rack.timings.graph_average_sample(),
             dt,
@@ -4534,20 +4611,33 @@ impl RackUi {
             nice_common::history::buttons::Pair::toolbar([gx - 84.0, gy], Default::default());
         // Thread CPU includes editor callbacks outside this rack's render
         // callback, while its OS clock excludes idle/presentation sleeping.
-        let load_label = self.ui_load.label();
+        // The line is the ledger's own — UI loop, solver, and output ring,
+        // each field in a column reserved for its longest possible words —
+        // so the header's one live line stands still while its digits
+        // move: a number crossing into new digits moves only its own
+        // column, never the words reading beside it.
+        let mut line = ledger::ui_line(&self.ui_load.ledger());
+        if let Some(extra) = ledger::solver_line(self.ledger_solver) {
+            line.join(extra);
+        }
+        if let Some(extra) = ledger::ring_line(self.ledger_ring.map(|(fill, lowest, cushion)| {
+            (fill as f64 / cushion as f64, lowest as f64 / cushion as f64)
+        })) {
+            line.join(extra);
+        }
         let title_end =
             -w / 2.0 + 110.0 + ctx.text_width(&self.font, "NICE RACK", 28.0, 650.0) / 2.0;
         let tools_left = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
         let available = (tools_left - title_end - 24.0).max(0.0);
-        let label_width = ctx.text_width(&self.font, load_label, 14.0, 600.0).max(1.0);
+        let label_width = line.width(ctx, &self.font, 14.0, 600.0).max(1.0);
         let label_scale = (available / label_width).min(1.0);
         let load_x = (title_end + tools_left) / 2.0;
         if available > 0.0 {
-            ctx.text(
-                load_x,
-                gy,
+            line.draw(
+                ctx,
                 &self.font,
-                load_label,
+                load_x - label_width * label_scale / 2.0,
+                gy,
                 14.0 * label_scale,
                 600.0,
                 style::LIVE,
@@ -4557,7 +4647,7 @@ impl RackUi {
                 && self.overlay.is_none()
                 && hit(mouse, load_x, gy, label_width * label_scale / 2.0, 12.0)
             {
-                let lines = [
+                let mut lines = vec![
                     "UI CPU: this thread, including editor callbacks; 100% = one core.",
                     "0.5 s average; excludes sleeping, GPU and other threads.",
                     "fps: frames this window delivered per second, over the same 0.5 s.",
@@ -4566,13 +4656,37 @@ impl RackUi {
                     "the faster one. A healed stall goes dark; a slept frame is no",
                     "miss. Includes scheduling delays, not xruns.",
                 ];
+                if self.ledger_ring.is_some() {
+                    lines.extend([
+                        "ring: frames standing in the output queue as the device last",
+                        "came around, and the lowest that margin reached in the current",
+                        "window — both against the cushion the transport steers toward.",
+                        "A sagging low is a coming crack, heard here before the",
+                        "dropouts counter has a single one to report.",
+                    ]);
+                }
+                if self.ledger_solver.is_some() {
+                    lines.extend([
+                        "solver: the Face model's Newton passes per tick — the mean of",
+                        "about the last half second, and the worst tick held for two.",
+                        "A bend rides the mean up; a settled box rides it down.",
+                    ]);
+                }
                 let half = (w / 2.0 - 12.0).min(245.0);
                 let widest = lines
                     .iter()
                     .map(|line| ctx.text_width(&self.font, line, 11.0, 550.0))
                     .fold(1.0_f32, f32::max);
                 let tip_size = 11.0 * ((2.0 * half - 12.0) / widest).min(1.0);
-                ctx.rectangle(0.0, gy - 67.0, half, 56.0, style::BACKDROP, 0.9);
+                let top = gy - 31.0 - 16.0 * (lines.len() - 1) as f32;
+                ctx.rectangle(
+                    0.0,
+                    (top - 10.0 + gy - 11.0) / 2.0,
+                    half,
+                    (gy - 11.0 - (top - 10.0)) / 2.0,
+                    style::BACKDROP,
+                    0.9,
+                );
                 for (row, line) in lines.iter().enumerate() {
                     ctx.text(
                         0.0,

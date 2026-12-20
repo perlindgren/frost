@@ -37,6 +37,12 @@ impl ProcessingTime {
         (incoming, added)
     }
 }
+/// The window the recent worst block is measured over: long enough that a
+/// GUI frame cannot step over a stall, short enough that the number answers
+/// "what just happened" rather than "what has ever happened" — which is what
+/// the lifetime peak beside it in the ledger is already for.
+const RECENT_WINDOW: u64 = 1_000_000_000;
+
 #[derive(Default)]
 struct Slot {
     key: AtomicU64,
@@ -50,6 +56,12 @@ struct Slot {
     overruns: AtomicU64,
     maximum_ns: AtomicU64,
     maximum_budget: AtomicU64,
+    /// The worst block budget of the current window, and when the window
+    /// opened. A smoothed average hides a jitter that only visits some
+    /// blocks; this is the number that says how bad the worst block of the
+    /// last second really was.
+    recent: AtomicU64,
+    recent_since: AtomicU64,
 }
 pub struct ProcessingTimes {
     epoch: Instant,
@@ -78,6 +90,8 @@ impl ProcessingTimes {
             slot.overruns.store(0, Ordering::Relaxed);
             slot.maximum_ns.store(0, Ordering::Relaxed);
             slot.maximum_budget.store(0, Ordering::Relaxed);
+            slot.recent.store(0, Ordering::Relaxed);
+            slot.recent_since.store(0, Ordering::Relaxed);
             slot.key
                 .store(ids.get(index).map_or(0, |id| id.0), Ordering::Release);
             slot.version.fetch_add(1, Ordering::Release);
@@ -115,6 +129,25 @@ impl ProcessingTimes {
         );
         let peak = f64::from_bits(slot.maximum_budget.load(Ordering::Relaxed)).max(value.total());
         slot.maximum_budget.store(peak.to_bits(), Ordering::Relaxed);
+        // The window's worst: open a fresh window when the old one has aged
+        // out, and stand as the window's worst for as long as nothing worse
+        // arrives inside it. A card's blocks all land on the audio thread,
+        // so the pair of relaxed reads and writes below never races itself —
+        // only a reader can catch a window mid-turnover, and a worst one
+        // block too old or too new is exactly the slack this number keeps.
+        let stamp = end
+            .duration_since(self.epoch)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        let since = slot.recent_since.load(Ordering::Relaxed);
+        if since == 0 || stamp.saturating_sub(since) >= RECENT_WINDOW {
+            slot.recent
+                .store(value.total().to_bits(), Ordering::Relaxed);
+            slot.recent_since.store(stamp, Ordering::Relaxed);
+        } else if value.total() > f64::from_bits(slot.recent.load(Ordering::Relaxed)) {
+            slot.recent
+                .store(value.total().to_bits(), Ordering::Relaxed);
+        }
         slot.incoming
             .store(value.incoming.to_bits(), Ordering::Relaxed);
         slot.added.store(value.added.to_bits(), Ordering::Relaxed);
@@ -139,12 +172,7 @@ impl ProcessingTimes {
                 Ordering::Relaxed,
             );
         }
-        slot.updated.store(
-            end.duration_since(self.epoch)
-                .as_nanos()
-                .min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        slot.updated.store(stamp, Ordering::Relaxed);
         slot.version.fetch_add(1, Ordering::Release);
     }
     /// Every block contributes, even when no editor is open. Counts cover
@@ -198,6 +226,38 @@ impl ProcessingTimes {
 
     pub fn graph_average_sample(&self) -> Option<ProcessingTime> {
         self.read_sample(&self.graph, true)
+    }
+    /// The worst block of the last second, as a fraction of its deadline.
+    /// Where the smoothed average answers "what does this card cost", this
+    /// answers "what did its worst block lately cost" — the number a crack
+    /// in the audio is suspected to hide in. `None` on the same expiry as a
+    /// sample: while no timing is live, no window of it is honest either.
+    pub fn recent_worst(&self, id: NodeId) -> Option<f64> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| id.0 != 0 && slot.key.load(Ordering::Acquire) == id.0)?;
+        self.read_recent(slot)
+    }
+    /// See [`ProcessingTimes::recent_worst`], over the whole graph.
+    pub fn graph_recent_worst(&self) -> Option<f64> {
+        self.read_recent(&self.graph)
+    }
+    fn read_recent(&self, slot: &Slot) -> Option<f64> {
+        let version = slot.version.load(Ordering::Acquire);
+        if version & 1 != 0 {
+            return None;
+        }
+        let updated = slot.updated.load(Ordering::Relaxed);
+        let worst = f64::from_bits(slot.recent.load(Ordering::Relaxed));
+        fence(Ordering::Acquire);
+        if slot.version.load(Ordering::Relaxed) != version {
+            return None;
+        }
+        let now = self.epoch.elapsed().as_nanos();
+        (updated != 0
+            && now.saturating_sub(u128::from(updated)) < Duration::from_millis(250).as_nanos())
+        .then_some(worst)
     }
     pub(super) fn publish_graph(&self, duration: Duration, budget: f64, end: Instant) {
         self.publish(
@@ -291,6 +351,66 @@ mod tests {
         assert_eq!(times.graph_summary().unwrap().calls, 0);
         assert!(times.graph_sample().is_none());
     }
+    #[test]
+    fn the_recent_worst_keeps_the_last_second_and_forgets_the_one_before() {
+        let times = ProcessingTimes::new(1);
+        times.register(&[NodeId(1)]);
+        assert!(times.recent_worst(NodeId(1)).is_none());
+        times.publish(
+            0,
+            ProcessingTime {
+                incoming: 0.0,
+                added: 1.8,
+            },
+            Instant::now(),
+            Duration::from_micros(900),
+            0.0005,
+        );
+        times.publish(
+            0,
+            ProcessingTime {
+                incoming: 0.0,
+                added: 0.2,
+            },
+            Instant::now(),
+            Duration::from_micros(200),
+            0.001,
+        );
+        // Inside one window the bad block stays the window's worst, however
+        // quiet the blocks after it are — which is what the smoothed average
+        // cannot say and the crack-in-the-audio question needs said.
+        assert!((times.recent_worst(NodeId(1)).unwrap() - 1.8).abs() < 1e-9);
+        // A window past its second is restarted by the block that proves it.
+        // A test runs in microseconds, so the second itself is stood in for
+        // by moving the clock's epoch back past the window's age: with a
+        // stamp that old, the block that lands is the first of a new window
+        // rather than another quiet voice inside the loud one.
+        let aged = ProcessingTimes {
+            epoch: Instant::now() - Duration::from_secs(2),
+            slots: times.slots,
+            graph: times.graph,
+        };
+        aged.publish(
+            0,
+            ProcessingTime {
+                incoming: 0.0,
+                added: 0.3,
+            },
+            Instant::now(),
+            Duration::from_micros(300),
+            0.001,
+        );
+        assert!(
+            (aged.recent_worst(NodeId(1)).unwrap() - 0.3).abs() < 1e-9,
+            "the aged window belongs to the block that reopened it"
+        );
+        // The graph carries its own window, and it expires where a sample
+        // does: while no timing is live, no window of it is honest either.
+        assert!(aged.graph_recent_worst().is_none());
+        aged.publish_graph(Duration::from_micros(700), 0.0005, Instant::now());
+        assert!((aged.graph_recent_worst().unwrap() - 1.4).abs() < 1e-9);
+    }
+
     #[test]
     fn registrations_expiry_and_clipped_segments_keep_observations_honest() {
         let times = ProcessingTimes::new(2);

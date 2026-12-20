@@ -51,20 +51,12 @@ pub(super) struct UiLoad {
     /// between drawn frames — what the display actually got, whatever the
     /// refresh rate turned out to be.
     fps: Option<f64>,
-    /// The published triple the label last showed — fps to the tenth, the
-    /// late count, and the rate the misses are counted at, to the tenth of
-    /// a hertz — so relabelling happens when what the label says moves,
-    /// not on every drawn frame. The rate belongs in the triple because
-    /// the median law can prove a beat after the pace has already settled,
-    /// and a proven beat the label never admits is a header that lies.
-    shown: Option<((f64, u64), Option<u32>)>,
     /// Slots missed across the last full window of gaps — the same thirty
     /// frames the beat is read from, so a stall that heals goes dark in
     /// half a second instead of wearing its history forever.
     late: u64,
     /// Each windowed gap's own charge, so `late` can forget in step.
     charges: std::collections::VecDeque<u64>,
-    label: String,
 }
 impl Default for UiLoad {
     fn default() -> Self {
@@ -80,10 +72,8 @@ impl Default for UiLoad {
             rendering: true,
             percent: None,
             fps: None,
-            shown: None,
             late: 0,
             charges: std::collections::VecDeque::new(),
-            label: "UI CPU — · — fps · Late@? —".into(),
         }
     }
 }
@@ -108,7 +98,6 @@ impl UiLoad {
         let Some(cpu) = cpu else {
             self.baseline = None;
             self.percent = None;
-            self.relabel();
             return;
         };
         let previous = self.baseline.replace((now, cpu));
@@ -117,7 +106,6 @@ impl UiLoad {
             let work = cpu.checked_sub(used)?.as_secs_f64();
             (elapsed > 0.0).then(|| (100.0 * work / elapsed).clamp(0.0, 100.0))
         });
-        self.relabel();
     }
     pub(super) fn rendering(&mut self, visible: bool) {
         if self.rendering != visible {
@@ -218,10 +206,8 @@ impl UiLoad {
         self.last_frame = None;
         self.beats.clear();
         self.fps = None;
-        self.shown = None;
         self.late = 0;
         self.charges.clear();
-        self.relabel();
     }
     /// One drawn frame, at `now`: feeds both halves of the loop's public
     /// health — the pace the display actually got, and the misses against
@@ -267,49 +253,39 @@ impl UiLoad {
                     self.late -= self.charges.pop_front().unwrap_or(0);
                 }
             }
-            let rate = self
-                .effective_period()
-                .map(|period| (100.0 / period.as_secs_f64()).round() as u32);
-            let shown = (((self.fps.unwrap_or(0.0) * 10.0).round(), self.late), rate);
-            if self.shown.replace(shown) != Some(shown) {
-                self.relabel();
-            }
         }
     }
-    fn relabel(&mut self) {
-        let cpu = match self.percent {
-            Some(value) => format!("UI CPU {value:.1}%"),
-            None => "UI CPU —".into(),
-        };
-        let pace = match self.fps {
-            Some(fps) => format!("{fps:.1} fps"),
-            None => "— fps".into(),
-        };
-        // The `Late@` rate is the beat the misses are counted against —
-        // the queried refresh corrected down by the pace the frames mostly
-        // keep, so a display running at its ceiling while its query
-        // reports its floor is billed, and read, at its ceiling. The count
-        // beside it is the misses of the last full window: what the loop
-        // is losing now, not what it has ever lost.
-        self.label = match self
-            .effective_period()
-            .map(|period| 1.0_f64 / period.as_secs_f64())
-        {
-            Some(hz) => {
-                let hz = format!("{hz:.2}");
-                format!(
-                    "{cpu} · {pace} · Late@{} {}",
-                    hz.trim_end_matches('0').trim_end_matches('.'),
-                    self.late
-                )
-            }
-            None => format!("{cpu} · {pace} · Late@? —"),
-        };
-    }
 
-    pub(super) fn label(&self) -> &str {
-        &self.label
+    /// The loop's health as its numbers, not as one woven sentence: a line
+    /// that must stand still while its digits move is laid out by whoever
+    /// can measure each field on its own, and this is the ledger handed to
+    /// them. The `Late@` rate is the beat the misses are counted against —
+    /// the queried refresh corrected down by the pace the frames mostly
+    /// keep, so a display running at its ceiling while its query reports
+    /// its floor is billed, and read, at its ceiling. The count beside it
+    /// is the misses of the last full window: what the loop is losing now,
+    /// not what it has ever lost.
+    pub(super) fn ledger(&self) -> UiLedger {
+        UiLedger {
+            cpu: self.percent,
+            fps: self.fps,
+            late_rate: self
+                .effective_period()
+                .map(|period| 1.0_f64 / period.as_secs_f64()),
+            late: self.late,
+        }
     }
+}
+
+/// The UI loop's published four, as numbers a caller can lay out in fixed
+/// columns. `None` on the CPU and pace fields means the clock has not yet
+/// seen a window worth publishing, and the line says so with an em dash.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UiLedger {
+    pub cpu: Option<f64>,
+    pub fps: Option<f64>,
+    pub late_rate: Option<f64>,
+    pub late: u64,
 }
 
 #[cfg(test)]
@@ -370,7 +346,12 @@ mod tests {
             load.frame(now + period * i);
         }
         assert_eq!(load.late, 0);
-        assert!(load.label().contains("Late@60 0"), "{}", load.label());
+        let healed = load.ledger();
+        assert_eq!(
+            healed.late, 0,
+            "the healed stall is forgotten on the ledger"
+        );
+        assert!(healed.late_rate.is_some_and(|hz| (hz - 60.0).abs() < 0.1));
     }
     #[test]
     fn a_sleeping_loop_charges_one_hitch_not_the_length_of_its_sleep() {
@@ -401,14 +382,26 @@ mod tests {
         let period = load.frame_period.unwrap();
         load.frame(now);
         load.frame(now + period);
-        assert!(load.label().contains("60.0 fps"), "{}", load.label());
+        assert!(
+            load.ledger()
+                .fps
+                .is_some_and(|fps| (fps - 60.0).abs() < 0.5),
+            "{:?}",
+            load.ledger()
+        );
         // Half the display's slots missed, sustained: the pace is a 0.5 s
         // average, so it takes roughly that long of 30 fps frames before
-        // the label says 30 — one dragged frame alone never moves it far.
+        // the ledger says 30 — one dragged frame alone never moves it far.
         for i in 1..=120 {
             load.frame(now + period * (1 + i * 2));
         }
-        assert!(load.label().contains("30.0 fps"), "{}", load.label());
+        assert!(
+            load.ledger()
+                .fps
+                .is_some_and(|fps| (fps - 30.0).abs() < 0.5),
+            "{:?}",
+            load.ledger()
+        );
     }
     #[test]
     fn hidden_windows_do_not_accumulate_fake_misses_on_restore() {
@@ -459,14 +452,20 @@ mod refresh_tests {
         assert!(load.last_frame.is_none());
         load.frame(now + Duration::from_secs(1));
         assert_eq!(load.late, 0);
-        assert!(load.label().contains("Late@120 0"));
+        let reset = load.ledger();
+        assert_eq!(reset.late, 0);
+        assert!(reset.late_rate.is_some_and(|hz| (hz - 120.0).abs() < 0.1));
     }
     #[test]
     fn unchanged_rate_keeps_the_count_and_absent_query_leaves_the_frames_to_prove_the_beat() {
         let now = Instant::now();
         let mut load = UiLoad::default();
         load.set_refresh_rate(Some(59_940));
-        assert!(load.label().contains("Late@59.94"));
+        assert!(
+            load.ledger()
+                .late_rate
+                .is_some_and(|hz| (hz - 59.94).abs() < 0.01)
+        );
         load.frame(now);
         load.frame(now + load.frame_period.unwrap() * 2);
         assert_eq!(load.late, 1);
@@ -482,7 +481,13 @@ mod refresh_tests {
             }
             assert!(load.frame_period.is_none());
             assert_eq!(load.late, 0);
-            assert!(load.label().contains("Late@1 "), "{}", load.label());
+            assert!(
+                load.ledger()
+                    .late_rate
+                    .is_some_and(|hz| (hz - 1.0).abs() < 0.05),
+                "{:?}",
+                load.ledger()
+            );
         }
     }
     #[test]
@@ -506,11 +511,17 @@ mod refresh_tests {
         load.frame(now + beat * 12);
         assert_eq!(load.late, 1);
         // Proving a finer beat never resets the count: the beats proven
-        // finer stay billed, and the label names the rate the misses are
+        // finer stay billed, and the ledger names the rate the misses are
         // actually counted at.
         load.frame(now + beat * 13);
         assert_eq!(load.late, 1);
-        assert!(load.label().contains("Late@120"), "{}", load.label());
+        assert!(
+            load.ledger()
+                .late_rate
+                .is_some_and(|hz| (hz - 120.0).abs() < 1.0),
+            "{:?}",
+            load.ledger()
+        );
     }
     #[test]
     fn a_lone_burst_of_fast_gaps_is_noise_not_a_beat() {
@@ -536,7 +547,13 @@ mod refresh_tests {
         }
         assert_eq!(load.measured_beat(), Some(beat));
         assert_eq!(load.late, late);
-        assert!(load.label().contains("Late@117"), "{}", load.label());
+        assert!(
+            load.ledger()
+                .late_rate
+                .is_some_and(|hz| (hz - 117.65).abs() < 0.5),
+            "{:?}",
+            load.ledger()
+        );
     }
     #[test]
     fn a_display_that_really_slows_is_belled_within_a_window() {

@@ -1744,6 +1744,40 @@ impl Runtime {
             )
         })
     }
+    /// The output ring's margin between the chain and silence, as
+    /// `(frames, lowest lately, cushion)`: what stood readable in the ring
+    /// when the device last came around, the lowest that reading reached in
+    /// the transport's current window, and the standing cushion the
+    /// transport steers back toward — the denominator that makes the first
+    /// two mean the same thing at every buffer size. `None` where no such
+    /// ring is being watched: no transport open, or the graphed road, whose
+    /// chain answers the device directly and keeps no queue to run dry.
+    /// This is the number a crack in the audio is asked about first — a
+    /// smoothed DSP load can read idle while one late block in a thousand
+    /// drains this ring toward zero, and the dropouts counter only speaks
+    /// after the ring already did. The reading is the callback's own last
+    /// word, written in the same callback that bumps the transport's block
+    /// count: while the device is calling, it is current to one block, and
+    /// when the transport goes the `io` it is read from goes with it.
+    pub(crate) fn output_fill(&self) -> Option<(u64, u64, u64)> {
+        let io = self.io.as_ref()?;
+        if self.graph.is_some() {
+            return None;
+        }
+        // A callback that never had a monitor to ask has published no
+        // cushion, and a fill without its denominator is a frame count
+        // that means different things at different settings. Better the
+        // honest em dash.
+        let cushion = io.counters.out_cushion.load(Ordering::Acquire);
+        if cushion == 0 {
+            return None;
+        }
+        Some((
+            io.counters.out_fill.load(Ordering::Acquire),
+            io.counters.out_worst.load(Ordering::Acquire),
+            cushion,
+        ))
+    }
     /// Stand in for a rack whose chain came up. `Runtime::new` starts with the
     /// action that would bring the chain up, and [`Runtime::busy`] reads that as
     /// a chain still on its way — the one state in which the rack will not build
@@ -2514,6 +2548,28 @@ impl Runtime {
         if !self.busy() && self.persistence.due() {
             self.persist();
         }
+    }
+    /// Ask one card what its DSP solver has cost lately, as
+    /// `(steps per tick, worst tick)` in plain passes. A plugin that keeps a
+    /// solver answers it the way a nested rack publishes its widths: two
+    /// hidden parameters, [`crate::PUBLISHED_SOLVER_LOAD`] and
+    /// [`crate::PUBLISHED_SOLVER_PEAK`], named on the wire and read by the
+    /// one host that knows to ask. A card whose plugin carries no such
+    /// parameters answers `None` — the honest answer of a closed-form
+    /// circuit — and so does one that answers zero on both, because a
+    /// solver at rest and no solver at all say the same thing to a ledger:
+    /// nothing to show. The parameters travel normalized, the way every
+    /// CLAP value does, so the pass cap published beside the names is what
+    /// turns the wire's share back into the steps the solver actually paid.
+    pub(crate) fn solver_ledger(&mut self, id: NodeId) -> Option<(f32, f32)> {
+        let session = self.session.as_mut()?;
+        let load = session.parameter(id, crate::PUBLISHED_SOLVER_LOAD)?;
+        let peak = session.parameter(id, crate::PUBLISHED_SOLVER_PEAK)?;
+        let ledger = (
+            (load * crate::SOLVER_PASS_CAP) as f32,
+            (peak * crate::SOLVER_PASS_CAP) as f32,
+        );
+        (load > 0.0 || peak > 0.0).then_some(ledger)
     }
     /// Ask every rack inside this rack what its jacks are, and follow the answer.
     ///

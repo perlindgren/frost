@@ -456,13 +456,16 @@ are unchanged. No third-party sources or versions were changed.
 
 ### UI-thread load prototype
 
-The main-view header shows `UI CPU …% · Late@<Hz> …`:
+The main-view header shows `UI CPU …% · … fps · Late@<Hz> …`, and beside it
+`ring …% low …%` while a worker-path transport is running and `solver … avg ·
+… peak` while a hosted plugin answers the solver query:
 
 - **UI CPU** is cumulative user+kernel CPU time for the rack UI thread divided
   by elapsed wall time, sampled twice per second. 100% means one core. Waiting
   for events/presentation does not count as CPU work. The reading includes Rack
   maintenance and third-party plugin callbacks on that thread, not just drawing.
   Plugin worker threads, separate editor threads and GPU work are excluded.
+- **fps** is the pace the window actually delivered, over the same half second.
 - **Late@<Hz>** estimates missed display-rate slots between Rack process
   callbacks. Winit supplies the current monitor's refresh rate in millihertz;
   exclusive fullscreen uses its selected video mode. The reference is checked
@@ -477,6 +480,22 @@ The main-view header shows `UI CPU …% · Late@<Hz> …`:
   GPU waits, scheduling and foreign callbacks can all increase it; it does not
   identify an individual plugin or prove a CPU overload. It neither changes
   redraw scheduling nor introduces an FPS limiter.
+- **ring** is the output queue at the end of the DSP chain: frames standing in
+  it when the device last came around, and the lowest that margin reached in
+  the transport's current window, both read as a share of the cushion the
+  transport steers toward. A smoothed DSP load can sit idle while one late
+  block in a thousand drains this ring toward silence; the low number sees the
+  drain before the dropout counters have one to report. The graphed road runs
+  the chain inside the device's callback and keeps no such queue, so there the
+  field is absent rather than zero.
+- **solver** is what a hosted plugin's solver costs, asked by name from two
+  hidden parameters (Nice Dist's Face model publishes them): Newton steps per
+  tick, smoothed, and the worst tick lately. A card that carries no solver
+  answers nothing, and the field is left off the line.
+
+Every field sits in a column reserved for the longest content it can ever
+wear, so the numbers move and the words beside them stand still; a field whose
+real words outgrow the sample widens only its own column, once.
 
 Hover the readout for its meaning. Compare readings with editor windows open,
 closed and minimized to help locate unwanted GUI activity. Rack need not dispatch

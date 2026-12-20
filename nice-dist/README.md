@@ -365,6 +365,17 @@ readings and the limits are laid out in
 linear response, and it is allocation-free and within the audio-rate solve
 budget like its siblings.
 
+Because this is the one model here that solves rather than evaluates, it also
+says what the solving costs: two hidden, non-automatable parameters, `Solver
+load` (Newton steps per tick, smoothed over about half a second) and `Solver
+peak` (the worst tick, held two seconds after it was paid), both normalized
+against the solver's own 32-step cap. They are telemetry, not controls — no
+lane, no panel control, and re-stated by the next audio block — and they
+travel the way a nested rack's published widths do, so a host that knows the
+names can read them with an ordinary parameter query. Nice Rack does exactly
+that, and wears the answer on its header load line; every other model here
+answers zero, which is that line's cue to keep quiet.
+
 ### Fizz Tune fuzz model
 
 Fizz Tune is inspired by the first fuzz ever sold, a three-germanium 1.5 V

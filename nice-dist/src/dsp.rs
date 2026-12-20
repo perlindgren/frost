@@ -11,6 +11,10 @@ mod fz1;
 #[path = "dsp/muff.rs"]
 mod muff;
 use crate::controls::{Build, Pad, Variant};
+/// The Face solver's step cap, stated at the door: the plugin publishes its
+/// solver numbers normalized against it, and a host that reads them must
+/// multiply by the same cap the solver itself enforces.
+pub use face::MAX_PASSES;
 use nice_common::oversample::{Oversampling, Resampler, TAPS, fir};
 const CONTACT: f64 = 0.1;
 const IS: f64 = 2.52e-9; // nominal silicon pair, not a measured pedal fit
@@ -504,6 +508,29 @@ impl Circuit {
             Self::Fz1(circuit) => circuit.tick(x),
         }
     }
+    /// What this circuit's solver cost since the last report, or nothing.
+    /// The Face is the only model here that solves: every other circuit is
+    /// closed form, and a solver ledger for a circuit that owns no solver
+    /// would be a number invented rather than one measured.
+    fn take_solves(&mut self) -> Option<(u64, u64, u32)> {
+        match self {
+            Self::Face(circuit) => Some(circuit.take_solves()),
+            _ => None,
+        }
+    }
+}
+
+/// What the Face solver has cost lately, kept between the circuit's windows
+/// and the plugin's publications. The mean is time-weighted over about half
+/// a second, so it settles like the meters it is read beside and one loud
+/// block cannot swing it alone; the worst holds a tick's cost for two
+/// seconds after it was paid, which is long enough for a rack asking once a
+/// second to always hear about it and short enough to be news again after.
+#[derive(Default)]
+struct SolverWatch {
+    mean: f32,
+    worst: f32,
+    held: f32,
 }
 
 pub struct Dist {
@@ -520,6 +547,7 @@ pub struct Dist {
     build: Build,
     requested_build: Build,
     circuit: Circuit,
+    solver: SolverWatch,
     resampler: Resampler,
     taps: [f64; TAPS],
     fade: f64,
@@ -552,6 +580,7 @@ impl Dist {
             build,
             requested_build: build,
             circuit: Circuit::new(rate * mode.factor() as f64, values, variant, pad, build),
+            solver: SolverWatch::default(),
             resampler: Resampler::new(),
             taps: fir(mode),
             fade: 1.0,
@@ -613,6 +642,9 @@ impl Dist {
                     self.pad,
                     self.build,
                 );
+                // A new box is a new solver: its ledger starts at its own
+                // first tick, not at the last one the previous model paid.
+                self.solver = SolverWatch::default();
                 self.resampler = Resampler::new();
                 self.taps = fir(self.mode);
                 self.off_delay = [0.0; 32];
@@ -659,6 +691,29 @@ impl Dist {
         };
         self.cursor = (self.cursor + 1) % 32;
         (y * self.fade) as f32
+    }
+    /// What the Face solver has cost lately: Newton steps per tick, smoothed
+    /// over about half a second, and the worst single tick held for about
+    /// two seconds after it was paid. The circuit reports short windows and
+    /// this drains them block by block, weighting each by the `output_samples`
+    /// of audio it covers — a settled box reads near one step a tick, and a
+    /// bend that keeps the solution running reads as the climb a rack shows
+    /// beside its audio budget. A circuit without a solver reports nothing,
+    /// because there is no solver to measure.
+    pub fn take_solver(&mut self, output_samples: usize) -> Option<(f32, f32)> {
+        let (ticks, passes, worst) = self.circuit.take_solves()?;
+        let seconds = (output_samples as f64 / self.rate).max(0.0) as f32;
+        if ticks > 0 {
+            let block_mean = (passes as f64 / ticks as f64) as f32;
+            self.solver.mean += (block_mean - self.solver.mean) * (1.0 - (-seconds / 0.5).exp());
+        }
+        self.solver.held += seconds;
+        let worst = worst as f32;
+        if worst >= self.solver.worst || self.solver.held > 2.0 {
+            self.solver.worst = worst;
+            self.solver.held = 0.0;
+        }
+        Some((self.solver.mean, self.solver.worst))
     }
 }
 
@@ -1079,5 +1134,47 @@ mod signal_tests {
             &[750.0],
         );
         assert!(muted[0] < low[0] * 0.0001, "{muted:?}");
+    }
+
+    #[test]
+    fn the_solver_ledger_belongs_to_the_face_alone() {
+        let c = Controls {
+            drive: 0.7,
+            tone: 0.3,
+            level: 0.8,
+        };
+        let mut face = Dist::new(
+            48_000.0,
+            &c,
+            Variant::Face,
+            Oversampling::Off,
+            Pad::Guitar,
+            Build::Germanium,
+        );
+        let mut clone = Dist::new(
+            48_000.0,
+            &c,
+            Variant::Clone,
+            Oversampling::Off,
+            Pad::Guitar,
+            Build::Germanium,
+        );
+        // The Face owns a ledger before it has solved anything; the Clone
+        // owns no ledger at all, and is silent rather than zero.
+        assert_eq!(face.take_solver(64), Some((0.0, 0.0)));
+        assert_eq!(clone.take_solver(64), None);
+        for i in 0..512 {
+            let x = 0.5 * (i as f32 * 0.01).sin();
+            face.process(x);
+            clone.process(x);
+        }
+        let (mean, worst) = face.take_solver(512).unwrap();
+        assert!(mean > 0.0, "the Face solver paid steps while audio ran");
+        assert!(worst >= mean, "the worst tick at least ties the mean");
+        assert!(
+            worst <= crate::dsp::MAX_PASSES as f32,
+            "nothing outruns the cap"
+        );
+        assert_eq!(clone.take_solver(512), None, "the Clone owns no solver");
     }
 }

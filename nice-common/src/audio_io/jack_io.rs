@@ -55,6 +55,8 @@ impl jack::ProcessHandler for Handler {
                 self.counter
                     .dropouts
                     .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                self.counter
+                    .note_output_fill(monitor.fill(), monitor.cushion());
             }
             Body::Graphed(pull) => {
                 let mut right: Option<&mut [f32]> = match &mut self.right {

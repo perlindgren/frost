@@ -52,6 +52,46 @@ pub struct Counters {
     /// is the worker path's word for a listener left with nothing; this is
     /// the same misfortune arriving from the input side, one clock short.
     pub gaps: AtomicU64,
+    /// Frames standing in the output ring when the device last came around,
+    /// and the lowest that reading reached within the current window of
+    /// callbacks. The counts are raw frames; [`Self::out_cushion`] is the
+    /// share they are read against. A smoothed DSP load can sit at fifty
+    /// percent while one block in a thousand misses its deadline and drains
+    /// this ring toward zero — these are the numbers that see the drain
+    /// coming before the dropouts counter has anything to report.
+    pub out_fill: AtomicU64,
+    pub out_worst: AtomicU64,
+    /// The callback index the window of `out_worst` opened at, counted on
+    /// [`Self::output`]: the window is a length of transport, not of wall
+    /// time, so it means the same thing on every driver.
+    pub out_worst_at: AtomicU64,
+    /// The monitor's standing cushion in frames — what a healthy fill sits
+    /// at — published by the first callback that had a monitor to ask.
+    /// Zero says no worker-path monitor ever ran, and a reader that has no
+    /// cushion has no ratio to show either.
+    pub out_cushion: AtomicU64,
+}
+
+impl Counters {
+    /// One callback's report on the output ring it is about to drain. The
+    /// window is 256 callbacks wide — at any driver's ordinary period that
+    /// is well under a second to a few — and reopens on the first block
+    /// after it ages out, so a healed stall stops being quoted. Every call
+    /// here is a handful of relaxed atomics on the callback's own thread.
+    pub fn note_output_fill(&self, fill: usize, cushion: usize) {
+        self.out_fill.store(fill as u64, Ordering::Relaxed);
+        if self.out_cushion.load(Ordering::Relaxed) == 0 {
+            self.out_cushion.store(cushion as u64, Ordering::Relaxed);
+        }
+        const WINDOW: u64 = 256;
+        let block = self.output.load(Ordering::Relaxed);
+        let since = self.out_worst_at.load(Ordering::Relaxed);
+        let reopened = since == 0 || block.saturating_sub(since) >= WINDOW;
+        if reopened || (fill as u64) <= self.out_worst.load(Ordering::Relaxed) {
+            self.out_worst.store(fill as u64, Ordering::Relaxed);
+            self.out_worst_at.store(block.max(1), Ordering::Relaxed);
+        }
+    }
 }
 /// A chain the transport runs itself. A worker-path rack processes on a
 /// thread of its own and meets the device through rings; a graphed rack
@@ -647,6 +687,7 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
                         counter
                             .dropouts
                             .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                        counter.note_output_fill(monitor.fill(), monitor.cushion());
                     }
                     // The graphed chain runs on this thread, at this
                     // callback's deadline, in spans the scratch can hold —
@@ -817,6 +858,8 @@ impl crate::asio_io::Pump for Driver {
                 self.counters
                     .dropouts
                     .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                self.counters
+                    .note_output_fill(monitor.fill(), monitor.cushion());
             }
             // The graphed chain on the driver's own thread: this call and
             // `input` above are the same `bufferSwitch`, so a block pushed in
@@ -1270,6 +1313,50 @@ mod tests {
             capture,
         )
     }
+    /// The ledger's own eyes on the output ring: the fill the device last
+    /// found, the lowest of the current window, and the cushion they are
+    /// read against. A watch nobody has written to says so with a zero
+    /// cushion, which is a reader's cue to say nothing rather than quote a
+    /// ratio off a denominator that never existed.
+    #[test]
+    fn the_ring_watch_keeps_the_lowest_fill_of_its_window() {
+        let counters = Counters::default();
+        assert_eq!(counters.out_cushion.load(Ordering::Relaxed), 0);
+        counters.output.store(10, Ordering::Relaxed);
+        counters.note_output_fill(200, 256);
+        assert_eq!(counters.out_cushion.load(Ordering::Relaxed), 256);
+        assert_eq!(counters.out_fill.load(Ordering::Relaxed), 200);
+        assert_eq!(counters.out_worst.load(Ordering::Relaxed), 200);
+        // A sag inside the window is the window's news: the current fill
+        // moves on, the low stays where the ring actually came closest to
+        // silence.
+        counters.output.store(11, Ordering::Relaxed);
+        counters.note_output_fill(120, 256);
+        assert_eq!(counters.out_worst.load(Ordering::Relaxed), 120);
+        counters.output.store(12, Ordering::Relaxed);
+        counters.note_output_fill(240, 256);
+        assert_eq!(counters.out_fill.load(Ordering::Relaxed), 240);
+        assert_eq!(
+            counters.out_worst.load(Ordering::Relaxed),
+            120,
+            "a recovered fill does not forgive the window it sagged in"
+        );
+        // The window ages on transport, not on the wall: once it has held
+        // its callbacks, the block that proves it ages the fill back into
+        // the lead, so a healed drain stops being quoted.
+        counters.output.store(12 + 256, Ordering::Relaxed);
+        counters.note_output_fill(240, 256);
+        assert_eq!(
+            counters.out_worst.load(Ordering::Relaxed),
+            240,
+            "the aged window belongs to the callback that reopened it"
+        );
+        // And the cushion is said once: a later callback with a different
+        // idea of it does not move the denominator under the readings.
+        counters.note_output_fill(240, 512);
+        assert_eq!(counters.out_cushion.load(Ordering::Relaxed), 256);
+    }
+
     #[test]
     fn a_backlog_past_the_limit_keeps_only_the_freshest_frames() {
         let (mut io, mut capture) = endpoints(100, 10);

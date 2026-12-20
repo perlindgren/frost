@@ -19,6 +19,7 @@ use nice_common::meter::block_stats;
 use nice_common::meter::feed::MeterCells;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
+use nice_plug::params::InternalParamMut;
 use std::num::NonZeroU32;
 use std::sync::{
     Arc,
@@ -150,6 +151,19 @@ pub struct DistParams {
     pub pad: IntParam,
     #[id = "build"]
     pub build: IntParam,
+    /// The Face solver's two hidden numbers, published for a host that knows
+    /// to ask: Newton steps per tick smoothed over about half a second, and
+    /// the worst single tick held for about two, both normalized against the
+    /// solver's own pass cap so the wire answers in the 0..1 every CLAP value
+    /// keeps. They travel exactly as a nested rack's published widths do —
+    /// hidden, non-automatable, named on the wire — and Nice Rack's ledger is
+    /// the ear that asks (`PUBLISHED_SOLVER_LOAD` there). Saved and restored
+    /// like any parameter, and re-said by the very next audio block.
+    #[id = "solver_load"]
+    pub solver_load: FloatParam,
+    /// See [`DistParams::solver_load`].
+    #[id = "solver_peak"]
+    pub solver_peak: FloatParam,
 
     /// The slot this panel last saved into or loaded from — the name the
     /// title line shows. Not a parameter no host turns: it is the plugin's
@@ -210,6 +224,26 @@ impl Default for DistParams {
             .with_string_to_value(Arc::new(|text| {
                 controls::Variant::parse_label(text).map(|mode| mode.index())
             }))
+            .non_automatable(),
+            solver_load: FloatParam::new(
+                "Solver load",
+                0.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: dsp::MAX_PASSES as f32,
+                },
+            )
+            .hide()
+            .non_automatable(),
+            solver_peak: FloatParam::new(
+                "Solver peak",
+                0.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: dsp::MAX_PASSES as f32,
+                },
+            )
+            .hide()
             .non_automatable(),
             current_preset: std::sync::RwLock::new(None),
         }
@@ -436,7 +470,33 @@ impl Plugin for DistPlugin {
         self.shared
             .meters
             .publish(count, input_energy, input_peak, output_energy, output_peak);
+        // What the Face solver costs travels the way a nested rack's widths
+        // do: two hidden numbers, asked by name by the one host that reads
+        // them. A circuit with no solver says zero, which is that host's cue
+        // to say nothing at all.
+        let (load, peak) = self.effect.take_solver(count).unwrap_or((0.0, 0.0));
+        self.publish_solver(load, peak);
         ProcessStatus::Normal
+    }
+}
+
+impl DistPlugin {
+    /// Say the solver's two numbers out loud on the wire. The crate denies
+    /// `unsafe` because nothing else in it should need any; this is the one
+    /// place that does, and it says so at the door.
+    #[allow(unsafe_code)] // SAFETY: stated at each write below.
+    fn publish_solver(&self, load: f32, peak: f32) {
+        // SAFETY: the same plain-value write nice-plug's own wrapper makes,
+        // to two parameters this plugin made and owns — hidden and
+        // non-automatable, so neither has a lane or a host control, and the
+        // audio thread that writes them here is the only writer their values
+        // have. A host ignoring the flags could race a number the next block
+        // re-states anyway; both values sit inside their declared 0..cap
+        // range by construction, the solver cannot pay more steps than its
+        // cap, and the mean of capped costs cannot outrun the cap either.
+        unsafe { self.params.solver_load._internal_set_plain_value(load) };
+        // SAFETY: as above.
+        unsafe { self.params.solver_peak._internal_set_plain_value(peak) };
     }
 }
 
@@ -482,9 +542,30 @@ mod parameter_tests {
                 "level",
                 "oversampling",
                 "pad",
+                "solver_load",
+                "solver_peak",
                 "tone",
                 "variant"
             ]
+        );
+    }
+
+    #[test]
+    fn the_solver_publishes_two_hidden_numbers_on_the_wire() {
+        use nice_plug::prelude::{Param, ParamFlags};
+        let params = DistParams::default();
+        assert_eq!(params.solver_load.name(), "Solver load");
+        assert_eq!(params.solver_peak.name(), "Solver peak");
+        for param in [&params.solver_load, &params.solver_peak] {
+            assert!(param.flags().contains(ParamFlags::HIDDEN));
+            assert!(param.flags().contains(ParamFlags::NON_AUTOMATABLE));
+        }
+        // The wire's answer is the solver's cost as a share of its own pass
+        // cap — the contract Nice Rack's ledger reads by the same number.
+        assert_eq!(params.solver_load.preview_normalized(16.0), 0.5);
+        assert_eq!(
+            params.solver_peak.preview_plain(0.25),
+            dsp::MAX_PASSES as f32 / 4.0
         );
     }
 

@@ -204,6 +204,15 @@ pub(super) struct Face {
     shared: f64,
     emitter: f64,
     collector: f64,
+    // The solver's own ledger, kept per tick since the last report: how
+    // many ticks were solved, how many Newton steps they paid in total,
+    // and the worst single tick among them. A settled tick pays one step
+    // and a rest pays none, so the mean reads near its floor while the
+    // box plays steadily and climbs while a bend keeps the solution
+    // running; the worst says what one stubborn tick can cost.
+    solves: u64,
+    passes: u64,
+    worst: u32,
 }
 
 impl Face {
@@ -248,6 +257,9 @@ impl Face {
             shared: 0.7,
             emitter: 0.5,
             collector: 4.5,
+            solves: 0,
+            passes: 0,
+            worst: 0,
         };
         this.tune(controls);
         // The box arrives already powered: with the capacitors open-circuit
@@ -377,7 +389,10 @@ impl Face {
         };
 
         let mut u = [self.base, self.shared, self.emitter, self.collector];
-        newton(&context, &mut u);
+        let steps = newton(&context, &mut u);
+        self.solves += 1;
+        self.passes += u64::from(steps);
+        self.worst = self.worst.max(steps);
 
         // Commit the companions against the settled nodes, then read the
         // wiper through the same closed forms the pass used.
@@ -397,6 +412,19 @@ impl Face {
         self.emitter = u[2];
         self.collector = u[3];
         signal
+    }
+
+    /// What the solver cost since the last report: the ticks it was asked
+    /// to settle, the Newton steps those ticks paid in total, and the
+    /// worst single tick among them. Reporting spends the window — the
+    /// numbers are meant to say what the solver did lately, so the watch
+    /// that publishes them keeps windows, not a lifetime.
+    pub(super) fn take_solves(&mut self) -> (u64, u64, u32) {
+        (
+            std::mem::take(&mut self.solves),
+            std::mem::take(&mut self.passes),
+            std::mem::take(&mut self.worst),
+        )
     }
 }
 
@@ -487,12 +515,21 @@ impl Context {
     }
 }
 
+/// The cap on Newton steps one tick may spend: a damped pass that has not
+/// settled by now is not settling this block, and the previous solution
+/// stands as it always has. Also the denominator of the published solver
+/// numbers — a rack reading them multiplies a normalized share back by
+/// this, so the two must travel together.
+pub const MAX_PASSES: u32 = 32;
+
 /// The damped Newton pass shared by the sample loop and the power-up solve:
 /// no node may move further than half a volt at once, and any step that
 /// grows the worst residual is halved until it doesn't or a step outgrows
 /// its welcome — at which point the previous solution is what stands, finite
-/// thanks to the exponentials' clamp.
-fn newton(context: &Context, u: &mut [f64; 4]) {
+/// thanks to the exponentials' clamp. It answers the number of steps it
+/// actually paid: the sample loop counts what its solver costs, and a rest
+/// at a settled point is honestly zero.
+fn newton(context: &Context, u: &mut [f64; 4]) -> u32 {
     let mut f = [0.0; 4];
     let mut residual = context.nodes(*u, &mut f);
     // The picoampere threshold below which a mismatch is a round-off
@@ -507,16 +544,16 @@ fn newton(context: &Context, u: &mut [f64; 4]) {
     // a driven sample pays what it always paid — and a tick at perfect
     // rest, residual exactly nil, pays nothing at all.
     if residual == 0.0 {
-        return;
+        return 0;
     }
-    for pass in 0..32 {
+    for pass in 0..MAX_PASSES {
         if pass > 0 && residual < 1e-12 {
-            break;
+            return pass;
         }
         let mut j = [[0.0; 4]; 4];
         context.jacobian(*u, &mut j);
         let Some(step) = solve4(&mut j, [-f[0], -f[1], -f[2], -f[3]]) else {
-            break;
+            return pass + 1;
         };
         let mut gain = (0.5 / step.iter().map(|s| s.abs()).fold(1e-9, f64::max)).min(1.0);
         let mut trial = *u;
@@ -536,12 +573,13 @@ fn newton(context: &Context, u: &mut [f64; 4]) {
             improved = context.nodes(trial, &mut best);
         }
         if improved > residual {
-            break;
+            return pass + 1;
         }
         *u = trial;
         f = best;
         residual = improved;
     }
+    MAX_PASSES
 }
 
 /// A 4×4 linear solve by Gauss-Jordan with partial pivoting; `None` on a
@@ -627,6 +665,39 @@ mod tests {
         }
         let magnitude = |slot: usize| re[slot].hypot(im[slot]);
         (magnitude(1) / magnitude(0), magnitude(2) / magnitude(0))
+    }
+
+    #[test]
+    fn the_solver_says_what_each_tick_cost_and_spends_what_it_said() {
+        let mut face = Face::with_build(48_000.0, [0.7, 0.3, 0.8], Build::GERMANIUM, Pad::Guitar);
+        // Nothing has been solved yet, and the ledger is honest about that.
+        assert_eq!(face.take_solves(), (0, 0, 0));
+        // A jump across the box is the tick a bend pays. No single Newton
+        // step may move a node half a volt, and the input node alone leaps
+        // further than that here, so one step cannot be the whole bill.
+        face.tick(2.5);
+        let (ticks, steps, worst) = face.take_solves();
+        assert_eq!(ticks, 1, "one tick, one report");
+        assert!(steps >= 2, "the jump crossed the step limit: {steps} steps");
+        assert_eq!(
+            u64::from(worst),
+            steps,
+            "the only tick is also the worst of them"
+        );
+        // Reporting spends the window: the numbers answer "lately", and the
+        // same window is never quoted twice.
+        assert_eq!(face.take_solves(), (0, 0, 0));
+        // And nothing reports louder than the cap the loop itself enforces.
+        for _ in 0..64 {
+            face.tick(0.0);
+        }
+        let (ticks, steps, worst) = face.take_solves();
+        assert_eq!(ticks, 64);
+        assert!(worst <= MAX_PASSES, "the worst tick stayed inside the cap");
+        assert!(
+            steps >= u64::from(worst),
+            "the total carries its worst tick"
+        );
     }
 
     #[test]
