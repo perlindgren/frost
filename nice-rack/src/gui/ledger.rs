@@ -136,7 +136,7 @@ pub(super) fn solver_line(solver: Option<(f32, f32)>) -> Option<Slots> {
     let mut line = Slots::default();
     line.text(" · solver ");
     line.field("99.99 avg · ", format!("{mean:.2} avg · "));
-    line.field("99 peak", format!("{worst:.0} peak"));
+    line.field("999 peak", format!("{worst:.0} peak"));
     Some(line)
 }
 

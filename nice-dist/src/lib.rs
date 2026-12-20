@@ -562,7 +562,12 @@ mod parameter_tests {
         }
         // The wire's answer is the solver's cost as a share of its own pass
         // cap — the contract Nice Rack's ledger reads by the same number.
-        assert_eq!(params.solver_load.preview_normalized(16.0), 0.5);
+        assert_eq!(
+            params
+                .solver_load
+                .preview_normalized(dsp::MAX_PASSES as f32 / 2.0),
+            0.5
+        );
         assert_eq!(
             params.solver_peak.preview_plain(0.25),
             dsp::MAX_PASSES as f32 / 4.0

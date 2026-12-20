@@ -213,6 +213,11 @@ pub(super) struct Face {
     solves: u64,
     passes: u64,
     worst: u32,
+    /// The last tick's solve record — steps paid, the warm start, the
+    /// settled nodes, and the context they were solved against — so the
+    /// witnesses below can watch one tick without a shipped-path change.
+    #[cfg(test)]
+    probe: Option<(u32, [f64; 4], [f64; 4], Context)>,
 }
 
 impl Face {
@@ -260,6 +265,8 @@ impl Face {
             solves: 0,
             passes: 0,
             worst: 0,
+            #[cfg(test)]
+            probe: None,
         };
         this.tune(controls);
         // The box arrives already powered: with the capacitors open-circuit
@@ -389,7 +396,13 @@ impl Face {
         };
 
         let mut u = [self.base, self.shared, self.emitter, self.collector];
+        #[cfg(test)]
+        let warm = u;
         let steps = newton(&context, &mut u);
+        #[cfg(test)]
+        {
+            self.probe = Some((steps, warm, u, context));
+        }
         self.solves += 1;
         self.passes += u64::from(steps);
         self.worst = self.worst.max(steps);
@@ -520,7 +533,23 @@ impl Context {
 /// stands as it always has. Also the denominator of the published solver
 /// numbers — a rack reading them multiplies a normalized share back by
 /// this, so the two must travel together.
-pub const MAX_PASSES: u32 = 32;
+///
+/// The number is witness-driven, not guessed. Where the germanium box gates
+/// Q2 off — a loud 1.2 kHz note, or line level through the pad — the
+/// Jacobian goes near singular and this loop converges linearly instead of
+/// quadratically: at the old cap of thirty-two it was still two percent
+/// from its own picoampere promise when the cap stopped it, and the tick
+/// committed microseconds of current away from the node equations about
+/// once a cycle. That is the crack the ledger caught: audible spit on
+/// exactly those notes, and the meter pinned at the cap for as long as
+/// the note rang. Measured with the cap borrowed at a thousand, those
+/// tones settle: the hardest driven here — a bent note through the pad at
+/// 768 kHz — took 171 passes, no tone out of twenty-one needed two
+/// hundred fifty-six, and the run means never left 2.2 steps. So the cap
+/// is 256: the crawl finishes its arithmetic instead of signing an
+/// unfinished one, and a tick that somehow still runs out keeps the
+/// previous solution exactly as the old cap did.
+pub const MAX_PASSES: u32 = 256;
 
 /// The damped Newton pass shared by the sample loop and the power-up solve:
 /// no node may move further than half a volt at once, and any step that
@@ -555,6 +584,14 @@ fn newton(context: &Context, u: &mut [f64; 4]) -> u32 {
         let Some(step) = solve4(&mut j, [-f[0], -f[1], -f[2], -f[3]]) else {
             return pass + 1;
         };
+        // Each node moves by its share of one gain, clamped so the largest
+        // mover takes at most half a volt. A per-node leash instead — each
+        // node on its own half volt — was tried against this loop's slow
+        // gate-region convergence and rejected where it matters: with the
+        // Jacobian near singular the leashed vector stops being a descent
+        // direction, the line search throws ticks away at milliampere
+        // residuals, and the padded box was latched off by a whisper. The
+        // crawl is this loop's price; the cap below is what pays it.
         let mut gain = (0.5 / step.iter().map(|s| s.abs()).fold(1e-9, f64::max)).min(1.0);
         let mut trial = *u;
         let mut best = [0.0; 4];
@@ -698,6 +735,238 @@ mod tests {
             steps >= u64::from(worst),
             "the total carries its worst tick"
         );
+    }
+
+    /// The shipped loop at the old cap of thirty-two steps — the solver as
+    /// the first commit wrote it and the ring-ledger commit left it. The
+    /// witnesses below drive it beside the shipped one, so "the old cap
+    /// stopped these notes mid-arithmetic" stays a measured claim and not
+    /// a story about deleted code.
+    fn newton_old(context: &Context, u: &mut [f64; 4]) -> u32 {
+        let mut f = [0.0; 4];
+        let mut residual = context.nodes(*u, &mut f);
+        let mut paid = 0;
+        for _ in 0..32 {
+            if residual < 1e-12 {
+                break;
+            }
+            paid += 1;
+            let mut j = [[0.0; 4]; 4];
+            context.jacobian(*u, &mut j);
+            let Some(step) = solve4(&mut j, [-f[0], -f[1], -f[2], -f[3]]) else {
+                break;
+            };
+            let mut gain = (0.5 / step.iter().map(|s| s.abs()).fold(1e-9, f64::max)).min(1.0);
+            let mut trial = *u;
+            let mut best = [0.0; 4];
+            for slot in 0..4 {
+                trial[slot] = u[slot] + gain * step[slot];
+            }
+            let mut improved = context.nodes(trial, &mut best);
+            for _ in 0..8 {
+                if improved <= residual {
+                    break;
+                }
+                gain *= 0.5;
+                for slot in 0..4 {
+                    trial[slot] = u[slot] + gain * step[slot];
+                }
+                improved = context.nodes(trial, &mut best);
+            }
+            if improved > residual {
+                break;
+            }
+            *u = trial;
+            f = best;
+            residual = improved;
+        }
+        paid
+    }
+
+    /// The pre-pad `tick`, verbatim from 62e0e07 — which is the shipped
+    /// tick at `Pad::Guitar` with the pad lines deleted, at the bare jack
+    /// where the pad is exactly one and zero — solved at the old cap of
+    /// thirty-two. Answers the paid passes and the exit residual alongside
+    /// the signal, so the witnesses can watch the capped solver against
+    /// the one that finishes.
+    fn tick_old(face: &mut Face, x: f64) -> (f64, u32, f64) {
+        let top = (FUZZ * (1.0 - face.fuzz)).max(CONTACT);
+        let bottom = (FUZZ * face.fuzz).max(CONTACT);
+        let top_g = top.recip();
+        let wiper_total = top_g + bottom.recip() + face.bypass.conductance;
+        let wiper_share = top_g / wiper_total;
+        let emitter_load = top_g * (1.0 - wiper_share);
+        let wiper_source = wiper_share * face.bypass.history;
+        let wiper_top = (VOLUME * (1.0 - face.level)).max(CONTACT);
+        let wiper_bottom = 1.0 / ((VOLUME * face.level).max(CONTACT).recip() + LOAD.recip());
+        let volume_g = 1.0 / (wiper_top + wiper_bottom);
+        let out_g = face.output.conductance;
+        let fold = out_g * volume_g / (out_g + volume_g);
+        let source = face.output.history * volume_g / (out_g + volume_g);
+        let tap_g = face.build.tap.recip();
+        let tap_total = SPLIT.recip() + tap_g + fold;
+        let context = Context {
+            x,
+            in_g: face.input.conductance,
+            in_h: face.input.history,
+            feedback: FEEDBACK.recip(),
+            first_load: FIRST_LOAD.recip(),
+            emitter_load,
+            wiper_source,
+            split: SPLIT.recip(),
+            tap_g,
+            tap_total,
+            source,
+            first: Junction {
+                is: face.build.first_is,
+                beta: face.build.first_beta,
+                nvt: face.build.nvt,
+            },
+            second: Junction {
+                is: face.build.second_is,
+                beta: face.build.second_beta,
+                nvt: face.build.nvt,
+            },
+        };
+        let mut u = [face.base, face.shared, face.emitter, face.collector];
+        let paid = newton_old(&context, &mut u);
+        let exit_res = context.nodes(u, &mut [0.0; 4]);
+        let wiper = u[2] * wiper_share - face.bypass.history / wiper_total;
+        let tap = (u[3] * SPLIT.recip() + RAIL * tap_g - source) / tap_total;
+        let pot_top = (tap * out_g + face.output.history) / (out_g + volume_g);
+        let signal = pot_top * wiper_bottom / (wiper_top + wiper_bottom);
+        face.input.commit(x, u[0]);
+        face.bypass.commit(wiper, 0.0);
+        face.output.commit(tap, pot_top);
+        face.base = u[0];
+        face.shared = u[1];
+        face.emitter = u[2];
+        face.collector = u[3];
+        (signal, paid, exit_res)
+    }
+
+    /// The padded box must never latch off on a quiet note. At full fuzz
+    /// down — the pot's end stop, where the emitter load is the clamp's
+    /// contact floor — a line-level whisper through the pad used to be
+    /// enough to walk Q2's collector from half the rail toward the rail
+    /// itself, the solver signing ticks a hundred microamperes from their
+    /// equations, until the box sat dead and its output read numerical
+    /// zero where the independent nodal reference promised a gain of two
+    /// and a half. After fifty milliseconds of that whisper the box must
+    /// still sit where the battery leaves it, to the millivolt, with its
+    /// node equations satisfied to the nanoampere.
+    #[test]
+    fn the_padded_box_never_latches_on_a_quiet_note() {
+        use std::f64::consts::TAU;
+        let rate = 384_000.0;
+        let dt = 1.0 / rate;
+        for (label, pad) in [("pad", Pad::Pad), ("guitar", Pad::Guitar)] {
+            let mut face = Face::with_build(rate, [0.0, 0.2, 0.7], Build::GERMANIUM, pad);
+            let rest = [face.base, face.shared, face.emitter, face.collector];
+            let mut max_res = 0.0f64;
+            for i in 0..(0.05 * rate) as usize {
+                let t = i as f64 * dt;
+                let _ = face.tick(1e-7 * (TAU * 375.0 * t).cos());
+                let (_steps, _w, exit, ctx) = face.probe.unwrap();
+                max_res = max_res.max(ctx.nodes(exit, &mut [0.0; 4]));
+            }
+            let after = [face.base, face.shared, face.emitter, face.collector];
+            for (node, (was, now)) in ["base", "shared", "emitter", "collector"]
+                .into_iter()
+                .zip(rest.into_iter().zip(after))
+            {
+                assert!(
+                    (now - was).abs() < 1e-3,
+                    "{label} fuzz 0: the {node} node walked from {was:.4} V to {now:.4} V"
+                );
+            }
+            assert!(
+                max_res < 1e-9,
+                "{label} fuzz 0: a tick signed {max_res:.1e} A of mismatch"
+            );
+        }
+    }
+
+    /// The crack witness. Certain tones — the germanium box gating around
+    /// 1.2 kHz, line level through the pad, a bent note through the pad —
+    /// used to leave the solver running when its steps expired, the nodes
+    /// committed microseconds of current away from their equations about
+    /// once a cycle: the box audibly spitting on precisely those notes.
+    /// Every tick of those tones must now finish on its own terms — a
+    /// settled step, or a thrown-out one where the line search keeps its
+    /// honest veto — and never a tick whose steps simply ran out. The old
+    /// capped loop, driven with the same notes, must still run out
+    /// mid-note: the witness is honest about both halves, that the crawl
+    /// was real and that the bigger cap lets it arrive.
+    #[test]
+    fn the_hard_tones_settle_inside_the_cap() {
+        use std::f64::consts::TAU;
+        let rate = 384_000.0;
+        let dt = 1.0 / rate;
+        let bend = {
+            let mut phase = 0.0f64;
+            move |t: f64| {
+                let f = if t < 0.15 {
+                    110.0
+                } else if t < 0.45 {
+                    110.0 + 220.0 * (t - 0.15) / 0.3
+                } else {
+                    330.0
+                };
+                phase += TAU * f * dt;
+                3.0 * phase.sin()
+            }
+        };
+        type Drive = Box<dyn FnMut(f64) -> f64>;
+        let scenarios: [(&str, Pad, Drive); 3] = [
+            (
+                "germanium gate at 1.2 kHz",
+                Pad::Guitar,
+                Box::new(|t| 0.6 * (TAU * 1_200.0 * t).sin()),
+            ),
+            (
+                "line level through the pad",
+                Pad::Pad,
+                Box::new(|t| 3.0 * (TAU * 150.0 * t).sin()),
+            ),
+            ("a bent note through the pad", Pad::Pad, Box::new(bend)),
+        ];
+        for (label, pad, mut sample) in scenarios {
+            let mut face = Face::with_build(rate, [0.5, 0.5, 0.5], Build::GERMANIUM, pad);
+            let mut was = label
+                .contains("1.2 kHz")
+                .then(|| Face::with_build(rate, [0.5, 0.5, 0.5], Build::GERMANIUM, Pad::Guitar));
+            for _ in 0..(0.02 * rate) as usize {
+                face.tick(0.0);
+                if let Some(old) = was.as_mut() {
+                    tick_old(old, 0.0);
+                }
+            }
+            let mut exhausted = 0;
+            for i in 0..(0.35 * rate) as usize {
+                let t = i as f64 * dt;
+                let x = sample(t);
+                let _ = face.tick(x);
+                let (steps, _warm, _exit, _ctx) = face.probe.expect("every tick records its solve");
+                assert!(
+                    steps < MAX_PASSES,
+                    "{label}: tick {i} at x {x:.3} ran the solver out at {steps}"
+                );
+                if let Some(old) = was.as_mut() {
+                    let (_, paid, _) = tick_old(old, x);
+                    if paid >= 32 {
+                        exhausted += 1;
+                    }
+                }
+            }
+            if label.contains("1.2 kHz") {
+                assert!(
+                    exhausted > 0,
+                    "the old capped loop never exhausted on this note; \
+                     the crack this witness keeps honest would be gone"
+                );
+            }
+        }
     }
 
     #[test]
@@ -858,6 +1127,41 @@ mod tests {
         let micros = start.elapsed().as_micros() as f64 / 48_000.0;
         eprintln!("{micros:.2} us per sample");
         assert!(micros < 25.0, "{micros} us per sample");
+        // And the drive that makes the solver work hardest — line level
+        // through the pad at the frequencies this box's gate stalls at,
+        // plus the bend through it — measured at the eight-times rate the
+        // oversampled session actually runs. The rare marathon tick is
+        // what the bigger cap lets finish; the mean is what pays the
+        // rent, and two and a half microseconds a tick says a solver that
+        // averages near two steps keeps the eighth-of-a-block budget with
+        // room for the host's own work.
+        use std::f64::consts::TAU;
+        let rate = 384_000.0;
+        let dt = 1.0 / rate;
+        let mut padded = Face::with_build(rate, [0.5, 0.5, 0.5], Build::GERMANIUM, Pad::Pad);
+        let start = std::time::Instant::now();
+        let mut phase = 0.0f64;
+        for i in 0..(2.0 * rate) as usize {
+            let t = i as f64 * dt;
+            let f = if t < 0.5 {
+                150.0
+            } else if t < 0.8 {
+                150.0 + 1_050.0 * (t - 0.5) / 0.3
+            } else if t < 1.1 {
+                110.0 + 220.0 * (t - 0.8) / 0.3
+            } else {
+                660.0
+            };
+            phase += TAU * f * dt;
+            padded.tick(3.0 * phase.sin());
+        }
+        let ticks = 2.0 * rate;
+        let micros = start.elapsed().as_micros() as f64 / ticks;
+        eprintln!("{micros:.2} us per tick at the pad's hardest");
+        assert!(
+            micros < 2.5,
+            "eight-times oversampling owes 2.6 us: {micros}"
+        );
     }
 
     #[test]

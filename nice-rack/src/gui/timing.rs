@@ -400,7 +400,7 @@ impl TimingMeter {
             row.text("Solver: ");
             row.field("99.99", format!("{mean:.2}"));
             row.text(" avg · ");
-            row.field("99", format!("{worst:.0}"));
+            row.field("999", format!("{worst:.0}"));
             row.text(" Newton passes a tick");
             rows.push(row);
         }

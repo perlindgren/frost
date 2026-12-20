@@ -157,9 +157,11 @@ pub const PUBLISHED_SOLVER_PEAK: &str = "Solver peak";
 /// The pass cap those two numbers are normalized against: a FloatParam
 /// answers its query normalized, so the ledger multiplies by the same cap
 /// the solver itself enforces. Nice Dist calls the same number
-/// `dsp::MAX_PASSES`; the two must travel together, which is why this one
-/// is a published constant rather than a factor inside one `mul` somewhere.
-pub const SOLVER_PASS_CAP: f64 = 32.0;
+/// `dsp::MAX_PASSES`; the two must travel together — a rack and a Nice
+/// Dist that disagree on it read the peak off by their ratio — which is
+/// why this one is a published constant rather than a factor inside one
+/// `mul` somewhere.
+pub const SOLVER_PASS_CAP: f64 = 256.0;
 
 /// Written by hand rather than derived, so the one preference that does not
 /// start at zero has one place that says what it starts at. `Default` is also
