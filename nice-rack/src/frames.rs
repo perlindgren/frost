@@ -69,8 +69,11 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
-    /// Whether any card's window stands.
-    #[cfg(test)]
+    /// Whether any card's window stands. A probe for the frame story at
+    /// the bottom of this file, gated the same way as that story: it
+    /// needs the Win32 frame doors to run at all, and a probe whose only
+    /// reader never compiles is dead weight the lint names.
+    #[cfg(all(test, windows))]
     pub(crate) fn standing(&self) -> bool {
         !self.seats.is_empty()
     }

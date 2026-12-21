@@ -14,11 +14,10 @@ harness = false
 raw-window-handle = "0.6"
 rtrb = "0.4"
 nice-rack-engine = { path = "../nice-rack-engine" }
-# The pacing claim this adapter reads before forcing a paint, and the retrace
-# clock it paces those paints by: the mark speaks through `nice_common::frame`
-# now, the wait still through `retrace`.
+# The pacing claim this adapter reads before forcing a paint: the mark
+# speaks through `nice_common::frame`. The clock it paces those paints
+# by is a Windows road, and lives one table below with the pump.
 nice-common = { path = "../nice-common" }
-retrace = { path = "../nice-tuner/crates/retrace" }
 clack-host = "=0.2.0"
 clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "audio-ports-config", "state", "latency", "gui", "params", "raw-window-handle_06"] }
 
@@ -31,6 +30,11 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# The retrace clock the editor paint pump waits on. The pump is a Windows
+# road — the Win32 paint operations above are its only tools — so the clock
+# is declared only where the wait lives: nothing on another platform names
+# this dependency, and cargo does not have to ask whether it is used.
+retrace = { path = "../nice-tuner/crates/retrace" }
 
 [dev-dependencies]
 allocation-counter = "=0.8.1"
