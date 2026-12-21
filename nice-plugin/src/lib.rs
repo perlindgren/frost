@@ -1,5 +1,7 @@
 //! Shared project-owned adapters; dependency sources are never modified.
 #![deny(unsafe_code)]
+#[cfg(target_os = "linux")]
+mod damage;
 mod editor;
 mod input;
 pub mod lifecycle;

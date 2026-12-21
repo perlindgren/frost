@@ -18,6 +18,13 @@ type Xdnd = crate::xdnd::Session;
 #[cfg(not(target_os = "linux"))]
 type Xdnd = ();
 
+/// The Linux damage ticker's live handle; a no-op type elsewhere, where
+/// baseview's X11 draw loop needs no help (see [`crate::damage`]).
+#[cfg(target_os = "linux")]
+type Damage = crate::damage::Ticker;
+#[cfg(not(target_os = "linux"))]
+type Damage = ();
+
 pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     window: WindowContext,
 
@@ -36,6 +43,11 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     /// Last delivered drop, for collapsing the duplicate that arrives when
     /// baseview and the shadow receiver both answer one drag.
     last_drop: RefCell<Option<(Instant, Vec<PathBuf>)>>,
+
+    /// Damage ticker keeping this window's Present milestones advancing
+    /// under XWayland (Linux only; see [`crate::damage`]).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    damage: RefCell<Option<Damage>>,
 }
 
 struct Engine<U: frost::Process + 'static> {
@@ -75,10 +87,13 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             geom_saved: Cell::new(None),
             xdnd: RefCell::new(None),
             last_drop: RefCell::new(None),
+            damage: RefCell::new(None),
         };
         this.frame.spawn_engine()?;
         #[cfg(target_os = "linux")]
         this.arm_xdnd();
+        #[cfg(target_os = "linux")]
+        this.arm_damage_ticker();
         #[cfg(all(windows, feature = "unsafe"))]
         if this.standalone && this.state.allow_placement() {
             let _ = window_position::restore(
@@ -178,33 +193,56 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         if !self.state.accepts_files() {
             return;
         }
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-        let handle = self.window.platform_handle();
-        let Ok(window) = handle.window_handle() else {
+        let Some(window) = self.x11_window_id() else {
             return;
-        };
-        // Baseview publishes an XCB window id when it owns the window and
-        // an Xlib one when the plugin runs inside a host; both name the
-        // same X11 window, and the display pointer is irrelevant here
-        // because the receiver opens its own connection.
-        let window = match window.as_raw() {
-            RawWindowHandle::Xcb(handle) => u64::from(handle.window.get()),
-            RawWindowHandle::Xlib(handle) => handle.window,
-            _ => return,
         };
         if let Ok(session) = crate::xdnd::spawn(window) {
             *self.xdnd.borrow_mut() = Some(session);
         }
     }
+
+    /// This window's X11 id, for helpers that run on their own X11
+    /// connection. Baseview publishes an XCB window id when it owns the
+    /// window and an Xlib one when the plugin runs inside a host; both
+    /// name the same X11 window, and the display pointer is irrelevant
+    /// because each helper opens its own connection.
+    #[cfg(target_os = "linux")]
+    fn x11_window_id(&self) -> Option<u64> {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        let handle = self.window.platform_handle();
+        let Ok(window) = handle.window_handle() else {
+            return None;
+        };
+        match window.as_raw() {
+            RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window.get())),
+            RawWindowHandle::Xlib(handle) => Some(handle.window),
+            _ => None,
+        }
+    }
+
+    /// Keep this window's SGI Present milestones advancing while nothing
+    /// else repaints the screen; under rootful XWayland baseview's draw
+    /// loop otherwise deadlocks until some client (often the pointer)
+    /// forces a commit. See [`crate::damage`] for the mechanism.
+    #[cfg(target_os = "linux")]
+    fn arm_damage_ticker(&self) {
+        let Some(window) = self.x11_window_id() else {
+            return;
+        };
+        if let Ok(ticker) = crate::damage::spawn(window) {
+            *self.damage.borrow_mut() = Some(ticker);
+        }
+    }
 }
 
-/// Stop the shadow receiver thread together with the window it shadows:
-/// dropping the session flips its stop flag and joins (see
-/// [`crate::xdnd::Receiver`]).
+/// Stop the helper threads together with the window they serve: dropping
+/// each session or ticker flips its stop flag and joins (see
+/// [`crate::xdnd::Receiver`] and [`crate::damage::Ticker`]).
 #[cfg(target_os = "linux")]
 impl<U: frost::Process + 'static> Drop for PluginWindow<U> {
     fn drop(&mut self) {
         let _ = self.xdnd.borrow_mut().take();
+        let _ = self.damage.borrow_mut().take();
     }
 }
 
