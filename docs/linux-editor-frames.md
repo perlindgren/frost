@@ -105,7 +105,48 @@ by a permanent live test, `a_nested_rack_panel_paints_its_first_frame`:
 an opened, visible nested panel ends up drawn, its pixels no longer the
 uniform nothing of an untouched buffer.
 
-## 6. The two upstream fixes that retire this behavior
+## 6. The nested rack, and the file drop that never arrives
+
+The same nesting refuses files. Drag a plugin onto a nested rack's panel
+under Xwayland and the pointer shows the no-drop circle — yet the identical
+drop works on native X11 and inside every other host. The cause is again
+the platform, not the rack: Xwayland's XDND emulation delivers drops only
+to *top-level* X windows, so the compositor's drop lands on the editor's
+frame, and the baseview child underneath — `XdndAware` though it is — hears
+nothing. On native X11 the drag goes straight to the child and the panel's
+own receiver works untouched.
+
+By the time the rack can act, the drop is already a winit `DroppedFile`
+event on the frame, and the one door left into the panel is the one the
+desktop itself uses. The rack replays the drop (`rack_window_input::
+deliver_file_drop`): it becomes a one-shot XDND *source* on a connection of
+its own — a one-pixel, never-mapped window owning `XdndSelection`, a server
+timestamp taken honestly from a property notify — and walks the child
+through exactly the messages a file manager would have delivered:
+`XdndEnter` offering `text/uri-list`, `XdndPosition` at the real pointer,
+`XdndDrop`, the panel's `SelectionRequest` answered with the file as a
+`file://` URI, and its `XdndFinished` read back as the verdict. Nothing
+asks the plugin to know or agree to anything — this is the protocol, not an
+arrangement — so a third-party plugin whose GUI is a baseview child is
+served the same as our own rack. The exchange runs on a thread of its own
+with deadlines on every wait: a panel that never answers is a panel that
+has died, and a dead panel must not take the rack's beat with it.
+
+Whether the file was *wanted* is still the panel's word alone: the relay
+only carries bytes, and the panel's own `file_wanted` verdict — `.clap`
+yes, anything else no — is asked on the panel's thread at the moment of
+drop, exactly as on native X11. The property stands guarded by a permanent
+live test, `a_file_dropped_on_a_nested_panel_lands_in_its_rack`: a file
+relayed onto a nested panel ends up named in that rack's saved document.
+
+One gap is left standing on purpose: when frost itself runs on Wayland,
+editor frames are raw-Xlib windows pumped by `x11::Service`, and that loop
+does not yet read `XdndPosition`/`XdndDrop` traffic at all; those frames
+still refuse drops the way they always did. The relay exists for the
+supported X11 mode (`WAYLAND_DISPLAY` unset), where frost's winit loop
+delivers the drop to `Windows::event` and the relay takes it from there.
+
+## 7. The two upstream fixes that retire this behavior
 
 1. **xdg-shell gains size hints (aspect ratio included).** Named as the
    precondition in `b014fa0a`; open pressure from KDE bug 507491 and every

@@ -1127,6 +1127,23 @@ impl Windows {
                 self.capture(runtime);
             }
             WindowEvent::Moved(_) => self.capture(runtime),
+            // XWayland hands a drop to the top-level window under the
+            // pointer, and this frame is the top-level it chose; the panel's
+            // own drop target underneath — which hears the very same drop
+            // directly on native X11, where the source picks the deepest
+            // `XdndAware` window it can find — is not on the compositor's
+            // list. The frame therefore speaks the drop down the wire itself
+            // ([`rack_window_input::deliver_file_drop`]), and the hover
+            // siblings are consumed rather than answered: the outer rack's
+            // canvas must not light a drop preview for a file this frame's
+            // plugin is being handed, and must not remember it as its own
+            // landing either.
+            #[cfg(target_os = "linux")]
+            WindowEvent::DroppedFile(path) => {
+                rack_window_input::deliver_file_drop(&**window, path);
+            }
+            #[cfg(target_os = "linux")]
+            WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled => {}
             _ => {}
         }
         true
@@ -1737,6 +1754,15 @@ mod tests {
         for line in &samples {
             println!("the nested panel shows: {line}");
         }
+        // A refused file drop is the one panel failure no log ever shows —
+        // the shell just draws its no-drop cursor — so an operator can keep
+        // this window standing with `NICE_RACK_TEST_HOLD_MS` and drag at it
+        // while the editor trace watches.
+        if let Some(ms) = std::env::var_os("NICE_RACK_TEST_HOLD_MS") {
+            let ms: u64 = ms.to_string_lossy().parse().unwrap_or(0);
+            println!("holding the nested panel open for {ms} ms — drag and watch stderr");
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         session.close_editor(NodeId(2));
         service.close(NodeId(2));
         service.quit();
@@ -1744,6 +1770,149 @@ mod tests {
             painted,
             "the nested rack's panel never painted: {:?}",
             samples.first()
+        );
+    }
+
+    /// The second half of the same scene: under Xwayland the compositor hands
+    /// a file drop to the editor's *frame*, and the plugin's child beneath —
+    /// however diligently it registered `XdndAware` — never hears of it, so a
+    /// rack opened inside a rack silently refused every file dropped on it.
+    /// The rack's answer is to replay the drop onto the child over the wire
+    /// ([`rack_window_input::deliver_file_drop_to_x11_frame`]); this test is
+    /// that answer proven end to end, and it is the only door through which a
+    /// nested panel learns a file has landed.
+    ///
+    /// It asks the question where no human is needed: the panel's verdict is
+    /// not read from pixels or from the relay's own word — the relay's
+    /// `XdndFinished` only says the panel took the bytes — but from the
+    /// nested rack's saved document, which gains the dropped plugin's path
+    /// once its canvas has had the file. Every state read travels the body
+    /// handoff to the thread the nested rack stands on, so a rack too busy or
+    /// too dead to answer says so rather than corrupting anything.
+    ///
+    /// `NICE_RACK_TEST_DROP_CLAP` names the file to drop; the default is the
+    /// sibling `Nice Eq.clap` beside `NICE_RACK_TEST_CLAP`, which exists in
+    /// every bundled set and differs from the nested rack itself, so its
+    /// first appearance in the document can only be the drop.
+    #[test]
+    #[allow(unsafe_code)]
+    #[ignore = "opens a real window on this machine's X server and a real file drop"]
+    fn a_file_dropped_on_a_nested_panel_lands_in_its_rack() {
+        use crate::runtime::{Card, Route, chain};
+        use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+        assert!(
+            std::env::var_os("NICE_RACK_TEST_X11").is_some(),
+            "Set NICE_RACK_TEST_X11=1 to run against this machine's X server"
+        );
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP").expect("Set NICE_RACK_TEST_CLAP"),
+        );
+        let bundled = path
+            .parent()
+            .expect("the test plugin has a directory")
+            .to_path_buf();
+        // SAFETY: explicit test opt-in to this repository's own plugin export.
+        let entry = unsafe { nice_clap_host::Entry::load(&path).unwrap() };
+        let class = entry
+            .descriptors()
+            .unwrap()
+            .first()
+            .expect("the test export contains at least one plugin")
+            .id
+            .clone();
+        let card = Card::new(NodeId(2), path, entry, class, "Nested rack".into(), None).unwrap();
+        let route = Route {
+            input: crate::routing::Channels::Stereo,
+            input_rate: None,
+            output: crate::routing::Channels::Stereo,
+            output_rate: None,
+        };
+        let (graph, bindings) = chain(&[card], route).unwrap();
+        let (mut session, _audio) = nice_clap_host::LiveSession::prepare(
+            &graph,
+            &bindings,
+            48000.0,
+            1024,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let service = super::x11::Service::start().unwrap();
+        let opened = service
+            .open(NodeId(2), "frost nested rack", None)
+            .expect("the loop builds a frame");
+        let window = {
+            use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            match opened.parent.window_handle().unwrap().as_raw() {
+                RawWindowHandle::Xlib(handle) => handle.window,
+                raw => panic!("expected an Xlib parent, got {raw:?}"),
+            }
+        };
+        session
+            .open_editor(NodeId(2), opened.parent, None, opened.scale_factor)
+            .expect("the nested rack takes the frame");
+        service.visible(NodeId(2), true);
+        // The panel needs a beat to build its window and another to map it;
+        // the paint test proves both land well inside half a second.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let dropped = std::env::var_os("NICE_RACK_TEST_DROP_CLAP").map_or_else(
+            || {
+                let mut default = bundled.clone();
+                default.push("Nice Eq.clap");
+                default
+            },
+            PathBuf::from,
+        );
+        println!("dropping {} onto the nested panel", dropped.display());
+        let needle = dropped.to_string_lossy().into_owned().into_bytes();
+        let holds = |states: &BTreeMap<NodeId, Vec<u8>>| {
+            states
+                .get(&NodeId(2))
+                .is_some_and(|state| state.windows(needle.len()).any(|w| w == needle))
+        };
+        // The document before the drop is the control: an empty nested rack
+        // names no plugins, so if the name is already there the test itself
+        // is broken, and it is better to say so than to pass for nothing.
+        let before = session
+            .save_states()
+            .expect("the nested rack answers state while its editor stands");
+        assert!(
+            !holds(&before),
+            "the nested rack's document already names {}; the drop proves nothing",
+            dropped.display()
+        );
+        // The drop the compositor would have delivered: the frame is the
+        // window the relay is handed, and the relay finds the panel beneath
+        // it exactly as the desktop never could.
+        assert!(
+            rack_window_input::deliver_file_drop_to_x11_frame(
+                u32::try_from(window).expect("X11 ids fit in 32 bits"),
+                &dropped
+            ),
+            "the frame had no panel to speak to"
+        );
+        // The insert is the panel's own next frame's work, and the state read
+        // must wait for it; the relay's word cannot, because the panel is
+        // entitled to answer `XdndFinished` before its canvas has acted.
+        let mut landed = false;
+        let mut reads = 0u32;
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while !landed && Instant::now() < deadline {
+            if let Ok(states) = session.save_states() {
+                reads += 1;
+                landed = holds(&states);
+            }
+            if !landed {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        session.close_editor(NodeId(2));
+        service.close(NodeId(2));
+        service.quit();
+        assert!(
+            landed,
+            "the relayed drop never reached the nested rack: after {reads} state read(s) \
+             its document still does not name {}",
+            dropped.display()
         );
     }
 

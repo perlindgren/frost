@@ -77,6 +77,23 @@ fn dispatch(sink: &mut impl Sink, event: B, scale: f64) -> EventStatus {
     // the panel anything.
     let status = wanted(sink, &event);
     let takes = matches!(status, EventStatus::AcceptDrop(_));
+    // A refused drop is the one failure a panel suffers silently — the shell
+    // just draws its no-drop cursor and nobody in the process ever hears —
+    // so when the editor trace is on, every drag decision is said out loud
+    // with its verdict. `NICE_EDITOR_TRACE=1` names the cause of a refusing
+    // panel: events that never arrive (not the panel's doing), events that
+    // arrive with an empty payload (the bridge's), or a `false` verdict from
+    // the panel's own `file_wanted` (the panel's).
+    if crate::window::trace_on()
+        && matches!(
+            event,
+            B::Mouse(
+                M::DragEntered { .. } | M::DragMoved { .. } | M::DragDropped { .. } | M::DragLeft
+            )
+        )
+    {
+        eprintln!("[editor] drag {event:?} -> takes {takes}");
+    }
     match event {
         B::Keyboard(ke) => {
             let down = ke.state == KeyState::Down;

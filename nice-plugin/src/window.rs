@@ -1244,7 +1244,7 @@ struct FrameDriver<U: frost::Process + 'static> {
 /// Whether the editor heartbeat lines are wanted. Read once: the variable is set
 /// before a plugin is loaded or an editor opened, so there is no moment in which
 /// a running editor could change it, and a per-frame `getenv` is not free.
-fn trace_on() -> bool {
+pub(crate) fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NICE_EDITOR_TRACE").is_some())
 }

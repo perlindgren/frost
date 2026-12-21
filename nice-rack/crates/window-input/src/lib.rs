@@ -1174,5 +1174,448 @@ pub fn close_frame(window: isize) {
 #[cfg(not(windows))]
 pub fn close_frame(_window: isize) {}
 
+/// Relay a file that landed on our frame down to the plugin standing in it.
+///
+/// On native X11 the panel receives a drop by itself: the drag source walks
+/// down from the pointer and hands the drag to the deepest window registered
+/// as a drop target, which is the plugin's child window — baseview registers
+/// it, and nobody between the shell and the panel has ever had to speak for
+/// it. XWayland never makes that walk. Its drag-and-drop emulation only knows
+/// the top-level windows it shows the Wayland session as surfaces, so it
+/// hands the drag to *our frame* — and the child underneath, however
+/// diligently it set `XdndAware`, hears nothing, which is a hosted editor
+/// silently refusing every file an operator drops on it. By the time the rack
+/// can act, the drop is already a window event on the frame; the one door
+/// left into the panel is the one the desktop uses, so the rack replays the
+/// drop: it becomes a one-shot XDND *source* on its own connection and walks
+/// the child through exactly the messages the file manager would have
+/// delivered. Nothing asks the plugin to know or agree to anything — this is
+/// the protocol, not an arrangement — so a third-party plugin whose GUI is a
+/// baseview child is served by it in our frames the same as our own rack.
+///
+/// `true` says a child was found to speak to and the exchange is under way;
+/// the exchange itself runs on a thread of its own, because it is a handful
+/// of server round trips and the rack's beat — this function's caller — must
+/// never wait on the compositor's answers. Whether the panel accepted is
+/// known only after the caller has moved on, and the panel is the one with
+/// words for refusing anyway.
+#[cfg(target_os = "linux")]
+pub fn deliver_file_drop(frame: &impl HasWindowHandle, path: &std::path::Path) -> bool {
+    let borrowed = frame.window_handle().ok();
+    let Some(xid) = borrowed.as_ref().and_then(|b| match b.as_raw() {
+        raw_window_handle::RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        raw_window_handle::RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    deliver_file_drop_to_x11_frame(xid, path)
+}
+
+/// The same relay for a frame named by its X11 id, for the callers that hold
+/// an id rather than a window: the X11 editor loop, which builds its frames
+/// with raw Xlib, and the live test that watches one.
+#[cfg(target_os = "linux")]
+pub fn deliver_file_drop_to_x11_frame(frame: u32, path: &std::path::Path) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    // The panel's window is the child the plugin built under our frame when
+    // it attached, and today the only one. A frame without it has no editor
+    // yet, and a drop relayed to nobody is the refusal the caller would
+    // have got before this door existed.
+    let Some(connection) = x11_connection() else {
+        return false;
+    };
+    let Some(child) = connection
+        .query_tree(frame)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|tree| tree.children.first().copied())
+    else {
+        return false;
+    };
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        relay_file_drop(child, &path);
+    });
+    true
+}
+
+/// No frame to relay through where the rack builds no X11 frames.
+#[cfg(not(target_os = "linux"))]
+pub fn deliver_file_drop(_frame: &impl HasWindowHandle, _path: &std::path::Path) -> bool {
+    false
+}
+
+/// Walk one child window through an XDND drop and hand it `path`.
+///
+/// The sequence is the desktop's, spoken literally: `XdndEnter` with the one
+/// type offered, `XdndPosition` so the panel learns where the pointer
+/// actually stands (a rack seats a card under it), `XdndDrop` carrying the
+/// server timestamp the panel will ask the server to convert the selection
+/// at, the panel's `SelectionRequest` answered with the file as a
+/// `file://` URI, and the panel's `XdndFinished` read back as the last word.
+/// A source window of one pixel, mapped never, is all the stage this needs;
+/// every wait has a deadline, because a panel that never answers is a panel
+/// that has died, and a dead panel must not take this thread with it.
+#[cfg(target_os = "linux")]
+fn relay_file_drop(target: u32, path: &std::path::Path) {
+    let outcome = relay_file_drop_inner(target, path);
+    // The panel was told to stop or was never started; either way the
+    // exchange is over and only its outcome is worth saying, and only under
+    // the editor trace — a refused relay is loud enough through the rack's
+    // own words about the file.
+    if std::env::var_os("NICE_EDITOR_TRACE").is_some() {
+        eprintln!("[drop] relay to {target:#x}: {}", outcome.result());
+    }
+}
+
+/// How far a relay got, in the two words anyone needs from it.
+#[cfg(target_os = "linux")]
+enum Relay {
+    Landed,
+    Refused,
+}
+
+#[cfg(target_os = "linux")]
+impl Relay {
+    fn result(&self) -> &'static str {
+        match self {
+            Relay::Landed => "landed",
+            Relay::Refused => "refused",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn relay_file_drop_inner(target: u32, path: &std::path::Path) -> Relay {
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        self, AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
+        ConnectionExt as _, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
+        WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    // The version this relay speaks, in the byte the protocol reads it from.
+    const VERSION: u32 = 5 << 24;
+    // Patience with a compositor: twice what a beat gives the same server,
+    // because this thread waits for no frame and a busy swap chain can hold
+    // the round trips longer than the panel's own clock would.
+    const PATIENCE: Duration = Duration::from_millis(2_000);
+
+    let refused = Relay::Refused;
+    let Ok((connection, screen)) = x11rb::connect(None) else {
+        return refused;
+    };
+    let names = [
+        "XdndEnter",
+        "XdndPosition",
+        "XdndStatus",
+        "XdndLeave",
+        "XdndDrop",
+        "XdndFinished",
+        "XdndActionCopy",
+        "XdndSelection",
+        "text/uri-list",
+        "XdndTypeList",
+    ];
+    let intern = |name: &str| {
+        connection
+            .intern_atom(false, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.atom)
+    };
+    let atoms: Vec<u32> = names.iter().filter_map(|name| intern(name)).collect();
+    if atoms.len() != names.len() {
+        return refused;
+    }
+    let [
+        enter,
+        position,
+        status,
+        leave,
+        drop,
+        finished,
+        action_copy,
+        selection,
+        uri_list,
+        type_list,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|index| atoms[index]);
+
+    // The source window: never mapped, owned by nobody, alive for the
+    // exchange alone, parented to the root so it answers to no window
+    // manager. Nothing about an XDND exchange happens on the display it
+    // draws to, and a one-pixel input-output window is the smallest stage
+    // the protocol will accept.
+    let Ok(source) = connection.generate_id() else {
+        return refused;
+    };
+    // The source window is parented to the root, so it takes the root's own
+    // depth and visual; nothing here needs the target's, only that the two
+    // live on the same screen, which `same_screen` on the pointer query
+    // settles before the exchange starts.
+    let root = &connection.setup().roots[screen];
+    let built = connection
+        .create_window(
+            root.root_depth,
+            source,
+            root.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            root.root_visual,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .is_ok_and(|cookie| cookie.check().is_ok());
+    if !built {
+        return refused;
+    }
+    // An XDND source must own the selection it will be asked to convert —
+    // and if something else owns it, a drag is genuinely in flight somewhere
+    // and this relay has no business crossing it.
+    let owns = connection
+        .set_selection_owner(source, selection, x11rb::CURRENT_TIME)
+        .is_ok_and(|cookie| cookie.check().is_ok())
+        && connection
+            .get_selection_owner(selection)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.owner == source);
+    if !owns {
+        let _ = connection.destroy_window(source);
+        let _ = connection.flush();
+        return refused;
+    }
+    // The types offered, both the way the spec carries a short list (inline
+    // in `XdndEnter`) and the property every source also leaves for reading.
+    let _ = connection.change_property32(
+        PropMode::REPLACE,
+        source,
+        type_list,
+        x11rb::protocol::xproto::AtomEnum::ATOM,
+        &[uri_list],
+    );
+    // A timestamp the server itself vouches for. The protocol's staleness
+    // checks compare the source's clock-words against server-stamped ones,
+    // and `CURRENT_TIME` is stamped only where the server chooses to replace
+    // it — so a source that speaks it says nothing anyone can agree on.
+    // A property change on one's own window is the one message whose time
+    // the server always fills in: change one, read its timestamp, and speak
+    // that same moment for the rest of the exchange.
+    let _ = connection.change_window_attributes(
+        source,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    );
+    let _ = connection
+        .change_property8(
+            PropMode::REPLACE,
+            source,
+            AtomEnum::CUT_BUFFE_R0,
+            AtomEnum::CARDINAL,
+            &[0u8],
+        )
+        .ok()
+        .and_then(|cookie| cookie.check().ok());
+    let _ = connection.flush();
+    let now = {
+        let deadline = Instant::now() + PATIENCE;
+        let mut now = None;
+        while now.is_none() && Instant::now() < deadline {
+            match connection.poll_for_event() {
+                Ok(Some(Event::PropertyNotify(notified))) if notified.window == source => {
+                    now = Some(notified.time);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+        now
+    };
+    let Some(now) = now else {
+        let _ = connection.set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME);
+        let _ = connection.destroy_window(source);
+        let _ = connection.flush();
+        return refused;
+    };
+    let say = |kind: u32, data: [u32; 5]| {
+        connection
+            .send_event(
+                false,
+                target,
+                EventMask::NO_EVENT,
+                ClientMessageEvent::new(32, target, kind, ClientMessageData::from(data)),
+            )
+            .is_ok_and(|cookie| cookie.check().is_ok())
+    };
+    // The panel answers with three kinds of message, and they can interleave
+    // in the order the panel's own state machine puts them rather than the
+    // order a source might wish: the conversion request (baseview asks for
+    // the data at the first position event, not at the drop), the drop's
+    // refusal (a panel that rejected the drag outright), and the final
+    // `XdndFinished`. So one pump serves the whole exchange: it answers the
+    // request whenever it appears, and ends at whichever verdict arrives —
+    // an answer to a step already passed is a message nobody asked about
+    // any more, and simply goes unread.
+    let data = file_uri(path);
+    let serve = |request: &xproto::SelectionRequestEvent| {
+        let filled = connection
+            .change_property8(
+                PropMode::REPLACE,
+                request.requestor,
+                request.property,
+                request.target,
+                &data,
+            )
+            .ok()
+            .and_then(|cookie| cookie.check().ok())
+            .is_some();
+        filled
+            && connection
+                .send_event(
+                    false,
+                    request.requestor,
+                    EventMask::NO_EVENT,
+                    SelectionNotifyEvent {
+                        response_type: xproto::SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        // The panel stamps the request's own timestamp on
+                        // what it asked for, and discards a reply that
+                        // answers a different moment — so the reply carries
+                        // the moment the request was stamped with.
+                        time: request.time,
+                        requestor: request.requestor,
+                        selection: request.selection,
+                        target: request.target,
+                        property: request.property,
+                    },
+                )
+                .is_ok_and(|cookie| cookie.check().is_ok())
+    };
+    let pump = || -> bool {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            // Polling reads what the socket has already delivered; flushing
+            // first is what lets the messages sent a moment ago reach the
+            // server at all, so the answers being waited for have a chance
+            // to exist. The flush is what XSync does without the round trip.
+            let _ = connection.flush();
+            match connection.poll_for_event() {
+                Ok(Some(Event::SelectionRequest(request)))
+                    if request.selection == selection && request.property != x11rb::NONE =>
+                {
+                    if !serve(&request) {
+                        return false;
+                    }
+                }
+                Ok(Some(Event::ClientMessage(message))) if message.format == 32 => {
+                    let words = message.data.as_data32();
+                    if message.type_ == finished {
+                        return words[1] & 1 == 1;
+                    }
+                    if message.type_ == status && words[1] & 1 == 0 {
+                        // The panel's own "no", and the only kind of no it
+                        // sends before the end: nothing further is coming.
+                        return false;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+    let gave_up = || {
+        let _ = say(leave, [source, VERSION, 0, 0, 0]);
+        let _ = connection.set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME);
+        let _ = connection.destroy_window(source);
+        let _ = connection.flush();
+    };
+    // Where the pointer stands — in root coordinates, which is what the
+    // panel's translation expects — because a drop whose position never
+    // arrived would seat the card at wherever the pointer was last reported,
+    // which for a panel the drag only just reached is the wrong end of the
+    // canvas. A pointer that is not on this screen (nobody moved it, or it
+    // stayed with another window) still gets a place: a point just inside
+    // the panel's corner, which is where a relayed drop with no cursor
+    // belongs, and the same root space the panel translates from.
+    let (x, y) = match connection
+        .query_pointer(target)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .filter(|reply| reply.same_screen)
+    {
+        Some(pointer) => (pointer.root_x, pointer.root_y),
+        None => {
+            let root = connection.setup().roots[screen].root;
+            connection
+                .translate_coordinates(target, root, 40, 40)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map_or((40, 40), |where_is| (where_is.dst_x, where_is.dst_y))
+        }
+    };
+    let x = u32::from(x.cast_unsigned());
+    let y = u32::from(y.cast_unsigned());
+    // Offer the drag, place it, and let go — all three before reading an
+    // answer, in the order the panel's state machine needs them to arrive:
+    // the position is what makes the panel ask for the data, and the drop —
+    // stamped with the same CURRENT_TIME the position carried, the version
+    // five way — says this one is not a hover.
+    if !say(enter, [source, VERSION, uri_list, 0, 0])
+        || !say(position, [source, VERSION, (x << 16) | y, now, action_copy])
+        || !say(drop, [source, VERSION, now, 0, 0])
+    {
+        gave_up();
+        return refused;
+    }
+    // The panel's last word is `XdndFinished` — sent only after it has
+    // parsed the data, and, for a panel of ours, after its `file_wanted`
+    // has been asked and its canvas told — so this is the drop landing, not
+    // this thread guessing it will.
+    let landed = pump();
+    let _ = connection.set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME);
+    let _ = connection.destroy_window(source);
+    let _ = connection.flush();
+    if !landed {
+        let _ = say(leave, [source, VERSION, 0, 0, 0]);
+        return refused;
+    }
+    Relay::Landed
+}
+
+/// `path` as the one line of `file://` URIs XDND carries, percent-encoded
+/// because the protocol splits its list on whitespace and a file named
+/// "Nice Rack.clap" would otherwise arrive as two files that exist nowhere.
+/// baseview percent-decodes before it splits, so the escapes survive to the
+/// path they stand for.
+#[cfg(target_os = "linux")]
+fn file_uri(path: &std::path::Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut uri = b"file://".to_vec();
+    for byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'~' | b'-' => {
+                uri.push(*byte);
+            }
+            other => uri.extend_from_slice(format!("%{other:02X}").as_bytes()),
+        }
+    }
+    uri.extend_from_slice(b"\r\n");
+    uri
+}
+
 mod thread_cpu;
 pub use thread_cpu::current_thread_cpu_time;
