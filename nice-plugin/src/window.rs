@@ -72,6 +72,15 @@ pub(crate) struct PluginWindow<U: frost::Process + 'static> {
     paints: std::cell::Cell<u64>,
     #[cfg(all(unix, not(target_os = "macos")))]
     poll_mark: std::cell::Cell<u64>,
+    /// Linux only: the aspect ratio this window's `WM_NORMAL_HINTS` last
+    /// carried, so the per-frame glance at
+    /// [`PluginWindow::update_x11_drag_lock`] reaches the server only when
+    /// the wanted ratio differs from the written one — a property write is
+    /// a window write, and unchanged words do not earn one. macOS compares
+    /// before it sets for the same reason (see
+    /// [`macos_metal_view::set_drag_aspect`]).
+    #[cfg(target_os = "linux")]
+    aspect_written: Cell<Option<(i32, i32)>>,
     /// The title suffix last stamped onto this window, so the per-frame
     /// glance at `WindowState::title_suffix` only reaches the platform when
     /// the name actually changed — and only names that landed are recorded,
@@ -207,9 +216,25 @@ fn set_window_title(window: &WindowContext, title: &str) -> bool {
     macos_metal_view::set_title(window, title).is_ok()
 }
 
+/// This window's X11 id, as baseview created it. An XCB handle names the
+/// window when baseview owns it and an Xlib one when the plugin runs inside
+/// a host; both are the same integer, and helpers that open their own
+/// connection need nothing else.
+#[cfg(target_os = "linux")]
+fn x11_window_id(window: &WindowContext) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else {
+        return None;
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        RawWindowHandle::Xlib(handle) => Some(handle.window as u32),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn set_window_title(window: &WindowContext, title: &str) -> bool {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, PropMode};
     use x11rb::rust_connection::RustConnection;
@@ -217,13 +242,8 @@ fn set_window_title(window: &WindowContext, title: &str) -> bool {
     // `WindowContext` borrows its handle as the X11 window id — the same
     // identity baseview's own backend created. A connection to the default
     // display is the same one that window lives on.
-    let Ok(handle) = window.window_handle() else {
+    let Some(window_id) = x11_window_id(window) else {
         return false;
-    };
-    let window_id = match handle.as_raw() {
-        RawWindowHandle::Xcb(handle) => handle.window.get(),
-        RawWindowHandle::Xlib(handle) => handle.window as u32,
-        _ => return false,
     };
     let Ok((conn, _screen)) = RustConnection::connect(None) else {
         return false;
@@ -596,6 +616,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             paints: Cell::new(0),
             #[cfg(all(unix, not(target_os = "macos")))]
             poll_mark: Cell::new(0),
+            #[cfg(target_os = "linux")]
+            aspect_written: Cell::new(None),
             title_applied: std::cell::RefCell::new(None),
             title_offered: std::cell::RefCell::new(None),
             #[cfg(windows)]
@@ -616,6 +638,8 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         this.update_drag_lock();
         #[cfg(target_os = "macos")]
         this.update_macos_drag_lock();
+        #[cfg(target_os = "linux")]
+        this.update_x11_drag_lock();
         this.state.resized(this.window.size());
         this.persist_geometry();
         #[cfg(target_os = "macos")]
@@ -638,16 +662,66 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             .state
             .minimum_size()
             .unwrap_or(self.frame.config.min_size);
-        let lock = (hint.preserve_aspect_ratio
-            && hint.aspect_ratio_width > 0
-            && hint.aspect_ratio_height > 0)
-            .then(|| {
-                (
-                    f64::from(hint.aspect_ratio_width) / f64::from(hint.aspect_ratio_height),
-                    [f64::from(minimum.width), f64::from(minimum.height)],
-                )
-            });
+        let lock = crate::sizing::locked_aspect(hint)
+            .map(|(ratio, _)| (ratio, [f64::from(minimum.width), f64::from(minimum.height)]));
         let _ = macos_metal_view::set_drag_aspect(&self.window.platform_handle(), lock);
+    }
+
+    /// Keep this window's native size hints on the editor's aspect ratio.
+    /// X11 asks the window manager to hold a window inside
+    /// `WM_NORMAL_HINTS` while the border is dragged, so a hint whose
+    /// minimum aspect equals its maximum locks the drag itself — the
+    /// native-drag-lock each other platform uses its own way: Windows
+    /// edits the rect at `WM_SIZING` (`window_position::lock_ratio`),
+    /// macOS answers through `contentAspectRatio`
+    /// ([`macos_metal_view::set_drag_aspect`]). With the hint in force the
+    /// drag never leaves the ratio, and the after-the-fact correction in
+    /// `resized()` stays what it is on every platform: an answer to
+    /// programmatic sizes, not to the operator. The hint is merged into
+    /// whatever baseview wrote at creation — its minimum size included —
+    /// and travels to the server only when the wanted ratio differs from
+    /// the one last written; a write that fails is spent, because a window
+    /// this process cannot reach will not start answering by being asked
+    /// every frame.
+    #[cfg(target_os = "linux")]
+    fn update_x11_drag_lock(&self) {
+        use x11rb::connection::Connection;
+        use x11rb::properties::{AspectRatio, WmSizeHints};
+        use x11rb::rust_connection::RustConnection;
+        if !self.standalone {
+            return;
+        }
+        let hint = self
+            .state
+            .resize_hint()
+            .unwrap_or(self.frame.config.resize_hint);
+        let wanted = crate::sizing::locked_aspect(hint)
+            .map(|(_, (width, height))| (width as i32, height as i32));
+        if self.aspect_written.get() == wanted {
+            return;
+        }
+        self.aspect_written.set(wanted);
+        let Some(window_id) = x11_window_id(&self.window) else {
+            return;
+        };
+        let Ok((conn, _screen)) = RustConnection::connect(None) else {
+            return;
+        };
+        // Read what is there so baseview's minimum survives the edit; a
+        // window that answers no hints simply starts from an empty one.
+        let Ok(cookie) = WmSizeHints::get_normal_hints(&conn, window_id) else {
+            return;
+        };
+        let Ok(current) = cookie.reply() else {
+            return;
+        };
+        let mut hints = current.unwrap_or_default();
+        hints.aspect =
+            wanted.map(|(num, den)| (AspectRatio::new(num, den), AspectRatio::new(num, den)));
+        if hints.set_normal_hints(&conn, window_id).is_err() {
+            return;
+        }
+        let _ = conn.flush();
     }
 
     /// Keep the Windows border-drag loop locked to the current hint. A
@@ -666,17 +740,13 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
             .state
             .minimum_size()
             .unwrap_or(self.frame.config.min_size);
-        let locked = if hint.preserve_aspect_ratio
-            && hint.aspect_ratio_width > 0
-            && hint.aspect_ratio_height > 0
-        {
-            window_position::lock_ratio(
+        let locked = match crate::sizing::locked_aspect(hint) {
+            Some((ratio, _)) => window_position::lock_ratio(
                 &self.window.platform_handle(),
-                hint.aspect_ratio_width as f64 / hint.aspect_ratio_height as f64,
+                ratio,
                 [minimum.width as f64, minimum.height as f64],
-            )
-        } else {
-            window_position::unlock(&self.window.platform_handle())
+            ),
+            None => window_position::unlock(&self.window.platform_handle()),
         };
         let _ = locked;
     }
@@ -889,6 +959,8 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
         self.frame.tick()?;
         #[cfg(target_os = "macos")]
         self.update_macos_drag_lock();
+        #[cfg(target_os = "linux")]
+        self.update_x11_drag_lock();
         #[cfg(all(unix, not(target_os = "macos")))]
         self.paints.set(self.paints.get() + 1);
         if let Some(size) = self.state.take_resize_request() {

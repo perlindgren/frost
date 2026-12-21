@@ -1184,6 +1184,39 @@ impl Windows {
             service.close(id);
         })?;
         service.resizable(id, resizable);
+        if resizable {
+            // The same once-at-open question the Windows frames put to the
+            // plugin — what shape does it insist on — with the answer
+            // handed to the window manager instead of a `WM_SIZING` edit:
+            // the WM clamps the border drag itself (see
+            // `x11::Service::aspect`).
+            let shape = match &mut runtime.session {
+                Some(session) => session.editor_shape(id),
+                None => None,
+            };
+            let aspect = shape.and_then(|shape| {
+                shape
+                    .aspect
+                    .or_else(|| {
+                        // A probed ratio is a quotient; state it over a
+                        // thousandth so the pair stays well inside the
+                        // WM's integer arithmetic.
+                        shape
+                            .ratio
+                            .map(|ratio| [(ratio * 1000.0).round().max(1.0) as u32, 1000])
+                    })
+                    .map(|[width, height]| (width as i32, height as i32))
+            });
+            let minimum = shape
+                .and_then(|shape| shape.minimum)
+                .map(|[width, height]| {
+                    let floor: PhysicalSize<f64> =
+                        LogicalSize::new(f64::from(width), f64::from(height))
+                            .to_physical(opened.scale_factor);
+                    [floor.width as i32, floor.height as i32]
+                });
+            service.aspect(id, aspect, minimum);
+        }
         service.resize(id, size);
         service.visible(id, true);
         self.windows.insert(id, Frame::X11(frame));
@@ -1415,6 +1448,108 @@ mod tests {
         service.close(NodeId(2));
         service.quit();
         assert!(result.is_ok(), "the plugin refused the X11 frame");
+    }
+
+    /// The property the whole ratio lock exists for, asserted on a live
+    /// frame: a rectangle the window manager imposed off the plugin's
+    /// ratio — the exact size a border drag settled at on a compositor
+    /// that ignores `WM_NORMAL_HINTS` — ends back on the ratio. Polls
+    /// rather than peeking once because the loop may need a settle tick
+    /// or two before the server itself reports the fitted geometry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_X11=1, a live X server, and NICE_RACK_TEST_CLAP"]
+    #[allow(unsafe_code)]
+    fn an_imposed_off_ratio_size_ends_back_on_the_ratio() {
+        use crate::runtime::{Card, Route, chain};
+        use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+        assert!(
+            std::env::var_os("NICE_RACK_TEST_X11").is_some(),
+            "Set NICE_RACK_TEST_X11=1 to run against this machine's X server"
+        );
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP").expect("Set NICE_RACK_TEST_CLAP"),
+        );
+        // SAFETY: explicit test opt-in to this repository's own plugin export.
+        let entry = unsafe { nice_clap_host::Entry::load(&path).unwrap() };
+        let class = entry
+            .descriptors()
+            .unwrap()
+            .first()
+            .expect("the test export contains at least one plugin")
+            .id
+            .clone();
+        let card = Card::new(NodeId(2), path, entry, class, "Ratio".into(), None).unwrap();
+        let route = Route {
+            input: crate::routing::Channels::Stereo,
+            input_rate: None,
+            output: crate::routing::Channels::Stereo,
+            output_rate: None,
+        };
+        let (graph, bindings) = chain(&[card], route).unwrap();
+        let (mut session, _audio) = nice_clap_host::LiveSession::prepare(
+            &graph,
+            &bindings,
+            48000.0,
+            1024,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let service = super::x11::Service::start().unwrap();
+        let opened = service.open(NodeId(2), "frost ratio lock", None).unwrap();
+        let window = {
+            use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            match opened.parent.window_handle().unwrap().as_raw() {
+                RawWindowHandle::Xlib(handle) => handle.window,
+                raw => panic!("expected an Xlib parent, got {raw:?}"),
+            }
+        };
+        let (size, resizable) = session
+            .open_editor(NodeId(2), opened.parent, None, opened.scale_factor)
+            .expect("the plugin takes the frame");
+        service.resizable(NodeId(2), resizable);
+        let shape = session
+            .editor_shape(NodeId(2))
+            .expect("the plugin names a shape");
+        let [num, den] = shape.aspect.expect("the plugin names an integer pair");
+        service.aspect(
+            NodeId(2),
+            Some((num as i32, den as i32)),
+            shape.minimum.map(|[w, h]| [w as i32, h as i32]),
+        );
+        service.resize(NodeId(2), size);
+        service.visible(NodeId(2), true);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let x11 = x11_dl::xlib::Xlib::open().unwrap();
+        // SAFETY: a private connection of this test, against a window this
+        // test keeps alive; the out-param is a live local throughout.
+        unsafe {
+            let display = (x11.XOpenDisplay)(std::ptr::null());
+            assert!(!display.is_null(), "no X server on $DISPLAY");
+            (x11.XResizeWindow)(display, window, 1192, 476);
+            (x11.XFlush)(display);
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let (width, height) = loop {
+                let mut attrs: x11_dl::xlib::XWindowAttributes = std::mem::zeroed();
+                (x11.XGetWindowAttributes)(display, window, std::ptr::addr_of_mut!(attrs));
+                let (width, height) = (attrs.width.max(0) as i64, attrs.height.max(0) as i64);
+                let off = (width * i64::from(den) - height * i64::from(num)).abs()
+                    > 2 * i64::from(num).max(i64::from(den));
+                if !off || Instant::now() >= deadline {
+                    break (width, height);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            };
+            (x11.XCloseDisplay)(display);
+            assert!(
+                (width * i64::from(den) - height * i64::from(num)).abs()
+                    <= 2 * i64::from(num).max(i64::from(den)),
+                "the frame never came back to {num}/{den}: settled at {width}x{height}"
+            );
+        }
+        session.close_editor(NodeId(2));
+        service.close(NodeId(2));
+        service.quit();
     }
 
     /// The same question the test above asks on X11, asked here on Windows,

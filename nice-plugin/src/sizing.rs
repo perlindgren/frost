@@ -1,5 +1,22 @@
 //! Aspect correction without turning an OS maximize into a larger window.
 
+/// The aspect ratio the window must not leave, in the shape every platform
+/// wants it: the width-over-height ratio and the integer pair the CLAP hint
+/// was written with. `None` means the editor never asked for a lock and the
+/// drag is free. All three native drag locks gate on this one answer — the
+/// `WM_SIZING` edit (`window_position::lock_ratio`), AppKit's
+/// `contentAspectRatio` (`macos_metal_view::set_drag_aspect`), and the X11
+/// size hints of [`crate::PluginWindow::update_x11_drag_lock`].
+pub(crate) fn locked_aspect(hint: nice_plug::editor::ResizeHint) -> Option<(f64, (u32, u32))> {
+    (hint.preserve_aspect_ratio && hint.aspect_ratio_width > 0 && hint.aspect_ratio_height > 0)
+        .then(|| {
+            (
+                f64::from(hint.aspect_ratio_width) / f64::from(hint.aspect_ratio_height),
+                (hint.aspect_ratio_width, hint.aspect_ratio_height),
+            )
+        })
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn aspect_size(
     requested: [f64; 2],
@@ -69,6 +86,31 @@ pub(crate) fn negotiate_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn locked_aspect_answers_every_platform_from_one_hint() {
+        use nice_plug::editor::ResizeHint;
+        let pinned = ResizeHint {
+            preserve_aspect_ratio: true,
+            ..ResizeHint::resizable().with_aspect_ratio(620, 192)
+        };
+        let (ratio, pair) = locked_aspect(pinned).unwrap();
+        assert_eq!(pair, (620, 192));
+        assert!((ratio - 620.0 / 192.0).abs() < 1e-9);
+        assert_eq!(
+            locked_aspect(ResizeHint {
+                preserve_aspect_ratio: false,
+                ..pinned
+            }),
+            None
+        );
+        let unnamed = ResizeHint {
+            preserve_aspect_ratio: true,
+            aspect_ratio_width: 0,
+            aspect_ratio_height: 0,
+            ..ResizeHint::resizable()
+        };
+        assert_eq!(locked_aspect(unnamed), None);
+    }
     #[test]
     fn hosted_negotiation_is_stable_with_delayed_parent_and_child_sizes() {
         use nice_plug::editor::{

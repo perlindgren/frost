@@ -49,19 +49,39 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_int, c_ulong};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use winit::raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle,
 };
 use x11_dl::xlib::{
     self, Display, Visual, XClassHint, XClientMessageEvent, XErrorEvent, XEvent,
-    XSetWindowAttributes, Xlib,
+    XSetWindowAttributes, XWindowAttributes, Xlib,
 };
 
 /// How long the loop gets to answer before we call it absent. Opening an
 /// Xlib connection is a millisecond matter when XWayland is there, and when
 /// it is not there no amount of waiting produces one.
 const WAIT: Duration = Duration::from_secs(10);
+
+/// How long the settle chain waits between re-checks of a corrective
+/// resize: long enough that a drag in flight does not feel it, short
+/// enough that the frame snaps onto its ratio the moment the pointer
+/// lets go.
+const SETTLE_WAIT: Duration = Duration::from_millis(150);
+
+/// How long a frame must have heard nothing from the server for the loop
+/// to call its size settled: configures closer than this together are the
+/// compositor redrawing the window under a dragging pointer, and the
+/// chain keeps its corrections to itself until the last one passes.
+const SETTLE_QUIET: Duration = Duration::from_millis(250);
+
+/// How many corrections one frame may ask of the window manager before
+/// the loop concludes this compositor will never concede and stops.
+const SETTLE_TRIES: u32 = 60;
+
+/// The outer bound on a settle chain, dragging included: no frame is
+/// asked about its ratio for longer than this after going off it.
+const SETTLE_PATIENCE: Duration = Duration::from_secs(30);
 
 /// The size a frame is born at, in pixels. Plugins are asked for their
 /// preferred size right after attaching and the frame is resized then,
@@ -95,7 +115,21 @@ enum Command {
         id: NodeId,
         resizable: bool,
     },
+    Aspect {
+        id: NodeId,
+        aspect: Option<(c_int, c_int)>,
+        minimum: Option<[c_int; 2]>,
+    },
     Close {
+        id: NodeId,
+    },
+    /// Re-check a correction the loop asked of the window manager: on
+    /// XWayland the compositor owns the size after a user drag and may
+    /// simply refuse the corrective resize once, twice, forever — the
+    /// `ConfigureNotify` that follows the drag is one shot, so the loop
+    /// keeps asking on a timer until the frame actually sits on the
+    /// ratio (see `Loop::arm_settle`).
+    Settle {
         id: NodeId,
     },
     Quit,
@@ -223,6 +257,28 @@ impl Service {
         self.send(Command::Resizable { id, resizable });
     }
 
+    /// Pin a live frame's shape the way the WM's border-drag loop will see
+    /// it: `aspect` is the `(numerator, denominator)` the frame must never
+    /// leave and `minimum` the physical floor it must not be dragged under
+    /// — the WM-side answer to Windows handing its sizing loop to
+    /// `window_position::lock_ratio`. A `None` releases that half again.
+    /// The shape is asked of the plugin once, at open, exactly as the
+    /// Windows lock is (see `docs/windows-size-pump.md`, "A known edge");
+    /// who honors the pin, and the letterbox expected where they don't, is
+    /// `docs/linux-editor-frames.md`.
+    pub(crate) fn aspect(
+        &self,
+        id: NodeId,
+        aspect: Option<(c_int, c_int)>,
+        minimum: Option<[c_int; 2]>,
+    ) {
+        self.send(Command::Aspect {
+            id,
+            aspect,
+            minimum,
+        });
+    }
+
     /// Destroy a frame. The rack only sends this once the plugin has released
     /// its editor, so the window never goes away under the plugin's hands.
     pub(crate) fn close(&self, id: NodeId) {
@@ -284,6 +340,7 @@ fn run(
             return;
         }
     };
+    let (timers_tx, timers_rx) = crossbeam::channel::unbounded();
     if ready
         .send(Ok(Service {
             commands: command_sender,
@@ -301,12 +358,13 @@ fn run(
     // a buffered, cancelled Service could retain the very loop it must quit.
     drop(ready);
     let mut pump = Loop {
+        timers: timers_tx,
         connection,
         windows: BTreeMap::new(),
         ids: HashMap::new(),
         events,
     };
-    pump.pump(&commands);
+    pump.pump(&commands, &timers_rx);
 }
 
 /// Xlib answers every protocol error — a window destroyed under our hands,
@@ -492,6 +550,55 @@ impl Connection {
         }
     }
 
+    /// The frame's own answer when a window manager proposes a rectangle
+    /// off the plugin's ratio: refit to the ratio (shrinking the surplus
+    /// axis, then lifting onto the minimum without leaving it). A size
+    /// already within a pixel of the ratio and at or above the floor is
+    /// taken as it stands — integer arithmetic across the ratio's cross
+    /// product must converge, not oscillate by one pixel per round trip.
+    fn fit_ratio(
+        size: [u32; 2],
+        aspect: Option<(c_int, c_int)>,
+        minimum: Option<[c_int; 2]>,
+    ) -> [u32; 2] {
+        let Some((num, den)) = aspect.filter(|(num, den)| *num > 0 && *den > 0) else {
+            return size;
+        };
+        let (num, den) = (i64::from(num), i64::from(den));
+        let (width, height) = (i64::from(size[0]), i64::from(size[1]));
+        if width <= 0 || height <= 0 {
+            return size;
+        }
+        // The cross product says how far off the ratio the size is: one
+        // pixel of height error is `num` wide there, one pixel of width
+        // error `den`. Anything within a pixel of either — and at or above
+        // the floor — is taken as it stands, which is what lets a
+        // corrective configure land and stop instead of being refit a
+        // pixel smaller forever after.
+        let cross = width * den - height * num;
+        let within = cross.abs() <= num.max(den);
+        let under = minimum
+            .is_some_and(|[min_w, min_h]| width < i64::from(min_w) || height < i64::from(min_h));
+        if within && !under {
+            return size;
+        }
+        // Shrink whichever axis carries the surplus, then lift onto the
+        // floor along the ratio so both bounds hold with the shape intact.
+        let (mut wide, mut high) = if width * den > height * num {
+            (height * num / den, height)
+        } else {
+            (width, width * den / num)
+        };
+        if let Some([min_w, min_h]) = minimum {
+            let floor_w = i64::from(min_w).max((i64::from(min_h) * num + den - 1) / den);
+            if wide < floor_w {
+                wide = floor_w;
+                high = (wide * den + num - 1) / num;
+            }
+        }
+        [wide as u32, high as u32]
+    }
+
     /// Republish a frame's WM size hints: where it was placed, when the
     /// rack's saved position was honored — `USPosition` tells the window
     /// manager that placement is chosen, not a guess — and when the plugin
@@ -522,6 +629,24 @@ impl Connection {
                 (*hints).min_height = state.inner[1] as c_int;
                 (*hints).max_width = state.inner[0] as c_int;
                 (*hints).max_height = state.inner[1] as c_int;
+            } else if state.aspect.is_some() || state.minimum.is_some() {
+                // A resizable frame the plugin insists keeps on one ratio:
+                // minimum aspect equal to maximum aspect is ICCCM's way to
+                // pin it, and the window manager edits the border drag to
+                // it — the same native-drag-lock Windows answers with at
+                // `WM_SIZING` and macOS with `contentAspectRatio`.
+                if let Some((num, den)) = state.aspect {
+                    flags |= xlib::PAspect;
+                    (*hints).min_aspect.x = num;
+                    (*hints).min_aspect.y = den;
+                    (*hints).max_aspect.x = num;
+                    (*hints).max_aspect.y = den;
+                }
+                if let Some([width, height]) = state.minimum {
+                    flags |= xlib::PMinSize;
+                    (*hints).min_width = width;
+                    (*hints).min_height = height;
+                }
             }
             (*hints).flags = flags;
             (self.x11.XSetWMNormalHints)(self.display(), state.window, hints);
@@ -538,12 +663,40 @@ struct FrameState {
     mapped: bool,
     resizable: bool,
     placed: Option<[i32; 2]>,
+    /// The aspect ratio the frame must never leave while dragged by its
+    /// border, as the WM reads it: numerator and denominator of
+    /// width-over-height. `None` lets the drag take any shape.
+    aspect: Option<(c_int, c_int)>,
+    /// The physical floor under a ratio-locked drag, from the plugin's own
+    /// minimum — the same floor Windows hands to `lock_ratio`.
+    minimum: Option<[c_int; 2]>,
+    /// A corrective resize is owed a re-check: the timer chain is armed and
+    /// this frame is its subject. Cleared once the geometry sits on the
+    /// ratio, when the frame is unmapped again, or when the chain runs out
+    /// of patience.
+    settling: bool,
+    /// Corrections the settle chain has asked of the window manager for
+    /// this frame since it last sat on the ratio. Postponements while a
+    /// drag is in flight do not count against it.
+    settle_tries: u32,
+    /// When the server last told us this frame's size changed: two
+    /// configures within `SETTLE_QUIET` of each other is the drag speaking,
+    /// and the settle chain defers to it.
+    last_resize: Instant,
+    /// When the settle chain started working this frame, for the patience
+    /// cap that keeps a never-conceding compositor from spinning it
+    /// forever.
+    settle_since: Instant,
 }
 
 /// The loop's frames, by both names they are known under: the rack's node
 /// and the X window.
 struct Loop {
     connection: Arc<Connection>,
+    /// The address the settle timers ring the pump with. Kept apart from
+    /// the rack's channel on purpose: the loop holding a sender there
+    /// would make the pump's `Disconnected` exit unreachable.
+    timers: Sender<Command>,
     windows: BTreeMap<NodeId, FrameState>,
     ids: HashMap<c_ulong, NodeId>,
     events: Sender<WorkerEvent>,
@@ -558,7 +711,7 @@ impl Loop {
     /// has already delivered, take everything the rack queued, then sleep in
     /// `XNextEvent` until one or the other has something again — the rack's
     /// wake ring guarantees the second half happens.
-    fn pump(&mut self, commands: &Receiver<Command>) {
+    fn pump(&mut self, commands: &Receiver<Command>, timers: &Receiver<Command>) {
         let connection = Arc::clone(&self.connection);
         let x = &connection.x11;
         let display = connection.display();
@@ -582,11 +735,32 @@ impl Loop {
                     Err(TryRecvError::Disconnected) => break 'pump,
                 }
             }
+            while let Ok(command) = timers.try_recv() {
+                self.handle_command(command);
+            }
             let mut event: XEvent = unsafe { std::mem::zeroed() };
             unsafe { (x.XNextEvent)(display, &mut event) };
             self.handle_event(&event);
         }
         self.take_down();
+    }
+
+    /// Ring the pump for this frame shortly so it re-asks a corrective
+    /// resize the window manager has not accepted yet. The chain of rings
+    /// runs until the geometry sits on the ratio or patience runs out;
+    /// the caller has marked the frame `settling` and guarantees one ring
+    /// in flight.
+    fn arm_settle(&self, id: NodeId) {
+        let timers = self.timers.clone();
+        let connection = Arc::clone(&self.connection);
+        std::thread::spawn(move || {
+            std::thread::sleep(SETTLE_WAIT);
+            // A frame closed during the sleep answers to nobody; the pump
+            // drops the tick with it. The ring comes after the queue, as
+            // every wake in this file does.
+            let _ = timers.send(Command::Settle { id });
+            connection.notify();
+        });
     }
 
     fn handle_event(&mut self, event: &XEvent) {
@@ -606,6 +780,31 @@ impl Loop {
                     configure.width.max(0) as u32,
                     configure.height.max(0) as u32,
                 ];
+                // Every configure refreshes the frame's pulse: two of them
+                // within `SETTLE_QUIET` of each other mean the drag is
+                // still speaking, and the settle chain defers to it.
+                state.last_resize = Instant::now();
+                // No correction goes out from here. Mid-drag requests are
+                // refused by a compositor that owns the size through
+                // Wayland — and a refused request is exactly the flicker
+                // and the black band a user drags through. The real
+                // rectangle goes to the plugin so its canvas fills the
+                // window as the pointer moves, and the ratio is asserted
+                // by the settle chain once the frame goes quiet.
+                let off_ratio = Connection::fit_ratio(size, state.aspect, state.minimum) != size;
+                let arm = if off_ratio {
+                    if state.settling {
+                        false // a tick is already on its way for this frame
+                    } else {
+                        state.settling = true;
+                        state.settle_tries = 0;
+                        state.settle_since = Instant::now();
+                        true
+                    }
+                } else {
+                    state.settling = false;
+                    false
+                };
                 if size[0] > 0 && size[1] > 0 && size != state.inner {
                     state.inner = size;
                     let _ = self.events.send(WorkerEvent::Resized {
@@ -643,6 +842,9 @@ impl Loop {
                             scale: 1.0,
                         });
                     }
+                }
+                if arm {
+                    self.arm_settle(id);
                 }
             }
             xlib::ClientMessage => {
@@ -723,6 +925,19 @@ impl Loop {
             Command::Resize { id, size } => {
                 if let Some(state) = self.windows.get_mut(&id) {
                     let connection = self.connection.as_ref();
+                    // Before the frame has ever been shown, the rack is
+                    // the only actor: a restored wide geometry is refitted
+                    // here, because WM hints never constrain a
+                    // programmatic resize. Once mapped the compositor owns
+                    // the size the same way it owns a drag, and an
+                    // immediate refit would be refused the same way — the
+                    // plugin's size goes through as asked, and the settle
+                    // chain asserts the ratio when the frame goes quiet.
+                    let size = if state.mapped {
+                        size
+                    } else {
+                        Connection::fit_ratio(size, state.aspect, state.minimum)
+                    };
                     // SAFETY: own live window on the loop's own connection,
                     // as documented at the `Visible` arm.
                     unsafe {
@@ -752,6 +967,74 @@ impl Loop {
                     state.resizable = resizable;
                     self.connection.size_hints(state);
                 }
+            }
+            Command::Aspect {
+                id,
+                aspect,
+                minimum,
+            } => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.aspect = aspect;
+                    state.minimum = minimum;
+                    self.connection.size_hints(state);
+                }
+            }
+            Command::Settle { id } => {
+                // The timer's tick for a frame still owed a size the window
+                // manager has not accepted. Read the geometry from the
+                // server — the one answer that survives any amount of WM
+                // second-guessing — and ask once more if it is still off.
+                let Some(state) = self.windows.get_mut(&id) else {
+                    return;
+                };
+                if !state.settling {
+                    return; // settled by a `ConfigureNotify` in the meantime
+                }
+                let connection = self.connection.as_ref();
+                let mut attrs: XWindowAttributes = unsafe { std::mem::zeroed() };
+                // SAFETY: own live window on the loop's own connection and
+                // a live local out-param.
+                unsafe {
+                    (connection.x11.XGetWindowAttributes)(
+                        connection.display(),
+                        state.window,
+                        std::ptr::addr_of_mut!(attrs),
+                    )
+                };
+                let current = [attrs.width.max(0) as u32, attrs.height.max(0) as u32];
+                let fitted = Connection::fit_ratio(current, state.aspect, state.minimum);
+                if fitted == current {
+                    state.settling = false;
+                    return;
+                }
+                if state.last_resize.elapsed() < SETTLE_QUIET {
+                    // A drag in flight outranks the ratio: the pointer
+                    // owns the window while it redraws, and the chain only
+                    // postpones — no patience spent — until the frame has
+                    // been quiet, or the drag has run past
+                    // `SETTLE_PATIENCE` and the chain lets go of it.
+                    if state.settle_since.elapsed() < SETTLE_PATIENCE {
+                        self.arm_settle(id);
+                    } else {
+                        state.settling = false;
+                    }
+                    return;
+                }
+                state.settle_tries += 1;
+                if state.settle_tries >= SETTLE_TRIES {
+                    state.settling = false;
+                    return;
+                }
+                // SAFETY: own live window on the loop's own connection.
+                unsafe {
+                    (connection.x11.XResizeWindow)(
+                        connection.display(),
+                        state.window,
+                        fitted[0],
+                        fitted[1],
+                    )
+                };
+                self.arm_settle(id);
             }
             Command::Close { id } => {
                 // Out of both maps before the window falls: a destroyed
@@ -886,6 +1169,12 @@ impl Loop {
             mapped: false,
             resizable: true,
             placed,
+            aspect: None,
+            minimum: None,
+            settling: false,
+            settle_tries: 0,
+            last_resize: Instant::now(),
+            settle_since: Instant::now(),
         };
         connection.size_hints(&state);
         // `XlibWindowHandle` is `#[non_exhaustive]`, so its crate's own
@@ -986,6 +1275,33 @@ impl Frame {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn a_ratio_locked_frame_refits_off_ratio_sizes() {
+        let aspect = Some((900, 560));
+        // A drag or restore wider than the ratio sheds width, keeps height.
+        assert_eq!(
+            Connection::fit_ratio([1078, 531], aspect, Some([765, 476])),
+            [853, 531]
+        );
+        // A taller proposal sheds height.
+        assert_eq!(Connection::fit_ratio([800, 700], aspect, None), [800, 497]);
+        // On the ratio already, it is taken as it stands.
+        assert_eq!(Connection::fit_ratio([900, 560], aspect, None), [900, 560]);
+        // The floor lifts along the ratio, shape intact.
+        assert_eq!(
+            Connection::fit_ratio([600, 373], aspect, Some([765, 476])),
+            [765, 476]
+        );
+        // An unlocked frame takes any size, floor or no floor.
+        assert_eq!(Connection::fit_ratio([1234, 567], None, None), [1234, 567]);
+        // Refitting a fitted size changes nothing: the corrective configure
+        // converges instead of oscillating a pixel per round trip.
+        let once = Connection::fit_ratio([1078, 531], aspect, Some([765, 476]));
+        assert_eq!(Connection::fit_ratio(once, aspect, Some([765, 476])), once);
+        let tall = Connection::fit_ratio([800, 700], aspect, None);
+        assert_eq!(Connection::fit_ratio(tall, aspect, None), tall);
+    }
 
     /// The loop's own contract, witnessed against a live X server rather
     /// than asserted from reading: it answers, it builds a frame that

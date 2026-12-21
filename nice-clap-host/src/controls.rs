@@ -318,14 +318,13 @@ impl LiveSession {
         if !gui.can_resize(&handle) {
             return None;
         }
-        let hinted_ratio = gui
+        let hinted = gui
             .get_resize_hints(&handle)
             .and_then(|hints| match hints.strategy {
-                AspectRatioStrategy::Preserve { width, height } => {
-                    Some(f64::from(width) / f64::from(height))
-                }
+                AspectRatioStrategy::Preserve { width, height } => Some([width, height]),
                 AspectRatioStrategy::Disregard => None,
             });
+        let hinted_ratio = hinted.map(|[width, height]| f64::from(width) / f64::from(height));
         let ratio = hinted_ratio.or_else(|| {
             let wide = gui.adjust_size(
                 &handle,
@@ -356,7 +355,11 @@ impl LiveSession {
                 },
             )
             .and_then(|tiny| reported_minimum([tiny.width, tiny.height], [1, 1]));
-        Some(EditorShape { ratio, minimum })
+        Some(EditorShape {
+            ratio,
+            aspect: hinted,
+            minimum,
+        })
     }
     pub fn editor_events(&self) -> Vec<(NodeId, EditorEvent)> {
         let mut events = Vec::new();
@@ -502,6 +505,10 @@ impl LiveSession {
 pub struct EditorShape {
     /// `width / height` the plugin bends every proposal onto, if it does.
     pub ratio: Option<f64>,
+    /// The exact `(width, height)` pair behind `ratio` when the plugin
+    /// named one — CLAP's `Preserve` hint. The probe fallback knows only
+    /// the quotient, so this stays `None` while `ratio` is not.
+    pub aspect: Option<[u32; 2]>,
     /// The smallest size it answers with, if refusing the tiny probe told.
     pub minimum: Option<[u32; 2]>,
 }
@@ -568,6 +575,7 @@ mod ratio_tests {
     fn a_shape_can_have_a_floor_without_a_ratio() {
         let shape = EditorShape {
             ratio: None,
+            aspect: None,
             minimum: Some([320, 180]),
         };
         assert_eq!(shape.minimum, Some([320, 180]));
