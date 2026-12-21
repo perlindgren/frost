@@ -8,6 +8,48 @@ use nice_plug::editor::dpi::{LogicalSize, NativeSize};
 use nice_plug::editor::{HostMethods, ParentWindowHandle, ResizeHint, SpawnedEditor};
 use std::{error::Error, sync::Arc};
 
+/// The thread a panel's beats run on, and the door into it that opens without
+/// the platform's leave.
+///
+/// Windows and macOS deliver a panel's beats to the thread that owns the
+/// panel's window — on Windows `WM_PAINT` runs in the window-owning thread's
+/// messages, on macOS the view beats on AppKit's main thread — and both are
+/// the thread that instantiated the plugin. X11 is the odd one: baseview gives
+/// its window a thread of its own, so a plugin whose body belongs to one
+/// thread (the rack is the one body that does) finds every beat landing on a
+/// stranger. The stranger says its name here: [`WindowState::adopted_thread`]
+/// hands a body the thread the beats stand on and a [`PanelThread::wake`]
+/// that posts calls to it, and [`WindowState::drain_calls`] is the panel's
+/// loop running what was posted before the next beat. A body that takes the
+/// offer moves its whole life to that thread, so what was one thread under
+/// the other backends is one thread here too — only a different one.
+#[derive(Clone)]
+pub struct PanelThread {
+    thread: std::thread::ThreadId,
+    waker: baseview::WindowWaker,
+}
+
+impl PanelThread {
+    pub(crate) fn new(thread: std::thread::ThreadId, waker: baseview::WindowWaker) -> Self {
+        Self { thread, waker }
+    }
+    /// The thread this panel's beats — draws, polls, events — run on.
+    pub fn thread(&self) -> std::thread::ThreadId {
+        self.thread
+    }
+    /// Wake the panel's loop from any thread. Posts coalesce into one answer
+    /// per loop pass, and every pass runs [`WindowState::drain_calls`] first,
+    /// so a call posted before this returns runs on the next beat — never
+    /// later than the beat the panel drives anyway.
+    pub fn wake(&self) {
+        // A poll, not a redraw: a redraw asks the platform's present clock to
+        // grant a frame, and under XWayland that grant is exactly what a
+        // stalled panel cannot wait for (see `PollClock` in `window.rs`).
+        // A poll wakes the loop on its own.
+        self.waker.request_poll();
+    }
+}
+
 /// Plugin-owned window preferences, kept separate from DSP/parameter state.
 /// Standalone persistence hooks default to no-ops for hosted instances.
 pub trait WindowState: Send + Sync + 'static {
@@ -48,6 +90,18 @@ pub trait WindowState: Send + Sync + 'static {
     /// has been taken back. Anything that uses it should ask again when it
     /// needs it and let go when the asking fails.
     fn adopted(&self, _window: baseview::PlatformHandle) {}
+    /// Said once on the panel's own thread, just after [`WindowState::adopted`]:
+    /// which thread this panel's beats stand on, and how to post a call to it.
+    /// A body that stands on one thread takes the panel's thread as its own
+    /// from here on and hands any later call from another thread to the queue
+    /// [`WindowState::drain_calls`] runs — which is how the rack's one-thread
+    /// law keeps its word on an X11 backend that beats on a window thread of
+    /// its own.
+    fn adopted_thread(&self, _panel: &PanelThread) {}
+    /// Asked on the panel's own thread before each beat: run whatever a body
+    /// handed over from another thread. Defaults to answering nothing, for
+    /// panels whose body has no thread to stand on.
+    fn drain_calls(&self) {}
     fn position(&self) -> Option<(i32, i32)> {
         None
     }

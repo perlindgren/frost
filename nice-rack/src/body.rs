@@ -78,7 +78,6 @@ use std::{
     cell::RefCell,
     num::NonZeroU32,
     path::Path,
-    rc::Rc,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -98,29 +97,118 @@ use std::{
 /// have to cross to the audio thread are not in here at all — they are the door
 /// and the atomics, both of which are `Send` and `Sync` on their own.
 ///
-/// The promise is enforced rather than assumed: [`Main::hold`] is the only way out
-/// of this type, and it declines on a thread it did not make this on. A clone of
-/// the same handle can be given to an editor or captured by a task, and every one
-/// of them answers to the same thread — the one the host instantiated this on,
-/// which nice-plug itself records as the main thread and asserts against.
+/// The promise is enforced rather than assumed: [`Main::hold`] and
+/// [`Main::frame`] are the doors that decline outright, refusing any thread
+/// that is not the one the rack stands on. A clone of the same handle can be
+/// given to an editor or captured by a task, and every one of them answers to
+/// that same thread.
+///
+/// Which thread that is, is the backend's answer. Windows delivers a panel's
+/// `WM_PAINT` to the thread that owns its window and macOS beats its views on
+/// AppKit's main thread, and both are the thread that instantiated the plugin —
+/// the host main thread, where nice-plug itself asserts. X11 is the odd one:
+/// baseview gives the panel's window a thread of its own
+/// (`nice_plugin::PanelThread`), and the panel's beats — the one caller this
+/// rack truly needs while an operator watches it — arrive there. Rather than
+/// decline them forever, the rack *moves* to them: a panel that takes the
+/// window takes the rack's thread with it ([`Main::take_the_thread`]), later
+/// calls from the host thread reach the rack by way of [`Main::served`], which
+/// posts them to the panel's loop for the next beat to run, and when the panel
+/// lets go ([`Main::give_the_thread_back`]) the thread — and any call still in
+/// the mail — comes home. The law was never *the instantiate thread forever*;
+/// it is *one thread at a time*, and every caller of these doors already knows
+/// how to hear no.
 pub(crate) struct Main {
-    made_on: ThreadId,
-    rack: Rc<RefCell<Runtime>>,
+    shared: Arc<Shared>,
 }
+
+struct Shared {
+    /// The thread the host made the rack on: where calls land while no panel
+    /// holds the thread, and where they land again when one lets go.
+    born: ThreadId,
+    /// The thread the rack stands on right now — [`Shared::born`] while no
+    /// panel has taken it, the panel's beat thread while one has. Every door
+    /// checks it; only the panel's own hands move it, and never while a beat
+    /// is in flight.
+    home: std::sync::Mutex<ThreadId>,
+    /// The panel's door: empty whenever the rack stands where it was born,
+    /// installed while a panel holds the thread. A call that arrives on a
+    /// thread which is not the home posts itself here, wakes the panel's
+    /// loop, and waits for the next beat to run it.
+    handoff: std::sync::Mutex<Option<Arc<Handoff>>>,
+    rack: RefCell<Runtime>,
+}
+
+/// The panel's receiving side as the body sees it: a queue only the panel
+/// thread drains, and a way to make that thread look.
+struct Handoff {
+    posted: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+/// An `Arc<Shared>` posted into the handoff queue so a call made on another
+/// thread can borrow the rack from the panel's thread. The `Arc` is not
+/// `Send` on purpose — `Shared` carries the live instances that are not,
+/// and that is the whole tripwire — but a posted call never runs where it
+/// was posted: the only drainer of this queue is the panel thread, and the
+/// panel thread is the rack's home for exactly as long as the queue is
+/// installed. Carrying the handle there is carrying it home.
+struct Posted(Arc<Shared>);
+#[allow(unsafe_code)] // SAFETY: stated here, in full, on one line: a Posted call
+// is run only by the panel thread, which is the rack's home while the handoff
+// exists — the handle is carried home, and nowhere else.
+unsafe impl Send for Posted {}
+
+impl Posted {
+    /// Run a posted `look` against the rack and post its answer back to the
+    /// waiting thread. This lives as a method, not as the caller's closure,
+    /// for one mechanical reason: reaching through the `Arc` inside a closure
+    /// would make that closure's `Send` depend on the very types `Posted`
+    /// exists to keep off the thread — a method body is plain code, and the
+    /// closure that carries a `Posted` only ever sees the wrapper. Sound
+    /// because of where it runs: only the drainer of the handoff queue calls
+    /// this, and that thread is the rack's home for as long as the queue
+    /// stands.
+    fn call_once<R>(self, look: impl FnOnce(&mut Runtime) -> R, answer: PostedAnswer<R>)
+    where
+        R: Send + 'static,
+    {
+        let outcome = self
+            .0
+            .rack
+            .try_borrow_mut()
+            .ok()
+            .map(|mut rack| look(&mut rack));
+        if let Ok(mut slot) = answer.0.lock() {
+            *slot = outcome;
+        }
+        answer.1.notify_all();
+    }
+}
+
+/// The one letter a `served` call leaves in the mailbox and waits to read
+/// back: an answer that may never arrive, and a bell for the thread that
+/// must not sleep through it arriving.
+type PostedAnswer<R> = Arc<(std::sync::Mutex<Option<R>>, std::sync::Condvar)>;
 #[allow(unsafe_code)] // SAFETY: this is the rack's own threading discipline, above:
-// one thread owns the value for its whole life, and `hold` is the only door into it
-// and refuses every other thread. What `Send` buys here is that a host may move the
-// plugin struct it was handed; moving a value nobody can read from the destination
-// hands it nothing. Dropping it is the one act `hold` cannot gate, and CLAP puts
+// one thread owns the value for its whole life — one at a time, whatever thread
+// that currently is — and the doors into it (`hold`, `frame`) refuse every other
+// thread, with `served` arriving only by the panel thread's own hand. What `Send`
+// buys here is that a host may move the plugin struct it was handed; moving a
+// value nobody can read from the destination
+// hands it nothing. Dropping it is the one act no door can gate, and CLAP puts
 // `destroy` — nice-plug's last reference, asserted to be the only one — on the same
 // main thread as instantiation, which is the same assumption nice-plug's own
 // `main_thread_id` makes. A host that broke that promise would leak nothing and
 // crash nothing here; it would break the same promise for every plugin it hosts.
 unsafe impl Send for Main {}
 #[allow(unsafe_code)] // SAFETY: `Sync` is about what a *shared* `&Main` can do, and from
-// a shared handle there is exactly one thing to do — open `frame` or `hold` — and both
-// compare the calling thread against the thread this rack was made on and decline rather
-// than reach in. So a thread handed a shared handle gets a `None`, not somebody else's
+// a shared handle there is exactly one thing to do — open `frame`, `hold` or
+// `served` — and the first two compare the calling thread against the thread the
+// rack stands on and decline rather
+// than reach in, while `served` reaches in only by being *run* there, by the
+// panel's loop, on a beat. So a thread handed a shared handle gets a `None`, or
+// a queue and a wait — never somebody else's
 // cards. The same ground `Send` above stands on, which is why the two are stated here
 // together: what the two traits let a host do is move and share a handle, and neither
 // act gets any closer to the plugins inside than a `None` does.
@@ -130,18 +218,33 @@ impl Clone for Main {
     /// Another handle on the same rack, answering to the same thread.
     fn clone(&self) -> Self {
         Self {
-            made_on: self.made_on,
-            rack: self.rack.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
 
 impl Main {
     pub(crate) fn new(runtime: Runtime) -> Self {
+        let born = thread::current().id();
         Self {
-            made_on: thread::current().id(),
-            rack: Rc::new(RefCell::new(runtime)),
+            // The `Arc` deliberately wraps a non-`Sync` payload: sharing the
+            // handle between threads is what `Main`'s own `unsafe impl Send`
+            // and `Sync` govern, doors and all — see their SAFETY notes.
+            #[allow(clippy::arc_with_non_send_sync)]
+            shared: Arc::new(Shared {
+                born,
+                home: std::sync::Mutex::new(born),
+                handoff: std::sync::Mutex::new(None),
+                rack: RefCell::new(runtime),
+            }),
         }
+    }
+    /// Whether this call stands on the thread the rack stands on.
+    fn on_home(&self) -> bool {
+        self.shared
+            .home
+            .lock()
+            .is_ok_and(|home| *home == thread::current().id())
     }
     /// The rack, for as long as `look` runs, or `None` when this is not the thread
     /// the rack belongs to. Every caller of this is a lifecycle call or a main-thread
@@ -150,7 +253,7 @@ impl Main {
     /// thread. A rack that answers `None` at a lifecycle call says so in the words
     /// that call already has for refusing.
     pub(crate) fn hold<R>(&self, look: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
-        if thread::current().id() != self.made_on {
+        if !self.on_home() {
             return None;
         }
         // Two handles, one rack: the borrow is taken for the length of `look` alone,
@@ -158,8 +261,108 @@ impl Main {
         // live borrows would mean this file had grown a nest it never advertised.
         // Declining that is worth more than the panic would be worth to whoever has
         // to find it in a host's log.
-        let mut rack = self.rack.try_borrow_mut().ok()?;
+        let mut rack = self.shared.rack.try_borrow_mut().ok()?;
         Some(look(&mut rack))
+    }
+    /// The rack, for as long as `look` runs, wherever the rack stands — the
+    /// door for a host-thread call that must not take `None` for an answer
+    /// while an operator is watching a panel. A call on the rack's own thread
+    /// looks inline, exactly as [`Main::hold`] does. A call on a stranger's
+    /// thread posts `look` to the panel that holds the rack, wakes the panel's
+    /// loop, and waits for a beat to run it — which is how the host's calls
+    /// and the panel's frames keep taking turns on one thread even when the
+    /// backend split them across two. Refused — `None`, and the caller's own
+    /// words for refusing — when no panel holds the thread and this is not the
+    /// rack's own, when the beat is more busy than patience (two seconds of
+    /// it), or when a frame is already inside the rack and this call would
+    /// have to climb over it.
+    pub(crate) fn served<R>(
+        &self,
+        look: impl FnOnce(&mut Runtime) -> R + Send + 'static,
+    ) -> Option<R>
+    where
+        R: Send + 'static,
+    {
+        if self.on_home() {
+            return self.hold(look);
+        }
+        let handoff = self.shared.handoff.lock().ok()?.clone()?;
+        let answer: PostedAnswer<R> = Arc::new(Default::default());
+        let carried: PostedAnswer<R> = Arc::clone(&answer);
+        let posted = Posted(Arc::clone(&self.shared));
+        let call: Box<dyn FnOnce() + Send> = Box::new(move || posted.call_once(look, carried));
+        handoff.posted.lock().ok()?.push_back(call);
+        (handoff.wake)();
+        let (mut slot, _arrived) = answer
+            .1
+            .wait_timeout(
+                answer.0.lock().ok()?,
+                std::time::Duration::from_millis(2_000),
+            )
+            .ok()?;
+        // `take` answers either way the wait ended: with the beat's answer,
+        // or with `None` after two seconds of beat too busy to turn.
+        slot.take()
+    }
+    /// The panel's claim on the rack: from now the rack stands on `thread`,
+    /// and calls from other threads arrive through the queue `wake` rouses.
+    /// Said on the panel's own thread while the window is being built — no
+    /// beat is in flight, and none can start before this returns.
+    pub(crate) fn take_the_thread(
+        &self,
+        thread: ThreadId,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        if let Ok(mut handoff) = self.shared.handoff.lock() {
+            *handoff = Some(Arc::new(Handoff {
+                posted: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                wake: Box::new(wake),
+            }));
+        }
+        if let Ok(mut home) = self.shared.home.lock() {
+            *home = thread;
+        }
+    }
+    /// The panel lets go: the rack stands where it was born again, and any
+    /// call still in the mail runs here, on the thread that is the home
+    /// again, rather than be swallowed. Said on the host's main thread when
+    /// the editor closes — the very thread the calls came from.
+    pub(crate) fn give_the_thread_back(&self) {
+        let leftover = self.shared.handoff.lock().ok().and_then(|mut handoff| {
+            handoff.take().map(|handoff| {
+                std::mem::take(
+                    &mut *handoff
+                        .posted
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                )
+            })
+        });
+        if let Ok(mut home) = self.shared.home.lock() {
+            *home = self.shared.born;
+        }
+        if let Some(calls) = leftover {
+            for call in calls {
+                call();
+            }
+        }
+    }
+    /// The panel thread's own errand: every call a stranger posted, run in
+    /// the order it arrived, before the beat goes on to its frame.
+    pub(crate) fn drain_posted(&self) {
+        let Ok(guard) = self.shared.handoff.lock() else {
+            return;
+        };
+        let Some(handoff) = guard.clone() else {
+            return;
+        };
+        drop(guard);
+        while let Ok(mut queue) = handoff.posted.lock() {
+            let Some(call) = queue.pop_front() else {
+                return;
+            };
+            call();
+        }
     }
     /// The rack, for a whole frame, or `None` if it is not this thread's or somebody
     /// else is already inside it.
@@ -176,15 +379,16 @@ impl Main {
     ///
     /// The two doors cannot both be open in the flow this crate controls: the host's
     /// calls and the window's frames are both main-thread work, so they take turns on
-    /// one thread, and a declined frame means either a re-entrant host or a frame
-    /// started from inside a lifecycle call. Both are the host's arrangement, and the
-    /// rack's answer to an arrangement it cannot serve is to say so and wait for the
-    /// next beat — a slower rack, which is the most a guest is allowed to be.
+    /// one thread — on X11, one thread shared across two, with [`Main::served`] as
+    /// the turn signal — and a declined frame means either a re-entrant host or a
+    /// frame started from inside a lifecycle call. Both are the host's arrangement,
+    /// and the rack's answer to an arrangement it cannot serve is to say so and wait
+    /// for the next beat — a slower rack, which is the most a guest is allowed to be.
     pub(crate) fn frame(&self) -> Option<std::cell::RefMut<'_, Runtime>> {
-        if thread::current().id() != self.made_on {
+        if !self.on_home() {
             return None;
         }
-        self.rack.try_borrow_mut().ok()
+        self.shared.rack.try_borrow_mut().ok()
     }
 }
 
@@ -581,6 +785,10 @@ struct RackWindow {
     /// it inherits that honesty — which is the whole reason the handle is kept
     /// rather than a cached integer.
     adopted: std::sync::Mutex<Option<nice_plugin::PlatformHandle>>,
+    /// The rack, for the day its panel asks whose thread the beats stand on.
+    /// Only a hosted rack has a panel and a rack to pair; the door is bolted
+    /// shut on a standalone one, which never builds this window at all.
+    main: std::sync::Mutex<Option<Main>>,
 }
 
 impl Default for RackWindow {
@@ -605,6 +813,7 @@ impl Default for RackWindow {
             scale: crossbeam::atomic::AtomicCell::new(1.0),
             open: AtomicBool::new(false),
             adopted: std::sync::Mutex::new(None),
+            main: std::sync::Mutex::new(None),
         }
     }
 }
@@ -622,10 +831,52 @@ impl nice_plugin::WindowState for RackWindow {
     }
     fn set_open(&self, value: bool) {
         self.open.store(value, Ordering::Release);
+        // The panel is closing, said on the host's main thread: the rack
+        // stands where it was born again, and any call still in the mail
+        // runs here rather than be swallowed. A rack nobody ever opened
+        // answers this too, harmlessly: it never left.
+        if !value
+            && let Ok(main) = self.main.lock()
+            && let Some(main) = main.as_ref()
+        {
+            main.give_the_thread_back();
+        }
     }
     fn adopted(&self, window: nice_plugin::PlatformHandle) {
         if let Ok(mut slot) = self.adopted.lock() {
             *slot = Some(window);
+        }
+    }
+    fn adopted_thread(&self, panel: &nice_plugin::PanelThread) {
+        let Ok(main) = self.main.lock() else {
+            return;
+        };
+        if let Some(main) = main.as_ref() {
+            // The panel's beats land on `panel.thread()`; the rack's whole
+            // life moves there for as long as the panel stands. On Windows
+            // and macOS the thread named is the host main thread this rack
+            // already stood on, and the move is the same thread handed back.
+            let panel = panel.clone();
+            main.take_the_thread(panel.thread(), move || panel.wake());
+        }
+    }
+    fn drain_calls(&self) {
+        if let Ok(main) = self.main.lock()
+            && let Some(main) = main.as_ref()
+        {
+            main.drain_posted();
+        }
+    }
+}
+
+impl RackWindow {
+    /// Pair a hosted rack with the window its panel will build, so the panel
+    /// can tell the rack which thread its beats stand on when it adopts the
+    /// window. Said once, on the host's main thread, while the editor is
+    /// being built — before the panel's thread exists to race with.
+    fn set_main(&self, main: Main) {
+        if let Ok(mut slot) = self.main.lock() {
+            *slot = Some(main);
         }
     }
 }
@@ -660,6 +911,10 @@ fn panel(
     // from a weak handle, which is the only honest answer about a window
     // somebody else owns.
     let seats = Arc::clone(&window);
+    // …and the window is told whose rack it speaks for, so that when baseview
+    // builds it — on whatever thread that ends up being — the window can move
+    // the rack's one thread over to the beats before the first one arrives.
+    window.set_main(rack.clone());
     nice_plugin::Editor::new(
         window,
         nice_plugin::WindowConfig {
@@ -821,9 +1076,16 @@ impl Plugin for RackPlugin {
             if playing.load(Ordering::Acquire) {
                 return;
             }
-            let _ = rack.hold(|runtime| {
+            // `served`, not `hold`: on X11 the panel's beats stand on a
+            // different thread than the host's main one, and this pump —
+            // the rack's own upkeep, tick and picture both — must reach the
+            // rack wherever it stands. On every backend where the two
+            // threads are one, this is the inline call it always was.
+            let upkeep_params = Arc::clone(&params);
+            let upkeep_publisher = Arc::clone(&publisher);
+            let _ = rack.served(move |runtime| {
                 runtime.tick();
-                params.remember(runtime, announcement(&publisher).as_ref());
+                upkeep_params.remember(runtime, announcement(&upkeep_publisher).as_ref());
             });
         })
     }
@@ -838,16 +1100,23 @@ impl Plugin for RackPlugin {
         // document this instance was saved with can be read — and the last moment
         // before there is a chain that would have to come down to change it.
         let rate = config.sample_rate;
-        let held = self.rack.hold(|rack| {
+        // `served`, not `hold`: a host may re-activate with the panel open —
+        // a block-size change is the everyday one — and an activation that
+        // found the rack across a thread it cannot reach would pull the
+        // plugin out from under an operator who is watching it. Inline when
+        // the threads are one, posted and awaited when they are two.
+        let params = Arc::clone(&self.params);
+        let publisher = Arc::clone(&self.publisher);
+        let held = self.rack.served(move |rack| {
             // The rack's own first open, queued when it was made at a rate nobody
             // had named. Coming to rest here is not tidiness: `apply` refuses an ask
             // while the rack is between chains, and this is the one ask that must not
             // be refused.
             settle(rack);
-            let picture = if self.params.document().is_empty() {
+            let picture = if params.document().is_empty() {
                 None
             } else {
-                match ron::from_str::<crate::RackPreferences>(&self.params.document()) {
+                match ron::from_str::<crate::RackPreferences>(&params.document()) {
                     Ok(picture) => Some(picture),
                     // A state that is not this rack's picture — a parameter panel's
                     // list of numbers, a file hand-edited past parsing, another
@@ -891,8 +1160,7 @@ impl Plugin for RackPlugin {
                 }
                 settle(rack);
             }
-            self.params
-                .remember(rack, announcement(&self.publisher).as_ref());
+            params.remember(rack, announcement(&publisher).as_ref());
             Some(rack.chain_latency())
         });
         // `hold` answers twice: whether the rack could be reached at all, and what
@@ -926,11 +1194,15 @@ impl Plugin for RackPlugin {
         // deactivates and activates again — the way a host does when the operator
         // changes the block size — gets its chain back up at `activate`, which is where
         // every hosted rack's chain is built.
-        let _ = self.rack.hold(|rack| {
+        // `served`, as in `activate`: the stop a host asks for while a panel
+        // stands is still the stop the rack must carry out, and it carries it
+        // out on whichever thread the rack currently stands.
+        let params = Arc::clone(&self.params);
+        let publisher = Arc::clone(&self.publisher);
+        let _ = self.rack.served(move |rack| {
             rack.stop_line();
             settle(rack);
-            self.params
-                .remember(rack, announcement(&self.publisher).as_ref());
+            params.remember(rack, announcement(&publisher).as_ref());
         });
     }
 

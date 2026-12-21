@@ -9,7 +9,7 @@ pub mod lifecycle;
 pub mod standalone;
 mod window;
 pub use baseview::{PlatformHandle, WindowSize};
-pub use editor::{Editor, EditorHandle, WindowConfig, WindowState};
+pub use editor::{Editor, EditorHandle, PanelThread, WindowConfig, WindowState};
 /// The undo vocabulary, from the one crate the rack and the plugin family share.
 /// A panel writes parameters and names its own steps; which press takes a step
 /// back, and how the steps fold, are not its business and are not its to get

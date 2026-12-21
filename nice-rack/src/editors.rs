@@ -1552,6 +1552,201 @@ mod tests {
         service.quit();
     }
 
+    /// The question a rack-in-a-rack asks last: does the inner rack's panel
+    /// ever paint? The inner rack's body belongs to the thread that
+    /// instantiated it (`body::Main`'s one-thread rule), and the platform
+    /// decides which thread a panel's beats arrive on. Windows delivers them
+    /// as `WM_PAINT` to the thread that owns the child HWND, and macOS
+    /// delivers them to the AppKit main thread that owns the child view —
+    /// in both cases the thread the body lives on, so the panel draws. X11
+    /// is the odd one: baseview gives its window a thread of its own, the
+    /// beats arrive there, the body declines every one of them, and the
+    /// compositor shows an X window that was mapped and never drawn — a
+    /// steady magenta on Mesa. This asserts the property the Linux plumbing
+    /// must earn: an opened, visible nested panel ends up drawn. "Drawn"
+    /// here is the window's own pixels — sampled off the plugin's child
+    /// window — no longer the uniform nothing a never-drawn buffer holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires NICE_RACK_TEST_X11=1, a live X server, and NICE_RACK_TEST_CLAP naming Nice Rack.clap"]
+    #[allow(unsafe_code)]
+    fn a_nested_rack_panel_paints_its_first_frame() {
+        use crate::runtime::{Card, Route, chain};
+        use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+        assert!(
+            std::env::var_os("NICE_RACK_TEST_X11").is_some(),
+            "Set NICE_RACK_TEST_X11=1 to run against this machine's X server"
+        );
+        let path = PathBuf::from(
+            std::env::var_os("NICE_RACK_TEST_CLAP").expect("Set NICE_RACK_TEST_CLAP"),
+        );
+        // SAFETY: explicit test opt-in to this repository's own plugin export.
+        let entry = unsafe { nice_clap_host::Entry::load(&path).unwrap() };
+        let class = entry
+            .descriptors()
+            .unwrap()
+            .first()
+            .expect("the test export contains at least one plugin")
+            .id
+            .clone();
+        let card = Card::new(NodeId(2), path, entry, class, "Nested rack".into(), None).unwrap();
+        let route = Route {
+            input: crate::routing::Channels::Stereo,
+            input_rate: None,
+            output: crate::routing::Channels::Stereo,
+            output_rate: None,
+        };
+        let (graph, bindings) = chain(&[card], route).unwrap();
+        let (mut session, _audio) = nice_clap_host::LiveSession::prepare(
+            &graph,
+            &bindings,
+            48000.0,
+            1024,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let service = super::x11::Service::start().unwrap();
+        let opened = service
+            .open(NodeId(2), "frost nested rack", None)
+            .expect("the loop builds a frame");
+        let window = {
+            use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            match opened.parent.window_handle().unwrap().as_raw() {
+                RawWindowHandle::Xlib(handle) => handle.window,
+                raw => panic!("expected an Xlib parent, got {raw:?}"),
+            }
+        };
+        session
+            .open_editor(NodeId(2), opened.parent, None, opened.scale_factor)
+            .expect("the nested rack takes the frame");
+        service.visible(NodeId(2), true);
+        // The thread the panel's body was made on; a beat reaching any other
+        // thread declines, and the trace lines `NICE_EDITOR_TRACE=1` prints
+        // say which thread the beats did arrive on.
+        println!(
+            "the rack's body stands on thread {:?}",
+            std::thread::current().id()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // The plugin's own window is a child of the frame — baseview parents
+        // it in, exactly as it does inside every other host.
+        let x11 = x11_dl::xlib::Xlib::open().unwrap();
+        // SAFETY: a private connection of this test, against windows this
+        // test keeps alive; every out-param is a live local throughout.
+        let (painted, samples) = unsafe {
+            let display = (x11.XOpenDisplay)(std::ptr::null());
+            assert!(!display.is_null(), "no X server on $DISPLAY");
+            let mut samples: Vec<String> = Vec::new();
+            let mut painted = false;
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while !painted && Instant::now() < deadline {
+                let mut root: x11_dl::xlib::Window = 0;
+                let mut parent: x11_dl::xlib::Window = 0;
+                let mut kids: *mut x11_dl::xlib::Window = std::ptr::null_mut();
+                let mut n_kids: u32 = 0;
+                assert_ne!(
+                    (x11.XQueryTree)(
+                        display,
+                        window,
+                        &mut root,
+                        &mut parent,
+                        &mut kids,
+                        &mut n_kids
+                    ),
+                    0,
+                    "the frame has no place in the tree"
+                );
+                let children = if kids.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(kids, n_kids as usize)
+                };
+                samples.clear();
+                for child in children {
+                    let mut attrs: x11_dl::xlib::XWindowAttributes = std::mem::zeroed();
+                    (x11.XGetWindowAttributes)(display, *child, std::ptr::addr_of_mut!(attrs));
+                    if attrs.map_state != x11_dl::xlib::IsViewable
+                        || attrs.width < 8
+                        || attrs.height < 8
+                    {
+                        samples.push(format!(
+                            "child {child:#x}: {}x{} map {}",
+                            attrs.width, attrs.height, attrs.map_state
+                        ));
+                        continue;
+                    }
+                    let side = 24u32;
+                    let img = (x11.XGetImage)(
+                        display,
+                        *child,
+                        (attrs.width as u32 / 2).saturating_sub(side / 2) as i32,
+                        (attrs.height as u32 / 2).saturating_sub(side / 2) as i32,
+                        side,
+                        side,
+                        !0,
+                        x11_dl::xlib::ZPixmap,
+                    );
+                    if img.is_null() {
+                        samples.push(format!("child {child:#x}: no pixels"));
+                        continue;
+                    }
+                    let mut colors = std::collections::HashSet::new();
+                    let mut sum = (0u64, 0u64, 0u64);
+                    for y in 0..side {
+                        for x in 0..side {
+                            let pixel = (x11.XGetPixel)(img, x as i32, y as i32);
+                            colors.insert((
+                                (pixel >> 16) & 0xff,
+                                (pixel >> 8) & 0xff,
+                                pixel & 0xff,
+                            ));
+                            sum.0 += (pixel >> 16) & 0xff;
+                            sum.1 += (pixel >> 8) & 0xff;
+                            sum.2 += pixel & 0xff;
+                        }
+                    }
+                    let n = u64::from(side * side);
+                    samples.push(format!(
+                        "child {child:#x}: {}x{} {} distinct colour(s), mean ({:02x},{:02x},{:02x})",
+                        attrs.width,
+                        attrs.height,
+                        colors.len(),
+                        sum.0 / n,
+                        sum.1 / n,
+                        sum.2 / n
+                    ));
+                    (x11.XDestroyImage)(img);
+                    // One colour is the whole canvas: the panel never
+                    // answered a beat. A drawn rack shows more than that —
+                    // rows, meters, the wire canvas — and the engine's own
+                    // uniform clear is a different uniform than an
+                    // untouched buffer, which is what the mean tells.
+                    painted |= colors.len() > 1;
+                }
+                if !kids.is_null() {
+                    (x11.XFree)(kids as *mut _);
+                }
+                if !painted {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            (x11.XCloseDisplay)(display);
+            (painted, samples)
+        };
+        for line in &samples {
+            println!("the nested panel shows: {line}");
+        }
+        session.close_editor(NodeId(2));
+        service.close(NodeId(2));
+        service.quit();
+        assert!(
+            painted,
+            "the nested rack's panel never painted: {:?}",
+            samples.first()
+        );
+    }
+
     /// The same question the test above asks on X11, asked here on Windows,
     /// where the frame comes out of this loop: an operator opened an editor and
     /// the whole rack went quiet — no window painted, no button answered — and

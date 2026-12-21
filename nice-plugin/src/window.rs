@@ -1,5 +1,5 @@
 //! One renderer/window lifecycle for the entire plugin family.
-use crate::editor::{Factory, WindowConfig, WindowState};
+use crate::editor::{Factory, PanelThread, WindowConfig, WindowState};
 use baseview::{EventStatus, HandlerError, WindowContext, WindowHandler};
 use frost::embedded::{Embedded, EmbeddedConfig, FrameError};
 use nice_common::WindowGeom;
@@ -558,6 +558,17 @@ impl<U: frost::Process + 'static> PluginWindow<U> {
         // after the host takes the window back it answers `Unavailable`, and
         // that answer is the taker's cue to let go.
         state.adopted(window.platform_handle());
+        // …and the thread its beats will arrive on, with the door into it.
+        // On Windows and macOS this names the caller's own thread — the host
+        // main thread — and a body standing there changes nothing. On X11 it
+        // names baseview's window thread, and a body that stands on one
+        // thread (see `PanelThread`) moves to this one until the panel lets
+        // go. This call runs on that very thread: baseview builds handlers
+        // where they will work.
+        state.adopted_thread(&PanelThread::new(
+            std::thread::current().id(),
+            window.waker(),
+        ));
         let frame = FrameDriver {
             window: window.clone(),
             engine: RefCell::new(None),
@@ -937,6 +948,10 @@ impl<U: frost::Process + 'static> Drop for PluginWindow<U> {
 
 impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     fn draw(&self) -> Result<(), HandlerError> {
+        // Whatever a body handed over from another thread runs before this
+        // beat — here or on the poll below, whichever comes first, because
+        // the waiters cannot know which will, and neither path may starve.
+        self.state.drain_calls();
         #[cfg(target_os = "macos")]
         if macos_metal_view::in_live_resize(&self.window.platform_handle())
             && let Ok(mut guard) = self.frame.engine.try_borrow_mut()
@@ -1031,6 +1046,10 @@ impl<U: frost::Process + 'static> WindowHandler for PluginWindow<U> {
     /// unreported here, as it does in `pump_guest`.
     #[cfg(all(unix, not(target_os = "macos")))]
     fn poll(&self) {
+        // The 15 ms beat: the door a call posted from another thread comes
+        // in on when the present gate is holding `draw` off — which under
+        // XWayland is most beats. See `PanelThread`.
+        self.state.drain_calls();
         let paints = self.paints.get();
         let fresh = paints != self.poll_mark.replace(paints);
         if fresh {

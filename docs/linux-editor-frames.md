@@ -45,7 +45,7 @@ On KWin 6.8 and anything else that ignores the hints:
   whatever the pointer asks for; the plugin renders at that real size, so a
   ratio-locked UI shows **stretched or letterboxed canvas — a black band —
   for the duration of the drag. This is expected**, and will remain expected
-  until the two upstream items in §5 land. The rack deliberately sends no
+  until the two upstream items in §6 land. The rack deliberately sends no
   corrective resize during the drag: KWin re-imposes its own size after every
   refused correction, and a refused request is exactly the flicker a user
   drags through (measured: a 200 ms trace across a five-second drag shows
@@ -75,7 +75,37 @@ quantized to the ratio up front and the settle chain never fires.
   `NICE_RACK_TEST_X11=1` and a plugin path are given): an off-ratio size
   imposed from a second connection must end back on the ratio.
 
-## 5. The two upstream fixes that retire this behavior
+## 5. The nested rack, and the thread a panel beats on
+
+Drop `Nice Rack.clap` into a rack and the panel is at first a solid purple
+window — on Mesa, the colour a mapped X window that was never drawn shows.
+The cause is not rendering at all: it is threading. The rack's body follows
+one thread by an ABI rule (its children are live CLAP instances), and the
+platform decides which thread a panel's beats arrive on. Windows delivers
+`WM_PAINT` to the window-owning thread and macOS beats views on AppKit's
+main thread, and both are the thread that instantiated the plugin — so the
+nested rack works there unchanged. X11 is the odd one: baseview gives its
+window a thread of its own, so every beat arrives on a stranger to the
+body's thread, and the body declines them all (`body::Main`'s one-thread
+rule) forever. The engine runs, frames tick, nothing is ever drawn.
+
+The rack therefore does not fight the arrangement; it moves to it. When the
+panel adopts its window it names its thread (`nice_plugin::PanelThread`) and
+the rack relocates its one thread there for as long as the panel stands. The
+calls that keep arriving on the host's main thread afterwards — the upkeep
+pump, an activation while the panel is open, the final stop — are *posted*
+to the panel's loop and run by its next beat before that beat's frame
+(`Main::served`), the same turn-taking the inline calls always had, now
+across a thread the backend moved. When the panel closes the thread, and
+any call still in the mail, come back to where the rack was born. No host
+cooperation is asked for — the wake rides baseview's poll waker, the door
+`PollClock` documented as opening without the platform's leave — which is
+why this also holds inside a third-party DAW. The property stands guarded
+by a permanent live test, `a_nested_rack_panel_paints_its_first_frame`:
+an opened, visible nested panel ends up drawn, its pixels no longer the
+uniform nothing of an untouched buffer.
+
+## 6. The two upstream fixes that retire this behavior
 
 1. **xdg-shell gains size hints (aspect ratio included).** Named as the
    precondition in `b014fa0a`; open pressure from KDE bug 507491 and every
