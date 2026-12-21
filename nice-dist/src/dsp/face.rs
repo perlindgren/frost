@@ -1376,4 +1376,88 @@ mod tests {
             "the pad left {padded_odd} of {bare_odd}"
         );
     }
+
+    /// A deterministic drive that visits the solver's hard country: rests,
+    /// a moderate two-tone, gated bursts, and the full-scale slam that
+    /// throws the warm start off the settled path.
+    fn golden_drive(i: usize) -> f64 {
+        let t = i as f64;
+        let burst = (t / 600.0).sin() > 0.0;
+        if burst {
+            if (t / 97.0).sin() > 0.6 {
+                (t * 0.041).sin()
+            } else {
+                0.5 * ((t * 0.037).sin() + 0.3 * (t * 0.11).cos())
+            }
+        } else if (t / 1500.0).sin() > 0.0 {
+            0.15 * (t * 0.023).sin()
+        } else {
+            0.0
+        }
+    }
+
+    /// The end-to-end fence on the solver's arithmetic: 8,192 samples of
+    /// the hard drive through both builds and both pads, hashed. The
+    /// constants are the bits the shipped split solver — the original
+    /// `nodes`/`jacobian` loop — produced, captured before any of this
+    /// file's solver was touched. Any drift in its arithmetic, its pass
+    /// count, or its accepted steps shows up here as a different hash.
+    ///
+    /// This fence outlived the experiment that motivated it. A fused
+    /// evaluation — currents and Jacobian slopes off one pair of
+    /// exponentials, the lever Fizz Tune ships — was built here, proven
+    /// bit-identical by witnesses, and then measured against the split
+    /// loop on an interleaved A/B: it lost every round of every scenario,
+    /// because this box's line search evaluates several trials per pass
+    /// and the fused form pays the slope arithmetic on each of them,
+    /// where the split form pays it once. The optimizer had already
+    /// commoned the duplicate exponentials the fusion was meant to save.
+    /// The split solver stays; the fence stays with it.
+    #[test]
+    fn the_golden_drive_hashes_to_the_frozen_solver_bits() {
+        let mut hashes = [0u64; 4];
+        let mut mixes = [0u64; 4];
+        for (slot, (build, pad)) in [
+            (Build::GERMANIUM, Pad::Guitar),
+            (Build::GERMANIUM, Pad::Pad),
+            (Build::SILICON, Pad::Guitar),
+            (Build::SILICON, Pad::Pad),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut face = Face::with_build(384_000.0, [1.0, 0.5, 0.9], build, pad);
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix = 0x9e37_79b9_7f4a_7c15u64;
+            for i in 0..8_192 {
+                let bits = face.tick(golden_drive(i)).to_bits();
+                hash ^= bits;
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+                mix = (mix ^ bits).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                mix ^= mix >> 29;
+            }
+            hashes[slot] = hash;
+            mixes[slot] = mix;
+        }
+        assert_eq!(
+            hashes,
+            [
+                0x5ecb_c988_33ca_d685,
+                0xf747_21fb_2279_1578,
+                0x4769_61e8_7f0d_b2b1,
+                0x3307_424d_cdf1_a7b7,
+            ],
+            "the golden hash drifted"
+        );
+        assert_eq!(
+            mixes,
+            [
+                0xd19e_d44c_f518_9770,
+                0x512b_2749_0777_14dc,
+                0x6d9c_4451_afe8_e71d,
+                0xcd95_73da_55c1_5663,
+            ],
+            "the golden mix drifted"
+        );
+    }
 }
