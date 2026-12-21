@@ -69,8 +69,9 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
-    /// Whether any card's window stands.
-    #[cfg(test)]
+    /// Whether any card's window stands. Its only caller is the Windows
+    /// frame test, so it is compiled nowhere else.
+    #[cfg(all(test, windows))]
     pub(crate) fn standing(&self) -> bool {
         !self.seats.is_empty()
     }

@@ -14,15 +14,16 @@ harness = false
 raw-window-handle = "0.6"
 rtrb = "0.4"
 nice-rack-engine = { path = "../nice-rack-engine" }
-# The pacing claim this adapter reads before forcing a paint, and the retrace
-# clock it paces those paints by: the mark speaks through `nice_common::frame`
-# now, the wait still through `retrace`.
+# The pacing claim this adapter reads before forcing a paint.
 nice-common = { path = "../nice-common" }
-retrace = { path = "../nice-tuner/crates/retrace" }
 clack-host = "=0.2.0"
 clack-extensions = { version = "=0.2.0", features = ["clack-host", "audio-ports", "audio-ports-config", "state", "latency", "gui", "params", "raw-window-handle_06"] }
 
 [target.'cfg(windows)'.dependencies]
+# The retrace clock the editor paint pump waits its forced paints on. The
+# pump is a Win32-only function, so the clock compiles nowhere else — and
+# cargo would (correctly) call an unconditional dependency dead.
+retrace = { path = "../nice-tuner/crates/retrace" }
 # Public Win32 show/paint operations for embedded editor children. No private
 # toolkit messages are used. Versions stay aligned with window-position.
 windows-sys = { version = "0.52", features = [

@@ -765,7 +765,11 @@ enum Body {
     // scratch vectors loose in the callback: one allocation when the
     // stream opens, none while it runs.
     Graphed(Box<Pull>),
-    // The fixed cushion's callback side: too small to box.
+    // The fixed cushion's callback side: too small to box. Constructed
+    // only by the ASIO road, which is Windows-only code; the cpal callback
+    // still has to name this arm on every platform, so Linux compiles the
+    // variant with no constructor in sight and calls it dead unless told.
+    #[allow(dead_code)]
     Cushioned(Cushioned),
 }
 /// The fixed-cushion transport's callback half: a plain output ring drained
@@ -782,6 +786,10 @@ enum Body {
 /// the whole cushion is gone, and the ledger sees it coming: the fill is
 /// reported every callback, against the cushion, in the same row that
 /// `Monitor` reports from.
+// Its one caller — the ASIO `bufferSwitch` — is Windows-only code, so the
+// fields and methods here read as dead everywhere else for the same reason
+// as the variant above.
+#[allow(dead_code)]
 struct Cushioned {
     drain: rtrb::Consumer<StereoFrame>,
     counters: Arc<Counters>,
@@ -794,6 +802,7 @@ struct Cushioned {
     /// many frames of the block went out silent.
     dry: bool,
 }
+#[allow(dead_code)]
 impl Cushioned {
     /// This callback slot's frame, or silence with its reason counted:
     /// before priming the ring is still filling and nothing is owed; after
