@@ -42,7 +42,7 @@
 //! X connection dies mid-session, Xlib ends the process, as it does for
 //! every other X11 client.
 
-use super::request::{Cancellable, Request};
+pub(crate) use super::request::{Cancellable, Request};
 use crate::routing::NodeId;
 use crossbeam::channel::{Receiver, Sender, TryRecvError};
 use std::collections::{BTreeMap, HashMap};
@@ -122,6 +122,14 @@ enum Command {
     },
     Close {
         id: NodeId,
+    },
+    /// Rename a standing frame: the hosted card windows carry the card's
+    /// name in the title bar, and a card renamed at the canvas says so in
+    /// the bar too — the carry the Windows frames make with `frame_says`.
+    /// The loop owns the windows, so the word travels as a command.
+    Title {
+        id: NodeId,
+        title: String,
     },
     /// Re-check a correction the loop asked of the window manager: on
     /// XWayland the compositor owns the size after a user drag and may
@@ -255,6 +263,14 @@ impl Service {
 
     pub(crate) fn resizable(&self, id: NodeId, resizable: bool) {
         self.send(Command::Resizable { id, resizable });
+    }
+
+    /// Rename a standing frame; see [`Command::Title`].
+    pub(crate) fn title(&self, id: NodeId, title: &str) {
+        self.send(Command::Title {
+            id,
+            title: title.to_string(),
+        });
     }
 
     /// Pin a live frame's shape the way the WM's border-drag loop will see
@@ -1035,6 +1051,29 @@ impl Loop {
                     )
                 };
                 self.arm_settle(id);
+            }
+            Command::Title { id, title } => {
+                if let Some(state) = self.windows.get(&id) {
+                    let connection = self.connection.as_ref();
+                    // The name travels as UTF-8 with a final NUL: Xlib's
+                    // `XStoreName` defines WM_NAME as Latin-1, but an
+                    // XWayland window manager reads the property as the
+                    // bytes the client wrote, and every card name this
+                    // rack types is UTF-8 by birth.
+                    let Ok(name) = CString::new(title) else {
+                        return; // an embedded NUL is no title at all
+                    };
+                    // SAFETY: own live window on the loop's own connection,
+                    // as documented at the `Visible` arm; `name` outlives
+                    // the call as a live local.
+                    unsafe {
+                        (connection.x11.XStoreName)(
+                            connection.display(),
+                            state.window,
+                            name.as_ptr(),
+                        )
+                    };
+                }
             }
             Command::Close { id } => {
                 // Out of both maps before the window falls: a destroyed

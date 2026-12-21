@@ -146,7 +146,48 @@ still refuse drops the way they always did. The relay exists for the
 supported X11 mode (`WAYLAND_DISPLAY` unset), where frost's winit loop
 delivers the drop to `Windows::event` and the relay takes it from there.
 
-## 7. The two upstream fixes that retire this behavior
+## 7. A rack inside a rack gives its cards their own windows too
+
+Open a card inside a nested rack and the Windows door says *no*:
+`rack_window_input::open_frame` and its window-procedure friends are Win32
+doors, macOS keeps its own frames module, and on Linux the hosted frames
+module was a stub — the click fell back to the parameter overlay with the
+sentence saying so, because no window could be made. (Until §5 landed no
+one ever reached this far: the nested panel itself was the purple window.)
+
+The X11 world already had the right door in the rack: the editor loop
+(`x11::Service`) the standalone uses when frost's own loop does not speak
+X11 — a thread with its own Xlib connection that makes top-level frames,
+publishes the plugin's size hints, pumps their events, fills the editor
+child at every configure, and tells the rack over a channel what the
+window manager did. A hosted rack cannot pump its own frames from the
+panel's thread (that thread is baseview's window thread, and a second X
+loop there would compete with the first for the connection), so the Linux
+hosted frames module drives exactly that loop.
+
+The rhythm is the only difference from Windows, and the code says so:
+making a Win32 frame is a call, so `open` answers with a window; making an
+X11 frame is a conversation, so a click *asks*, the frame appears a beat or
+two later out of the panel's steady beat, and a refusal — the loop unable
+to start, a plugin refusing the embed — arrives the same late way. The
+canvas gives late refusals exactly what instant ones get everywhere: the
+parameter overlay and the message naming the stand-in. Renames travel to
+title bars (`XStoreName`), the plugin's shape demands reach the window
+manager as the same hints §2 describes, a frame closed at its title bar
+closes its editor through the host, and the resting rectangle is written
+once per drag — a configure event that stops repeating is the window
+manager saying the operator let go.
+
+The same drop gap as §6's last paragraph applies here: these frames are
+pumped by the raw-Xlib loop, which does not read XDND traffic, so files
+still land only where §6's relay reaches — frost's own frames.
+
+One permanent live test guards the door: `a_hosted_card_comes_back_a_window_that_paints`
+puts a plugin on a card of a hosted rack, clicks, and reads the pixels of
+the window that comes back — the same colour-count proof the nested panel
+test makes.
+
+## 8. The two upstream fixes that retire this behavior
 
 1. **xdg-shell gains size hints (aspect ratio included).** Named as the
    precondition in `b014fa0a`; open pressure from KDE bug 507491 and every

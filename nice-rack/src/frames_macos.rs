@@ -76,9 +76,15 @@ impl Frames {
         Some(seat.paint.observe_work(micros))
     }
 
-    pub(crate) fn service(&mut self, rack: &mut Runtime, _scale: f32) {
+    /// The returned refusals are the Linux contract, and this door answers
+    /// with none: its frames either open or say so at once.
+    pub(crate) fn service(
+        &mut self,
+        rack: &mut Runtime,
+        _scale: f32,
+    ) -> Vec<(crate::routing::NodeId, String)> {
         if self.seats.is_empty() || rack.session.is_none() {
-            return;
+            return Vec::new();
         }
         let events = rack
             .session
@@ -158,6 +164,7 @@ impl Frames {
         if changed {
             rack.persist_document();
         }
+        Vec::new()
     }
 
     fn close(&mut self, rack: &mut Runtime, id: NodeId) {

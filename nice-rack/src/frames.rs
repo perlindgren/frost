@@ -194,9 +194,13 @@ impl Frames {
     /// steady heartbeat — and waiting on nothing: every answer is a
     /// window-manager query about a window of this thread or a plugin of this
     /// process.
-    pub(crate) fn service(&mut self, rack: &mut Runtime, scale: f32) {
+    ///
+    /// The returned refusals are the Linux contract — a frame made by a call
+    /// cannot fail later — and this door's answer is therefore always empty:
+    /// a frame that could not be made said so at `open`, at once.
+    pub(crate) fn service(&mut self, rack: &mut Runtime, scale: f32) -> Vec<(NodeId, String)> {
         if self.seats.is_empty() {
-            return;
+            return Vec::new();
         }
         let scale = scale.max(0.1);
         let to_px = |logical: u32| ((logical as f32 * scale).round() as u32).max(1);
@@ -361,6 +365,7 @@ impl Frames {
         if remembered {
             rack.persist_document();
         }
+        Vec::new()
     }
 
     /// Take one seat down: the editor closed through the host first — the

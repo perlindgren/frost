@@ -10,7 +10,7 @@ use winit::{
 #[cfg(any(target_os = "linux", test))]
 mod request;
 #[cfg(target_os = "linux")]
-mod x11;
+pub(crate) mod x11;
 /// The frame an editor hangs from.
 ///
 /// Normally that is a window of frost's own loop, and the plugin is attached
@@ -1335,7 +1335,7 @@ static TRACING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// back, a plugin that took seconds, and a rack that was fine at the moment it
 /// looked frozen. stderr is unbuffered, so the last line survives a process that
 /// has to be killed. Set `NICE_EDITOR_TRACE` to get these.
-fn trace_open(text: &str) {
+pub(crate) fn trace_open(text: &str) {
     if *TRACING.get_or_init(|| std::env::var_os("NICE_EDITOR_TRACE").is_some()) {
         eprintln!("[editor] {text}");
     }

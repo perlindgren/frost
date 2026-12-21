@@ -7001,15 +7001,7 @@ impl RackUi {
                         // always used to: the parameter overlay, drawn here
                         // on the canvas this rack does own, the sentence
                         // saying what stands in for what.
-                        self.overlay = Some(id);
-                        self.parameter_scroll = 0.0;
-                        rack.message = format!(
-                            "{} - its window could not be opened here: its parameters are here",
-                            rack.cards
-                                .iter()
-                                .find(|card| card.id == id)
-                                .map_or_else(|| "That card".to_string(), |card| card.name.clone())
-                        );
+                        self.refuse_card_window(rack, id, None);
                     }
                 } else {
                     self.windows.open(id);
@@ -7450,7 +7442,14 @@ impl RackUi {
         // renames carried into title bars, and resting rectangles remembered.
         // (For the standalone this map is empty and the call is nothing: its
         // editors live in `windows` and the winit loop, as they always did.)
-        self.frames.service(rack, ctx.scale_factor());
+        // On X11 this beat is also where standing asks come back: a frame the
+        // editor loop could not make, or a plugin that refused the embed, is
+        // refused *here* rather than at the click, and the card gets the
+        // canvas's own fallback — the same overlay and sentence an instant
+        // refusal earns on every other platform.
+        for (id, why) in self.frames.service(rack, ctx.scale_factor()) {
+            self.refuse_card_window(rack, id, Some(&why));
+        }
         // The rack's own pass, timed from just after the pokes to the last
         // drawn command here — the cost the `IN` card wears in amber as
         // the frame's starting one, and which every bar downstream then
@@ -7654,11 +7653,48 @@ impl RackUi {
             let _ = scale;
             self.frames.open(rack, id, &window)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // X11 needs no ancestor to answer to: the frames these doors
+            // make are top-levels pumped by the editor loop, and the one
+            // fact worth having from the panel is that a panel stands at
+            // all — which the guard above just asked.
+            let _ = (window, scale);
+            self.frames.open(rack, id, scale)
+        }
+        #[cfg(windows)]
         {
             rack_window_input::root_window(&window)
                 .is_some_and(|owner| self.frames.open(rack, id, scale, owner))
         }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            let _ = (window, scale);
+            false
+        }
+    }
+
+    /// The hosted click's own fallback, spoken the same way whether the
+    /// refusal was instant (a frame this platform cannot make) or late
+    /// (a frame the editor loop could not make, or a plugin that refused
+    /// the embed): the parameter overlay on the canvas this rack does own,
+    /// and the sentence saying what stands in for what.
+    fn refuse_card_window(&mut self, rack: &mut Runtime, id: NodeId, why: Option<&str>) {
+        self.overlay = Some(id);
+        self.parameter_scroll = 0.0;
+        let name = rack
+            .cards
+            .iter()
+            .find(|card| card.id == id)
+            .map_or_else(|| "That card".to_string(), |card| card.name.clone());
+        rack.message = match why {
+            Some(why) => format!(
+                "{name} - its window could not be opened here: {why}; its parameters are here"
+            ),
+            None => {
+                format!("{name} - its window could not be opened here: its parameters are here")
+            }
+        };
     }
 }
 

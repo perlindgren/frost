@@ -2,7 +2,7 @@
 use crossbeam::channel::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-pub(super) struct Request<T> {
+pub(crate) struct Request<T> {
     result: Receiver<Result<T, String>>,
     deadline: Instant,
     timeout: &'static str,
@@ -45,7 +45,7 @@ impl<T> Drop for Request<T> {
 
 /// Cancellation closes a not-yet-attached native frame, including when its
 /// successful response was buffered but the UI never consumed it.
-pub(super) struct Cancellable<T> {
+pub(crate) struct Cancellable<T> {
     request: Request<T>,
     cancel: Option<Box<dyn FnOnce()>>,
 }
