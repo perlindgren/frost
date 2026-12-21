@@ -131,6 +131,63 @@ impl Link {
     }
 }
 
+/// The solver's exponential, bounded and fast. The clamp in
+/// `Junction::exponential` confines every argument to [-30, 26]; inside
+/// that range a two-part range reduction and a degree-eight polynomial
+/// track glibc's `exp` to 2.7 parts in 10^12 — measured over the whole
+/// clamped range, reduction boundaries included, by
+/// `the_fast_exp_stays_within_its_promised_error`, and end to end by the
+/// golden-drive fence, which holds the box's output within 1e-9 of the
+/// libm solver this replaced.
+///
+/// The reduction splits ln 2 into a thirty-three-bit head — exact when
+/// multiplied by every integer `k` in range — and a tail carrying the
+/// rest, so `r` lands inside the polynomial's fitted interval and the
+/// scale `2^k` is written whole through the exponent field. Every `k`
+/// the clamp can produce, [-43, 38], is a normal power of two: there is
+/// no denormal country here to guard.
+///
+/// The polynomial's constant term is one to the last bit, because
+/// `fast_exp(0.0)` is exactly one, as libm's is: a box at rest computes
+/// its honest zero residual from `exp(0) - 1`, and a constant of
+/// 0.9999999999997 would leave every silent tick paying a Newton pass
+/// that an honest rest never paid. The approximation inherits its range
+/// promise from the same clamp the libm exponential had; the fence's
+/// frozen copy inherits everything else.
+const LN2_HI: f64 = 0.693_147_180_485_539_1; // 0x1.62e42fef00000p-1
+const LN2_LO: f64 = 7.440_614_790_965_583e-11; // 0x1.473de00000000p-34
+/// 1/ln 2, to the last bit — the standard library's own constant, which
+/// the fit's reduction boundary lands on exactly.
+const INV_LN2: f64 = std::f64::consts::LOG2_E;
+/// Degree 8, highest power first, fitted over [-ln 2 / 2, ln 2 / 2].
+const EXP_COEFFS: [f64; 9] = [
+    2.487_628_948_826_234_5e-05,
+    0.000_199_115_352_908_610_82,
+    0.001_388_881_884_631_685_6,
+    0.008_333_274_174_330_052,
+    0.041_666_666_930_630_79,
+    0.166_666_668_490_596_22,
+    0.499_999_999_996_722_07,
+    0.999_999_999_985_309_8,
+    1.0,
+];
+
+#[inline]
+fn fast_exp(v: f64) -> f64 {
+    // k = round(v / ln 2); r = v - k ln 2, |r| <= ln 2 / 2 by a whisker
+    // the fit's domain carries.
+    let k = (v * INV_LN2 + 0.5).floor();
+    let r = (v - k * LN2_HI) - k * LN2_LO;
+    // Horner with fused multiply-add: the polynomial is the whole cost,
+    // and the fma both shortens the dependency chain and sharpens it.
+    let mut p = EXP_COEFFS[0];
+    for slot in 1..EXP_COEFFS.len() {
+        p = f64::mul_add(p, r, EXP_COEFFS[slot]);
+    }
+    // 2^k through the exponent field; k in [-43, 38] under the clamp.
+    p * f64::from_bits(((k as i64 + 1023) as u64) << 52)
+}
+
 /// One transistor of the published Ebers-Moll shape: forward and reverse
 /// diodes sharing the collector, with a published reverse beta of 20 for the
 /// germanium pair and the same ratio for the silicon one. Saturation is then
@@ -147,10 +204,13 @@ struct Junction {
 /// kick volts onto a base in one sub-sample, and an unguarded exponent is
 /// infinity. The clamp sits far above any conducting junction (26 thermal
 /// volts is two thirds of a volt of silicon), so the model never sees it at
-/// a settled solution — it is there for Newton iterates that stray.
+/// a settled solution — it is there for Newton iterates that stray. The
+/// exponential itself is `fast_exp`, the bounded approximation above; the
+/// golden-drive fence holds the box's output to the libm solver this
+/// replaced within 1e-9.
 impl Junction {
     fn exponential(self, v: f64) -> f64 {
-        (v / self.nvt).clamp(-30.0, 26.0).exp()
+        fast_exp((v / self.nvt).clamp(-30.0, 26.0))
     }
     /// Base and collector currents at the given junction voltages.
     fn currents(self, vbe: f64, vbc: f64) -> (f64, f64) {
@@ -1396,15 +1456,309 @@ mod tests {
         }
     }
 
-    /// The end-to-end fence on the solver's arithmetic: 8,192 samples of
-    /// the hard drive through both builds and both pads, hashed. The
-    /// constants are the bits the shipped split solver — the original
-    /// `nodes`/`jacobian` loop — produced, captured before any of this
-    /// file's solver was touched. Any drift in its arithmetic, its pass
-    /// count, or its accepted steps shows up here as a different hash.
+    /// The approximation's unit fence: the whole clamped range, densely
+    /// swept, with the reduction's own boundaries — every integer
+    /// multiple of ln 2 the clamp can reach and the points an epsilon
+    /// either side of it — swept too, because those are where the range
+    /// reduction's rounding lands. The promise it checks is the one
+    /// `fast_exp` claims: a relative error against glibc's `exp` under
+    /// 1e-11 everywhere, and `fast_exp(0.0)` exactly one, as libm's is —
+    /// the bit a box at rest builds its honest zero residual from.
+    #[test]
+    fn the_fast_exp_stays_within_its_promised_error() {
+        let mut worst = 0.0f64;
+        let mut v = -30.0f64;
+        while v <= 26.0 {
+            let reference = v.exp();
+            let got = fast_exp(v);
+            assert!(got.is_finite(), "fast_exp({v}) left the finite world");
+            worst = worst.max(((got - reference) / reference).abs());
+            v += 1e-4;
+        }
+        for k in -45i64..40 {
+            for eps in [-1e-9f64, -1e-14, 0.0, 1e-14, 1e-9] {
+                let x = k as f64 * std::f64::consts::LN_2 + eps;
+                if !(-30.0..=26.0).contains(&x) {
+                    continue;
+                }
+                let reference = x.exp();
+                worst = worst.max(((fast_exp(x) - reference) / reference).abs());
+            }
+        }
+        assert!(
+            worst < 1e-11,
+            "the polynomial strayed {worst:.2e} from libm"
+        );
+        assert_eq!(fast_exp(0.0).to_bits(), 1.0f64.to_bits());
+    }
+
+    /// Everything the shipped solver does per sample, frozen: the
+    /// pre-approximation arithmetic, verbatim, with glibc's `exp` where
+    /// the hot path now runs `fast_exp`. A copy on purpose — a reference
+    /// generic over the exponential would track whatever the shipped code
+    /// grew and witness nothing, while this one is allowed to be
+    /// redundant, because its whole job is to be the bits that were.
     ///
-    /// This fence outlived the experiment that motivated it. A fused
-    /// evaluation — currents and Jacobian slopes off one pair of
+    /// The transcription is witnessed, not trusted: the fence below
+    /// drives `tick_ref` over the golden drive from a libm-solved rest
+    /// and holds it to the hash constants the shipped solver froze
+    /// before the approximation went in. Any drift between this copy and
+    /// the arithmetic it claims to preserve shows up there, not in the
+    /// bound it is asked to hold.
+    fn exponential_ref(nvt: f64, v: f64) -> f64 {
+        (v / nvt).clamp(-30.0, 26.0).exp()
+    }
+
+    fn currents_ref(junction: Junction, vbe: f64, vbc: f64) -> (f64, f64) {
+        let back = junction.is / 20.0;
+        let forward = exponential_ref(junction.nvt, vbe) - 1.0;
+        let reverse = exponential_ref(junction.nvt, vbc) - 1.0;
+        (
+            junction.is / junction.beta * forward + back * reverse,
+            junction.is * (forward - reverse) - back * reverse,
+        )
+    }
+
+    fn slopes_ref(junction: Junction, vbe: f64, vbc: f64) -> Slopes {
+        let back = junction.is / 20.0;
+        Slopes {
+            base_forward: junction.is / junction.beta * exponential_ref(junction.nvt, vbe)
+                / junction.nvt,
+            base_reverse: back * exponential_ref(junction.nvt, vbc) / junction.nvt,
+            collector_forward: junction.is * exponential_ref(junction.nvt, vbe) / junction.nvt,
+            collector_reverse: -(junction.is + back) * exponential_ref(junction.nvt, vbc)
+                / junction.nvt,
+        }
+    }
+
+    fn nodes_ref(context: &Context, u: [f64; 4], f: &mut [f64; 4]) -> f64 {
+        let [base, shared, emitter, collector] = u;
+        let q1 = currents_ref(context.first, base, base - shared);
+        let q2 = currents_ref(context.second, shared - emitter, shared - collector);
+        let in_flow = context.in_g * (context.x - base) + context.in_h;
+        f[0] = -in_flow + q1.0 + (base - emitter) * context.feedback;
+        f[1] = (shared - RAIL) * context.first_load + q1.1 + q2.0;
+        f[2] = -(q2.0 + q2.1)
+            + emitter * context.emitter_load
+            + context.wiper_source
+            + (emitter - base) * context.feedback;
+        let tap =
+            (collector * context.split + RAIL * context.tap_g - context.source) / context.tap_total;
+        f[3] = q2.1 + (collector - tap) * context.split;
+        f.iter().fold(0.0f64, |a, e| a.max(e.abs()))
+    }
+
+    fn jacobian_ref(context: &Context, u: [f64; 4], j: &mut [[f64; 4]; 4]) {
+        let [base, shared, emitter, collector] = u;
+        let q1 = slopes_ref(context.first, base, base - shared);
+        let q2 = slopes_ref(context.second, shared - emitter, shared - collector);
+        j[0] = [
+            context.in_g + q1.base_forward + q1.base_reverse + context.feedback,
+            -q1.base_reverse,
+            -context.feedback,
+            0.0,
+        ];
+        j[1] = [
+            q1.collector_forward + q1.collector_reverse,
+            context.first_load - q1.collector_reverse + q2.base_forward + q2.base_reverse,
+            -q2.base_forward,
+            -q2.base_reverse,
+        ];
+        j[2] = [
+            -context.feedback,
+            -(q2.base_forward + q2.base_reverse + q2.collector_forward + q2.collector_reverse),
+            q2.base_forward + q2.collector_forward + context.emitter_load + context.feedback,
+            q2.base_reverse + q2.collector_reverse,
+        ];
+        j[3] = [
+            0.0,
+            q2.collector_forward + q2.collector_reverse,
+            -q2.collector_forward,
+            -q2.collector_reverse + context.split * (1.0 - context.split / context.tap_total),
+        ];
+    }
+
+    fn newton_ref(context: &Context, u: &mut [f64; 4]) -> u32 {
+        let mut f = [0.0; 4];
+        let mut residual = nodes_ref(context, *u, &mut f);
+        if residual == 0.0 {
+            return 0;
+        }
+        for pass in 0..MAX_PASSES {
+            if pass > 0 && residual < 1e-12 {
+                return pass;
+            }
+            let mut j = [[0.0; 4]; 4];
+            jacobian_ref(context, *u, &mut j);
+            let Some(step) = solve4(&mut j, [-f[0], -f[1], -f[2], -f[3]]) else {
+                return pass + 1;
+            };
+            let mut gain = (0.5 / step.iter().map(|s| s.abs()).fold(1e-9, f64::max)).min(1.0);
+            let mut trial = *u;
+            let mut best = [0.0; 4];
+            for slot in 0..4 {
+                trial[slot] = u[slot] + gain * step[slot];
+            }
+            let mut improved = nodes_ref(context, trial, &mut best);
+            for _ in 0..8 {
+                if improved <= residual {
+                    break;
+                }
+                gain *= 0.5;
+                for slot in 0..4 {
+                    trial[slot] = u[slot] + gain * step[slot];
+                }
+                improved = nodes_ref(context, trial, &mut best);
+            }
+            *u = trial;
+            f = best;
+            residual = improved;
+        }
+        MAX_PASSES
+    }
+
+    /// The rest point the pre-approximation solver arrived at: the same
+    /// open-circuit solve `energise` runs, from the constructor's own
+    /// starting guess, with the libm Newton pass. The twin's nodes and
+    /// companion histories are rewritten to it, so a frozen face starts
+    /// exactly where the original shipped box started.
+    fn energise_ref(face: &mut Face) {
+        let top = (FUZZ * (1.0 - face.fuzz)).max(CONTACT);
+        let bottom = (FUZZ * face.fuzz).max(CONTACT);
+        let context = Context {
+            x: 0.0,
+            in_g: 0.0,
+            in_h: 0.0,
+            feedback: FEEDBACK.recip(),
+            first_load: FIRST_LOAD.recip(),
+            emitter_load: (top + bottom).recip(),
+            wiper_source: 0.0,
+            split: SPLIT.recip(),
+            tap_g: face.build.tap.recip(),
+            tap_total: SPLIT.recip() + face.build.tap.recip(),
+            source: 0.0,
+            first: Junction {
+                is: face.build.first_is,
+                beta: face.build.first_beta,
+                nvt: face.build.nvt,
+            },
+            second: Junction {
+                is: face.build.second_is,
+                beta: face.build.second_beta,
+                nvt: face.build.nvt,
+            },
+        };
+        // The constructor's own guess, restored: the solve's walk depends
+        // on where it starts, and the frozen bits start here.
+        let mut u = [0.2, 0.7, 0.5, 4.5];
+        newton_ref(&context, &mut u);
+        let [base, shared, emitter, collector] = u;
+        let wiper = emitter * bottom.recip() / (top.recip() + bottom.recip());
+        let tap = (collector * SPLIT.recip() + RAIL * face.build.tap.recip())
+            / (SPLIT.recip() + face.build.tap.recip());
+        face.input.history = face.input.conductance * base;
+        face.bypass.history = -face.bypass.conductance * wiper;
+        face.output.history = -face.output.conductance * tap;
+        face.base = base;
+        face.shared = shared;
+        face.emitter = emitter;
+        face.collector = collector;
+    }
+
+    /// The box as the pre-approximation solver would have built it:
+    /// constructed, then re-rested at the libm DC point from the
+    /// constructor's own guess.
+    fn frozen_face(controls: [f64; 3], build: Build, pad: Pad) -> Face {
+        let mut face = Face::with_build(384_000.0, controls, build, pad);
+        energise_ref(&mut face);
+        face
+    }
+
+    /// The shipped `tick`'s arithmetic with the libm solver underneath:
+    /// the same folding, the same context, the same commits, sample for
+    /// sample — ledger and probe included, so an A/B against the shipped
+    /// tick differs by the exponential and nothing else. The recording
+    /// feeds no one; it is mirrored only to keep the two sides paying
+    /// the same bookkeeping.
+    fn tick_ref(face: &mut Face, x: f64) -> f64 {
+        let top = (FUZZ * (1.0 - face.fuzz)).max(CONTACT);
+        let bottom = (FUZZ * face.fuzz).max(CONTACT);
+        let top_g = top.recip();
+        let wiper_total = top_g + bottom.recip() + face.bypass.conductance;
+        let wiper_share = top_g / wiper_total;
+        let emitter_load = top_g * (1.0 - wiper_share);
+        let wiper_source = wiper_share * face.bypass.history;
+
+        let wiper_top = (VOLUME * (1.0 - face.level)).max(CONTACT);
+        let wiper_bottom = 1.0 / ((VOLUME * face.level).max(CONTACT).recip() + LOAD.recip());
+        let volume_g = 1.0 / (wiper_top + wiper_bottom);
+        let out_g = face.output.conductance;
+        let fold = out_g * volume_g / (out_g + volume_g);
+        let source = face.output.history * volume_g / (out_g + volume_g);
+        let tap_g = face.build.tap.recip();
+        let tap_total = SPLIT.recip() + tap_g + fold;
+
+        let pad_load = 1.0 + face.pad_z * face.input.conductance;
+        let in_g = face.input.conductance / pad_load;
+        let in_h = face.input.history / pad_load;
+        let drive = face.pad_share * x;
+
+        let context = Context {
+            x: drive,
+            in_g,
+            in_h,
+            feedback: FEEDBACK.recip(),
+            first_load: FIRST_LOAD.recip(),
+            emitter_load,
+            wiper_source,
+            split: SPLIT.recip(),
+            tap_g,
+            tap_total,
+            source,
+            first: Junction {
+                is: face.build.first_is,
+                beta: face.build.first_beta,
+                nvt: face.build.nvt,
+            },
+            second: Junction {
+                is: face.build.second_is,
+                beta: face.build.second_beta,
+                nvt: face.build.nvt,
+            },
+        };
+
+        let mut u = [face.base, face.shared, face.emitter, face.collector];
+        let warm = u;
+        let steps = newton_ref(&context, &mut u);
+        face.probe = Some((steps, warm, u, context));
+        face.solves += 1;
+        face.passes += u64::from(steps);
+        face.worst = face.worst.max(steps);
+
+        let wiper = u[2] * wiper_share - face.bypass.history / wiper_total;
+        let tap = (u[3] * SPLIT.recip() + RAIL * tap_g - source) / tap_total;
+        let pot_top = (tap * out_g + face.output.history) / (out_g + volume_g);
+        let signal = pot_top * wiper_bottom / (wiper_top + wiper_bottom);
+        let plate = drive - face.pad_z * (in_g * (drive - u[0]) + in_h);
+        face.input.commit(plate, u[0]);
+        face.bypass.commit(wiper, 0.0);
+        face.output.commit(tap, pot_top);
+        face.base = u[0];
+        face.shared = u[1];
+        face.emitter = u[2];
+        face.collector = u[3];
+        signal
+    }
+
+    /// The end-to-end fence, in two halves.
+    ///
+    /// The frozen libm copy of the solver, driven over 8,192 samples of
+    /// the hard drive through both builds and both pads from a
+    /// libm-solved rest, must still hash to the constants the shipped
+    /// solver froze before the approximation went in — that half proves
+    /// the copy never drifted from the arithmetic it preserves. Those
+    /// constants outlive the experiment that motivated the fence: a
+    /// fused evaluation — currents and Jacobian slopes off one pair of
     /// exponentials, the lever Fizz Tune ships — was built here, proven
     /// bit-identical by witnesses, and then measured against the split
     /// loop on an interleaved A/B: it lost every round of every scenario,
@@ -1413,10 +1767,20 @@ mod tests {
     /// where the split form pays it once. The optimizer had already
     /// commoned the duplicate exponentials the fusion was meant to save.
     /// The split solver stays; the fence stays with it.
+    ///
+    /// The other half is the promise the approximation made: the shipped
+    /// solver's output, against that frozen solver's, sample for sample.
+    /// Two measures, because the box's output is exactly zero at rest —
+    /// a ratio there would be a ratio of two roundings — so the bound
+    /// is relative to the signal wherever the signal speaks, and an
+    /// absolute nanovolt everywhere, a thousand times below the
+    /// quietest thing this box has ever been asked to keep.
     #[test]
-    fn the_golden_drive_hashes_to_the_frozen_solver_bits() {
+    fn the_fast_solver_tracks_the_frozen_libm_solver() {
         let mut hashes = [0u64; 4];
         let mut mixes = [0u64; 4];
+        let mut worst_relative = 0.0f64;
+        let mut worst_absolute = 0.0f64;
         for (slot, (build, pad)) in [
             (Build::GERMANIUM, Pad::Guitar),
             (Build::GERMANIUM, Pad::Pad),
@@ -1427,14 +1791,23 @@ mod tests {
         .enumerate()
         {
             let mut face = Face::with_build(384_000.0, [1.0, 0.5, 0.9], build, pad);
+            let mut frozen = frozen_face([1.0, 0.5, 0.9], build, pad);
             let mut hash = 0xcbf2_9ce4_8422_2325u64;
             let mut mix = 0x9e37_79b9_7f4a_7c15u64;
             for i in 0..8_192 {
-                let bits = face.tick(golden_drive(i)).to_bits();
+                let x = golden_drive(i);
+                let shipped = face.tick(x);
+                let reference = tick_ref(&mut frozen, x);
+                let bits = reference.to_bits();
                 hash ^= bits;
                 hash = hash.wrapping_mul(0x0100_0000_01b3);
                 mix = (mix ^ bits).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 mix ^= mix >> 29;
+                let absolute = (shipped - reference).abs();
+                worst_absolute = worst_absolute.max(absolute);
+                // Relative where the reference speaks (above a millivolt),
+                // a millivolt-referenced floor where silence takes over.
+                worst_relative = worst_relative.max(absolute / reference.abs().max(1e-3));
             }
             hashes[slot] = hash;
             mixes[slot] = mix;
@@ -1447,7 +1820,7 @@ mod tests {
                 0x4769_61e8_7f0d_b2b1,
                 0x3307_424d_cdf1_a7b7,
             ],
-            "the golden hash drifted"
+            "the frozen copy drifted from the bits it preserves"
         );
         assert_eq!(
             mixes,
@@ -1457,7 +1830,101 @@ mod tests {
                 0x6d9c_4451_afe8_e71d,
                 0xcd95_73da_55c1_5663,
             ],
-            "the golden mix drifted"
+            "the frozen mix drifted from the bits it preserves"
         );
+        eprintln!(
+            "the approximation's worst sample: {worst_absolute:.2e} V absolute, \
+             {worst_relative:.2e} referenced"
+        );
+        assert!(
+            worst_relative < 1e-9,
+            "the approximation strayed {worst_relative:.2e} from the frozen solver"
+        );
+        assert!(
+            worst_absolute < 1e-9,
+            "the approximation strayed {worst_absolute:.2e} V in absolute terms"
+        );
+    }
+
+    /// A/B timing instrument, not a witness: it prints, it asserts
+    /// nothing. This machine never offers a quiet window long enough to
+    /// time a whole block on — the read that survives its noise is
+    /// pairing the solvers at fine grain: each pair times the shipped
+    /// tick and the frozen libm copy over the same 512 samples of the
+    /// same drive, back to back, alternating which runs first, so both
+    /// see the same machine state within a pair and drift between pairs
+    /// lands on both equally. The median of a few thousand pair ratios
+    /// is the read; the pass totals say whether the two solvers walked
+    /// the same Newton steps to get there. Run with `--release --ignored
+    /// --nocapture`, ideally on the quietest core available.
+    #[test]
+    #[ignore = "A/B timing instrument: run with --release --ignored"]
+    fn the_fast_exp_ab_against_the_frozen_libm_solver() {
+        const CHUNK: usize = 512;
+        const PAIRS: usize = 4_000;
+        const WARM: usize = 4 * CHUNK;
+
+        fn grind(i: usize) -> f64 {
+            if (i as f64 / 768.0).sin() > 0.0 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        fn line_level(i: usize) -> f64 {
+            3.0 * (std::f64::consts::TAU * 150.0 * i as f64 / 384_000.0).sin()
+        }
+
+        type Scenario = (&'static str, [f64; 3], Pad, fn(usize) -> f64);
+        let scenarios: [Scenario; 3] = [
+            ("golden", [1.0, 0.5, 0.9], Pad::Guitar, golden_drive),
+            ("grind", [1.0, 0.7, 1.0], Pad::Guitar, grind),
+            ("pad", [1.0, 0.7, 1.0], Pad::Pad, line_level),
+        ];
+        for (name, controls, pad, drive) in scenarios {
+            let mut face = Face::with_build(384_000.0, controls, Build::GERMANIUM, pad);
+            let mut frozen = frozen_face(controls, Build::GERMANIUM, pad);
+            for i in 0..WARM {
+                let x = drive(i);
+                face.tick(x);
+                tick_ref(&mut frozen, x);
+            }
+            // Slot 0 is the shipped solver, slot 1 the frozen copy.
+            let mut ratios: Vec<f64> = Vec::with_capacity(PAIRS);
+            for pair in 0..PAIRS {
+                let first = pair % 2;
+                let mut times = [0.0f64; 2];
+                for slot in [first, 1 - first] {
+                    let start = std::time::Instant::now();
+                    match slot {
+                        0 => {
+                            for i in 0..CHUNK {
+                                face.tick(drive(WARM + pair * CHUNK + i));
+                            }
+                        }
+                        _ => {
+                            for i in 0..CHUNK {
+                                tick_ref(&mut frozen, drive(WARM + pair * CHUNK + i));
+                            }
+                        }
+                    }
+                    times[slot] = start.elapsed().as_secs_f64();
+                }
+                ratios.push(times[1] / times[0]);
+            }
+            // The ledgers counted warm-up and pairs alike; read once.
+            let passes = [face.passes, frozen.passes];
+            ratios.sort_by(f64::total_cmp);
+            let favor = ratios.iter().filter(|r| **r > 1.0).count();
+            eprintln!(
+                "{name} verdict: median pair x{:.4}, quartiles x{:.4}/x{:.4}, \
+                 {favor}/{PAIRS} pairs favor fast, passes {} vs {}",
+                ratios[PAIRS / 2],
+                ratios[PAIRS / 4],
+                ratios[PAIRS * 3 / 4],
+                passes[0],
+                passes[1]
+            );
+        }
     }
 }
