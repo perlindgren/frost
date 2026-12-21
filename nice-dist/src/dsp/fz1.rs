@@ -191,8 +191,33 @@ impl Junction {
             self.is * (forward - reverse) - self.back * reverse,
         )
     }
+    /// The fused evaluation the Newton path runs: base and collector
+    /// currents *and* the Jacobian slopes, off one pair of exponentials
+    /// where the split `currents` and `slopes` would each compute the same
+    /// two. The arithmetic here is `currents`' and `slopes`' term for term,
+    /// so a fused eval is bit-identical to the two at the same voltages —
+    /// the `bit_identical` witness below holds it to exactly that.
+    fn eval(self, vbe: f64, vbc: f64) -> (f64, f64, Slopes) {
+        let forward_exp = self.exponential(vbe);
+        let reverse_exp = self.exponential(vbc);
+        let forward = forward_exp - 1.0;
+        let reverse = reverse_exp - 1.0;
+        (
+            self.is / self.beta * forward + self.back * reverse,
+            self.is * (forward - reverse) - self.back * reverse,
+            Slopes {
+                base_forward: self.is / self.beta * forward_exp / self.nvt,
+                base_reverse: self.back * reverse_exp / self.nvt,
+                collector_forward: self.is * forward_exp / self.nvt,
+                collector_reverse: -(self.is + self.back) * reverse_exp / self.nvt,
+            },
+        )
+    }
     /// How those currents move: each one's slope against the emitter-side
-    /// and the collector-side junction voltage.
+    /// and the collector-side junction voltage. The shipped solver reads the
+    /// same slopes out of `eval`; this split form is the frozen reference the
+    /// bit-identity witness checks `eval` against, so it lives only in tests.
+    #[cfg(test)]
     fn slopes(self, vbe: f64, vbc: f64) -> Slopes {
         Slopes {
             base_forward: self.is / self.beta * self.exponential(vbe) / self.nvt,
@@ -571,9 +596,104 @@ struct Context {
 }
 
 impl Context {
+    /// The fused Newton evaluation: the residual vector `f` and the Jacobian
+    /// `j` at the same node vector `u`, off one pass over the three
+    /// junctions. This is `nodes` and `jacobian` composed — the same currents
+    /// fill `f`, the same slopes fill `j` — but the junction exponentials are
+    /// computed once and shared, where the split methods would each compute
+    /// them. The `bit_identical` witness holds it to `nodes` plus `jacobian`
+    /// exactly; the frozen reference below is what it is checked against.
+    fn eval(&self, u: [f64; 6], f: &mut [f64; 6], j: &mut [[f64; 6]; 6]) -> f64 {
+        let [
+            base,
+            follower,
+            second_base,
+            second_collector,
+            third_base,
+            collector,
+        ] = u;
+        let (q1_ib, q1_ic, q1) = self.first.eval(base - follower, base - self.rail);
+        let (q2_ib, q2_ic, q2) = self
+            .second
+            .eval(second_base, second_base - second_collector);
+        let (q3_ib, q3_ic, q3) = self.third.eval(third_base, third_base - collector);
+        // The residual, exactly `nodes`.
+        let in_flow = self.in_g * (self.x - base) + self.in_h;
+        f[0] = -in_flow + q1_ib + base * self.bleed;
+        f[1] = -(q1_ib + q1_ic)
+            + follower * self.first_load
+            + self.couple_one * (follower - second_base)
+            + self.one_h;
+        f[2] = self.couple_one * (second_base - follower) - self.one_h
+            + second_base * self.chain
+            + (second_base - self.rail) * self.inject
+            + q2_ib;
+        f[3] = q2_ic
+            + (second_collector - self.rail) * self.second_load
+            + self.couple_two * (second_collector - third_base)
+            + self.two_h;
+        f[4] = self.couple_two * (third_base - second_collector) - self.two_h
+            + third_base * self.third_bleed
+            + q3_ib;
+        f[5] = q3_ic + (collector - self.rail) * self.third_load + self.fold.at * collector
+            - self.fold.source;
+        // The Jacobian, exactly `jacobian`.
+        j[0] = [
+            self.in_g + self.bleed + q1.base_forward + q1.base_reverse,
+            -q1.base_forward,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        j[1] = [
+            -(q1.base_forward + q1.base_reverse + q1.collector_forward + q1.collector_reverse),
+            q1.base_forward + q1.collector_forward + self.first_load + self.couple_one,
+            -self.couple_one,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        j[2] = [
+            0.0,
+            -self.couple_one,
+            self.couple_one + self.chain + self.inject + q2.base_forward + q2.base_reverse,
+            -q2.base_reverse,
+            0.0,
+            0.0,
+        ];
+        j[3] = [
+            0.0,
+            0.0,
+            q2.collector_forward + q2.collector_reverse,
+            self.second_load - q2.collector_reverse + self.couple_two,
+            -self.couple_two,
+            0.0,
+        ];
+        j[4] = [
+            0.0,
+            0.0,
+            0.0,
+            -self.couple_two,
+            self.couple_two + self.third_bleed + q3.base_forward + q3.base_reverse,
+            -q3.base_reverse,
+        ];
+        j[5] = [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            q3.collector_forward + q3.collector_reverse,
+            self.third_load - q3.collector_reverse + self.fold.at,
+        ];
+        f.iter().fold(0.0f64, |a, e| a.max(e.abs()))
+    }
     /// Worst absolute current imbalance across the six nodes, writing the
     /// residuals into `f`. The nodes, in order: Q1's base, Q1's emitter,
-    /// Q2's base, Q2's collector, Q3's base, Q3's collector.
+    /// Q2's base, Q2's collector, Q3's base, Q3's collector. The shipped
+    /// solver fills `f` and `j` together in `eval`; this split form is the
+    /// frozen reference the bit-identity witness checks `eval` against.
+    #[cfg(test)]
     fn nodes(&self, u: [f64; 6], f: &mut [f64; 6]) -> f64 {
         let [
             base,
@@ -610,6 +730,11 @@ impl Context {
         f.iter().fold(0.0f64, |a, e| a.max(e.abs()))
     }
 
+    /// The Jacobian alone, at the node vector `u`. The shipped solver reads
+    /// the same entries out of `eval`; this split form is the frozen
+    /// reference the bit-identity witness checks `eval` against, so it
+    /// lives only in tests.
+    #[cfg(test)]
     fn jacobian(&self, u: [f64; 6], j: &mut [[f64; 6]; 6]) {
         let [
             base,
@@ -711,7 +836,8 @@ impl Context {
 /// can see the difference.
 fn newton(context: &Context, u: &mut [f64; 6]) {
     let mut f = [0.0; 6];
-    let mut residual = context.nodes(*u, &mut f);
+    let mut j = [[0.0; 6]; 6];
+    let mut residual = context.eval(*u, &mut f, &mut j);
     if residual == 0.0 {
         return;
     }
@@ -719,8 +845,12 @@ fn newton(context: &Context, u: &mut [f64; 6]) {
         if pass > 0 && residual < 1e-12 {
             break;
         }
-        let mut j = [[0.0; 6]; 6];
-        context.jacobian(*u, &mut j);
+        // The residual and the Jacobian are one evaluation at the current
+        // u — the initial eval above, or the accepted trial's eval below,
+        // whichever put u here — so the pass pays for one sweep of the
+        // junction exponentials where the split `nodes` plus `jacobian`
+        // paid two. `solve6` consumes `j`, but an accepted trial's eval
+        // replaces it before the next pass reads it again.
         let rhs = [-f[0], -f[1], -f[2], -f[3], -f[4], -f[5]];
         let Some(step) = solve6(&mut j, rhs) else {
             break;
@@ -733,10 +863,11 @@ fn newton(context: &Context, u: &mut [f64; 6]) {
         let mut gain = (0.5 / step.iter().map(|s| s.abs()).fold(1e-9, f64::max)).min(1.0);
         let mut trial = *u;
         let mut best = [0.0; 6];
+        let mut best_j = [[0.0; 6]; 6];
         for slot in 0..6 {
             trial[slot] = u[slot] + gain * step[slot];
         }
-        let mut improved = context.nodes(trial, &mut best);
+        let mut improved = context.eval(trial, &mut best, &mut best_j);
         for _ in 0..8 {
             if improved <= residual {
                 break;
@@ -745,7 +876,7 @@ fn newton(context: &Context, u: &mut [f64; 6]) {
             for slot in 0..6 {
                 trial[slot] = u[slot] + gain * step[slot];
             }
-            improved = context.nodes(trial, &mut best);
+            improved = context.eval(trial, &mut best, &mut best_j);
         }
         // NaN fails `improved <= residual` at every one of the halvings
         // above, and a plain `improved > residual` would then be false of
@@ -755,10 +886,11 @@ fn newton(context: &Context, u: &mut [f64; 6]) {
             break;
         }
         *u = trial;
-        // The trial's residuals are this point's residuals; carrying the
+        // The trial's residuals and slopes are this point's; carrying the
         // previous point's forward would send the next step's right-hand
         // side stale, and the pass would wander instead of converging.
         f = best;
+        j = best_j;
         residual = improved;
     }
 }
@@ -1181,5 +1313,277 @@ mod tests {
         let micros = start.elapsed().as_micros() as f64 / 48_000.0;
         eprintln!("{micros:.2} us per sample");
         assert!(micros < 25.0, "{micros} us per sample");
+    }
+
+    /// A deterministic drive that visits the solver's hard country: gated
+    /// bursts of a full-scale two-tone slam with rests between, so every
+    /// burst onset throws the warm start off the settled path and the cell
+    /// sags and recovers underneath. The golden witness and the bit-identity
+    /// probes below all drive through here.
+    fn golden_drive(i: usize) -> f64 {
+        let t = i as f64;
+        let burst = (t / 700.0).sin() > 0.0;
+        if burst {
+            0.5 * ((t * 0.037).sin() + 0.3 * (t * 0.11).cos())
+        } else {
+            0.0
+        }
+    }
+
+    /// The original solver exactly as it ran before the fused eval went
+    /// in: `nodes` and `jacobian` evaluated separately at every point, the
+    /// Jacobian rebuilt from scratch each pass. Frozen verbatim — the
+    /// bit-identity witness below holds the shipped `newton` to this
+    /// trajectory, and this is the only copy of the split walk left.
+    #[cfg(test)]
+    fn newton_split_reference(context: &Context, u: &mut [f64; 6]) {
+        let mut f = [0.0; 6];
+        let mut residual = context.nodes(*u, &mut f);
+        if residual == 0.0 {
+            return;
+        }
+        for pass in 0..32 {
+            if pass > 0 && residual < 1e-12 {
+                break;
+            }
+            let mut j = [[0.0; 6]; 6];
+            context.jacobian(*u, &mut j);
+            let rhs = [-f[0], -f[1], -f[2], -f[3], -f[4], -f[5]];
+            let Some(step) = solve6(&mut j, rhs) else {
+                break;
+            };
+            if !step.iter().all(|s| s.is_finite()) {
+                break;
+            }
+            let mut gain = (0.5 / step.iter().map(|s| s.abs()).fold(1e-9, f64::max)).min(1.0);
+            let mut trial = *u;
+            let mut best = [0.0; 6];
+            for slot in 0..6 {
+                trial[slot] = u[slot] + gain * step[slot];
+            }
+            let mut improved = context.nodes(trial, &mut best);
+            for _ in 0..8 {
+                if improved <= residual {
+                    break;
+                }
+                gain *= 0.5;
+                for slot in 0..6 {
+                    trial[slot] = u[slot] + gain * step[slot];
+                }
+                improved = context.nodes(trial, &mut best);
+            }
+            if improved > residual || improved.is_nan() {
+                break;
+            }
+            *u = trial;
+            f = best;
+            residual = improved;
+        }
+    }
+
+    /// The fused eval — the optimization — must be bit-identical to the
+    /// split `nodes` plus `jacobian` it replaced: the same exponentials
+    /// shared, the same term order kept, every f64 the same bits. Swept
+    /// across rest, hard drive, a sagging cell, and node vectors that
+    /// stray into the clamp's country, over a deterministic LCG so the
+    /// witness never leans on the clock or the platform's randomness.
+    #[test]
+    fn the_fused_eval_matches_the_split_evaluation_bit_for_bit() {
+        let fuzz = Fz1::new(384_000.0, [1.0, 0.5, 0.9], Pad::Guitar);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (drive, sag) in [(0.0, 0.0), (0.9, 0.0), (0.5, 0.7), (1.0, 0.3)] {
+            let context = fuzz.context(drive, sag);
+            let starts = [
+                [0.5, 0.3, 0.05, 1.2, -0.2, 0.9],
+                [-2.0, -1.5, -3.0, 2.5, -2.5, 3.0],
+                [40.0, -40.0, 40.0, -40.0, 40.0, -40.0],
+            ];
+            let points = starts.into_iter().chain((0..16).map(|_| {
+                [
+                    next() * 10.0 - 5.0,
+                    next() * 10.0 - 5.0,
+                    next() * 10.0 - 5.0,
+                    next() * 10.0 - 5.0,
+                    next() * 10.0 - 5.0,
+                    next() * 10.0 - 5.0,
+                ]
+            }));
+            for u in points {
+                let mut f_fused = [0.0; 6];
+                let mut j_fused = [[0.0; 6]; 6];
+                let worst_fused = context.eval(u, &mut f_fused, &mut j_fused);
+                let mut f_split = [0.0; 6];
+                let worst_split = context.nodes(u, &mut f_split);
+                let mut j_split = [[0.0; 6]; 6];
+                context.jacobian(u, &mut j_split);
+                assert_eq!(
+                    worst_fused.to_bits(),
+                    worst_split.to_bits(),
+                    "worst at {u:?}, drive {drive}"
+                );
+                for slot in 0..6 {
+                    assert_eq!(
+                        f_fused[slot].to_bits(),
+                        f_split[slot].to_bits(),
+                        "residual {slot} at {u:?}, drive {drive}"
+                    );
+                }
+                for row in 0..6 {
+                    for col in 0..6 {
+                        assert_eq!(
+                            j_fused[row][col].to_bits(),
+                            j_split[row][col].to_bits(),
+                            "jacobian [{row}][{col}] at {u:?}, drive {drive}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shipped Newton pass and the frozen split reference must walk
+    /// the same nodes to the same solution, bit for bit: the fused eval
+    /// may reorganize how the arithmetic is delivered, never its results.
+    /// The starts span the warm-start default, a cold zero guess, a
+    /// moderate offset, and a point thrown into the clamp country.
+    #[test]
+    fn the_newton_pass_walks_exactly_where_the_split_reference_walks() {
+        let fuzz = Fz1::new(384_000.0, [1.0, 0.5, 0.9], Pad::Guitar);
+        let starts = [
+            [0.5, 0.3, 0.05, 1.2, -0.2, 0.9],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [-1.5, 1.5, -1.0, 1.4, -1.2, 1.6],
+            [40.0, -40.0, 40.0, -40.0, 40.0, -40.0],
+        ];
+        let mut moved = 0;
+        let mut converged = 0;
+        for (drive, sag) in [(0.0, 0.0), (0.9, 0.0), (0.5, 0.7)] {
+            let context = fuzz.context(drive, sag);
+            for &start in &starts {
+                let mut shipped = start;
+                let mut reference = start;
+                newton(&context, &mut shipped);
+                newton_split_reference(&context, &mut reference);
+                for slot in 0..6 {
+                    assert_eq!(
+                        shipped[slot].to_bits(),
+                        reference[slot].to_bits(),
+                        "slot {slot} diverged from {start:?} at drive {drive}"
+                    );
+                }
+                if shipped != start {
+                    moved += 1;
+                }
+                let mut f = [0.0; 6];
+                if context.nodes(shipped, &mut f) < 1e-9 {
+                    converged += 1;
+                }
+            }
+        }
+        // The witness has teeth only if the pass actually walked and
+        // actually settled somewhere: a both-stuck comparison would pass
+        // any two solvers.
+        assert!(moved > 0, "no start moved: the walk proves nothing");
+        assert!(converged > 0, "nothing converged: the walk proves nothing");
+    }
+
+    /// The end-to-end witness: 8,192 samples of the hard gated drive,
+    /// hashed. The constants are the bits the pre-optimization solver
+    /// produced — captured from the original split pass before the fused
+    /// eval went in. Any drift in the solver's arithmetic, its pass count,
+    /// or its accepted steps shows up here as a different hash.
+    #[test]
+    fn the_golden_drive_still_hashes_to_the_pre_optimization_bits() {
+        let mut fuzz = Fz1::new(384_000.0, [1.0, 0.5, 0.9], Pad::Guitar);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..8_192 {
+            let bits = fuzz.tick(golden_drive(i)).to_bits();
+            hash ^= bits;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            mix = (mix ^ bits).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            mix ^= mix >> 29;
+        }
+        assert_eq!(hash, 0xeb83f1dbaf06f58c, "the golden hash drifted");
+        assert_eq!(mix, 0x981085d51ff9ee69, "the golden mix drifted");
+    }
+
+    /// A/B timing instrument, not a witness: it prints, it asserts
+    /// nothing. Records one faithful chain of the per-sample problems —
+    /// context and warm start, exactly the sequence `tick` sees, sag
+    /// included — then times the shipped `newton` and the frozen split
+    /// reference on those identical problems, alternating which goes
+    /// first each round so clock drift lands on both equally. Run with
+    /// `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "A/B timing instrument: run with --release --ignored"]
+    fn the_solver_ab_against_the_split_reference() {
+        let record = |controls: [f64; 3], drive: fn(f64) -> f64| {
+            let fuzz = Fz1::new(384_000.0, controls, Pad::Guitar);
+            let mut u = [
+                fuzz.base,
+                fuzz.follower,
+                fuzz.second_base,
+                fuzz.second_collector,
+                fuzz.third_base,
+                fuzz.collector,
+            ];
+            let mut sag = fuzz.sag;
+            let mut recorded = Vec::with_capacity(8_192);
+            for i in 0..8_192 {
+                let context = fuzz.context(drive(i as f64), sag);
+                recorded.push((context, u));
+                newton(&context, &mut u);
+                let drawn = context.first.currents(u[0] - u[1], u[0] - context.rail).1
+                    + (context.rail - u[3]) * SECOND_LOAD.recip()
+                    + (context.rail - u[5]) * THIRD_LOAD.recip()
+                    + (context.rail - u[2]) * INJECT.recip();
+                sag = (sag + (drawn * CELL - sag) / (384_000.0 * CELL_RECOVERY))
+                    .clamp(-0.5 * RAIL, 0.5 * RAIL);
+            }
+            recorded
+        };
+        let musical = record([1.0, 0.5, 0.9], |i| {
+            0.5 * ((i * 0.037).sin() + 0.3 * (i * 0.11).cos())
+        });
+        let grind = record([1.0, 0.5, 1.0], |i| {
+            if (i / 768.0).sin() > 0.0 { 1.0 } else { -1.0 }
+        });
+        for (name, problems) in [("musical", &musical), ("grind", &grind)] {
+            for round in 0..9 {
+                let (first, second) = if round % 2 == 0 {
+                    (
+                        newton as fn(&Context, &mut [f64; 6]),
+                        newton_split_reference as fn(&Context, &mut [f64; 6]),
+                    )
+                } else {
+                    (
+                        newton_split_reference as fn(&Context, &mut [f64; 6]),
+                        newton as fn(&Context, &mut [f64; 6]),
+                    )
+                };
+                let mut times = [0.0; 2];
+                for (slot, solver) in [first, second].into_iter().enumerate() {
+                    let start = std::time::Instant::now();
+                    for (context, warm) in problems {
+                        let mut w = *warm;
+                        std::hint::black_box(context);
+                        solver(context, &mut w);
+                        std::hint::black_box(w);
+                    }
+                    times[slot] = start.elapsed().as_secs_f64() / problems.len() as f64 * 1e6;
+                }
+                eprintln!(
+                    "{name} round {round}: A {:.3} us/sample, B {:.3} us/sample",
+                    times[0], times[1]
+                );
+            }
+        }
     }
 }
