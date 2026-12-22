@@ -196,8 +196,41 @@ fn fast_exp(v: f64) -> f64 {
 #[derive(Clone, Copy)]
 struct Junction {
     is: f64,
+    /// The published reverse beta and the thermal voltage, kept because
+    /// the frozen reference solver reads them inline — the shipped path
+    /// runs off `is_over_beta` and `inv_nvt` instead, so nothing outside
+    /// `#[cfg(test)]` reads these two fields, and the compiler is told
+    /// so.
+    #[cfg_attr(not(test), allow(dead_code))]
     beta: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     nvt: f64,
+    /// `is / 20` and `is / beta`, hoisted to construction: the published
+    /// reverse beta is a constant of the build, so the division was a
+    /// constant of the arithmetic — the same division, once instead of
+    /// per evaluation, to the same bits.
+    back: f64,
+    is_over_beta: f64,
+    /// `1 / nvt`, the one value here the arithmetic does not reproduce
+    /// to the last bit: `v * inv_nvt` against `v / nvt` is one ulp apart
+    /// at worst, and the dual fence holds the box to the libm solver
+    /// under 1e-9 end to end.
+    inv_nvt: f64,
+}
+
+/// The junction of a build's published constants, with the divisions the
+/// hot path repeated hoisted into fields. Pure data: every value is the
+/// same expression the inline code computed, and the frozen copy keeps
+/// computing its own inline from `is`, `beta`, and `nvt`.
+fn junction(is: f64, beta: f64, nvt: f64) -> Junction {
+    Junction {
+        is,
+        beta,
+        nvt,
+        back: is / 20.0,
+        is_over_beta: is / beta,
+        inv_nvt: 1.0 / nvt,
+    }
 }
 
 /// The published exponential with a clamp on its argument: the input cap can
@@ -210,27 +243,25 @@ struct Junction {
 /// replaced within 1e-9.
 impl Junction {
     fn exponential(self, v: f64) -> f64 {
-        fast_exp((v / self.nvt).clamp(-30.0, 26.0))
+        fast_exp((v * self.inv_nvt).clamp(-30.0, 26.0))
     }
     /// Base and collector currents at the given junction voltages.
     fn currents(self, vbe: f64, vbc: f64) -> (f64, f64) {
-        let back = self.is / 20.0;
         let forward = self.exponential(vbe) - 1.0;
         let reverse = self.exponential(vbc) - 1.0;
         (
-            self.is / self.beta * forward + back * reverse,
-            self.is * (forward - reverse) - back * reverse,
+            self.is_over_beta * forward + self.back * reverse,
+            self.is * (forward - reverse) - self.back * reverse,
         )
     }
     /// How those currents move: each one's slope against the emitter-side
     /// and the collector-side junction voltage.
     fn slopes(self, vbe: f64, vbc: f64) -> Slopes {
-        let back = self.is / 20.0;
         Slopes {
-            base_forward: self.is / self.beta * self.exponential(vbe) / self.nvt,
-            base_reverse: back * self.exponential(vbc) / self.nvt,
-            collector_forward: self.is * self.exponential(vbe) / self.nvt,
-            collector_reverse: -(self.is + back) * self.exponential(vbc) / self.nvt,
+            base_forward: self.is_over_beta * self.exponential(vbe) * self.inv_nvt,
+            base_reverse: self.back * self.exponential(vbc) * self.inv_nvt,
+            collector_forward: self.is * self.exponential(vbe) * self.inv_nvt,
+            collector_reverse: -(self.is + self.back) * self.exponential(vbc) * self.inv_nvt,
         }
     }
 }
@@ -356,16 +387,8 @@ impl Face {
             tap_g: self.build.tap.recip(),
             tap_total: SPLIT.recip() + self.build.tap.recip(),
             source: 0.0,
-            first: Junction {
-                is: self.build.first_is,
-                beta: self.build.first_beta,
-                nvt: self.build.nvt,
-            },
-            second: Junction {
-                is: self.build.second_is,
-                beta: self.build.second_beta,
-                nvt: self.build.nvt,
-            },
+            first: junction(self.build.first_is, self.build.first_beta, self.build.nvt),
+            second: junction(self.build.second_is, self.build.second_beta, self.build.nvt),
         };
         let mut u = [self.base, self.shared, self.emitter, self.collector];
         newton(&context, &mut u);
@@ -443,16 +466,8 @@ impl Face {
             tap_g,
             tap_total,
             source,
-            first: Junction {
-                is: self.build.first_is,
-                beta: self.build.first_beta,
-                nvt: self.build.nvt,
-            },
-            second: Junction {
-                is: self.build.second_is,
-                beta: self.build.second_beta,
-                nvt: self.build.nvt,
-            },
+            first: junction(self.build.first_is, self.build.first_beta, self.build.nvt),
+            second: junction(self.build.second_is, self.build.second_beta, self.build.nvt),
         };
 
         let mut u = [self.base, self.shared, self.emitter, self.collector];
@@ -909,16 +924,8 @@ mod tests {
             tap_g,
             tap_total,
             source,
-            first: Junction {
-                is: face.build.first_is,
-                beta: face.build.first_beta,
-                nvt: face.build.nvt,
-            },
-            second: Junction {
-                is: face.build.second_is,
-                beta: face.build.second_beta,
-                nvt: face.build.nvt,
-            },
+            first: junction(face.build.first_is, face.build.first_beta, face.build.nvt),
+            second: junction(face.build.second_is, face.build.second_beta, face.build.nvt),
         };
         let mut u = [face.base, face.shared, face.emitter, face.collector];
         let paid = newton_old(&context, &mut u);
@@ -1637,16 +1644,8 @@ mod tests {
             tap_g: face.build.tap.recip(),
             tap_total: SPLIT.recip() + face.build.tap.recip(),
             source: 0.0,
-            first: Junction {
-                is: face.build.first_is,
-                beta: face.build.first_beta,
-                nvt: face.build.nvt,
-            },
-            second: Junction {
-                is: face.build.second_is,
-                beta: face.build.second_beta,
-                nvt: face.build.nvt,
-            },
+            first: junction(face.build.first_is, face.build.first_beta, face.build.nvt),
+            second: junction(face.build.second_is, face.build.second_beta, face.build.nvt),
         };
         // The constructor's own guess, restored: the solve's walk depends
         // on where it starts, and the frozen bits start here.
@@ -1715,16 +1714,8 @@ mod tests {
             tap_g,
             tap_total,
             source,
-            first: Junction {
-                is: face.build.first_is,
-                beta: face.build.first_beta,
-                nvt: face.build.nvt,
-            },
-            second: Junction {
-                is: face.build.second_is,
-                beta: face.build.second_beta,
-                nvt: face.build.nvt,
-            },
+            first: junction(face.build.first_is, face.build.first_beta, face.build.nvt),
+            second: junction(face.build.second_is, face.build.second_beta, face.build.nvt),
         };
 
         let mut u = [face.base, face.shared, face.emitter, face.collector];
