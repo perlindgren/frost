@@ -79,8 +79,9 @@ pub struct DistSharedState {
     pub output: AtomicCell<f32>,
     pub variant: AtomicCell<i32>,
     pub oversampling: AtomicCell<i32>,
-    /// `controls::Pad` as saved: 0 guitar, 1 pad. Only the boxes built for
-    /// a bare pickup read it.
+    /// `controls::Pad` as saved: 0 direct, 1 pad, 2 a clean ninth,
+    /// 3 a clean twenty-seventh. Only the boxes built for a bare pickup
+    /// read it.
     pub pad: AtomicCell<i32>,
     /// `controls::Build` as saved: 0 germanium, 1 silicon. Only the Face
     /// has two transistor tables to pick between and reads it.
@@ -183,14 +184,10 @@ impl Default for DistParams {
             oversampling: IntParam::new("Oversampling", 3, IntRange::Linear { min: 0, max: 3 })
                 .with_value_to_string(Arc::new(|i| Oversampling::from_index(i).label().into()))
                 .non_automatable(),
-            pad: IntParam::new("Input Pad", 0, IntRange::Linear { min: 0, max: 1 })
+            pad: IntParam::new("Input Pad", 0, IntRange::Linear { min: 0, max: 3 })
                 .with_value_to_string(Arc::new(|i| controls::Pad::from_index(i).label().into()))
                 .with_string_to_value(Arc::new(|text| {
-                    controls::Pad::ALL
-                        .iter()
-                        .copied()
-                        .find(|p| p.label().eq_ignore_ascii_case(text.trim()))
-                        .map(|p| p.index())
+                    controls::Pad::parse_label(text).map(|p| p.index())
                 }))
                 .non_automatable(),
             build: IntParam::new("Transistor Build", 0, IntRange::Linear { min: 0, max: 1 })
@@ -284,7 +281,7 @@ pub(crate) fn seed_standalone_params(
             .store(controls::Variant::from_number(factor).index());
     }
     if let Some(index) = prefs.pad {
-        shared.pad.store(index.min(1) as i32);
+        shared.pad.store(index.min(3) as i32);
     }
     if let Some(index) = prefs.build {
         shared.build.store(index.min(1) as i32);

@@ -111,6 +111,15 @@ const NVT: f64 = 0.025_85;
 const PAD_SERIES: f64 = 8_200.0;
 const PAD_SHUNT: f64 = 1_000.0;
 
+/// The clean cuts, in the pad's own two numbers: its unloaded divider
+/// (a ninth, −19 dB — on this box the pad's own measured dim, since the
+/// megohm barely loads it) and the Face's loaded twenty-seventh (−29 dB).
+/// Shares at zero output impedance, witnessed exact at every frequency;
+/// see the Face module for why a cut costs the solver nothing the bare
+/// jack does not already pay.
+const CUT_19: f64 = 1.0 / 9.0;
+const CUT_29: f64 = 1.0 / 27.0;
+
 /// A capacitor's trapezoidal companion between two nodes, the same algebra
 /// `Network` stamps and the Shit Face module keeps; small and explicit
 /// because these nodes live in the Newton system rather than the matrix.
@@ -247,6 +256,8 @@ impl Fz1 {
                 PAD_SHUNT / (PAD_SERIES + PAD_SHUNT),
                 PAD_SERIES * PAD_SHUNT / (PAD_SERIES + PAD_SHUNT),
             ),
+            Pad::Cut19 => (CUT_19, 0.0),
+            Pad::Cut29 => (CUT_29, 0.0),
         };
         let mut this = Self {
             rate,
@@ -1090,6 +1101,18 @@ mod tests {
                 dimmed > 8.0 && dimmed < 10.5,
                 "{f}: dimmed by {dimmed}, asked for a ninth"
             );
+            // The clean cuts, exact: shares driven at zero ohms scale
+            // the response and nothing else, so the ninth and the
+            // Face's twenty-seventh land as measured here — and unlike
+            // on the Face, this box's pad and its cut agree, because
+            // the megohm barely loads the divider.
+            for (pad, share) in [(Pad::Cut19, 9.0), (Pad::Cut29, 27.0)] {
+                let dimmed = at(Pad::Guitar, f) / at(pad, f);
+                assert!(
+                    (dimmed - share).abs() < 0.01 * share,
+                    "{f}: {pad:?} dimmed by {dimmed}, asked for {share}"
+                );
+            }
         }
         let mut guitar = Fz1::new(384_000.0, [0.7, 0.5, 0.9], Pad::Guitar);
         let mut padded = Fz1::new(384_000.0, [0.7, 0.5, 0.9], Pad::Pad);

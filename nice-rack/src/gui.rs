@@ -229,6 +229,12 @@ pub struct RackUi {
     /// watched ring on this road — and the header line keeps quiet.
     ledger_solver: Option<(f32, f32)>,
     ledger_ring: Option<(u64, u64, u64)>,
+    /// The open transport's xrun tally, as the same poll that fills the
+    /// ledger's guest numbers last read it: the status sentence wears it,
+    /// on the title bar or the hosted canvas line alike. `None` says no
+    /// transport is open to run dry — a rack that hears nothing wears no
+    /// tally of zero it never earned.
+    xruns: Option<u64>,
     /// The rack's own canvas pass, frame by frame: the cost every frame
     /// carries before any plugin paints, worn in amber by the `IN` card
     /// at the chain's head and joining every bar downstream in green.
@@ -338,19 +344,30 @@ pub struct RackUi {
 const LEVEL: Color = style::GREEN;
 /// The rack's status, in words: the preset it wears — or the word `live`
 /// while it wears its own unsaved work, or both sides' names while an A/B
-/// walk is on — a star while the undo stack holds work no save has kept, and
-/// the last thing the rack said about itself. The star is the undo stack's
+/// walk is on — a star while the undo stack holds work no save has kept,
+/// the last thing the rack said about itself, and the transport's xrun
+/// tally while a transport is open. The star is the undo stack's
 /// own fact rather than a feeling: the family's rule that a save is offered
 /// by work, not by mood. The last fact is the runtime's message, which every
 /// door in the rack already writes and each stage overwrites, so the standing
 /// words are the last true statement rather than news that goes stale.
+///
+/// The tally stands last and eight columns wide — from zero to ninety-nine
+/// million the same width — because a counter that changes width would move
+/// every word before it on the hosted line, which is anchored to its right:
+/// a number that counts must not shove the sentence it belongs to.
 ///
 /// Which mouth speaks them depends on who owns the window: a standalone rack
 /// says them in its title bar, a hosted one draws them on its own canvas
 /// under the toolbar's icon group. One sentence, said once — and the same
 /// sentence either way, so a rack in a DAW and a rack on the desktop never
 /// disagree about what they just did, and neither says it twice.
-fn status_line(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
+fn status_line(
+    preset: Option<&str>,
+    dirty: bool,
+    news: Option<&str>,
+    xruns: Option<u64>,
+) -> String {
     let mut line = preset.unwrap_or("live").to_owned();
     if dirty {
         line.push_str(" *");
@@ -358,11 +375,14 @@ fn status_line(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String 
     if let Some(news) = news {
         line.push_str(&format!(" — {news}"));
     }
+    if let Some(xruns) = xruns {
+        line.push_str(&format!(" \u{b7} xruns {xruns:08}"));
+    }
     line
 }
 /// The same sentence, addressed to the window itself.
-fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>) -> String {
-    format!("Nice Rack — {}", status_line(preset, dirty, news))
+fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>, xruns: Option<u64>) -> String {
+    format!("Nice Rack — {}", status_line(preset, dirty, news, xruns))
 }
 fn hit(mouse: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     mouse.is_some_and(|p| (p[0] - x).abs() <= w && (p[1] - y).abs() <= h)
@@ -2405,6 +2425,7 @@ pub(crate) fn canvas(
         solver_asked: None,
         ledger_solver: None,
         ledger_ring: None,
+        xruns: None,
         gain_drag: None,
         gain_edit: None,
         gain_click: GainClick::default(),
@@ -4239,7 +4260,11 @@ impl RackUi {
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default();
         master.summary = rack.timings.graph_summary();
-        let (overflows, dropouts, stale, gaps) = rack.transport_faults();
+        let (overflows, dropouts, stale, gaps, xruns) = rack.transport_faults();
+        // The tally rides to the status sentence with the frame's other
+        // transport facts; `graphed()` is the fact that a transport is
+        // open at all, either road — no transport, no tally.
+        self.xruns = rack.graphed().map(|_| xruns);
         master.overflows = Some(overflows);
         master.dropouts = Some(dropouts);
         master.stale = Some(stale);
@@ -4320,6 +4345,7 @@ impl RackUi {
                 worn.as_deref(),
                 self.history.can_undo(),
                 Self::said(rack),
+                self.xruns,
             ));
         }
         if ctx.close_requested() {
@@ -6294,7 +6320,12 @@ impl RackUi {
         // before the saver's chrome, so a dropdown outranks it like
         // everything else.
         if self.hosted {
-            let words = status_line(worn.as_deref(), self.history.can_undo(), Self::said(rack));
+            let words = status_line(
+                worn.as_deref(),
+                self.history.can_undo(),
+                Self::said(rack),
+                self.xruns,
+            );
             let asked = 14.0;
             let measured = ctx.text_width(&self.font, &words, asked, 500.0);
             let band = (w - 24.0).max(40.0);
@@ -6685,32 +6716,63 @@ mod tests {
         // or `live` while it wears its own unsaved work — whether anything
         // is unkept, which is a fact about the undo stack rather than a
         // mood, and what just happened, for as long as it is still news.
-        assert_eq!(caption(None, false, None), "Nice Rack — live");
-        assert_eq!(caption(Some("warm"), false, None), "Nice Rack — warm");
+        // A fourth rides along only while a transport runs: the xrun tally.
+        assert_eq!(caption(None, false, None, None), "Nice Rack — live");
+        assert_eq!(caption(Some("warm"), false, None, None), "Nice Rack — warm");
         assert_eq!(
-            caption(Some("warm"), true, None),
+            caption(Some("warm"), true, None, None),
             "Nice Rack — warm *",
             "work no save has kept is marked, in the family's one way"
         );
         assert_eq!(
-            caption(None, true, Some("Loaded the default picture")),
+            caption(None, true, Some("Loaded the default picture"), None),
             "Nice Rack — live * — Loaded the default picture"
         );
         // And the hosted rack draws the very same sentence without the
         // address on the front: one mouthful, two mouths — the title bar's
         // and the canvas's — must never disagree about what the rack did.
-        assert_eq!(status_line(None, false, None), "live");
+        assert_eq!(status_line(None, false, None, None), "live");
         assert_eq!(
-            status_line(Some("warm ⇄ live"), true, Some("Saved preset warm")),
+            status_line(Some("warm ⇄ live"), true, Some("Saved preset warm"), None),
             "warm ⇄ live * — Saved preset warm"
         );
         assert_eq!(
-            caption(Some("warm"), true, Some("Loaded preset warm")),
+            caption(Some("warm"), true, Some("Loaded preset warm"), None),
             format!(
                 "Nice Rack — {}",
-                status_line(Some("warm"), true, Some("Loaded preset warm"))
+                status_line(Some("warm"), true, Some("Loaded preset warm"), None)
             )
         );
+    }
+
+    #[test]
+    fn the_status_line_wears_the_xrun_tally_in_a_fixed_field() {
+        // No transport means no tally: a rack that hears nothing wears no
+        // zero it never earned (the three-fact sentence above proves it).
+        assert_eq!(status_line(None, false, None, None), "live");
+        // With a transport open, the tally stands last and eight columns
+        // wide, so a counter counting never moves a word before it. Zero
+        // is shown, not hidden: a running transport at zero is the good
+        // news the player is watching for.
+        assert_eq!(
+            status_line(None, false, None, Some(0)),
+            "live \u{b7} xruns 00000000"
+        );
+        assert_eq!(
+            status_line(Some("warm"), true, Some("Loaded preset warm"), Some(7)),
+            "warm * — Loaded preset warm \u{b7} xruns 00000007"
+        );
+        // The field is the same width from zero up to nine digits' worth,
+        // which is the whole claim of "fixed position": the sentence's
+        // left edge never twitches as the number counts.
+        let small = status_line(None, false, None, Some(1));
+        let large = status_line(None, false, None, Some(99_999_999));
+        assert_eq!(
+            small.chars().count(),
+            large.chars().count(),
+            "the tally field must not change the sentence's width as it counts"
+        );
+        assert!(large.ends_with("xruns 99999999"));
     }
 
     #[test]

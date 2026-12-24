@@ -1726,22 +1726,26 @@ impl Runtime {
         self.io.as_ref().map(|_| self.graph.is_some())
     }
     /// The transport faults since the devices were opened, as
-    /// `(overflows, dropouts, stale, gaps)`: input frames the capture
+    /// `(overflows, dropouts, stale, gaps, xruns)`: input frames the capture
     /// callbacks threw away because the worker had not drained the ring;
     /// output frames the device received as silence because the worker's
     /// ring ran dry; input frames the worker discarded as too late to be
-    /// worth hearing; and — on a graphed transport only — frames played as
-    /// silence because their input never arrived. Zero while no devices
+    /// worth hearing; on a graphed transport only, frames played as
+    /// silence because their input never arrived; and the whole of that
+    /// loss counted as events — the times a readout ran dry rather than
+    /// the frames of silence the times cost, which is the number the
+    /// player's status line wears. Zero while no devices
     /// run. The master meter's tooltip wears them all beside the graph's
     /// overrun count, because an overrun absorbed by the ring is jitter
     /// and these are the parts that were actually lost.
-    pub(crate) fn transport_faults(&self) -> (u64, u64, u64, u64) {
-        self.io.as_ref().map_or((0, 0, 0, 0), |io| {
+    pub(crate) fn transport_faults(&self) -> (u64, u64, u64, u64, u64) {
+        self.io.as_ref().map_or((0, 0, 0, 0, 0), |io| {
             (
                 io.counters.overflows.load(Ordering::Acquire),
                 io.counters.dropouts.load(Ordering::Acquire),
                 io.counters.stale.load(Ordering::Acquire),
                 io.counters.gaps.load(Ordering::Acquire),
+                io.counters.xruns.load(Ordering::Acquire),
             )
         })
     }

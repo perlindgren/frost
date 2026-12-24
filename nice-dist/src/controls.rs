@@ -130,36 +130,80 @@ impl Variant {
             })
     }
 }
-/// What feeds the box: a guitar straight in, or the same guitar through
-/// the sensitivity switch the modern reissues of the sixties fuzzes carry.
-/// The pad is wired into the boxes that were designed for a bare pickup;
-/// every circuit that does not wire it in reads `Guitar` and behaves
-/// exactly as if the selector did not exist. The pad itself is declared,
-/// not period: an 8k2 series, 1k shunt L-pad in front of the input
-/// capacitor, about −30 dB into the germanium boxes' published low input
-/// impedance, lifting the jack's load to roughly 8.5 kΩ.
+/// What feeds the box: a guitar straight in, the same guitar through the
+/// sensitivity switch the modern reissues of the sixties fuzzes carry, or
+/// one of two clean cuts. The pad is wired into the boxes that were
+/// designed for a bare pickup; every circuit that does not wire it in
+/// reads `Guitar` and behaves exactly as if the selector did not exist.
+/// The pad itself is declared, not period: an 8k2 series, 1k shunt L-pad
+/// in front of the input capacitor, about −30 dB into the germanium boxes'
+/// published low input impedance, lifting the jack's load to roughly
+/// 8.5 kΩ. The two cuts are that dimming's own two numbers delivered
+/// without its resistors: fixed shares at zero output impedance — a
+/// ninth, the bare divider's own ratio, and a twenty-seventh, the pad's
+/// measured dim into the Face's input at the mids. A line level entering
+/// a box scaled for a pickup can pay for its headroom in the divider's
+/// resistors — and in the solver's iterations, because 891 ohms make the
+/// base's exponential modulate its own drive — or in one multiplication,
+/// which is what a cut is; the witnesses measure the shares as exact.
+#[allow(clippy::enum_variant_names)]
+// `Pad::Pad` is the switch's own word, not a stutter: the
+// selector is named for the position the historical boxes print on their panels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pad {
     #[default]
     Guitar = 0,
+    /// The historical switch itself keeps the number a saved file knows.
     Pad = 1,
+    /// One ninth of the jack, behind no resistance at all: −19 dB.
+    Cut19 = 2,
+    /// One twenty-seventh, likewise: −29 dB, the pad's measured dim.
+    Cut29 = 3,
 }
 impl Pad {
-    pub const ALL: [Self; 2] = [Self::Guitar, Self::Pad];
+    /// The dropdown's order — the dimmings first, the pad's own resistors
+    /// last. A saved file or a host names the discriminant, never a row,
+    /// so `Pad` keeps its historical 1 while the row it wears is its
+    /// position in this table.
+    pub const ALL: [Self; 4] = [Self::Guitar, Self::Cut19, Self::Cut29, Self::Pad];
     pub fn index(self) -> i32 {
         self as i32
     }
     pub fn from_index(index: i32) -> Self {
         match index {
             1 => Self::Pad,
+            2 => Self::Cut19,
+            3 => Self::Cut29,
             _ => Self::Guitar,
         }
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Guitar => "GUITAR",
+            Self::Guitar => "0 dB",
+            Self::Cut19 => "\u{2212}19 dB",
+            Self::Cut29 => "\u{2212}29 dB",
             Self::Pad => "PAD",
         }
+    }
+    /// Accept historical host text without changing stored numeric ids:
+    /// the direct position wore the word `GUITAR` until the dropdown
+    /// began speaking decibels, and a host that carries enum text in
+    /// plain bytes never round-trips a U+2212 minus.
+    pub fn parse_label(text: &str) -> Option<Self> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|pad| pad.label().eq_ignore_ascii_case(text))
+            .or_else(|| {
+                [
+                    ("GUITAR", Self::Guitar),
+                    ("-19 dB", Self::Cut19),
+                    ("-29 dB", Self::Cut29),
+                ]
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(text))
+                .map(|(_, pad)| pad)
+            })
     }
 }
 
@@ -221,5 +265,31 @@ mod naming_tests {
             assert_eq!(Variant::from_number(index as u32 + 1), model);
         }
         assert_eq!(Variant::parse_label("unknown"), None);
+    }
+
+    #[test]
+    fn pad_positions_keep_their_saved_numbers_and_speak_decibels() {
+        // The two cuts arrived after settings files and host state did,
+        // so the historical pair keeps its numbers and only the words
+        // moved: a file that saved 1 still means the L-pad, a file that
+        // saved 2 means the clean ninth, and a number past the table is
+        // still clamped to the direct position. The dropdown's row order
+        // is `ALL`'s, not this table's, and the panel reads it there.
+        for (pad, index) in [
+            (Pad::Guitar, 0),
+            (Pad::Pad, 1),
+            (Pad::Cut19, 2),
+            (Pad::Cut29, 3),
+        ] {
+            assert_eq!(pad.index(), index);
+            assert_eq!(Pad::from_index(index), pad);
+            assert_eq!(Pad::parse_label(pad.label()), Some(pad));
+        }
+        assert_eq!(Pad::from_index(9), Pad::Guitar);
+        assert_eq!(Pad::ALL, [Pad::Guitar, Pad::Cut19, Pad::Cut29, Pad::Pad]);
+        assert_eq!(Pad::parse_label("GUITAR"), Some(Pad::Guitar));
+        assert_eq!(Pad::parse_label("-19 dB"), Some(Pad::Cut19));
+        assert_eq!(Pad::parse_label("\u{2212}29 dB"), Some(Pad::Cut29));
+        assert_eq!(Pad::parse_label("unknown"), None);
     }
 }

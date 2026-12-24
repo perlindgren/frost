@@ -291,9 +291,21 @@ fn pad_hint(model: Variant, pad: Pad) -> &'static str {
         (Variant::Face, Pad::Pad) => {
             "8k2/1k pad in front of C1: near twenty-sevenfold, half of it the box loading the pad"
         }
+        (Variant::Face, Pad::Cut19) => {
+            "a clean ninth ahead of C1 at zero ohms: the pad's bare divider, none of its resistance"
+        }
+        (Variant::Face, Pad::Cut29) => {
+            "a clean twenty-seventh at zero ohms: the pad's mid-band dim, none of its resistance"
+        }
         (Variant::Fz1, Pad::Guitar) => "the pickup arrives at the input capacitor direct",
         (Variant::Fz1, Pad::Pad) => {
             "8k2/1k pad in front of C1: about a ninth of the level; the megohm barely loads it"
+        }
+        (Variant::Fz1, Pad::Cut19) => {
+            "a clean ninth at zero ohms: the megohm barely loads the pad, so cut and pad land alike"
+        }
+        (Variant::Fz1, Pad::Cut29) => {
+            "a clean twenty-seventh at zero ohms: deeper than this box's pad, none of its resistance"
         }
         // Unreachable while the field follows `Variant::wires_pad`, but
         // true of the circuit that would ask.
@@ -1909,7 +1921,14 @@ impl Process for DistUi {
                 0.9,
                 pressed,
                 &items,
-                self.pad(&params).index().max(0) as usize,
+                // The row the dropdown highlights is the position in
+                // `ALL` the dropdown lists, not the number the parameter
+                // saves: the pad keeps its historical 1 while the row it
+                // wears is its place in the table.
+                Pad::ALL
+                    .iter()
+                    .position(|p| *p == self.pad(&params))
+                    .unwrap_or(0),
                 "",
                 "Input",
                 false,
@@ -2331,7 +2350,7 @@ mod tests {
         // The tooltips are the panel's only prose per model, so the whole
         // table is checked at once: every dial it draws speaks a sentence
         // about this circuit, and so does the INPUT field on every box
-        // that shows it, in both of its positions. The sentence is the
+        // that shows it, in each of its positions. The sentence is the
         // tooltip's — it wears the control's own caption at the front,
         // which the tooltip formats, not the hint.
         for variant in Variant::ALL {
@@ -2464,7 +2483,7 @@ mod tests {
             // The fields are measured now, so the witness bounds the
             // measurement the same generous way: eleven glyphs is the
             // longest model name (`Small Bluff`), three the longest ratio,
-            // six the longest pad position (`GUITAR`) and nine the longest
+            // six the longest pad position (`−29 dB`) and nine the longest
             // build (`GERMANIUM`), each on its own field's size, halved,
             // padded by the fifteen of fit nice-common's law reserves for
             // the caret's reach.

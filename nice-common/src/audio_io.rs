@@ -52,6 +52,15 @@ pub struct Counters {
     /// is the worker path's word for a listener left with nothing; this is
     /// the same misfortune arriving from the input side, one clock short.
     pub gaps: AtomicU64,
+    /// The faults above counted as events instead of frames: how many
+    /// times a readout ran dry, which is the number a player knows as an
+    /// xrun. The frame counters say how much silence was played; this says
+    /// how many times the silence began — one for a callback whose input
+    /// arrived short, one for a callback that drained its ring, one for a
+    /// block the driver itself reports dropping. The silence a road owes
+    /// nobody — a cushion still filling before its first play — is not
+    /// counted here either.
+    pub xruns: AtomicU64,
     /// Frames standing in the output ring when the device last came around,
     /// and the lowest that reading reached within the current window of
     /// callbacks. The counts are raw frames; [`Self::out_cushion`] is the
@@ -90,6 +99,16 @@ impl Counters {
         if reopened || (fill as u64) <= self.out_worst.load(Ordering::Relaxed) {
             self.out_worst.store(fill as u64, Ordering::Relaxed);
             self.out_worst_at.store(block.max(1), Ordering::Relaxed);
+        }
+    }
+    /// One callback's dry read on the output side, in frames: `dropouts`
+    /// counts the silence the listener was handed, and `xruns` counts the
+    /// callback that began it — one event however many frames it starved.
+    /// Zero frames spent is a healthy callback and moves nothing.
+    pub fn note_dry_frames(&self, starved: u64) {
+        self.dropouts.fetch_add(starved, Ordering::Relaxed);
+        if starved > 0 {
+            self.xruns.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -386,6 +405,10 @@ impl Pull {
             self.counters
                 .gaps
                 .fetch_add((frames - arrived) as u64, Ordering::Relaxed);
+            // One callback whose input ran short is one xrun, whatever
+            // the block's length: the event is the run, the frames are
+            // its size.
+            self.counters.xruns.fetch_add(1, Ordering::Relaxed);
         }
         if self.finished.load(Ordering::Acquire) {
             return;
@@ -515,15 +538,16 @@ impl DeviceStreams {
             // (`nice-rack/src/runtime.rs:467-476`), while cpal delivered both
             // through one error callback and could not tell them apart
             // (`cpal-0.18.2/src/host/asio/stream.rs:1036-1042`). So a dropped
-            // block is counted here as the dropout it is, and the channel drained
-            // to the first message that means the stream has to go.
+            // block is counted here as the dropout it is — one frame of
+            // silence, one xrun — and the channel drained to the first
+            // message that means the stream has to go.
             #[cfg(all(windows, feature = "asio-host"))]
             Streams::Asio(stream) => {
                 while let Some(failure) = stream.failure() {
                     if failure.invalidated {
                         return Some(failure.message);
                     }
-                    self.counters.dropouts.fetch_add(1, Ordering::Relaxed);
+                    self.counters.note_dry_frames(1);
                 }
                 self.errors.try_recv().ok()
             }
@@ -684,9 +708,7 @@ fn playback<T: cpal::SizedSample + cpal::FromSample<f32>>(
                                 }
                             }
                         }
-                        counter
-                            .dropouts
-                            .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                        counter.note_dry_frames(monitor.take_starved());
                         counter.note_output_fill(monitor.fill(), monitor.cushion());
                     }
                     // The graphed chain runs on this thread, at this
@@ -767,6 +789,10 @@ struct Cushioned {
     /// the fill's denominator: the chosen cushion.
     cushion: usize,
     primed: bool,
+    /// Whether some pop since the last report found the ring dry: the
+    /// block-level fact the xrun is counted from, one per callback however
+    /// many frames of the block went out silent.
+    dry: bool,
 }
 impl Cushioned {
     /// This callback slot's frame, or silence with its reason counted:
@@ -784,13 +810,18 @@ impl Cushioned {
             Ok(frame) => Some(frame),
             Err(_) => {
                 self.counters.dropouts.fetch_add(1, Ordering::Relaxed);
+                self.dry = true;
                 None
             }
         }
     }
     /// Once the block has been written: the fill the ledger's ring row
-    /// reads, against the cushion the operator chose.
-    fn report(&self) {
+    /// reads, against the cushion the operator chose, and — if any slot
+    /// of the block went out silent — the one xrun the block owes.
+    fn report(&mut self) {
+        if std::mem::take(&mut self.dry) {
+            self.counters.xruns.fetch_add(1, Ordering::Relaxed);
+        }
         self.counters
             .note_output_fill(self.drain.slots(), self.cushion);
     }
@@ -1075,9 +1106,7 @@ impl crate::asio_io::Pump for Driver {
                         }
                     }
                 }
-                self.counters
-                    .dropouts
-                    .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                self.counters.note_dry_frames(monitor.take_starved());
                 self.counters
                     .note_output_fill(monitor.fill(), monitor.cushion());
             }
@@ -1295,6 +1324,7 @@ fn open_asio<P: Preferences>(
                     counters: counters.clone(),
                     cushion,
                     primed: false,
+                    dry: false,
                 }),
                 OpenEnd::Rings(Endpoints {
                     input: input_queue,
@@ -1693,6 +1723,7 @@ mod tests {
             counters: counters.clone(),
             cushion: 4,
             primed: false,
+            dry: false,
         };
         // Nothing has arrived: the first callbacks are owed nothing.
         for _ in 0..3 {
@@ -1719,6 +1750,15 @@ mod tests {
         // starvation by name, one counted frame at a time.
         assert!(cushioned.pop().is_none());
         assert_eq!(counters.dropouts.load(Ordering::Relaxed), 1);
+        // Not a frame of silence has been reported as an xrun yet: the
+        // block is not over, and the run is counted with the block. It
+        // ends at the report — one event, whatever the block's length —
+        // and a block that starved twice over still owes only the one.
+        assert_eq!(counters.xruns.load(Ordering::Relaxed), 0);
+        assert!(cushioned.pop().is_none());
+        assert_eq!(counters.dropouts.load(Ordering::Relaxed), 2);
+        cushioned.report();
+        assert_eq!(counters.xruns.load(Ordering::Relaxed), 1);
         // And the ring row sees an empty drain against the full cushion —
         // the deepest the ledger has ever seen it sag, read as the whole
         // price of the chosen latency spent at once.
@@ -1726,6 +1766,8 @@ mod tests {
         assert_eq!(counters.out_fill.load(Ordering::Relaxed), 0);
         assert_eq!(counters.out_cushion.load(Ordering::Relaxed), 4);
         assert_eq!(counters.out_worst.load(Ordering::Relaxed), 0);
+        // A clean report, with no dry pop before it, owes no second run.
+        assert_eq!(counters.xruns.load(Ordering::Relaxed), 1);
     }
     /// The fixed cushion's ring capacity is an argument, not a guess. The
     /// worker loop's push is silent when the ring is full — a dropped
@@ -1913,6 +1955,9 @@ mod tests {
         io.process(4);
         assert_eq!(io.output().0, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(counters.gaps.load(Ordering::Relaxed), 4);
+        // Four frames short in one block is one run, not four: the xrun
+        // counts the times the readout ran dry, the gap counts the price.
+        assert_eq!(counters.xruns.load(Ordering::Relaxed), 1);
         // Every frame handed out came from the ring in order — the echo
         // hears the zero-filled tail too, so 304 for 304 frames run.
         let heard = heard.lock().unwrap();

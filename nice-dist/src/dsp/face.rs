@@ -37,7 +37,12 @@
 //! rises to roughly 8.5 kΩ; and C1, charging through the pad's output
 //! impedance instead of the bare jack's near-zero one, pulls its corner
 //! down instead of up — the pad fills part of the hole the input network
-//! famously cuts, and the witnesses below measure exactly that.
+//! famously cuts, and the witnesses below measure exactly that. The
+//! selector's two cut positions are that dimming wearing no resistors at
+//! all: a ninth and a twenty-seventh, declared shares driven at zero
+//! output impedance, witnessed exact at every frequency — the pad's
+//! answer to a hot input without the pad's slow corner or the solver's
+//! 891-ohm tax.
 use super::*;
 
 const RAIL: f64 = 9.0; // the box runs on one nine-volt battery
@@ -54,6 +59,16 @@ const BYPASS_CAP: f64 = 20e-6; // C2, across the FUZZ pot's lower leg
 /// impedance, and roughly 8.5 kΩ of load at the jack either way.
 const PAD_SERIES: f64 = 8_200.0;
 const PAD_SHUNT: f64 = 1_000.0;
+
+/// The clean cuts, in the pad's own two numbers: its unloaded divider
+/// (a ninth, −19 dB) and its dim measured into this box at the mids
+/// (a twenty-seventh, −29 dB). The shares stand, the resistors do not —
+/// zero output impedance, so the base's exponential can no more modulate
+/// its own drive through a cut than it can through the bare jack, and the
+/// solver reads a cut as the unpadded box with a scaled input. The
+/// witnesses hold the shares exact.
+const CUT_19: f64 = 1.0 / 9.0;
+const CUT_29: f64 = 1.0 / 27.0;
 
 /// One build's parts and devices: the two historical boxes are the same
 /// circuit wearing different values, exactly as the published write-ups
@@ -238,8 +253,11 @@ impl Face {
         Self::with_build(rate, controls, table, pad)
     }
 
-    /// The box as one build wired at one sensitivity. `Pad::Guitar` is the
-    /// bare jack; `Pad::Pad` hangs the declared L-pad in front of C1.
+    /// The box as one build wired at one sensitivity. `Pad::Guitar` is
+    /// the bare jack; `Pad::Pad` hangs the declared L-pad in front of C1;
+    /// the two cuts are the pad's shares driven through no resistance at
+    /// all, which the folded source pair below spells as a scaled input
+    /// and nothing else.
     pub(super) fn with_build(rate: f64, controls: [f64; 3], build: Build, pad: Pad) -> Self {
         let (pad_share, pad_z) = match pad {
             Pad::Guitar => (1.0, 0.0),
@@ -247,6 +265,8 @@ impl Face {
                 PAD_SHUNT / (PAD_SERIES + PAD_SHUNT),
                 PAD_SERIES * PAD_SHUNT / (PAD_SERIES + PAD_SHUNT),
             ),
+            Pad::Cut19 => (CUT_19, 0.0),
+            Pad::Cut29 => (CUT_29, 0.0),
         };
         let mut this = Self {
             build,
@@ -1357,6 +1377,47 @@ mod tests {
     }
 
     #[test]
+    fn the_clean_cuts_dim_by_exactly_their_shares_at_every_frequency() {
+        // A cut is one multiplication ahead of the same box: same bias,
+        // same capacitors, the source standing at a fixed share of the
+        // jack behind zero ohms. Small through the coupling capacitors
+        // and linear through the junctions, the response is the bare
+        // box's scaled — at sixty hertz as exactly as at six kilohertz,
+        // which is the very place the pad differs, its 891 ohms joining
+        // C1's corner so the pad dims the bass less than the mids.
+        let at = |pad, frequency| gain_at([0.5, 0.5, 0.9], Build::GERMANIUM, pad, frequency);
+        for frequency in [60.0, 200.0, 1_000.0, 2_000.0, 6_000.0] {
+            for (pad, share) in [(Pad::Cut19, 9.0), (Pad::Cut29, 27.0)] {
+                let dimming = at(Pad::Guitar, frequency) / at(pad, frequency);
+                assert!(
+                    (dimming - share).abs() < 0.01 * share,
+                    "{frequency}: {pad:?} dimmed by {dimming}, asked for {share}"
+                );
+            }
+        }
+        // And a cut moves no DC any more than the pad does: at a silent
+        // jack the scaled source is still zero, C1 blocks the rest, and
+        // two seconds on each selector leaves every junction where the
+        // bare box left it — bit-identical arithmetic, because the cut's
+        // folded source pair adds no resistance for the companion to see.
+        let mut guitar = Face::with_build(48_000.0, [0.5, 0.5, 0.5], Build::GERMANIUM, Pad::Guitar);
+        let mut cut = Face::with_build(48_000.0, [0.5, 0.5, 0.5], Build::GERMANIUM, Pad::Cut29);
+        for _ in 0..96_000 {
+            let a = guitar.tick(0.0);
+            let b = cut.tick(0.0);
+            assert!(a.abs() < 1e-6 && b.abs() < 1e-6);
+        }
+        for (a, b) in [
+            (guitar.base, cut.base),
+            (guitar.shared, cut.shared),
+            (guitar.emitter, cut.emitter),
+            (guitar.collector, cut.collector),
+        ] {
+            assert!((a - b).abs() < 1e-12, "{a} against {b}");
+        }
+    }
+
+    #[test]
     fn the_pad_buys_the_loud_note_headroom() {
         // The reason the reissues carry the switch at all. This box at
         // half fuzz squares off a ten-millivolt note — that is its
@@ -1374,6 +1435,15 @@ mod tests {
         assert!(
             padded_odd < 0.02 && padded_odd < 0.15 * bare_odd,
             "the pad left {padded_odd} of {bare_odd}"
+        );
+        // The clean twenty-seventh buys the same headroom at zero ohms:
+        // the same note a twenty-seventh as large cannot tell which
+        // selector spent it, and the solver never meets the 891 ohms that
+        // make the pad's answer cost seven times the iterations.
+        let (_, cut_odd) = harmonics_at([0.5, 0.5, 0.9], Build::GERMANIUM, Pad::Cut29, 0.01);
+        assert!(
+            cut_odd < 0.02 && cut_odd < 0.15 * bare_odd,
+            "the cut left {cut_odd} of {bare_odd}"
         );
     }
 }

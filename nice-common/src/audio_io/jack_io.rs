@@ -52,9 +52,7 @@ impl jack::ProcessHandler for Handler {
         match &mut self.body {
             Body::Monitor(monitor) => {
                 monitor_ports(&mut self.right, monitor, left, scope);
-                self.counter
-                    .dropouts
-                    .fetch_add(monitor.take_starved(), Ordering::Relaxed);
+                self.counter.note_dry_frames(monitor.take_starved());
                 self.counter
                     .note_output_fill(monitor.fill(), monitor.cushion());
             }
