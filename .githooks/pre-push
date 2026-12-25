@@ -333,6 +333,16 @@ cargo test -p nice-eq || fail 'cargo test -p nice-eq'
 printf 'pre-push: running `cargo test -p nice-gate`...\n'
 cargo test -p nice-gate || fail 'cargo test -p nice-gate'
 
+# The surgeon's instruments, named like everything above. Its suite is the
+# instruments themselves and what they promise: tones that close their period
+# so a window never leaks, the lock-in probe reading declared harmonics and
+# their ratios to the f32 floor, the rolling window retiring exactly the
+# periods it was told to hold, the impulse tap counting its crossing to the
+# sample, and both hot paths allocating nothing under a counting allocator.
+# All std arithmetic on generated samples; none of it opens a device.
+printf 'pre-push: running `cargo test -p nice-surg`...\n'
+cargo test -p nice-surg || fail 'cargo test -p nice-surg'
+
 # The rack, its host adapter and the two crates under it, named like every
 # plugin before it. Nothing above reaches them: `cargo test` follows
 # `default-members`, which is the engine and its games, and the rack joined the

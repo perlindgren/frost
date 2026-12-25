@@ -120,6 +120,7 @@ jobs:
       clone: ${{ steps.decide.outputs.clone || 'true' }}
       eq: ${{ steps.decide.outputs.eq || 'true' }}
       gate: ${{ steps.decide.outputs.gate || 'true' }}
+      surg: ${{ steps.decide.outputs.surg || 'true' }}
       rack: ${{ steps.decide.outputs.rack || 'true' }}
       engine: ${{ steps.decide.outputs.engine || 'true' }}
       graph: ${{ steps.decide.outputs.graph || 'true' }}
@@ -398,6 +399,15 @@ jobs:
       - name: Clippy, zero warnings, the standalone gate
         run: cargo clippy -p nice-gate --features standalone --all-targets -- -D warnings
 
+      # The surgeon's instruments — the tones, probes, plans and impulse tap
+      # the measurement surfaces run on — named by the same logic as every
+      # step above: membership is not coverage. It is the cheapest named
+      # step in this file and the only one with no twin: a std-only crate
+      # declares no features, so there is no standalone half to lint and no
+      # engine under it to refuse the default baseline.
+      - name: Clippy, zero warnings, the surgeon's instruments
+        run: cargo clippy -p nice-surg --all-targets -- -D warnings
+
       # The rack and its four crates, named for the reason this file has now
       # written out eight times: `nice-rack`,
       # `nice-rack-engine`, `nice-clap-host`, `nice-rack-standalone` and
@@ -664,6 +674,14 @@ jobs:
           cargo test --no-fail-fast -p nice-gate
           cargo test --no-fail-fast -p nice-gate --features standalone
 
+      # The surgeon's instruments: whole-period tones, the lock-in probe and
+      # its ratios, the measurement plan and the impulse tap, with the
+      # no-allocation witnesses beside them. Twenty-three tests, all of them
+      # arithmetic on generated samples — no device, no window, no clock.
+      - name: Tests, the surgeon's instruments
+        if: needs.plan.outputs.surg == 'true'
+        run: cargo test --no-fail-fast -p nice-surg
+
       # The rack's suites. `cargo test` does not run ignored tests unless asked,
       # so what runs here is the routing graph and its cycle rules, the live
       # graph's block boundary, the drop zones and stage layout, the
@@ -901,6 +919,14 @@ jobs:
           cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq -p nice-gate --all-targets -- -D warnings
           cargo clippy -p nice-wah -p nice-phase -p nice-dist -p nice-pi-face -p nice-echo -p nice-eq -p nice-gate --features standalone --all-targets -- -D warnings
 
+      # The surgeon's instruments, plain and alone: the crate declares no
+      # features, so it has no place in the standalone command above — an
+      # unknown feature is an error, not an empty set — and its plain half
+      # is compiled here for the same reason the seven plugins beside it
+      # compile theirs: this is the platform the instruments ship on.
+      - name: Clippy, zero warnings, the surgeon's instruments
+        run: cargo clippy -p nice-surg --all-targets -- -D warnings
+
       # The rack and its four crates, on the machine whose audio they now use.
       # Same reason as every named step in this job — `members` without
       # `default-members`, so the bare clippy at the top compiles none of them —
@@ -991,6 +1017,15 @@ jobs:
       - name: Tests, the gate, standalone
         if: needs.plan.outputs.gate == 'true'
         run: cargo test --no-fail-fast -p nice-gate --features standalone
+
+      # The instruments whole, the way the pitch detector runs on this
+      # machine: the suite has no standalone half to split, so the same
+      # twenty-three witnesses execute on both runners, allocation counting
+      # included — the counter's allocator is platform code of its own, and
+      # this is the platform the instruments ship on.
+      - name: Tests, the surgeon's instruments
+        if: needs.plan.outputs.surg == 'true'
+        run: cargo test --no-fail-fast -p nice-surg
 
       # The rack, on the platform its binary ships on. This step passes no
       # `--ignored` either, so the opt-ins listed on the Linux twin above stand

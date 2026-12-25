@@ -236,6 +236,19 @@ cargo clippy -p nice-gate --all-targets -- -D warnings || {
     exit 1
 }
 
+# The surgeon's instruments - the tones, probes, plans and impulse tap the
+# measurement surfaces run on - named by the same logic as its neighbours and
+# cheaper than all of them: std-only, no features, so there is no standalone
+# half for the gate to own alone and no engine under it to refuse the default
+# baseline. What the lint is paid to watch is the arithmetic the fuzz
+# witnesses will travel with: whole-period tables, running sums retired slot
+# by slot, and the claim that the probe's hot path allocates nothing.
+printf 'pre-commit: clippy -D warnings (the instruments)...\n'
+cargo clippy -p nice-surg --all-targets -- -D warnings || {
+    printf 'pre-commit: clippy failed in nice-surg - commit aborted.\n' >&2
+    exit 1
+}
+
 # The rack, its host adapter and the two crates under them, named for the reason
 # this file has now written out eight times: the five sit in `members` and not in
 # `default-members`, so the clippy near the top of this file compiles none of them

@@ -1,0 +1,17 @@
+[package]
+name = "nice-surg"
+version = "0.1.0"
+edition = "2024"
+description = "Measurement for the Nice applications: tones that know their own period, whole-period spectrum probes, measurement plans, and impulse capture. std-only."
+# The workspace's dual terms, taken rather than restated; nothing here
+# depends on the engine or on any Nice crate, by design — the witness of a
+# measurement travels with the measurement, in whichever application reads it.
+license.workspace = true
+
+[dependencies]
+# none: std only, by design
+
+[dev-dependencies]
+# Safe measurement API for allocation tests, the same counting crate the
+# pitch detector's witnesses use; no handwritten allocator hooks.
+allocation-counter = "=0.8.1"

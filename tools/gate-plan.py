@@ -62,6 +62,7 @@ SUITES = {
     "clone": ["nice-dist"],
     "eq": ["nice-eq"],
     "gate": ["nice-gate"],
+    "surg": ["nice-surg"],
     "rack": [
         "nice-rack",
         "nice-rack-engine",
@@ -94,6 +95,7 @@ LABEL = {
     "clone": "Nice Dist",
     "eq": "the graphic equaliser",
     "gate": "the gate",
+    "surg": "the surgeon's instruments",
     "rack": "the rack and its host adapter",
     ENGINE_SUITE: "the engine and its games",
     GRAPH_SUITE: "the two graph claims",
