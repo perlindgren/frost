@@ -940,7 +940,7 @@ fn each_cards_budget_accumulates_in_execution_order_and_uses_the_actual_block_de
 }
 
 #[test]
-fn live_bypass_is_unity_keeps_processing_and_preserves_untrimmed_latency_history() {
+fn live_bypass_is_unity_keeps_processing_and_lets_the_wire_shape_the_dry_route() {
     use std::sync::atomic::{AtomicU64, Ordering};
     struct Counted {
         effect: Effect,
@@ -1025,7 +1025,10 @@ fn live_bypass_is_unity_keeps_processing_and_preserves_untrimmed_latency_history
         4,
     )
     .unwrap();
-    assert_eq!(output, [0.25, 0.25, 0.25, 0.5]);
+    assert_eq!(
+        output, [0.0; 4],
+        "the bypass detours around the processor and nothing else: the cable's open switches cut the dry route too"
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(rack.latency_samples(), 3);
     assert_eq!(wires.gain_of(2), Some(4.0));
@@ -1035,7 +1038,7 @@ fn live_bypass_is_unity_keeps_processing_and_preserves_untrimmed_latency_history
         .unwrap();
     assert_eq!(
         output, [0.0; 4],
-        "the saved cable breaks return when re-enabled"
+        "the cable breaks were never laundered by the bypass - they cut before it and still cut after"
     );
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     wires.set_open(2, false);
@@ -1048,6 +1051,112 @@ fn live_bypass_is_unity_keeps_processing_and_preserves_untrimmed_latency_history
         }
     });
     assert_eq!(allocations.count_total, 0);
+}
+
+#[test]
+fn a_bypass_detours_around_the_processor_and_nothing_else() {
+    // The ruling from the rack: a card whose input wire is cut must fall
+    // silent even while its bypass is on. Bypass is a unity detour around
+    // the DSP - the trim, the inversion and the break belong to the cable,
+    // and they shape the dry route exactly as they shape the wet one.
+    struct Loud;
+    impl Processor for Loud {
+        fn process(
+            &mut self,
+            input: &AudioBuffer,
+            output: &mut AudioBuffer,
+            frames: usize,
+        ) -> Result<(), ProcessError> {
+            for channel in 0..output.channels() {
+                for (out, input) in output
+                    .channel_mut(channel, frames)
+                    .iter_mut()
+                    .zip(input.channel(channel, frames))
+                {
+                    *out = *input * 5.0;
+                }
+            }
+            Ok(())
+        }
+    }
+    let graph = RackGraph {
+        nodes: [
+            (NodeId(0), NodeKind::Input(Channels::Mono)),
+            (
+                NodeId(1),
+                NodeKind::Plugin {
+                    inputs: Channels::Mono,
+                    outputs: Channels::Mono,
+                },
+            ),
+            (NodeId(2), NodeKind::Output(Channels::Mono)),
+        ]
+        .into(),
+        connections: vec![
+            Connection {
+                from: NodeId(0),
+                to: NodeId(1),
+            },
+            Connection {
+                from: NodeId(1),
+                to: NodeId(2),
+            },
+        ],
+        ..RackGraph::default()
+    };
+    let mut rack = PreparedRack::prepare(
+        &graph,
+        [(
+            NodeId(1),
+            ProcessorSlot {
+                processor: Box::new(Loud),
+                bypassed: false,
+            },
+        )]
+        .into(),
+        4,
+    )
+    .unwrap();
+    let wires = Arc::new(WireLevels::new(4));
+    rack.attach_wire_levels(wires.clone());
+    wires.set_gain(2, 2.0);
+    let mut output = [0.0; 4];
+    rack.process(&[&[0.2; 4]], &mut [&mut [&mut output[..]][..]], 4)
+        .unwrap();
+    assert_eq!(output, [2.0; 4], "wet, trimmed: 0.2 x 2 x 5");
+    wires.set_bypassed(NodeId(1), true);
+    rack.process(&[&[0.2; 4]], &mut [&mut [&mut output[..]][..]], 4)
+        .unwrap();
+    assert_eq!(
+        output, [0.4; 4],
+        "the trim rides the dry route too - the wire's switch is not the card's"
+    );
+    wires.set_open(2, true);
+    rack.process(&[&[0.2; 4]], &mut [&mut [&mut output[..]][..]], 4)
+        .unwrap();
+    assert_eq!(
+        output, [0.0; 4],
+        "a cut lead cuts the bypassed lane - the detour goes around the processor, not around the operator's switch"
+    );
+    wires.set_open(2, false);
+    wires.set_open(3, true);
+    rack.process(&[&[0.2; 4]], &mut [&mut [&mut output[..]][..]], 4)
+        .unwrap();
+    assert_eq!(output, [0.0; 4], "and so does a break on the outgoing lead");
+    wires.set_open(3, false);
+    rack.process(&[&[0.2; 4]], &mut [&mut [&mut output[..]][..]], 4)
+        .unwrap();
+    assert_eq!(
+        output, [0.4; 4],
+        "close the switches and the dry route returns"
+    );
+    wires.set_bypassed(NodeId(1), false);
+    rack.process(&[&[0.2; 4]], &mut [&mut [&mut output[..]][..]], 4)
+        .unwrap();
+    assert_eq!(
+        output, [2.0; 4],
+        "and the wet route is exactly where it was left"
+    );
 }
 
 #[test]

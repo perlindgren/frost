@@ -261,6 +261,13 @@ struct WireSlot {
     /// table had retired comes back closed, because the plan, not the switch,
     /// decides what a new wire is.
     open: AtomicBool,
+    /// Whether the meter inverts what passes it — a sign folded into the
+    /// trim's own multiplier, so the operation costs the block nothing it
+    /// was not already paying. Like the trim and the switch it belongs to
+    /// one terminal (the slot's key), the UI thread stores it at any time,
+    /// the audio thread reads it once per block, and a rebuild keeps it
+    /// with the key.
+    polarity: AtomicBool,
     /// Card bypass is held on its input slot and read once per block.
     bypassed: AtomicBool,
     paused: AtomicBool,
@@ -331,6 +338,7 @@ impl WireLevels {
                     peak_r: AtomicU32::new(0),
                     gain: AtomicU32::new(1.0f32.to_bits()),
                     open: AtomicBool::new(false),
+                    polarity: AtomicBool::new(false),
                     bypassed: AtomicBool::new(false),
                     paused: AtomicBool::new(false),
                 })
@@ -352,6 +360,7 @@ impl WireLevels {
                 slot.key.store(0, Ordering::Relaxed);
                 slot.gain.store(1.0f32.to_bits(), Ordering::Relaxed);
                 slot.open.store(false, Ordering::Relaxed);
+                slot.polarity.store(false, Ordering::Relaxed);
                 slot.bypassed.store(false, Ordering::Relaxed);
                 slot.paused.store(false, Ordering::Relaxed);
             }
@@ -381,6 +390,7 @@ impl WireLevels {
         if held(slot) != key {
             slot.gain.store(1.0f32.to_bits(), Ordering::Relaxed);
             slot.open.store(false, Ordering::Relaxed);
+            slot.polarity.store(false, Ordering::Relaxed);
             slot.bypassed.store(false, Ordering::Relaxed);
             slot.paused.store(false, Ordering::Relaxed);
         }
@@ -404,7 +414,9 @@ impl WireLevels {
     }
 
     /// Toggle the whole card's latency-preserving unity bypass, from the UI.
-    /// Trims and cable breaks stay saved but do not affect bypassed audio.
+    /// The bypass routes around the card's DSP and nothing else: trims,
+    /// inversions and cable breaks on the card's terminals keep cutting
+    /// and shaping the dry route exactly as they shape the wet one.
     pub fn set_bypassed(&self, id: NodeId, bypassed: bool) {
         if id.0 == 0 || id.0 > u64::MAX >> 1 {
             return;
@@ -495,10 +507,50 @@ impl WireLevels {
             .is_some_and(|slot| slot.open.load(Ordering::Relaxed))
     }
 
+    /// Throw or calm the polarity at the terminal `key`, from the UI thread,
+    /// at any time. An inverted meter multiplies what passes its terminal by
+    /// −1 — the sign rides the trim's own multiplier ([`WireLevels::gain`]),
+    /// so the block pays for the operation exactly as much as it pays for a
+    /// gain of 1.0, which is nothing. Unregistered keys are declined for the
+    /// reason [`WireLevels::set_gain`] gives, and for the same reason the UI
+    /// re-states a saved polarity once the wires are attached again.
+    pub fn set_polarity(&self, key: u64, inverted: bool) {
+        if key == 0 {
+            return;
+        }
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .find(|slot| slot.key.load(Ordering::Acquire) == key)
+        {
+            slot.polarity.store(inverted, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the terminal `key` inverts, or `false` while the key is not
+    /// registered — the same reading rule [`WireLevels::open_of`] states.
+    pub fn polarity_of(&self, key: u64) -> bool {
+        if key == 0 {
+            return false;
+        }
+        self.slots
+            .iter()
+            .find(|slot| slot.key.load(Ordering::Acquire) == key)
+            .is_some_and(|slot| slot.polarity.load(Ordering::Relaxed))
+    }
+
     /// The trim applied to a registered wire slot, for the audio thread.
+    /// The meter's polarity is the sign of the number: one load outside the
+    /// sample loop, so inverting a wire costs a block nothing the trim was
+    /// not already paying.
     fn gain(&self, index: usize) -> f32 {
         self.slots.get(index).map_or(1.0, |slot| {
-            f32::from_bits(slot.gain.load(Ordering::Relaxed))
+            let gain = f32::from_bits(slot.gain.load(Ordering::Relaxed));
+            if slot.polarity.load(Ordering::Relaxed) {
+                -gain
+            } else {
+                gain
+            }
         })
     }
 
@@ -1009,14 +1061,21 @@ impl PreparedRack {
                     if !bypassed {
                         node.bypass.advance(&node.input, frames);
                     }
-                    if let Some(trim) = wire_in.filter(|_| !bypassed && !paused) {
+                    // A wire's switches belong to the wire, not to the card:
+                    // the trim, the inversion and the break shape whichever
+                    // arm carries the signal, so a bypassed card passes its
+                    // terminal's truth downstream, not a laundered copy of
+                    // the input. Only Pause excuses the trim, and it already
+                    // holds the arm silent on its own.
+                    if let Some(trim) = wire_in.filter(|_| !paused) {
                         apply_gain(&mut node.input, frames, wires.gain(trim));
                     }
-                    // Input meters sit on the plugin side of the cable break.
-                    // Bypass ignores the break; otherwise both the processor and
-                    // its input meter receive silence. Reset reconstruction history
-                    // so a previously live wire cannot leak a stale peak past it.
-                    let input_broken = !bypassed && wire_in.is_some_and(|slot| wires.open_at(slot));
+                    // Input meters sit on the card side of the cable break,
+                    // wet or dry: a cut wire feeds silence to the meter and
+                    // to the arm behind it alike. Reset reconstruction
+                    // history so a previously live wire cannot leak a stale
+                    // peak past it.
+                    let input_broken = wire_in.is_some_and(|slot| wires.open_at(slot));
                     if input_broken {
                         node.input.clear(frames);
                         for meter in &mut node.tp_in {
@@ -1068,8 +1127,10 @@ impl PreparedRack {
                     });
                     // A card's output buffer is what every edge out of it
                     // reads, so breaking there is what makes the whole rest of
-                    // the chain go quiet and not just the card next door.
-                    if !bypassed && wire_out.is_some_and(|slot| wires.open_at(slot)) {
+                    // the chain go quiet and not just the card next door -
+                    // bypassed or not, because the break is the wire's and the
+                    // bypass only ever routes around the processor.
+                    if wire_out.is_some_and(|slot| wires.open_at(slot)) {
                         node.output.clear(frames);
                     }
                     // Meter both stubs of this card from the settled buffers,

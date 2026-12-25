@@ -68,6 +68,16 @@ pub(crate) enum RackStep {
         from: bool,
         to: bool,
     },
+    /// One meter's operation: whether it inverts its terminal. The sibling
+    /// of the switch, held apart from it because they are different verbs a
+    /// wire's two ends answer independently.
+    Polarity {
+        name: String,
+        id: u64,
+        side: bool,
+        from: bool,
+        to: bool,
+    },
     /// Whether one card is crossed out and passing its dry signal through.
     Bypass {
         name: String,
@@ -140,6 +150,11 @@ impl Command for RackStep {
                 if *to { "open" } else { "close" },
                 wire_word(name, *side)
             ),
+            Self::Polarity { name, side, to, .. } => format!(
+                "{} {}",
+                if *to { "invert" } else { "uninvert" },
+                wire_word(name, *side)
+            ),
             Self::Bypass { name, to, .. } => {
                 format!("{} {}", if *to { "bypass" } else { "unbypass" }, name)
             }
@@ -175,6 +190,7 @@ impl Command for RackStep {
             Self::Roster { before, after } => same_rack(before, after),
             Self::Trim { from, to, .. } => from == to,
             Self::Circuit { from, to, .. }
+            | Self::Polarity { from, to, .. }
             | Self::Bypass { from, to, .. }
             | Self::Pause { from, to, .. } => from == to,
         }
@@ -295,5 +311,23 @@ mod tests {
             to: true,
         };
         assert_eq!(input.label(), "open input wire");
+        // The meter's operation names itself the same way the switch does,
+        // and un-inverting says so in as many words as inverting.
+        let flipped = RackStep::Polarity {
+            name: "Delay".into(),
+            id: 1,
+            side: true,
+            from: false,
+            to: true,
+        };
+        assert_eq!(flipped.label(), "invert Delay output wire");
+        let calmed = RackStep::Polarity {
+            name: "Output".into(),
+            id: u64::MAX,
+            side: false,
+            from: true,
+            to: false,
+        };
+        assert_eq!(calmed.label(), "uninvert output wire");
     }
 }

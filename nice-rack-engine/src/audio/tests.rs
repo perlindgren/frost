@@ -118,6 +118,46 @@ fn quiet(buffer: &[f32]) -> bool {
     buffer.iter().all(|sample| *sample == 0.0)
 }
 
+/// A meter's polarity is the sign of its terminal's own multiplier: the
+/// wire's signal passes negated, and nothing else about the wire changes.
+/// Two terminals so marked pass the sign back — which is the whole reason
+/// the switch belongs on meters and not on wires: where the inversion
+/// happens is the operator's to choose, twice if they like.
+#[test]
+fn an_inverted_meter_hands_its_wire_minus_itself() {
+    let (left, right) = tone();
+    let (mut plain, _) = rack(2);
+    let (quiet_left, _) = run(&mut plain, &left, &right);
+
+    let (mut prepared, levels) = rack(2);
+    let first_out = 1u64 << 1 | 1; // card 1's output terminal
+    levels.set_polarity(first_out, true);
+    assert!(levels.polarity_of(first_out));
+    let (out_left, _) = run(&mut prepared, &left, &right);
+    assert!(
+        out_left
+            .iter()
+            .zip(&quiet_left)
+            .all(|(a, b)| *a == -*b && *a != *b || *b == 0.0),
+        "the inverted output terminal did not hand its wire minus itself"
+    );
+
+    // The switch belongs to its terminal: calm one, throw the other, and
+    // the wire flips again — and both together pass the signal as written,
+    // because each meter did its own job.
+    levels.set_polarity(first_out, false);
+    let second_in = 3u64 << 1; // card 3's input terminal
+    levels.set_polarity(second_in, true);
+    let (flipped, _) = run(&mut prepared, &left, &right);
+    assert!(flipped.iter().zip(&quiet_left).all(|(a, b)| *a == -*b));
+    levels.set_polarity(first_out, true);
+    let (twice, _) = run(&mut prepared, &left, &right);
+    assert!(
+        twice.iter().zip(&quiet_left).all(|(a, b)| *a == *b),
+        "two inverted terminals must pass the truth"
+    );
+}
+
 // The lens. It asks for one card by id, replaces that card's input with
 // a ramp that ends at full scale, and remembers how loud its tap was —
 // just enough honesty for the walk to be caught overwriting a wire it

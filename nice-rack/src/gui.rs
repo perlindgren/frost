@@ -189,6 +189,9 @@ pub struct RackUi {
     /// Last frame's right button, so a break toggles on the press and not on
     /// every frame the button is held.
     pressed_right: bool,
+    /// Last frame's middle button, held for the same reason
+    /// [`Gui::pressed_right`] is: a meter's phase flip belongs to the press.
+    pressed_middle: bool,
     drag: Option<crate::routing::NodeId>,
     scroll: f32,
     drops: VecDeque<Dropped>,
@@ -872,12 +875,21 @@ fn corner_reading(wire: Option<&WireMeter>, engine_linear: Option<f32>) -> (f32,
 /// with nothing to print is not drawn at all, while its rect stays exactly
 /// where it was — the click that opens the editor and the double-click
 /// that resets never had to find a drawn box to land on.
-fn corner_label(gain_db: f32, dragging: bool) -> Option<String> {
+///
+/// A meter that inverts its terminal always prints, even at unity: the
+/// `Ø` is the number's sign written out in words, and one state drawn by
+/// one readout means the reading and the operation can never drift apart.
+fn corner_label(gain_db: f32, inverted: bool, dragging: bool) -> Option<String> {
     let shown = format!("{:+.1}", gain_db);
-    if shown == "+0.0" || shown == "-0.0" {
+    let number = if shown == "+0.0" || shown == "-0.0" {
         dragging.then_some(shown)
     } else {
         Some(shown)
+    };
+    match (number, inverted) {
+        (Some(number), true) => Some(format!("Ø {number}")),
+        (number, false) => number,
+        (None, true) => Some("Ø".into()),
     }
 }
 /// Where a meter born on this wire opens: the trim the rack remembered for it,
@@ -2671,6 +2683,7 @@ pub(crate) fn canvas(
         settings_scope: PageScope::All,
         pressed: false,
         pressed_right: false,
+        pressed_middle: false,
         drag: None,
         scroll: 0.0,
         drops: VecDeque::new(),
@@ -3373,6 +3386,20 @@ impl RackUi {
                 );
                 true
             }
+            crate::history::RackStep::Polarity {
+                id, side, from, to, ..
+            } => {
+                self.set_polarity(
+                    rack,
+                    *id,
+                    *side,
+                    match direction {
+                        Direction::Undo => *from,
+                        Direction::Redo => *to,
+                    },
+                );
+                true
+            }
             crate::history::RackStep::Bypass { id, from, to, .. } => {
                 self.set_bypass(
                     rack,
@@ -3654,6 +3681,45 @@ impl RackUi {
             format!("{name} {side} wire is closed again")
         };
     }
+    /// Invert or calm one meter's terminal, and write the change to the
+    /// history. The mirror needs nothing here: the rack is the polarity's
+    /// only truth, and every reader draws it from [`Runtime::inverted`] at
+    /// the frame it paints — a stub that has never had a meter behind it
+    /// still says inverted, which no per-meter copy could promise.
+    fn set_polarity(&mut self, rack: &mut Runtime, id: u64, side: bool, inverted: bool) {
+        self.maybe_depart(rack);
+        let from = rack.inverted(id, side);
+        rack.set_polarity(id, side, inverted);
+        let step = crate::history::RackStep::Polarity {
+            name: self.owner_name(rack, id),
+            id,
+            side,
+            from,
+            to: inverted,
+        };
+        self.record(step);
+    }
+    /// The middle button on a meter face: the phase operation flips, and
+    /// the status line says which terminal it just happened to, because a
+    /// sign that changes in silence is the one mistake an operator should
+    /// never have to hunt for.
+    fn toggle_polarity(&mut self, rack: &mut Runtime, id: u64, side: bool) {
+        let inverted = !rack.inverted(id, side);
+        self.set_polarity(rack, id, side, inverted);
+        let owner = self.owner_name(rack, id);
+        let what = if id == MASTER_WIRE_KEY {
+            "Output wire".into()
+        } else if id == INPUT_JACK.0 {
+            "Input wire".into()
+        } else {
+            format!("{owner} {}", if side { "output" } else { "input" })
+        };
+        rack.message = if inverted {
+            format!("{what} meter inverted — it now passes minus itself")
+        } else {
+            format!("{what} meter passes on as written again")
+        };
+    }
     /// Acknowledge a clip: the meter clicked goes back to its resting colour
     /// and so does every meter downstream of it, which is the rule for a rack
     /// rather than for a meter — a clip three stages upstream has already been
@@ -3750,6 +3816,11 @@ impl RackUi {
         let wire = self.wire_meters.get(&(id, side));
         let key = wire_slot_key(id, side);
         let (gain_db, clip) = corner_reading(wire, key.and_then(|key| rack.wires.gain_of(key)));
+        // The terminal's phase, read from the rack like every other wire
+        // fact: it is what makes the corner print its `Ø`, and the editor
+        // below still adopts the bare number — a phase is not arithmetic
+        // an operator types.
+        let inverted = rack.inverted(id, side);
         let open = wire.is_some_and(|meter| meter.open);
         // Only an open meter draws a track, and an open meter always
         // has an entry, so the defaults below are never read; −120 dB is
@@ -3796,19 +3867,21 @@ impl RackUi {
             // — except while this wire's drag holds the pointer, when
             // the corner is that drag's live readout and prints
             // through zero until the release answers a quiet wire.
-            let label = corner_label(gain_db, dragging);
+            let label = corner_label(gain_db, inverted, dragging);
             // The box is the number's frame, so it goes with the
             // number, and it stays for the editor whose field stands
             // inside it. Only the drawn corner ever goes away: the
             // rect is still the click and double-click target at
             // unity, so the wire's gain stays reachable at exactly
             // the pixels it always stood on.
-            if editing || label.is_some() {
+            if (editing || label.is_some())
+                && let Some((by, bhalf)) = band.rect(gy, GAIN_HALF_H)
+            {
                 ctx.rectangle(
                     gx,
-                    gy,
+                    by,
                     GAIN_HALF_W,
-                    GAIN_HALF_H,
+                    bhalf,
                     style::BACKDROP,
                     if editing { 0.35 } else { 0.3 },
                 );
@@ -4693,6 +4766,21 @@ impl RackUi {
             && !editor_open
             && self.choosing.is_none();
         self.pressed_right = right_down;
+        // The middle button is the rack's third hand, and it is quieter than
+        // the other two: one gesture, the phase flip on a meter face, and it
+        // is tracked on the press for the same reason the break is. The
+        // guards are the right hand's — nothing happens behind an overlay,
+        // an editor or a preset field, and not while a card is in hand.
+        let middle_down = ctx.mouse_button_down(frost::MouseButton::Middle);
+        let flipped = middle_down
+            && !self.pressed_middle
+            && self.overlay.is_none()
+            && !editor_open
+            && self.choosing.is_none()
+            && self.drag.is_none()
+            && self.gain_drag.is_none()
+            && !self.saver.active();
+        self.pressed_middle = middle_down;
         if self.surg_page {
             // The ward panel takes the whole window the way the settings
             // page does: while it reads, the canvas hears nothing, and
@@ -5188,6 +5276,30 @@ impl RackUi {
         // drawn. Everything between the two cards keeps the width the card
         // beside it has, which is the engine's own rule for the graph.
         let route = rack.route();
+        // The middle button's one gesture: a press on a meter's face — the
+        // collapsed stub, the opened track or the corner readout — flips
+        // that terminal's phase. It asks the same question the wheel asks,
+        // so the text field belongs to the flip as it belongs to the trim:
+        // the field is the meter's own. The right hand's grammar is left
+        // entirely alone: meter bypasses, wire breaks, card pauses, exactly
+        // as the fingers already know. A card's two ends are separate
+        // meters, so the pair that answers first owns the flip; the rack's
+        // two jacks have a stub each as well, keyed the way every other
+        // wire decision keys them.
+        let polarity_target = if flipped {
+            meter_under(mouse, &layout, w, |id, side| {
+                !rack.bypassed(id)
+                    && self
+                        .wire_meters
+                        .get(&(id, side))
+                        .is_some_and(|meter| meter.open)
+            })
+        } else {
+            None
+        };
+        if let Some((id, side)) = polarity_target {
+            self.toggle_polarity(rack, id, side);
+        }
         let bypass_target = if broke && self.drag.is_none() && self.gain_drag.is_none() {
             layout
                 .slots
@@ -8539,30 +8651,40 @@ mod tests {
         // not on the float behind it: a trim of −0.04 dB would print
         // `−0.0`, and so stands in the same blank as the exact 0.0 the
         // double-click reset leaves behind.
-        assert_eq!(corner_label(0.0, false), None);
-        assert_eq!(corner_label(-0.0, false), None);
-        assert_eq!(corner_label(0.04, false), None);
-        assert_eq!(corner_label(-0.04, false), None);
+        assert_eq!(corner_label(0.0, false, false), None);
+        assert_eq!(corner_label(-0.0, false, false), None);
+        assert_eq!(corner_label(0.04, false, false), None);
+        assert_eq!(corner_label(-0.04, false, false), None);
         // A drag is the exception: while it holds the pointer the corner
         // is the drag's live readout, so unity prints too — and the same
         // value with `dragging` back to false, as the release hands it
         // over, falls into the blank again.
-        assert_eq!(corner_label(0.0, true), Some("+0.0".to_string()));
-        assert_eq!(corner_label(-0.04, true), Some("-0.0".to_string()));
+        assert_eq!(corner_label(0.0, false, true), Some("+0.0".to_string()));
+        assert_eq!(corner_label(-0.04, false, true), Some("-0.0".to_string()));
         // Everywhere else the corner shows one decimal, sign included,
         // and the clamp still prints at both ends of the trim range.
-        assert_eq!(corner_label(-0.1, false), Some("-0.1".to_string()));
-        assert_eq!(corner_label(2.0, false), Some("+2.0".to_string()));
-        assert_eq!(corner_label(-6.53, false), Some("-6.5".to_string()));
+        assert_eq!(corner_label(-0.1, false, false), Some("-0.1".to_string()));
+        assert_eq!(corner_label(2.0, false, false), Some("+2.0".to_string()));
+        assert_eq!(corner_label(-6.53, false, false), Some("-6.5".to_string()));
         assert_eq!(
-            corner_label(-crate::TRIM_DB, false),
+            corner_label(-crate::TRIM_DB, false, false),
             Some("-24.0".to_string())
         );
         assert_eq!(
-            corner_label(crate::TRIM_DB, false),
+            corner_label(crate::TRIM_DB, false, false),
             Some("+24.0".to_string())
         );
-        assert_eq!(corner_label(-6.53, true), Some("-6.5".to_string()));
+        assert_eq!(corner_label(-6.53, false, true), Some("-6.5".to_string()));
+        // An inverted meter always prints: the `Ø` is the operation the
+        // terminal performs, and at unity — where the number falls blank —
+        // it prints alone, because a sign written in words outlives the
+        // number it qualifies. With a trim, one string says both, so the
+        // reading and the operation cannot drift apart.
+        assert_eq!(corner_label(0.0, true, false), Some("Ø".into()));
+        assert_eq!(corner_label(-0.04, true, false), Some("Ø".into()));
+        assert_eq!(corner_label(-6.0, true, false), Some("Ø -6.0".into()));
+        assert_eq!(corner_label(2.0, true, false), Some("Ø +2.0".into()));
+        assert_eq!(corner_label(0.0, true, true), Some("Ø +0.0".into()));
     }
 
     /// `in → [a] → [b ∥ c] → [d] → out`, the shape `runtime::chain` wires:

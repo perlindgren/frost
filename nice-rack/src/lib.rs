@@ -41,6 +41,14 @@ pub struct RackPreferences {
     /// before the input stage existed names none, which is 0 dB — the gain
     /// such a rack was already running.
     pub input_gain_db: f32,
+    /// Whether the OUT jack's meter leaves its inversion thrown — the sign
+    /// the master trim carries out of the rack. An operation, not a level:
+    /// it belongs to the jack that performs it, and a file written before
+    /// meters could invert names none, which is the wire as written.
+    pub output_invert: bool,
+    /// Whether the IN jack's meter inverts the capture before any card sees
+    /// it. Stored the way the output inversion is.
+    pub input_invert: bool,
     /// The preset this rack last wore, by name. `None` is a rack that is its
     /// own work — never saved, or steered by undo past anything saved.
     ///
@@ -175,6 +183,8 @@ impl Default for RackPreferences {
             meter_gate_db: METER_GATE_DEFAULT_DB,
             output_gain_db: 0.0,
             input_gain_db: 0.0,
+            output_invert: false,
+            input_invert: false,
             current_preset: None,
             input_width: None,
             output_width: None,
@@ -259,6 +269,17 @@ pub struct SavedPlugin {
     pub open_in: bool,
     #[serde(default)]
     pub open_out: bool,
+    /// Whether the operator left this instance's input meter or output meter
+    /// inverted — the operation the meter performs on its terminal, the sign
+    /// the trim's multiplier carries. It rides the file for the break's own
+    /// reason: a deliberate choice about how the rack runs, and a resumed
+    /// rack that dropped it would be un-inverting a lane behind their back.
+    /// Saved the way the breaks are — `#[serde(default)]`, so a file written
+    /// before meters could invert reads as passing on as written.
+    #[serde(default)]
+    pub invert_in: bool,
+    #[serde(default)]
+    pub invert_out: bool,
     /// Unity dry route around this card, with its trims temporarily disabled.
     #[serde(default)]
     pub bypassed: bool,
@@ -392,6 +413,11 @@ mod tests {
                 // in as many words as one that says something is.
                 open_in: false,
                 open_out,
+                // And the phase: one card saved inverted and one not, so
+                // the file is asked the same two questions about the
+                // operation as it is about the switch beside it.
+                invert_in: false,
+                invert_out: id == 1,
                 bypassed: id == 1,
                 paused: id == 3,
             });
@@ -450,12 +476,19 @@ mod tests {
                 gain_out: 2.0,
                 open_in: false,
                 open_out: true,
+                invert_in: true,
+                invert_out: false,
                 bypassed: true,
                 paused: false,
             }],
             meter_gate_db: -48.0,
             output_gain_db: -3.0,
             input_gain_db: 1.5,
+            // The jacks' operations ride too: one inverted and one not,
+            // so the text is asked both answers and the equality below is
+            // a proof about the true as much as about the false.
+            output_invert: true,
+            input_invert: false,
             current_preset: Some("warm".into()),
             input_width: Some(Width::Stereo),
             output_width: Some(Width::Mono),
@@ -508,6 +541,8 @@ mod tests {
                     gain_out: 0.0,
                     open_in: false,
                     open_out: false,
+                    invert_in: false,
+                    invert_out: false,
                     bypassed: false,
                     paused: false,
                 },
@@ -530,6 +565,8 @@ mod tests {
                     gain_out: 0.0,
                     open_in: false,
                     open_out: false,
+                    invert_in: false,
+                    invert_out: false,
                     bypassed: false,
                     paused: false,
                 },
@@ -537,6 +574,8 @@ mod tests {
             meter_gate_db: -60.0,
             output_gain_db: 0.0,
             input_gain_db: 0.0,
+            output_invert: false,
+            input_invert: false,
             current_preset: Some("warm".into()),
             // Ends this document never chose — the shape of every file written
             // before the cards could ask, and of every rack that means to take
@@ -611,6 +650,17 @@ mod tests {
         assert!(
             !loaded.preferences.plugins[0].open_in && !loaded.preferences.plugins[0].open_out,
             "a file that predates breaks opens with every cable closed"
+        );
+        // And one feature later still, for the meters' operation: a file
+        // written before a meter could invert is a rack whose every meter
+        // passes on as written — the truth `#[serde(default)]` answers, on
+        // the cards and on the two jacks alike.
+        assert!(
+            !loaded.preferences.plugins[0].invert_in
+                && !loaded.preferences.plugins[0].invert_out
+                && !loaded.preferences.output_invert
+                && !loaded.preferences.input_invert,
+            "a file that predates inversion opens with every meter as written"
         );
         assert_eq!(
             loaded.preferences.plugins[0].width, None,

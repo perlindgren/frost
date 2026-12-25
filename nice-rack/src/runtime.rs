@@ -1358,6 +1358,13 @@ pub struct Runtime {
     /// with the switches as they were left. Card ids are never reused, so a
     /// remembered break cannot drift onto a different card.
     open_circuits: BTreeSet<(u64, bool)>,
+    /// The wire meters the operator left inverted, keyed exactly as
+    /// [`Runtime::open_circuits`] is. A polarity is an operation the meter
+    /// performs on its terminal — the sign of the trim's own multiplier —
+    /// and like the trim and the switch it is a decision about how the rack
+    /// runs, so the rack remembers it, saves it, and re-states it onto
+    /// every chain.
+    inversions: BTreeSet<(u64, bool)>,
     bypassed: BTreeSet<u64>,
     paused: BTreeSet<u64>,
     /// The level a wire's minimised meter has to reach to light up, in dBFS —
@@ -1511,6 +1518,22 @@ fn remembered_opens(plugins: &[crate::SavedPlugin]) -> BTreeSet<(u64, bool)> {
         .map(|(key, _)| key)
         .collect()
 }
+/// The meters a saved rack left inverted, read the way
+/// [`remembered_opens`] reads the switches: a set of the terminals holding
+/// the operation, and nothing recorded where the meter passes on as written.
+fn remembered_polarity(plugins: &[crate::SavedPlugin]) -> BTreeSet<(u64, bool)> {
+    plugins
+        .iter()
+        .flat_map(|saved| {
+            [
+                ((saved.id, false), saved.invert_in),
+                ((saved.id, true), saved.invert_out),
+            ]
+        })
+        .filter(|(_, inverted)| *inverted)
+        .map(|(key, _)| key)
+        .collect()
+}
 /// The gate a saved rack starts with, in dBFS. A file written before stubs had
 /// a gate says nothing and the rack opens with the gate it ships — the level
 /// that every stub was already resting behind. A hand-edited number is taken
@@ -1605,6 +1628,16 @@ impl Runtime {
                 trims
             },
             open_circuits: remembered_opens(&settings.preferences.plugins),
+            inversions: {
+                let mut flips = remembered_polarity(&settings.preferences.plugins);
+                if settings.preferences.output_invert {
+                    flips.insert((u64::MAX, false));
+                }
+                if settings.preferences.input_invert {
+                    flips.insert((0, true));
+                }
+                flips
+            },
             bypassed: settings
                 .preferences
                 .plugins
@@ -2820,6 +2853,28 @@ impl Runtime {
             self.wires.set_open(key, open);
         }
     }
+    /// Whether the meter on this terminal performs its inversion. `false`
+    /// means it passes the wire as written, which is what every terminal of a
+    /// card dragged in this session looks like, and every terminal of a file
+    /// that does not name the operation.
+    pub(crate) fn inverted(&self, id: u64, side: bool) -> bool {
+        self.inversions.contains(&(id, side))
+    }
+    /// Take or release the inversion a meter performs on its terminal, for
+    /// the same reasons [`Runtime::set_open_circuit`] takes a break: the
+    /// right-click is one of several ways the state moves, the engine's slot
+    /// rides with it so the change is audible on the frame it happens, and a
+    /// chain built later restates it from here.
+    pub(crate) fn set_polarity(&mut self, id: u64, side: bool, inverted: bool) {
+        if inverted {
+            self.inversions.insert((id, side));
+        } else {
+            self.inversions.remove(&(id, side));
+        }
+        if let Some(key) = wire_slot_key(id, side) {
+            self.wires.set_polarity(key, inverted);
+        }
+    }
     /// Re-state the rack's whole gain staging on the engine's wire table: every
     /// trim it holds and every cable it holds out, at the keys they are
     /// registered under.
@@ -2845,12 +2900,14 @@ impl Runtime {
                 continue;
             };
             // A wire the rack holds no number for is a wire at unity, which is
-            // what its slot was born at; a break is a bool, so it is always
-            // worth saying, and saying `false` to a closed cable is the truth.
+            // what its slot was born at; a break and a polarity are bools, so
+            // they are always worth saying, and saying `false` to a closed,
+            // as-written cable is the truth.
             if let Some(db) = self.trim(id, side) {
                 self.wires.set_gain(key, linear_gain(db));
             }
             self.wires.set_open(key, self.open_circuit(id, side));
+            self.wires.set_polarity(key, self.inverted(id, side));
         }
     }
     /// The level a minimised meter has to reach to be drawn in colour, in dB.
@@ -3009,6 +3066,8 @@ impl Runtime {
                 gain_out: self.trim(card.id.0, true).unwrap_or_default(),
                 open_in: self.open_circuit(card.id.0, false),
                 open_out: self.open_circuit(card.id.0, true),
+                invert_in: self.inverted(card.id.0, false),
+                invert_out: self.inverted(card.id.0, true),
                 bypassed: self.bypassed(card.id.0),
                 paused: self.paused(card.id.0),
             })
@@ -3018,6 +3077,8 @@ impl Runtime {
             meter_gate_db: self.meter_gate_db,
             output_gain_db: self.trim(u64::MAX, false).unwrap_or_default(),
             input_gain_db: self.trim(0, true).unwrap_or_default(),
+            output_invert: self.inverted(u64::MAX, false),
+            input_invert: self.inverted(0, true),
             current_preset: self.preset_name.clone(),
             // The two ends travel with the document they were chosen for, which
             // is how a rack that asks for two channels in is still a rack that
@@ -3104,11 +3165,15 @@ impl Runtime {
         // what [`Runtime::restate_wires`] then carries onto every chain after.
         self.set_trim(MASTER_WIRE_KEY, false, picture.output_gain_db);
         self.set_trim(0, true, picture.input_gain_db);
+        self.set_polarity(MASTER_WIRE_KEY, false, picture.output_invert);
+        self.set_polarity(0, true, picture.input_invert);
         for saved in &picture.plugins {
             self.set_trim(saved.id, false, saved.gain_in);
             self.set_trim(saved.id, true, saved.gain_out);
             self.set_open_circuit(saved.id, false, saved.open_in);
             self.set_open_circuit(saved.id, true, saved.open_out);
+            self.set_polarity(saved.id, false, saved.invert_in);
+            self.set_polarity(saved.id, true, saved.invert_out);
             self.set_bypassed(saved.id, saved.bypassed);
             self.set_paused(saved.id, saved.paused);
         }
@@ -5858,6 +5923,11 @@ mod tests {
             gain_out: 0.0,
             open_in: true,
             open_out: false,
+            // The operation on the opposite side of the same card, so the
+            // reader is asked whether it keys the phase by the cable as
+            // strictly as it keys the break.
+            invert_in: false,
+            invert_out: true,
             bypassed: false,
             paused: false,
         };
@@ -5865,6 +5935,10 @@ mod tests {
         assert!(opens.contains(&(7, false)), "the side the file names");
         assert!(!opens.contains(&(7, true)), "and only that side");
         assert_eq!(opens.len(), 1, "a closed cable is no record at all");
+        let flips = remembered_polarity(std::slice::from_ref(&saved));
+        assert!(flips.contains(&(7, true)), "the side the file names");
+        assert!(!flips.contains(&(7, false)), "and only that side");
+        assert_eq!(flips.len(), 1, "a meter as written is no record at all");
 
         // A file from before the feature names nothing, which is the empty set
         // and not a rack full of silent wires.
@@ -5887,6 +5961,15 @@ mod tests {
         assert!(!runtime.open_circuit(7, true));
         runtime.set_open_circuit(7, false, false);
         assert!(!runtime.open_circuit(7, false));
+        // And the rack's own copy of the phase answers the same way: a
+        // fresh rack inverts nothing, and each terminal holds its own
+        // operation while the other keeps passing on as written.
+        assert!(!runtime.inverted(7, false) && !runtime.inverted(7, true));
+        runtime.set_polarity(7, true, true);
+        assert!(runtime.inverted(7, true));
+        assert!(!runtime.inverted(7, false));
+        runtime.set_polarity(7, true, false);
+        assert!(!runtime.inverted(7, true));
     }
     /// A window that stopped answering the moment a second plugin was dropped
     /// on it, with a backend chosen in Settings and the devices therefore
@@ -6406,6 +6489,10 @@ mod card_mode_tests {
         let mut runtime = Runtime::new(settings);
         assert!(runtime.paused(7));
         assert!(runtime.bypassed(7));
+        assert!(
+            runtime.inverted(7, true) && !runtime.inverted(7, false),
+            "and the saved phase comes back on the side the file named, alone"
+        );
         runtime.set_bypassed(7, false);
         assert!(runtime.paused(7));
         assert!(!runtime.bypassed(7));
@@ -6441,6 +6528,8 @@ mod card_mode_tests {
             gain_out: -2.0,
             open_in: false,
             open_out: false,
+            invert_in: false,
+            invert_out: true,
             bypassed: true,
             paused: true,
         }
