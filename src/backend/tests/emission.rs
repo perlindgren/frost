@@ -30,6 +30,7 @@ const SPAN: u32 = 64;
 /// placed and sampled in pixels with no transform arithmetic in the way.
 fn plate(at: [f32; 2], color: objects::Color, emission: objects::Color, lit: bool) -> Draw {
     Draw::Shape {
+        clip: None,
         glow: None,
         world: Transform::identity(),
         center: at,

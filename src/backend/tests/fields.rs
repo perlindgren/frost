@@ -75,6 +75,7 @@ fn light_field_packs_the_header_ambient_and_each_light_record() {
             layers: LightLayers::default(),
         },
         Draw::Circle {
+            clip: None,
             diagnostic: false,
             center: [5.0, 5.0],
             radius: 5.0,
@@ -260,6 +261,7 @@ fn occluder_field_packs_flagged_rectangles_with_the_inverse_transform() {
     // draws: count 2, the header, then one 48-byte record per occluder, in
     // call order.
     let translated = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -277,6 +279,7 @@ fn occluder_field_packs_flagged_rectangles_with_the_inverse_transform() {
         occludes_layers: LightLayers::default(),
     };
     let rotated = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -294,6 +297,7 @@ fn occluder_field_packs_flagged_rectangles_with_the_inverse_transform() {
         occludes_layers: LightLayers::default(),
     };
     let unflagged = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -313,6 +317,7 @@ fn occluder_field_packs_flagged_rectangles_with_the_inverse_transform() {
     // Flagged, but a sprite: its silhouette is the texture's, and the field
     // has nothing to pack that into — the declare channel is for this.
     let sprite = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -332,6 +337,7 @@ fn occluder_field_packs_flagged_rectangles_with_the_inverse_transform() {
     // Flagged, but collapsed to a line: the inverse does not exist, so the
     // shape occludes nothing.
     let degenerate = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -409,6 +415,7 @@ fn occluder_field_appends_declared_occluders_after_the_drawn_ones() {
     // One flagged rectangle plus two declared occluders: three records, the
     // drawn one first, the declared ones in declaration order.
     let drawn = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -689,6 +696,7 @@ fn a_flagged_circle_is_packed_as_a_circle() {
     // 1.9 % inside the circle someone drew.
     let radius = 12.0;
     let painted = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -747,6 +755,7 @@ fn a_painted_circle_without_a_usable_radius_casts_nothing_instead_of_panicking()
     // same answer a collapsed transform gets, rather than as a panic that stops
     // the run over a pixel nobody can see.
     let bare = |radius: f32| Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,

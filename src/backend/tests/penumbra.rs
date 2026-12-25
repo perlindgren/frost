@@ -110,6 +110,7 @@ pub(super) fn plane_at(
     shadowed: bool,
 ) -> Vec<u8> {
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, AXIS],
         params: [80.0, 80.0],
@@ -133,6 +134,7 @@ pub(super) fn plane_at(
     // Alpha 0: the caster composites nothing, so the byte read back is light
     // and nothing else, while the occluder field still carries it.
     let box_caster = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [24.0, AXIS],
         params: CASTER,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[test]
 fn line_scissor_includes_width_and_aa_band() {
     let draw = Draw::Line {
+        clip: None,
         diagnostic: false,
         a: [10.0, 20.0],
         b: [30.0, 40.0],
@@ -22,6 +23,7 @@ fn line_scissor_includes_width_and_aa_band() {
 #[test]
 fn polyline_scissor_covers_all_points_plus_width_and_aa_band() {
     let draw = Draw::Polyline {
+        clip: None,
         diagnostic: false,
         points: vec![[10.0, 20.0], [50.0, 40.0], [20.0, 35.0]],
         width: 2.0,
@@ -36,6 +38,7 @@ fn polyline_scissor_covers_all_points_plus_width_and_aa_band() {
 #[test]
 fn polyline_with_fewer_than_two_points_has_no_scissor() {
     let one = Draw::Polyline {
+        clip: None,
         diagnostic: false,
         points: vec![[10.0, 20.0]],
         width: 2.0,
@@ -44,6 +47,7 @@ fn polyline_with_fewer_than_two_points_has_no_scissor() {
     };
     assert_eq!(one.scissor_rect([100, 100]), None);
     let none = Draw::Polyline {
+        clip: None,
         diagnostic: false,
         points: vec![],
         width: 2.0,
@@ -56,6 +60,7 @@ fn polyline_with_fewer_than_two_points_has_no_scissor() {
 #[test]
 fn circle_scissor_includes_aa_band() {
     let draw = Draw::Circle {
+        clip: None,
         diagnostic: false,
         center: [50.0, 50.0],
         radius: 10.0,
@@ -73,6 +78,7 @@ fn ring_scissor_cuts_around_the_outer_edge_of_the_band() {
     // scissor pad is the disc's formula unchanged: 12 + AA_BAND = 12.75,
     // (37.25, 37.25)..(62.75, 62.75).
     let draw = Draw::Circle {
+        clip: None,
         diagnostic: false,
         center: [50.0, 50.0],
         radius: 12.0,
@@ -86,6 +92,7 @@ fn ring_scissor_cuts_around_the_outer_edge_of_the_band() {
 #[test]
 fn rectangle_scissor_includes_aa_band() {
     let draw = Draw::Rectangle {
+        clip: None,
         diagnostic: false,
         center: [50.0, 50.0],
         extent: [10.0, 20.0],
@@ -98,6 +105,7 @@ fn rectangle_scissor_includes_aa_band() {
 #[test]
 fn off_screen_draw_has_no_scissor() {
     let draw = Draw::Circle {
+        clip: None,
         diagnostic: false,
         center: [-200.0, -200.0],
         radius: 10.0,
@@ -111,6 +119,7 @@ fn off_screen_draw_has_no_scissor() {
 #[test]
 fn scissor_is_clamped_to_the_render_area() {
     let draw = Draw::Line {
+        clip: None,
         diagnostic: false,
         a: [-50.0, 0.0],
         b: [50.0, 0.0],
@@ -124,6 +133,7 @@ fn scissor_is_clamped_to_the_render_area() {
 #[test]
 fn shape_scissor_under_non_uniform_scale() {
     let draw = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -151,6 +161,7 @@ fn shape_scissor_under_rotation() {
     // maps it onto (50, 50).
     let center = [50.0 * std::f32::consts::SQRT_2, 0.0];
     let draw = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -175,6 +186,7 @@ fn shape_scissor_under_rotation() {
 #[test]
 fn off_screen_shape_has_no_scissor() {
     let draw = Draw::Shape {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -197,6 +209,7 @@ fn off_screen_shape_has_no_scissor() {
 #[test]
 fn sprite_scissor_is_the_texture_box_plus_aa_band() {
     let draw = Draw::Sprite {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,
@@ -229,6 +242,7 @@ fn sprite_scissor_under_rotation() {
     // (20.75 + 10.75) / sqrt(2) = 22.274 on both axes, centered on
     // (50, 50).
     let draw = Draw::Sprite {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,

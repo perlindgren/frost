@@ -8,6 +8,7 @@ use crate::objects::*;
 #[test]
 fn clear_color_falls_back_to_the_default_without_a_background() {
     let draws = [Draw::Circle {
+        clip: None,
         diagnostic: false,
         center: [0.0, 0.0],
         radius: 5.0,
@@ -29,6 +30,7 @@ fn clear_color_is_the_background_when_the_frame_has_one() {
     let draws = [
         Draw::Background { color: indigo },
         Draw::Circle {
+            clip: None,
             diagnostic: false,
             center: [0.0, 0.0],
             radius: 5.0,

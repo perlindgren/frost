@@ -315,6 +315,7 @@ fn the_gpu_shadows_exactly_where_the_cpu_says() {
     // The lit surface: white, no emission, lit, and far larger than the target,
     // so every pixel sits deep inside it and no anti-aliased edge is in play.
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, 32.0],
         params: [80.0, 80.0],
@@ -339,6 +340,7 @@ fn the_gpu_shadows_exactly_where_the_cpu_says() {
     // A painted crate: invisible (alpha 0, so it composites nothing) and a
     // shadow caster all the same, since the field is built from the flag.
     let crate_box = Draw::Shape {
+        clip: None,
         world: crate_world,
         center: [30.0, 22.0],
         params: [8.0, 6.0],
@@ -515,6 +517,7 @@ fn a_lamp_lights_no_further_than_its_radius() {
         layers: LightLayers::default(),
     };
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, 32.0],
         params: [80.0, 80.0],
@@ -542,6 +545,7 @@ fn a_lamp_lights_no_further_than_its_radius() {
     // would darken a pixel the old loop had already zeroed by falloff,
     // and darkens nothing now because nothing is asked of it.
     let crate_box = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [17.0, 26.0],
         params: [3.0, 3.0],
@@ -677,6 +681,7 @@ fn a_lamp_lights_no_further_than_its_radius() {
 #[test]
 fn a_disc_shadows_the_gpu_the_way_the_cpu_says_it_should() {
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, 32.0],
         params: [80.0, 80.0],
@@ -841,6 +846,7 @@ fn a_disc_shadows_the_gpu_the_way_the_cpu_says_it_should() {
 #[test]
 fn both_roads_shadow_the_pocket_between_a_disc_and_its_bounds() {
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, 32.0],
         params: [80.0, 80.0],
@@ -979,6 +985,7 @@ fn both_roads_shadow_the_pocket_between_a_disc_and_its_bounds() {
 #[test]
 fn a_painted_circle_and_a_declared_one_shadow_alike() {
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, 32.0],
         params: [80.0, 80.0],
@@ -1037,6 +1044,7 @@ fn a_painted_circle_and_a_declared_one_shadow_alike() {
     canvas.occluder_circle(world, [0.0, 0.0], radius);
     let painted_world = canvas.occluders[0].world;
     let caster = Draw::Shape {
+        clip: None,
         world: painted_world,
         center: [0.0, 0.0],
         params: [radius, radius],
@@ -1164,6 +1172,7 @@ fn a_shadow_lands_only_on_the_layers_the_occluder_names() {
         layers: LightLayers::layer(0) | LightLayers::layer(1),
     };
     let surface = |lit_layers: LightLayers| Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [32.0, 32.0],
         params: [80.0, 80.0],
@@ -1293,6 +1302,7 @@ fn occluder_walk_density_bench() {
 
     // The lit sheet: bigger than the window, every pixel deep inside it.
     let surface = Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [SPAN as f32 / 2.0, SPAN as f32 / 2.0],
         params: [SPAN as f32, SPAN as f32],

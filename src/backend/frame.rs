@@ -29,6 +29,12 @@ pub(crate) enum Draw {
         width: f32,
         color: Color,
         z: f32,
+        /// The pixel-space view clip: the scissor cuts the draw's own box
+        /// by it, so pixels outside never rasterize and a draw wholly
+        /// outside is skipped whole. Stamped by the canvas' clip stack
+        /// ([`Canvas::push_clip`](crate::Canvas::push_clip)); `None` draws
+        /// unclipped.
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces, so the
@@ -49,6 +55,8 @@ pub(crate) enum Draw {
         width: f32,
         color: Color,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`].
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces, so the
@@ -68,6 +76,8 @@ pub(crate) enum Draw {
         inner: f32,
         color: Color,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`].
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces, so the
@@ -80,6 +90,8 @@ pub(crate) enum Draw {
         extent: [f32; 2],
         color: Color,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`].
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces, so the
@@ -128,6 +140,10 @@ pub(crate) enum Draw {
         /// the field only when `occludes` is set.
         occludes_layers: LightLayers,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`]. Scene shapes
+        /// carry one only while an immediate clip is pushed at
+        /// [`Canvas::draw_scene`](crate::Canvas::draw_scene).
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces, so the
@@ -198,6 +214,9 @@ pub(crate) enum Draw {
         /// [`Draw::Shape`]; glyph quads carry their text node's set.
         lit_layers: LightLayers,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`]; glyph quads
+        /// expanded from a clipped text block carry its clip.
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces —
@@ -250,6 +269,9 @@ pub(crate) enum Draw {
         /// The light layers the batch receives from, as on [`Draw::Shape`].
         lit_layers: LightLayers,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`]: the batch's
+        /// whole-surface scissor is cut down to it.
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the draw was produced by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag rides on every draw the node produces, so the
@@ -348,6 +370,10 @@ pub(crate) enum Draw {
         /// glyph quad as `lit` is.
         lit_layers: LightLayers,
         z: f32,
+        /// The pixel-space view clip, as on [`Draw::Line`]: passed on to
+        /// every glyph quad the block expands into, so glyphs are cut at
+        /// the clip's edge like any other pixel.
+        clip: Option<([f32; 2], [f32; 2])>,
         /// Whether the text was laid out by a [`crate::Diagnostics`]
         /// overlay node: the overlay tags the nodes it appends to the
         /// scene, and the tag is passed on to every glyph quad the block
@@ -419,6 +445,54 @@ impl Draw {
         }
     }
 
+    /// The pixel-space view clip stamped on the draw, if any.
+    pub(crate) fn clip(&self) -> Option<([f32; 2], [f32; 2])> {
+        match self {
+            Draw::Line { clip, .. }
+            | Draw::Polyline { clip, .. }
+            | Draw::Circle { clip, .. }
+            | Draw::Rectangle { clip, .. }
+            | Draw::Shape { clip, .. }
+            | Draw::Sprite { clip, .. }
+            | Draw::Particles { clip, .. }
+            | Draw::TileMap { clip, .. }
+            | Draw::Text { clip, .. } => *clip,
+            // A background and a light never draw, so nothing could clip.
+            Draw::Background { .. } | Draw::Light { .. } => None,
+        }
+    }
+
+    /// Narrows the draw's own view clip to `clip` (see
+    /// [`Canvas::push_clip`](crate::Canvas::push_clip)): a draw that already
+    /// carries one — a clipped tilemap, or glyph quads that kept their
+    /// text's clip — keeps the tighter overlap of the two, never either
+    /// alone. A draw that never rasterizes takes nothing.
+    pub(crate) fn intersect_clip(&mut self, clip: ([f32; 2], [f32; 2])) {
+        let Some(existing) = (match self {
+            Draw::Line { clip, .. }
+            | Draw::Polyline { clip, .. }
+            | Draw::Circle { clip, .. }
+            | Draw::Rectangle { clip, .. }
+            | Draw::Shape { clip, .. }
+            | Draw::Sprite { clip, .. }
+            | Draw::Particles { clip, .. }
+            | Draw::TileMap { clip, .. }
+            | Draw::Text { clip, .. } => Some(clip),
+            Draw::Background { .. } | Draw::Light { .. } => None,
+        }) else {
+            return;
+        };
+        match existing {
+            Some((min, max)) => {
+                min[0] = min[0].max(clip.0[0]);
+                min[1] = min[1].max(clip.0[1]);
+                max[0] = max[0].min(clip.1[0]);
+                max[1] = max[1].min(clip.1[1]);
+            }
+            None => *existing = Some(clip),
+        }
+    }
+
     /// The tight pixel rectangle the draw can write to, including the
     /// anti-alias band the shaders render beyond each geometric edge.
     ///
@@ -436,7 +510,7 @@ impl Draw {
         {
             return None;
         }
-        let (min, max) = match self {
+        let (mut min, mut max) = match self {
             Draw::Line { a, b, width, .. } => {
                 let pad = width * 0.5 + AA_BAND;
                 (
@@ -500,21 +574,13 @@ impl Draw {
                 aabb_of_box(world, [0.0, 0.0], size[0] * 0.5 + *aa, size[1] * 0.5 + *aa)
             }
             // The batch's particles can be anywhere, so the scissor is the
-            // whole surface: the per-particle quads are already tight, and
-            // the rasterizer discards everything else for free.
+            // whole surface — cut by the clip below if there is one: the
+            // per-particle quads are already tight, and the rasterizer
+            // discards everything else for free.
             Draw::Particles { .. } => ([0.0, 0.0], [area[0] as f32, area[1] as f32]),
-            Draw::TileMap { bounds, clip, .. } => {
-                // The batch's own box, cut by the view clip if it has
-                // one: quads outside the clip rasterize nowhere, and a
-                // clip wholly off the surface returns None below and
-                // skips the draw entirely.
-                let (mut min, mut max) = *bounds;
-                if let Some((cmin, cmax)) = clip {
-                    min = [min[0].max(cmin[0]), min[1].max(cmin[1])];
-                    max = [max[0].min(cmax[0]), max[1].min(cmax[1])];
-                }
-                (min, max)
-            }
+            // The batch's own box; the view clip, if it has one, cuts it
+            // at the foot of this function with every other draw's.
+            Draw::TileMap { bounds, .. } => *bounds,
             // A background never draws; the early return above covers it.
             Draw::Background { .. } => unreachable!(),
             // A light never draws; the early return above covers it.
@@ -523,6 +589,13 @@ impl Draw {
             // before the render loop, so it never reaches the scissor.
             Draw::Text { .. } => unreachable!(),
         };
+        // A view clip cuts the box exactly as it cuts the pixels: quads
+        // outside it rasterize nowhere, and a box the clip empties returns
+        // `None` below and skips the draw entirely.
+        if let Some((cmin, cmax)) = self.clip() {
+            min = [min[0].max(cmin[0]), min[1].max(cmin[1])];
+            max = [max[0].min(cmax[0]), max[1].min(cmax[1])];
+        }
         clamp_box_to_area(min, max, area)
     }
 }

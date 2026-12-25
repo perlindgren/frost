@@ -95,6 +95,12 @@ pub struct Canvas {
     /// in declaration order. The frame's occluder field takes the shapes
     /// flagged `occludes` first and these after them.
     pub(crate) occluders: Vec<Occluder>,
+    /// The clip boxes the app pushed with [`Canvas::push_clip`], innermost
+    /// last, in pixel space and already intersected: every draw recorded
+    /// while the stack is non-empty carries the innermost box, and the
+    /// scissor cuts it like a tilemap's view rect. The stack drains with
+    /// the frame at [`Canvas::paint_order`].
+    clip_stack: Vec<([f32; 2], [f32; 2])>,
 }
 
 impl Canvas {
@@ -108,6 +114,7 @@ impl Canvas {
             layer_draws: Vec::new(),
             layer_orders: Vec::new(),
             occluders: Vec::new(),
+            clip_stack: Vec::new(),
         }
     }
 
@@ -146,6 +153,7 @@ impl Canvas {
             width: width.max(0.0) * self.scale,
             color,
             z,
+            clip: self.clip_stack.last().copied(),
             // An immediate canvas draw is not owned by any scene node.
             diagnostic: false,
         });
@@ -164,6 +172,7 @@ impl Canvas {
             inner: 0.0,
             color,
             z,
+            clip: self.clip_stack.last().copied(),
             // An immediate canvas draw is not owned by any scene node.
             diagnostic: false,
         });
@@ -190,6 +199,7 @@ impl Canvas {
             inner: (center_line - half).max(0.0),
             color,
             z,
+            clip: self.clip_stack.last().copied(),
             // An immediate canvas draw is not owned by any scene node.
             diagnostic: false,
         });
@@ -242,6 +252,7 @@ impl Canvas {
             lit: 0.0,
             lit_layers: LightLayers::default(),
             z,
+            clip: self.clip_stack.last().copied(),
             diagnostic: false,
         });
     }
@@ -258,9 +269,46 @@ impl Canvas {
             extent: [dx.max(0.0) * self.scale, dy.max(0.0) * self.scale],
             color,
             z,
+            clip: self.clip_stack.last().copied(),
             // An immediate canvas draw is not owned by any scene node.
             diagnostic: false,
         });
+    }
+
+    /// Restricts every later immediate draw — and every scene drawn with
+    /// [`Canvas::draw_scene`] — to the user-space box centered at `(cx, cy)`
+    /// with half extents `(dx, dy)`, the box [`Canvas::rectangle`] draws:
+    /// the GPU's scissor cuts each recorded draw to the box, so glyphs,
+    /// discs and every other shape are cut at the clip's edge to the pixel,
+    /// anti-aliasing and all, instead of drawing whole over it.
+    ///
+    /// Pushes nest: a draw must stand inside every box on the stack, the
+    /// innermost one being the one it answers to. [`Canvas::pop_clip`]
+    /// leaves the innermost box behind; with an empty stack nothing is
+    /// clipped. The stack drains with the frame's draws at
+    /// [`Canvas::paint_order`], so a clip that should last lives in the
+    /// frame that draws under it.
+    pub fn push_clip(&mut self, cx: f32, cy: f32, dx: f32, dy: f32) {
+        let a = self.user_to_pixels(cx - dx, cy - dy);
+        let b = self.user_to_pixels(cx + dx, cy + dy);
+        let mut box_ = (
+            [a[0].min(b[0]), a[1].min(b[1])],
+            [a[0].max(b[0]), a[1].max(b[1])],
+        );
+        // A nested clip is the overlap of its own box and the one it
+        // rides on, so the innermost entry always answers alone.
+        if let Some(outer) = self.clip_stack.last() {
+            box_.0 = [box_.0[0].max(outer.0[0]), box_.0[1].max(outer.0[1])];
+            box_.1 = [box_.1[0].min(outer.1[0]), box_.1[1].min(outer.1[1])];
+        }
+        self.clip_stack.push(box_);
+    }
+
+    /// Leaves the innermost [`Canvas::push_clip`] behind, restoring the
+    /// outer box — or no clip at all when this pop empties the stack.
+    /// Popping an empty stack asks nothing of it and changes nothing.
+    pub fn pop_clip(&mut self) {
+        self.clip_stack.pop();
     }
 
     /// Declares a box that cuts the frame's lights, without drawing anything.
@@ -473,6 +521,7 @@ impl Canvas {
             lit: 0.0,
             lit_layers: LightLayers::default(),
             z,
+            clip: self.clip_stack.last().copied(),
             // An immediate canvas draw is not owned by any scene node.
             diagnostic: false,
         });
@@ -627,7 +676,17 @@ impl Canvas {
                 .unwrap_or(Transform::identity()),
             None => Transform::identity(),
         };
+        let clip = self.clip_stack.last().copied();
+        let base_from = self.draws.len();
         draw_node(pixel, &scene.root, &view(1.0), 0.0, WHITE, &mut self.draws);
+        if let Some(clip) = clip {
+            // A scene drawn under a pushed clip answers it like every
+            // other draw: each node's draw takes the clip, cut against
+            // whatever the node already carries (a tilemap's view rect).
+            for draw in &mut self.draws[base_from..] {
+                draw.intersect_clip(clip);
+            }
+        }
         for layer in &scene.layers {
             let index = self.layer_orders.len();
             self.layer_orders.push(layer.order);
@@ -637,6 +696,7 @@ impl Canvas {
             // coordinate space (before the camera view is applied).
             let view = view(layer.speed);
             for (ox, oy) in layer_repeat_offsets(layer, &view, self.size) {
+                let from = self.layer_draws[index].len();
                 draw_node(
                     pixel,
                     &layer.root,
@@ -645,6 +705,11 @@ impl Canvas {
                     WHITE,
                     &mut self.layer_draws[index],
                 );
+                if let Some(clip) = clip {
+                    for draw in &mut self.layer_draws[index][from..] {
+                        draw.intersect_clip(clip);
+                    }
+                }
             }
         }
     }
@@ -709,6 +774,9 @@ impl Canvas {
     /// group, the draws are sorted by ascending `z`; the sort is stable, so
     /// draws with equal `z` keep call order and the last drawn is on top.
     pub(crate) fn paint_order(&mut self) -> Vec<Draw> {
+        // The clip stack is frame state, like the draws it stamps: once
+        // the frame has its draws, it empties for the next one.
+        self.clip_stack.clear();
         // The groups as (layer order, declaration index): the base group is
         // order 0.0, declared before every layer, so at an equal order it
         // is painted first.
@@ -867,6 +935,9 @@ fn draw_node(
                 occludes: f32::from(node.occludes),
                 occludes_layers: node.occludes_layers,
                 z: order,
+                // A scene draw answers the canvas' clip stack when
+                // `draw_scene` stamps it; on its own it carries none.
+                clip: None,
                 diagnostic: node.diagnostic,
             }),
             Shape::Rectangle {
@@ -887,6 +958,9 @@ fn draw_node(
                 occludes: f32::from(node.occludes),
                 occludes_layers: node.occludes_layers,
                 z: order,
+                // A scene draw answers the canvas' clip stack when
+                // `draw_scene` stamps it; on its own it carries none.
+                clip: None,
                 diagnostic: node.diagnostic,
             }),
             // A polyline: its points go through the composed
@@ -908,6 +982,7 @@ fn draw_node(
                         width: (*width).max(0.0) * (sx * sy).sqrt(),
                         color: color.mul(modulate),
                         z: order,
+                        clip: None,
                         diagnostic: node.diagnostic,
                     })
                 }
@@ -944,6 +1019,9 @@ fn draw_node(
                 lit: f32::from(node.lit),
                 lit_layers: node.lit_layers,
                 z: order,
+                // A scene draw answers the canvas' clip stack when
+                // `draw_scene` stamps it; on its own it carries none.
+                clip: None,
                 diagnostic: node.diagnostic,
                 // The program rides the shape, so every node drawing this
                 // sprite paints with it; `None` is the engine's own.
@@ -972,6 +1050,9 @@ fn draw_node(
                 lit: f32::from(node.lit),
                 lit_layers: node.lit_layers,
                 z: order,
+                // A scene draw answers the canvas' clip stack when
+                // `draw_scene` stamps it; on its own it carries none.
+                clip: None,
                 diagnostic: node.diagnostic,
             }),
             // The background ignores its transform: it is recorded in call
@@ -1096,6 +1177,7 @@ fn draw_node(
                         lit: f32::from(node.lit),
                         lit_layers: node.lit_layers,
                         z: order,
+                        clip: None,
                         diagnostic: node.diagnostic,
                     })
                 }
@@ -1547,6 +1629,7 @@ fn expand_text_list(
                 lit,
                 lit_layers,
                 z,
+                clip,
                 diagnostic,
             } => {
                 // The physical raster size: what `text::layout` and
@@ -1681,6 +1764,11 @@ fn expand_text_list(
                         lit,
                         lit_layers,
                         z,
+                        // Glyphs take their text block's clip: the scissor
+                        // cuts each quad at the clip's edge, so a line of
+                        // text crossing it is shaved to the pixels the
+                        // glass still shows.
+                        clip,
                         diagnostic,
                     });
                 }
@@ -3328,10 +3416,142 @@ mod tests {
             o.world.apply([1.0, 0.0]),
             [o.world.t[0] + 2.0, o.world.t[1]]
         );
-        // The shape never left its own space — and a negative half-extent is
+        // The shape never left its own space - and a negative half-extent is
         // clamped to zero rather than turning the box inside out, as a
         // rectangle's extent is.
         assert_eq!(o.center, [1.0, 2.0]);
         assert_eq!(o.half, [3.0, 0.0]);
+    }
+
+    #[test]
+    fn a_pushed_clip_cuts_the_scissor_and_a_draw_it_empties_is_skipped() {
+        // The clip is the tilemap's view rect made general: the box a draw
+        // would write to is cut by it, a draw crossing the edge keeps the
+        // crossing, and a draw the clip empties leaves the frame whole to
+        // the render loop's skip.
+        let mut canvas = Canvas::new((100, 100), 1.0);
+        // User (0, 30) half (50, 10): the pixel band y ∈ [10, 30] across
+        // the whole window.
+        canvas.push_clip(0.0, 30.0, 50.0, 10.0);
+        // A line at user y = 39 (pixel y = 11) crosses the clip's top edge:
+        // its tight band [9.25, 12.75] keeps only [10, 12.75].
+        canvas.line(-40.0, 39.0, 40.0, 39.0, WHITE, 2.0, 0.0);
+        let draws = canvas.paint_order();
+        assert_eq!(
+            draws[0].scissor_rect([100, 100]),
+            Some([8, 10, 84, 3]),
+            "the run keeps the rows inside the clip and loses the rest"
+        );
+        // A line wholly above the clip writes no pixel: the box the clip
+        // leaves is empty, and the scissor answers `None` - skipped whole,
+        // not drawn anyway.
+        canvas.push_clip(0.0, 30.0, 50.0, 10.0);
+        canvas.line(-40.0, 48.0, 40.0, 48.0, WHITE, 2.0, 0.0);
+        let draws = canvas.paint_order();
+        assert_eq!(draws[0].scissor_rect([100, 100]), None);
+    }
+
+    #[test]
+    fn clips_nest_to_their_overlap_and_pop_restores_the_open_glass() {
+        let mut canvas = Canvas::new((100, 100), 1.0);
+        // The outer box is the whole window, the inner a user-space band
+        // x ∈ [-20, 20], y ∈ [10, 30]: pixels x ∈ [30, 70], y ∈ [20, 40].
+        canvas.push_clip(0.0, 0.0, 50.0, 50.0);
+        canvas.push_clip(0.0, 20.0, 20.0, 10.0);
+        canvas.rectangle(0.0, 0.0, 10.0, 10.0, WHITE, 0.0);
+        let Draw::Rectangle { clip, .. } = &canvas.draws[0] else {
+            panic!("expected the rectangle");
+        };
+        assert_eq!(
+            *clip,
+            Some(([30.0, 20.0], [70.0, 40.0])),
+            "a nested clip answers as the overlap of its own box and the one it rides on"
+        );
+        canvas.pop_clip();
+        canvas.rectangle(0.0, 0.0, 10.0, 10.0, WHITE, 0.0);
+        let Draw::Rectangle { clip, .. } = &canvas.draws[1] else {
+            panic!("expected the rectangle");
+        };
+        assert_eq!(
+            *clip,
+            Some(([0.0, 0.0], [100.0, 100.0])),
+            "the pop leaves the outer box in force"
+        );
+        canvas.pop_clip();
+        canvas.rectangle(0.0, 0.0, 10.0, 10.0, WHITE, 0.0);
+        let Draw::Rectangle { clip, .. } = &canvas.draws[2] else {
+            panic!("expected the rectangle");
+        };
+        assert_eq!(*clip, None, "an emptied stack draws unclipped");
+        // And the stack drains with the frame: a clip pushed and never
+        // popped lives in its own frame and no further.
+        canvas.push_clip(0.0, 0.0, 5.0, 5.0);
+        canvas.paint_order();
+        canvas.rectangle(0.0, 0.0, 10.0, 10.0, WHITE, 0.0);
+        let Draw::Rectangle { clip, .. } = &canvas.draws[0] else {
+            panic!("expected the rectangle");
+        };
+        assert_eq!(*clip, None, "yesterday's clip is not today's");
+    }
+
+    #[test]
+    fn glyphs_take_their_texts_clip_and_are_cut_by_it() {
+        // The whole point of the clip: text expands into glyph quads, each
+        // quad carries the text block's clip, and the scissor cuts glyphs
+        // the clip only crosses and skips ones it leaves behind.
+        let font: Arc<[u8]> =
+            Arc::from(&include_bytes!("../assets/fonts/FiraCode-VariableFont_wght.ttf")[..]);
+        let mut canvas = Canvas::new((200, 100), 1.0);
+        // Pixels x ∈ [70, 130]: a strip down the window's middle, narrower
+        // than the line of text it draws.
+        canvas.push_clip(0.0, 0.0, 30.0, 30.0);
+        canvas.text(0.0, 0.0, &font, "clipped glass", 20.0, 400.0, WHITE, 0.0);
+        let mut caches = text::Caches::default();
+        canvas.expand_text(&mut caches);
+        assert!(
+            !canvas.draws.is_empty()
+                && canvas
+                    .draws
+                    .iter()
+                    .all(|draw| matches!(draw, Draw::Sprite { .. })),
+            "the block expanded to glyph quads"
+        );
+        let strip = ([70.0, 20.0], [130.0, 80.0]);
+        assert!(
+            canvas.draws.iter().all(|draw| draw.clip() == Some(strip)),
+            "every glyph quad carries its text's clip"
+        );
+        assert!(
+            canvas
+                .draws
+                .iter()
+                .any(|draw| draw.scissor_rect([200, 100]).is_none()),
+            "glyphs outside the strip answer the scissor with nothing to draw"
+        );
+    }
+
+    #[test]
+    fn a_scene_drawn_under_a_clip_answers_it_on_every_node() {
+        // Scenes are no exception: `draw_scene` stamps the clip on the
+        // draws its nodes collect, and a node that already carries a clip
+        // of its own keeps the tighter overlap of the two.
+        let mut canvas = Canvas::new((100, 100), 1.0);
+        let scene = Scene::new(SceneNode {
+            shape: Some(Shape::Circle {
+                center: [0.0, 0.0],
+                radius: 10.0,
+                color: WHITE,
+            }),
+            ..Default::default()
+        });
+        canvas.push_clip(0.0, 0.0, 20.0, 20.0);
+        canvas.draw_scene(&scene);
+        let draw = &canvas.draws[0];
+        assert_eq!(draw.clip(), Some(([30.0, 30.0], [70.0, 70.0])));
+        // A draw already cut to a tighter box than the pushed one answers
+        // the overlap, never the wider box alone.
+        let mut tight = draw.clone();
+        tight.intersect_clip(([40.0, 40.0], [100.0, 100.0]));
+        assert_eq!(tight.clip(), Some(([40.0, 40.0], [70.0, 70.0])));
     }
 }

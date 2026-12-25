@@ -42,6 +42,7 @@ pub(crate) fn lamp(emission: f32) -> Draw {
 /// The same plate anywhere else in the frame, for the picture test's scene.
 pub(crate) fn lamp_at(at: [f32; 2], emission: f32) -> Draw {
     Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: at,
         params: [6.0, 6.0],

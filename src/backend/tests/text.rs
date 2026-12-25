@@ -36,6 +36,7 @@ fn expand_text_splices_glyph_sprites_in_place() {
     };
     canvas.draws = vec![
         Draw::Circle {
+            clip: None,
             diagnostic: false,
             center: [-100.0, 0.0],
             radius: 10.0,
@@ -44,6 +45,7 @@ fn expand_text_splices_glyph_sprites_in_place() {
             z: 0.0,
         },
         Draw::Text {
+            clip: None,
             diagnostic: false,
             emission: black(),
             glow: None,
@@ -60,6 +62,7 @@ fn expand_text_splices_glyph_sprites_in_place() {
             lit_layers: LightLayers::default(),
         },
         Draw::Circle {
+            clip: None,
             diagnostic: false,
             center: [100.0, 0.0],
             radius: 10.0,
@@ -132,6 +135,7 @@ fn expand_text_reuses_the_atlas_across_frames() {
     let mut frame = || {
         let mut canvas = Canvas::new((800, 600), 1.0);
         canvas.draws = vec![Draw::Text {
+            clip: None,
             diagnostic: false,
             emission: black(),
             glow: None,
@@ -179,6 +183,7 @@ fn expand_text_packs_glyphs_first_seen_on_a_later_frame() {
     let mut frame = |text: &str| -> usize {
         let mut canvas = Canvas::new((800, 600), 1.0);
         canvas.draws = vec![Draw::Text {
+            clip: None,
             diagnostic: false,
             emission: black(),
             glow: None,
@@ -237,6 +242,7 @@ fn expand_text_at_density_2_bakes_at_the_physical_size_and_lays_out_logically() 
     let mut quads = |scale: f32| -> Vec<([f32; 2], [f32; 2], [f32; 2])> {
         let mut canvas = Canvas::new((800, 600), scale);
         canvas.draws = vec![Draw::Text {
+            clip: None,
             diagnostic: false,
             emission: black(),
             glow: None,
@@ -319,6 +325,7 @@ fn expand_text_big_letters_keep_every_glyph() {
     let layout = text::layout(&font, word, size, 400.0).expect("splash font should lay out");
     let mut canvas = Canvas::new((800, 600), 1.0);
     canvas.draws = vec![Draw::Text {
+        clip: None,
         diagnostic: false,
         emission: black(),
         glow: None,

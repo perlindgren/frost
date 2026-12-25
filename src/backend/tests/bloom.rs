@@ -137,6 +137,7 @@ fn paint_two_pictures_to_look_at() {
     let scene = [
         // A wall to stand behind them, unlit and dim.
         Draw::Shape {
+            clip: None,
             world: Transform::identity(),
             center: [MIDDLE, 50.0],
             params: [30.0, 8.0],
@@ -195,6 +196,7 @@ fn a_split_glow_colours_the_halo_and_not_the_surface() {
         a: 2.0,
     };
     let plate = |glow: Option<objects::Color>| Draw::Shape {
+        clip: None,
         world: Transform::identity(),
         center: [MIDDLE, MIDDLE],
         params: [6.0, 6.0],

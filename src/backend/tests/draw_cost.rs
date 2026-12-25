@@ -1102,6 +1102,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
         let y = ((i / 40) as f32 + 0.5) * 30.0;
         match kind {
             0 => Draw::Line {
+                clip: None,
                 a: [x, y],
                 b: [x + 20.0, y + 26.0],
                 width: 2.0,
@@ -1110,6 +1111,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
                 diagnostic: false,
             },
             1 => Draw::Polyline {
+                clip: None,
                 points: (0..8)
                     .map(|p| [x + p as f32 * 4.0, y + (p % 2) as f32 * 6.0])
                     .collect(),
@@ -1119,6 +1121,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
                 diagnostic: false,
             },
             2 => Draw::Circle {
+                clip: None,
                 center: [x, y],
                 radius: 10.0,
                 inner: 0.0,
@@ -1127,6 +1130,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
                 diagnostic: false,
             },
             3 => Draw::Rectangle {
+                clip: None,
                 center: [x, y],
                 extent: [12.0, 16.0],
                 color: grey,
@@ -1134,6 +1138,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
                 diagnostic: false,
             },
             4 => Draw::Shape {
+                clip: None,
                 world: Transform::translate([x, y]),
                 center: [0.0, 0.0],
                 params: [10.0, 10.0],
@@ -1151,6 +1156,7 @@ fn a_frame_of_every_kind_packs_into_the_arena_too() {
                 occludes_layers: LightLayers::default(),
             },
             _ => Draw::Sprite {
+                clip: None,
                 world: Transform::translate([x, y]),
                 data: Arc::clone(&sheet),
                 generation: 0,

@@ -8,6 +8,7 @@ use crate::{Canvas, Particle};
 #[test]
 fn particles_scissor_covers_the_whole_surface() {
     let draw = Draw::Particles {
+        clip: None,
         diagnostic: false,
         data: vec![],
         count: 0,
