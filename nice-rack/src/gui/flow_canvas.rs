@@ -63,15 +63,17 @@ impl Canvas {
         let [scroll, vertical] = offset;
         let [input, output] = channels;
         let top = h / 2.0 - 90.0;
-        let bottom = -h / 2.0 + 150.0;
+        let bottom = -h / 2.0 + FOOT;
         let available = (top - bottom).max(112.0);
         let flow = (top + bottom) / 2.0;
         let rows = root.height().max(1);
-        let step = if rows < 2 {
-            140.0
-        } else {
-            ((available - 112.0) / (rows - 1) as f32).clamp(116.0, 140.0)
-        };
+        // Row spacing is a property of the rack, not of the window: a lane
+        // row stands 140 px above the next even when the glass is too short
+        // to hold them all. Then the rack runs off the bottom - clipped by
+        // the drawable edge, complete under the trip the left button gives
+        // it - instead of cramming its rows into a space the operator never
+        // asked them to fit.
+        let step = 140.0;
         let max_vertical = ((rows - 1) as f32 * step + 112.0 - available).max(0.0);
         let centre = if max_vertical > 0.0 {
             top - 56.0 - (rows - 1) as f32 * step / 2.0 + vertical.clamp(0.0, max_vertical)
@@ -622,6 +624,125 @@ mod tests {
     fn view(root: &Flow) -> Canvas {
         let shapes = root.ids().into_iter().map(|id| (id, (1, 1))).collect();
         Canvas::new(root, [1800.0, 1000.0], [0.0, 0.0], &shapes, [1, 2])
+    }
+    #[test]
+    fn an_open_lanes_wire_shows_its_gap_in_the_lead() {
+        // The drawing side of a break: when a lane wire's switch stands
+        // open, the cable drawn for it must be drawn in two pieces with
+        // the gap between - the amber stub alone is half a sentence,
+        // and an operator who sees a whole wire has every right to
+        // doubt the cut is real.
+        let canvas = view(&p(vec![n(1), n(2)]));
+        let gaps = canvas.gaps(|id, side| id == 2 && !side);
+        let slot = canvas
+            .frame
+            .slots
+            .iter()
+            .find(|s| s.id == NodeId(2))
+            .unwrap();
+        assert!(
+            gaps.iter()
+                .any(|gap| (gap.y - slot.y).abs() < 0.5 && gap.end < slot.x),
+            "the open input wears its gap on its own row, short of the card"
+        );
+        let cable = canvas
+            .cables
+            .iter()
+            .find(|c| Canvas::owner(c) == Some((NodeId(2), false)))
+            .unwrap();
+        let (a, b) = canvas
+            .segments(cable)
+            .into_iter()
+            .find(|(a, b)| (a[1] - b[1]).abs() < 0.5 && b[0] - a[0] > 8.0)
+            .unwrap();
+        let runs = connected_runs(a[0], b[0], a[1], &gaps);
+        assert_eq!(
+            runs.len(),
+            2,
+            "the drawn lead is two pieces with the gap between"
+        );
+        assert!(
+            runs[1].0 - runs[0].1 >= BREAK_GAP - 0.01,
+            "the hole in the lead is the full break's width"
+        );
+    }
+    #[test]
+    fn the_row_spacing_is_the_racks_and_not_the_windows() {
+        // The ruling on squeeze: three lanes keep their 140 px of air in
+        // every window. A glass too short for the rack clips the bottom
+        // lane and leaves the trip to reach it; it never compresses the
+        // rows into a stack the operator did not ask for.
+        let root = p(vec![n(1), n(2), n(3)]);
+        let shapes = root
+            .ids()
+            .into_iter()
+            .map(|id| (id, (1, 1)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let tall = Canvas::new(&root, [1800.0, 1000.0], [0.0, 0.0], &shapes, [1, 1]);
+        let short = Canvas::new(&root, [1800.0, 320.0], [0.0, 0.0], &shapes, [1, 1]);
+        for frame in [&tall.frame, &short.frame] {
+            let mut ys = frame.slots.iter().map(|slot| slot.y).collect::<Vec<_>>();
+            ys.sort_by(|a, b| b.total_cmp(a));
+            assert_eq!(ys.len(), 3, "every lane stands on its own row");
+            assert!(
+                (ys[0] - ys[1] - 140.0).abs() < 0.01 && (ys[1] - ys[2] - 140.0).abs() < 0.01,
+                "the rows keep the rack's own 140 px of air, in a short window too"
+            );
+        }
+        assert_eq!(
+            tall.frame.max_vertical, 0.0,
+            "the tall glass holds the whole rack"
+        );
+        assert!(
+            short.frame.max_vertical > 0.0,
+            "the short glass scrolls instead of squeezing"
+        );
+    }
+
+    #[test]
+    fn a_right_press_on_either_lanes_wire_breaks_that_lanes_wire() {
+        // `in → [top ∥ bottom] → out`. Every lane's drawn cable, both
+        // sides, must answer the right button at its middle and at both
+        // of the ends a finger aims at: the report was that the lower
+        // lane's cables could not be cut at all, on either side.
+        let canvas = view(&p(vec![n(1), n(2)]));
+        let bottom = canvas
+            .frame
+            .slots
+            .iter()
+            .find(|s| s.id == NodeId(2))
+            .unwrap();
+        assert!(
+            bottom.y < canvas.frame.flow,
+            "card 2 stands on the lower row"
+        );
+        for id in [1u64, 2] {
+            for side in [false, true] {
+                let cable = canvas
+                    .cables
+                    .iter()
+                    .find(|c| Canvas::owner(c) == Some((NodeId(id), side)))
+                    .unwrap();
+                let (a, b) = canvas
+                    .segments(cable)
+                    .into_iter()
+                    .find(|(a, b)| (a[1] - b[1]).abs() < 0.5 && b[0] - a[0] > 8.0)
+                    .unwrap();
+                for (where_, point) in [
+                    ("middle", [(a[0] + b[0]) / 2.0, a[1]]),
+                    ("near end", [a[0] + 6.0, a[1]]),
+                    ("far end", [b[0] - 6.0, a[1]]),
+                ] {
+                    assert_eq!(
+                        canvas.break_owner(Some(point)),
+                        Some((NodeId(id), side)),
+                        "card {id} {where_} wire at [{}, {}]",
+                        point[0],
+                        point[1]
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn a_nested_fork_has_distinct_ports_and_no_overlapping_cards() {

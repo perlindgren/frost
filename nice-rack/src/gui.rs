@@ -261,7 +261,7 @@ pub struct RackUi {
     /// the commit's `parse::<f32>` can read.
     gain_input: frost::TextInput,
     /// Surg mode: the ward page takes the whole window the way the
-    /// settings page does, so this is the same kind of flag - open is
+    /// settings page does, so this is the same kind of flag — open is
     /// drawn early and everything under it returns.
     surg_page: bool,
     /// The latch `AIM` sets and a card click spends: while it stands,
@@ -271,12 +271,21 @@ pub struct RackUi {
     /// The measurement program the page's chips arrange. Draft in the
     /// same sense as the settings page's: it becomes a live session only
     /// when a run starts, and an armed run keeps the program it started
-    /// with - the page reads the ward's copy, not this one, for what a
+    /// with — the page reads the ward's copy, not this one, for what a
     /// standing table means.
     surg_draft: crate::surg::Program,
     /// Escape's own latch, so one held key is one Back, as on the
     /// settings page.
     surg_esc: bool,
+    /// A left press that grabbed nothing, kept while the pointer holds
+    /// it: the grab point and the scroll and vertical the press started
+    /// from, so the rack travels under the pointer from where the hand
+    /// already is instead of jumping where a wheel throws it, and
+    /// whether the pointer ever travelled further than a click may.
+    pan: Option<([f32; 2], f32, f32, bool)>,
+    /// The last press that grabbed nothing, kept only long enough to
+    /// meet its twin: the pair puts the view back where it started.
+    empty_click: Option<std::time::Instant>,
     size: Option<(u32, u32)>,
     windows: crate::editors::Windows,
     overlay: Option<NodeId>,
@@ -718,6 +727,60 @@ fn meter_hit(mouse: Option<[f32; 2]>, x: f32, y: f32, side: bool, expanded: bool
         if expanded { 4.5 } else { STUB_HALF },
         if expanded { TRACK_HALF } else { STUB_TALL },
     )
+}
+/// The terminal a point stands on, judged by its meter: the stub, the
+/// opened track, or the corner readout — the text field included, since
+/// the field belongs to the meter and not the other way round. The wheel
+/// asks this before it trims, so a tenth of a dB lands exactly on the
+/// wire the pointer is already pointing at. Cards answer for both of
+/// their ends and the rack's two jacks for the one they each wear.
+fn meter_under(
+    mouse: Option<[f32; 2]>,
+    layout: &Geometry,
+    w: f32,
+    expanded: impl Fn(u64, bool) -> bool,
+) -> Option<(u64, bool)> {
+    let readout = |x: f32, y: f32, side: bool| {
+        let [gx, gy] = gain_center(x, y, side);
+        hit(mouse, gx, gy, GAIN_HALF_W, GAIN_HALF_H)
+    };
+    layout
+        .slots
+        .iter()
+        .filter(|slot| visible(slot, layout.top, layout.bottom, w))
+        .find_map(|slot| {
+            [false, true]
+                .into_iter()
+                .find(|&side| {
+                    meter_hit(mouse, slot.x, slot.y, side, expanded(slot.id.0, side))
+                        || readout(slot.x, slot.y, side)
+                })
+                .map(|side| (slot.id.0, side))
+        })
+        .or_else(|| {
+            let out = layout.output;
+            (visible(&out, layout.top, layout.bottom, w)
+                && (hit(
+                    mouse,
+                    wire_box_x(out.x, false),
+                    layout.flow,
+                    STUB_HALF,
+                    STUB_TALL,
+                ) || readout(out.x, layout.flow, false)))
+            .then_some((MASTER_WIRE_KEY, false))
+            .or_else(|| {
+                let input = layout.input;
+                (visible(&input, layout.top, layout.bottom, w)
+                    && (hit(
+                        mouse,
+                        wire_box_x(input.x, true),
+                        layout.flow,
+                        STUB_HALF,
+                        STUB_TALL,
+                    ) || readout(input.x, layout.flow, true)))
+                .then_some((INPUT_JACK.0, true))
+            })
+        })
 }
 fn card_lead(x: f32, side: bool, split: f32, merge: f32, bypassed: bool) -> (f32, f32) {
     let endpoint = if bypassed {
@@ -1743,6 +1806,26 @@ fn structured_canvas(
         [route.input.count(), route.output.count()],
     ))
 }
+/// The canvas trip: a left grab on empty ground anchors the rack at the
+/// press point, and the rack follows the pointer in both directions -
+/// sideways along the wiring and up and down the glass - each clamped to
+/// where the content actually overflows the window, so no trip can walk
+/// the rack off its own edge. This is the canvas' only way to travel;
+/// the wheel trims meters and nothing else.
+fn canvas_drag(
+    grab: [f32; 2],
+    pointer: [f32; 2],
+    started: (f32, f32),
+    limits: (f32, f32),
+) -> (f32, f32) {
+    let dx = pointer[0] - grab[0];
+    let dy = pointer[1] - grab[1];
+    (
+        (started.0 - dx).clamp(0.0, limits.0),
+        (started.1 + dy).clamp(0.0, limits.1),
+    )
+}
+
 /// The clearance from the window's foot up to the bottom of the canvas
 /// band. Nothing is drawn down there - the rack's own words moved to the
 /// title bar - so a card hanging below the band crosses only empty glass
@@ -1757,11 +1840,12 @@ fn geometry(groups: &[Vec<GuiLane>], w: f32, h: f32, scroll: f32, vertical: f32)
     // Rows are branches: a stage's branches sit one above the other, while a
     // chain runs left to right through its own stage columns.
     let rows = groups.iter().map(Vec::len).max().unwrap_or(1);
-    let row_step = if rows < 2 {
-        140.0
-    } else {
-        ((available - 112.0) / (rows - 1) as f32).clamp(116.0, 140.0)
-    };
+    // Row spacing is a property of the rack, not of the window: 140 px of
+    // air between branches always, and a rack taller than the glass runs
+    // off the bottom clipped, reached by the left button's trip. Squeezing
+    // the rows to fit predates the drag and buys nothing the drag does not
+    // do better.
+    let row_step = 140.0;
     let max_vertical = ((rows.saturating_sub(1)) as f32 * row_step + 112.0 - available).max(0.0);
     let left = -w / 2.0 + 90.0 - scroll;
     // The `IN` card owns the first column, so a chain starts one step right
@@ -2612,6 +2696,8 @@ pub(crate) fn canvas(
         surg_aim: false,
         surg_draft: crate::surg::Program::default(),
         surg_esc: false,
+        pan: None,
+        empty_click: None,
         size: None,
         windows: Default::default(),
         render_paint: Default::default(),
@@ -3440,12 +3526,17 @@ impl RackUi {
     /// than the record, because the meter is what the gap and the amber stub are
     /// drawn from: the two have to agree on the same frame, and a wire on the
     /// canvas has had its meter since the frame its card appeared.
+    /// Whether a wire's switch stands open: the canvas' mirror where one
+    /// has been born, and the rack's own record always behind it. A
+    /// bypassed card's break is held, not laundered - the engine stays
+    /// dry while the bypass lasts - but the gap, the stub and the
+    /// toggle's own memory all read what the operator left, so a break
+    /// made beside a bypassed card is seen, and the next right click
+    /// closes it like any other.
     fn wire_open(&self, rack: &Runtime, id: u64, side: bool) -> bool {
-        !rack.bypassed(id)
-            && self
-                .wire_meters
-                .get(&(id, side))
-                .is_some_and(|wire| wire.open_circuit)
+        self.wire_meters
+            .get(&(id, side))
+            .map_or_else(|| rack.open_circuit(id, side), |wire| wire.open_circuit)
     }
     fn toggle_pause(&mut self, rack: &mut Runtime, id: u64) {
         let paused = !rack.paused(id);
@@ -5036,16 +5127,31 @@ impl RackUi {
             structured_canvas(&rack.cards, w, h, self.scroll, self.vertical, rack.route())
                 .map(|c| c.frame)
                 .unwrap_or_else(|| geometry(&groups, w, h, self.scroll, self.vertical));
-        if self.drag.is_none() && self.overlay.is_none() && !self.saver.active() {
-            if previous.max_vertical > 0.0
-                && !ctx.key_down(frost::KeyCode::ShiftLeft)
-                && !ctx.key_down(frost::KeyCode::ShiftRight)
-            {
-                self.vertical =
-                    (self.vertical - ctx.mouse_wheel() * 36.0).clamp(0.0, previous.max_vertical);
-            } else {
-                self.scroll = (self.scroll - ctx.mouse_wheel() * 36.0).clamp(0.0, max_scroll);
-            }
+        // The wheel has exactly one gesture on this canvas, and it belongs
+        // to the meter under the pointer: a notch turns that wire's trim
+        // by a tenth of a dB — the same number the corner prints and the
+        // drag turns, so the wheel is a third hand on the same screw and
+        // the meter need not be opened for it. Over nothing the wheel is
+        // silent: the trips it once made - sideways along the rack, and
+        // down the glass when the rack grew taller than the window - are
+        // the left button's now, one grab on empty ground that walks the
+        // canvas in both directions at once.
+        let wheel = ctx.mouse_wheel();
+        if wheel != 0.0
+            && self.drag.is_none()
+            && self.overlay.is_none()
+            && !self.saver.active()
+            && let Some((id, side)) = meter_under(mouse, &previous, w, |id, side| {
+                !rack.bypassed(id)
+                    && self
+                        .wire_meters
+                        .get(&(id, side))
+                        .is_some_and(|meter| meter.open)
+            })
+        {
+            let to = (rack.trim(id, side).unwrap_or_default() + wheel.signum() * 0.1)
+                .clamp(-crate::TRIM_DB, crate::TRIM_DB);
+            self.set_trim(rack, id, side, to);
         }
         if self.drag.is_some()
             && down
@@ -5185,6 +5291,59 @@ impl RackUi {
         // Hit-testing above is one frame behind on purpose: the frame that
         // picks a circle up reports the position it was drawn at, which is the
         // only position the operator had seen when they pressed.
+        // A left press on nothing at all owns the canvas itself: the rack
+        // travels with the pointer from the press point, sideways and up
+        // and down at once — the canvas' only trip, since the wheel gave
+        // both of its old journeys up to the meters it trims. A press
+        // that never travelled is a click on the canvas, and its twin,
+        // close enough to be the same thought, puts the view back where
+        // it started.
+        if let Some((grab, s0, v0, moved)) = self.pan {
+            if down {
+                if let Some(at) = mouse {
+                    let (scroll, vertical) =
+                        canvas_drag(grab, at, (s0, v0), (max_scroll, previous.max_vertical));
+                    self.scroll = scroll;
+                    self.vertical = vertical;
+                    let travelled = (at[0] - grab[0]).hypot(at[1] - grab[1]) > 5.0;
+                    self.pan = Some((grab, s0, v0, moved || travelled));
+                }
+            } else {
+                self.pan = None;
+                if !moved {
+                    let now = std::time::Instant::now();
+                    if self.empty_click.is_some_and(|at| {
+                        now.duration_since(at) <= std::time::Duration::from_millis(350)
+                    }) {
+                        self.scroll = 0.0;
+                        self.vertical = 0.0;
+                        self.empty_click = None;
+                        rack.message = "the view is back at the start of the rack".to_string();
+                    } else {
+                        self.empty_click = Some(now);
+                    }
+                }
+            }
+        } else if clicked
+            && self.choosing.is_none()
+            && !mouse.is_some_and(|p| (p[1] - gy).abs() < 26.0)
+            && !on_mark
+            && !layout
+                .slots
+                .iter()
+                .chain([layout.input, layout.output].iter())
+                .any(|slot| {
+                    hit(
+                        mouse,
+                        slot.x,
+                        slot.y,
+                        CARD_WIDTH / 2.0 + STUB_GAP + STUB_HALF,
+                        TRACK_HALF,
+                    )
+                })
+        {
+            self.pan = mouse.map(|at| (at, self.scroll, self.vertical, false));
+        }
         // The rack's own `OUT` card: it stands one column right of every
         // card in the rack, and its input stub carries the master meter.
         // Worked out before any of the wiring, and before the corner
@@ -9388,6 +9547,211 @@ mod tests {
         let [x, y] = mark.centre(&BTreeMap::new());
         let along = if mark.vertical { y } else { x };
         mark.lo <= mark.hi && along >= mark.lo && along <= mark.hi
+    }
+    #[test]
+    fn the_band_clip_is_the_glass_the_canvas_draws_on() {
+        // What the rack hands frost's clip stack is the band itself, in
+        // the rectangle's centre-and-half form and as wide as the
+        // window: the glass that shears the glyphs and discs is exactly
+        // the glass every box answers to at the source.
+        let (w, h) = (1200.0, 800.0);
+        let band = Band {
+            floor: apron_line(-h / 2.0 + FOOT, w),
+            ceil: h / 2.0 - 90.0,
+        };
+        let (cx, cy, dx, dy) = band_clip(band, w);
+        assert_eq!((cx, dx), (0.0, w / 2.0), "the strip spans the window");
+        assert_eq!(cy + dy, band.ceil, "its top is the band's top");
+        assert_eq!(cy - dy, band.floor, "and its foot the apron line");
+    }
+
+    #[test]
+    fn the_canvas_band_culls_only_the_invisible() {
+        // The clip's first rule: an object answers the band with the part
+        // of itself still standing on the glass, and it leaves the drawing
+        // - and the clicks - only when the glass hides all of it. Nothing
+        // is ever culled that clipping would still show.
+        let band = Band {
+            floor: -50.0,
+            ceil: 50.0,
+        };
+        assert!(band.sees(49.0, 1.0), "a line inside the glass is drawn");
+        assert!(
+            band.sees(49.5, 1.0),
+            "a line half past the edge still stands on the glass, so it draws"
+        );
+        assert!(
+            !band.sees(51.5, 1.0),
+            "only what the glass hides whole is culled"
+        );
+        assert_eq!(
+            band.span(-100.0, 100.0),
+            Some((-50.0, 50.0)),
+            "a riser across the whole glass is the band itself"
+        );
+        assert_eq!(
+            band.span(40.0, 100.0),
+            Some((40.0, 50.0)),
+            "a riser past the top keeps only the stretch on the glass"
+        );
+        assert_eq!(band.span(60.0, 100.0), None, "and none is not drawn");
+        assert_eq!(
+            band.rect(40.0, 56.0),
+            Some((17.0, 33.0)),
+            "a card hanging off the foot is drawn as its surviving height"
+        );
+        assert_eq!(
+            band.rect(200.0, 56.0),
+            None,
+            "a card wholly past the edge is gone from the drawing"
+        );
+    }
+
+    #[test]
+    fn a_card_hanging_off_the_foot_is_clipped_not_crossing() {
+        // Clipped, not culled - and clipped against the meters, not across
+        // them: the apron line stands the hint text's own clearance above
+        // the master meters' label row, and `visible` answers from that
+        // line. A card poking a finger below it is drawn and masked; a
+        // card wholly below it is gone, clicks and all.
+        let (top, bottom, w) = (200.0, -100.0, 1200.0);
+        let slot = |y: f32| Slot {
+            id: NodeId(1),
+            x: 0.0,
+            y,
+        };
+        let apron = apron_line(bottom, w);
+        let fit = (w / 1000.0).clamp(0.45, 1.0);
+        assert!(
+            (apron - (bottom - FOOT + 28.0 * fit + 24.0) - HINT_CLEAR).abs() < 0.01,
+            "the apron keeps the hint text's clearance above the meters' labels"
+        );
+        assert!(
+            visible(&slot(top - 56.0), top, bottom, w),
+            "flush with the toolbar band is drawn"
+        );
+        assert!(
+            visible(&slot(top + 10.0), top, bottom, w),
+            "a card poking over the toolbar band keeps its face - the band cuts it, the cull does not"
+        );
+        assert!(
+            !visible(&slot(top + 60.0), top, bottom, w),
+            "a card wholly above the band is gone, clicks and its wires with it"
+        );
+        assert!(
+            visible(&slot(apron - 40.0), top, bottom, w),
+            "a card poking a finger below the apron is drawn, cut to the line"
+        );
+        assert!(
+            !visible(&slot(apron - 80.0), top, bottom, w),
+            "a card wholly below the apron - and behind its meters - is gone"
+        );
+    }
+
+    #[test]
+    fn dragging_the_canvas_walks_it_both_ways() {
+        // The canvas' one trip, witnessed whole: a grab on empty glass
+        // moves the rack sideways and up-and-down together - the wheel
+        // lends neither hand anymore - and neither direction walks the
+        // rack off the end of its own content.
+        let (scroll, vertical) =
+            canvas_drag([10.0, 0.0], [30.0, 25.0], (100.0, 10.0), (300.0, 80.0));
+        assert_eq!(scroll, 80.0, "the rack follows the pointer sideways");
+        assert_eq!(vertical, 35.0, "and with it up and down");
+        let (scroll, vertical) =
+            canvas_drag([0.0, 0.0], [900.0, 900.0], (100.0, 10.0), (300.0, 80.0));
+        assert_eq!(
+            (scroll, vertical),
+            (0.0, 80.0),
+            "up and right the trip stops where the rack's content stops"
+        );
+        let (scroll, vertical) =
+            canvas_drag([0.0, 0.0], [-900.0, -900.0], (100.0, 10.0), (300.0, 80.0));
+        assert_eq!(
+            (scroll, vertical),
+            (300.0, 0.0),
+            "and so it does back down and left"
+        );
+    }
+
+    #[test]
+    fn the_wheel_finds_the_meter_under_its_pointer() {
+        // One card between the rack's jacks. The wheel trims whatever
+        // meter stands under it, so every face a meter draws has to be
+        // the meter's own: the collapsed stub, the whole opened track,
+        // and the corner readout even while the meter stands collapsed,
+        // because the text belongs to the meter and not the other way
+        // round — and each jack for the one stub it wears.
+        // A wide window this time: the legacy `geometry` clips a jack whose
+        // card hangs off the right edge, and at 496 px the `OUT` card does.
+        let layout = geometry(&[spanning(&[&[1]])], 1800.0, 580.0, 0.0, 0.0);
+        let closed = |_: u64, _: bool| false;
+        let open = |_: u64, _: bool| true;
+        let card = layout.slots[0];
+        assert_eq!(
+            meter_under(
+                Some([wire_box_x(card.x, false), card.y]),
+                &layout,
+                1800.0,
+                closed
+            ),
+            Some((card.id.0, false)),
+            "the input stub is the card's input meter"
+        );
+        assert_eq!(
+            meter_under(
+                Some([wire_box_x(card.x, true), card.y]),
+                &layout,
+                1800.0,
+                closed
+            ),
+            Some((card.id.0, true)),
+            "the output stub is the card's output meter"
+        );
+        let [gx, gy] = gain_center(card.x, card.y, true);
+        assert_eq!(
+            meter_under(Some([gx, gy]), &layout, 1800.0, closed),
+            Some((card.id.0, true)),
+            "the corner readout answers a wheel even while collapsed"
+        );
+        // The track belongs to the meter only while the meter is opened:
+        // a point high on a closed stub's line is empty glass.
+        let high = [wire_box_x(card.x, true), card.y + STUB_TALL + 10.0];
+        assert_eq!(
+            meter_under(Some(high), &layout, 1800.0, closed),
+            None,
+            "a closed meter keeps only its stub"
+        );
+        assert_eq!(
+            meter_under(Some(high), &layout, 1800.0, open),
+            Some((card.id.0, true)),
+            "an opened meter owns its whole track"
+        );
+        assert_eq!(
+            meter_under(
+                Some([wire_box_x(layout.output.x, false), layout.flow]),
+                &layout,
+                1800.0,
+                closed
+            ),
+            Some((MASTER_WIRE_KEY, false)),
+            "the OUT card's stub is the master meter"
+        );
+        assert_eq!(
+            meter_under(
+                Some([wire_box_x(layout.input.x, true), layout.flow]),
+                &layout,
+                1800.0,
+                closed
+            ),
+            Some((INPUT_JACK.0, true)),
+            "the IN card's stub is the capture meter"
+        );
+        assert_eq!(
+            meter_under(Some([0.0, layout.flow + 200.0]), &layout, 1800.0, open),
+            None,
+            "empty glass is nobody's meter"
+        );
     }
     #[test]
     fn a_split_at_the_head_of_the_chain_is_seated_on_the_wire_after_the_input_card() {
