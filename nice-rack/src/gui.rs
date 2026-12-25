@@ -615,6 +615,7 @@ fn lane_offset(lane: usize, lanes: usize) -> f32 {
 /// pair centred on the line its mono self would have been drawn on; the
 /// click targets in this file are still one per wire, lanes being a way
 /// of seeing a wire and not a way of holding it.
+#[allow(clippy::too_many_arguments)] // one clip band for every cable the canvas draws
 fn wire_segment(
     ctx: &mut Context,
     from: f32,
@@ -623,24 +624,77 @@ fn wire_segment(
     color: Color,
     lanes: usize,
     gaps: &[WireGap],
+    band: Band,
 ) {
+    // A lane's run is a box two px tall, and frost answers a box to the
+    // band exactly: the run draws the height the glass still shows and
+    // leaves the frame only when the whole of it is gone.
     for_connected_run(from, to, y, gaps, |from, to| {
         for lane in 0..lanes.clamp(1, 2) {
-            let y = y + lane_offset(lane, lanes);
-            ctx.line(from, y, to, y, color, 2.0, 0.1);
+            if let Some((cy, chalf)) = band.rect(y + lane_offset(lane, lanes), 1.0) {
+                // A box wants its extent as a size: a cable whose route
+                // walks right to left hands over `to < from`, and the
+                // half-length is the distance either way. A signed half
+                // here is frost's `dx.max(0.0)` swallowing the wire whole.
+                ctx.rectangle(
+                    (from + to) / 2.0,
+                    cy,
+                    (to - from).abs() / 2.0,
+                    chalf,
+                    color,
+                    0.1,
+                );
+            }
         }
     });
+}
+/// A canvas line that answers to the band: a horizontal one draws as the
+/// two-px box it is, cut to the band like every other box; a vertical one
+/// is cut to the band's stretch; a line the band hides whole is not drawn.
+/// This is what the bypass detour - and every other polyline the canvas
+/// knows - rides to stay inside the glass.
+fn banded_line(
+    ctx: &mut Context,
+    band: Band,
+    a: [f32; 2],
+    b: [f32; 2],
+    color: Color,
+    width: f32,
+    z: f32,
+) {
+    if (a[1] - b[1]).abs() < 0.5 {
+        if let Some((cy, chalf)) = band.rect(a[1], width / 2.0) {
+            ctx.rectangle(
+                (a[0] + b[0]) / 2.0,
+                cy,
+                (b[0] - a[0]).abs() / 2.0,
+                chalf,
+                color,
+                z,
+            );
+        }
+    } else if let Some((lo, hi)) = band.span(a[1], b[1]) {
+        ctx.line(a[0], lo, a[0], hi, color, width, z);
+    }
 }
 /// A riser: a vertical stretch of wire at `x` between two heights, spread
 /// into lanes the way [`wire_segment`] spreads a horizontal run. This is
 /// what a stage's split and merge columns are: a stereo signal dropping
 /// from the flow line onto a branch, or climbing back up to it, carries
-/// its second channel with it as a second riser beside the first.
-fn wire_riser(ctx: &mut Context, x: f32, from_y: f32, to_y: f32, color: Color, lanes: usize) {
-    let (lo, hi) = if from_y <= to_y {
-        (from_y, to_y)
-    } else {
-        (to_y, from_y)
+/// its second channel with it as a second riser beside the first. A riser
+/// is the one wire that can meet the band mid-stretch, and it is cut there:
+/// a fork's column reaching above the glass stops at the edge it crosses.
+fn wire_riser(
+    ctx: &mut Context,
+    x: f32,
+    from_y: f32,
+    to_y: f32,
+    color: Color,
+    lanes: usize,
+    band: Band,
+) {
+    let Some((lo, hi)) = band.span(from_y, to_y) else {
+        return;
     };
     for lane in 0..lanes.clamp(1, 2) {
         let x = x + lane_offset(lane, lanes);
@@ -1027,6 +1081,10 @@ struct Geometry {
     bottom: f32,
     flow: f32,
     max_vertical: f32,
+    /// The clip band this frame draws within: from the apron line above
+    /// the master meters to the canvas top below the toolbar. Every cable,
+    /// card, stub and meter the canvas paints answers to it.
+    band: Band,
 }
 /// One lane of a stage as the canvas sees it: its cards in order, and the
 /// stage-local column span the lane occupies. A lane that runs the whole
@@ -1685,9 +1743,15 @@ fn structured_canvas(
         [route.input.count(), route.output.count()],
     ))
 }
+/// The clearance from the window's foot up to the bottom of the canvas
+/// band. Nothing is drawn down there - the rack's own words moved to the
+/// title bar - so a card hanging below the band crosses only empty glass
+/// before the drawable edge cuts it, and may be drawn whole and clipped.
+const FOOT: f32 = 150.0;
+
 fn geometry(groups: &[Vec<GuiLane>], w: f32, h: f32, scroll: f32, vertical: f32) -> Geometry {
     let top = h / 2.0 - 90.0;
-    let bottom = -h / 2.0 + 150.0;
+    let bottom = -h / 2.0 + FOOT;
     let available = (top - bottom).max(112.0);
     let flow = (top + bottom) / 2.0;
     // Rows are branches: a stage's branches sit one above the other, while a
@@ -1752,11 +1816,108 @@ fn geometry(groups: &[Vec<GuiLane>], w: f32, h: f32, scroll: f32, vertical: f32)
         bottom,
         flow,
         max_vertical,
+        band: Band {
+            floor: apron_line(bottom, w),
+            ceil: top,
+        },
     }
 }
+/// The clearance from the foot's apron line down to the master meters'
+/// label row, mirroring the hint text's clearance above the card band:
+/// the same 18 px of air, once keeping the cards off the words that
+/// teach the drag, once keeping a clipped card off the words that name
+/// the meters.
+const HINT_CLEAR: f32 = 18.0;
+
+/// The foot's apron line, in user space: everything the canvas draws below
+/// it keeps the master meters' row to itself, so a card hanging off a short
+/// window clips against the meters' row instead of walking across it.
+/// `bottom` is the canvas band's bottom (`-h/2 + FOOT`), which is where both
+/// the paint pass and [`visible`] have it.
+fn apron_line(bottom: f32, w: f32) -> f32 {
+    let fit = (w / 1000.0).clamp(0.45, 1.0);
+    bottom - FOOT + 28.0 * fit + 24.0 + HINT_CLEAR
+}
+
+/// The canvas' clip band: everything the rack draws for the canvas lives
+/// between `floor` (the apron line, where the master meters keep their row)
+/// and `ceil` (the canvas band's top, where the toolbar's hint text keeps
+/// its clearance). Frost sorts every draw by z before painting, so no mask
+/// can clip a card yet spare a meter standing lower on the screen; the clip
+/// is done at the source instead, and every shape asks the band first.
+#[derive(Clone, Copy)]
+struct Band {
+    floor: f32,
+    ceil: f32,
+}
+
+impl Band {
+    /// The whole of any canvas: a band that releases every question, for
+    /// the frames a test lays out without a window around them.
+    #[cfg(test)]
+    const WIDE: Band = Band {
+        floor: -1.0e6,
+        ceil: 1.0e6,
+    };
+    /// Whether any part of a shape of half-height `half` centred at `y`
+    /// still stands on the glass. The clip culls only what the glass hides
+    /// whole - a cable an inch past the edge, a card one pixel short of
+    /// it, text half cut - everything that survives, even partly, draws.
+    fn sees(&self, y: f32, half: f32) -> bool {
+        y + half >= self.floor && y - half <= self.ceil
+    }
+    /// The stretch of a vertical line between two heights that survives.
+    fn span(&self, from: f32, to: f32) -> Option<(f32, f32)> {
+        let lo = from.min(to).max(self.floor);
+        let hi = from.max(to).min(self.ceil);
+        (lo <= hi).then_some((lo, hi))
+    }
+    /// A box's height after the clip, as (centre, half); `None` only when
+    /// the box stands wholly outside the band.
+    fn rect(&self, y: f32, half: f32) -> Option<(f32, f32)> {
+        self.span(y - half, y + half)
+            .map(|(lo, hi)| ((lo + hi) / 2.0, (hi - lo) / 2.0))
+    }
+}
+/// The band as the canvas' clip stack takes it: a strip of the full
+/// window width standing the band's whole height, in the rectangle's
+/// centre-and-half form.
+fn band_clip(band: Band, w: f32) -> (f32, f32, f32, f32) {
+    (
+        0.0,
+        (band.floor + band.ceil) / 2.0,
+        w / 2.0,
+        (band.ceil - band.floor) / 2.0,
+    )
+}
+
+/// The glass between the hint and the meters, pushed: the closure draws
+/// under the band clip, popped on the way out. Glyphs and discs are the
+/// two kinds the source-side cut cannot reach - a glyph line and a disc
+/// have no box to answer `rect` with - and frost cuts them at the
+/// scissor instead: the glass shears them to the pixels it still shows,
+/// exactly as the rule demands. The clip can not leak past the call, so
+/// no early return carries the band up into the toolbar or down onto
+/// the master meters.
+fn banded<T>(ctx: &mut Context, band: Band, draw: impl FnOnce(&mut Context) -> T) -> T {
+    let (cx, cy, dx, dy) = band_clip(band, ctx.size().0);
+    ctx.push_clip(cx, cy, dx, dy);
+    let drawn = draw(ctx);
+    ctx.pop_clip();
+    drawn
+}
+
 fn visible(slot: &Slot, top: f32, bottom: f32, w: f32) -> bool {
-    slot.y + 56.0 <= top + 0.01
-        && slot.y - 56.0 >= bottom - 0.01
+    // Clipped, not culled: a card answers the clip band the same way every
+    // shape on the canvas does - it draws (and keeps its wires) whenever
+    // any part of it stands on the glass, and leaves only when the band
+    // hides it whole. The trip's clamp no longer sees to the toolbar edge:
+    // fixed 140 px rows mean the rack's top can be dragged past it, and
+    // there the band cuts the card's face and wires to the surviving
+    // height instead of deleting the card and the wires behind it. The
+    // apron line owns the foot, exactly as before.
+    slot.y - 56.0 <= top + 0.01
+        && slot.y + 56.0 >= apron_line(bottom, w) - 0.01
         && slot.x + CARD_WIDTH / 2.0 >= -w / 2.0
         && slot.x - CARD_WIDTH / 2.0 <= w / 2.0
 }
@@ -3484,6 +3645,7 @@ impl RackUi {
         track: [f32; 2],
         corner: [f32; 2],
         paused: bool,
+        band: Band,
     ) {
         let [gx, gy] = corner;
         // The readout stands on every card the rack draws and is
@@ -3528,6 +3690,7 @@ impl RackUi {
             // field's own mouse handling below.
             if clicked
                 && gain_reset != Some((id, side))
+                && band.sees(gy, GAIN_HALF_H + 1.0)
                 && self.choosing.is_none()
                 && self.gain_drag.is_none()
                 && hit(mouse, gx, gy, GAIN_HALF_W, GAIN_HALF_H)
@@ -3565,21 +3728,26 @@ impl RackUi {
             // the readout is the part of the meter you are most
             // likely to be looking at, and a clip that only shows up
             // in the track is a clip you will miss.
-            if !editing && let Some(label) = label {
-                ctx.text(
-                    gx,
-                    gy,
-                    &self.font,
-                    label,
-                    GAIN_TEXT,
-                    500.0,
-                    if clip {
-                        nice_common::knob::RED
-                    } else {
-                        style::TEXT
-                    },
-                    0.3,
-                );
+            if !editing
+                && band.sees(gy, GAIN_HALF_H + 1.0)
+                && let Some(label) = label
+            {
+                banded(ctx, band, |ctx| {
+                    ctx.text(
+                        gx,
+                        gy,
+                        &self.font,
+                        label,
+                        GAIN_TEXT,
+                        500.0,
+                        if clip {
+                            nice_common::knob::RED
+                        } else {
+                            style::TEXT
+                        },
+                        0.3,
+                    );
+                });
             }
             // The field, drawn exactly where the readout stands.
             // frost's `TextInput` owns the editing — keys, caret,
@@ -3593,80 +3761,82 @@ impl RackUi {
             // spills past it, as frost's own field does; a dB value
             // never needs one.
             if editing {
-                let left = gx - GAIN_HALF_W;
-                let bottom = gy - GAIN_HALF_H;
-                let right = gx + GAIN_HALF_W;
-                let top = gy + GAIN_HALF_H;
-                let accent = style::GREEN;
-                let committed = self.gain_input.process_keys(ctx, dt);
-                self.gain_input
-                    .process_mouse(mouse, down, [left, bottom, right, top]);
-                let draft = self.gain_input.buffer().to_string();
-                let chars: Vec<char> = draft.chars().collect();
-                let scroll = self.gain_input.scroll_offset();
-                let shown = chars.len().min(scroll + GAIN_COLS);
-                // The visible block's columns, measured from the
-                // block's centred left edge — the anchor the static
-                // readout draws its string around.
-                let half = (shown - scroll) as f32 * GAIN_CHAR_W / 2.0;
-                let col_x = |col: usize| gx - half + (col - scroll) as f32 * GAIN_CHAR_W;
-                if let Some((start, end)) = self.gain_input.selection_range() {
-                    let a = start.max(scroll);
-                    let b = end.min(scroll + GAIN_COLS).min(chars.len());
-                    if a < b {
-                        let x0 = col_x(a);
-                        let x1 = col_x(b);
-                        ctx.rectangle(
-                            (x0 + x1) / 2.0,
+                banded(ctx, band, |ctx| {
+                    let left = gx - GAIN_HALF_W;
+                    let bottom = gy - GAIN_HALF_H;
+                    let right = gx + GAIN_HALF_W;
+                    let top = gy + GAIN_HALF_H;
+                    let accent = style::GREEN;
+                    let committed = self.gain_input.process_keys(ctx, dt);
+                    self.gain_input
+                        .process_mouse(mouse, down, [left, bottom, right, top]);
+                    let draft = self.gain_input.buffer().to_string();
+                    let chars: Vec<char> = draft.chars().collect();
+                    let scroll = self.gain_input.scroll_offset();
+                    let shown = chars.len().min(scroll + GAIN_COLS);
+                    // The visible block's columns, measured from the
+                    // block's centred left edge — the anchor the static
+                    // readout draws its string around.
+                    let half = (shown - scroll) as f32 * GAIN_CHAR_W / 2.0;
+                    let col_x = |col: usize| gx - half + (col - scroll) as f32 * GAIN_CHAR_W;
+                    if let Some((start, end)) = self.gain_input.selection_range() {
+                        let a = start.max(scroll);
+                        let b = end.min(scroll + GAIN_COLS).min(chars.len());
+                        if a < b {
+                            let x0 = col_x(a);
+                            let x1 = col_x(b);
+                            ctx.rectangle(
+                                (x0 + x1) / 2.0,
+                                gy,
+                                (x1 - x0) / 2.0,
+                                GAIN_HALF_H,
+                                Color { a: 0.30, ..accent },
+                                0.35,
+                            );
+                        }
+                    }
+                    if shown > scroll {
+                        let visible: String = chars[scroll..shown].iter().collect();
+                        ctx.text(
+                            gx,
                             gy,
-                            (x1 - x0) / 2.0,
-                            GAIN_HALF_H,
-                            Color { a: 0.30, ..accent },
+                            &self.font,
+                            visible,
+                            GAIN_TEXT,
+                            500.0,
+                            style::TEXT,
                             0.35,
                         );
                     }
-                }
-                if shown > scroll {
-                    let visible: String = chars[scroll..shown].iter().collect();
-                    ctx.text(
-                        gx,
-                        gy,
-                        &self.font,
-                        visible,
-                        GAIN_TEXT,
-                        500.0,
-                        style::TEXT,
-                        0.35,
-                    );
-                }
-                if self.gain_input.focused() {
-                    if self.gain_input.blink_on() {
-                        let cx = col_x(self.gain_input.cursor_column());
-                        ctx.line(cx, bottom + 5.0, cx, top - 5.0, accent, 1.5, 0.35);
-                    }
-                    for [x0, y0, x1, y1] in [
-                        [left, bottom, right, bottom],
-                        [left, top, right, top],
-                        [left, bottom, left, top],
-                        [right, bottom, right, top],
-                    ] {
-                        ctx.line(x0, y0, x1, y1, accent, 2.0, 0.35);
-                    }
-                }
-                if committed {
-                    // Enter answers the editor: a number is written
-                    // back and the field closes; a draft that is not
-                    // one keeps the field open and says what it
-                    // wanted.
-                    match parse_gain(&draft) {
-                        Some(db) => {
-                            self.set_trim(rack, id, side, db);
-                            self.gain_edit = None;
-                            self.gain_input.set_focus(false);
+                    if self.gain_input.focused() {
+                        if self.gain_input.blink_on() {
+                            let cx = col_x(self.gain_input.cursor_column());
+                            ctx.line(cx, bottom + 5.0, cx, top - 5.0, accent, 1.5, 0.35);
                         }
-                        None => rack.message = "Type a dB number".to_string(),
+                        for [x0, y0, x1, y1] in [
+                            [left, bottom, right, bottom],
+                            [left, top, right, top],
+                            [left, bottom, left, top],
+                            [right, bottom, right, top],
+                        ] {
+                            ctx.line(x0, y0, x1, y1, accent, 2.0, 0.35);
+                        }
                     }
-                }
+                    if committed {
+                        // Enter answers the editor: a number is written
+                        // back and the field closes; a draft that is not
+                        // one keeps the field open and says what it
+                        // wanted.
+                        match parse_gain(&draft) {
+                            Some(db) => {
+                                self.set_trim(rack, id, side, db);
+                                self.gain_edit = None;
+                                self.gain_input.set_focus(false);
+                            }
+                            None => rack.message = "Type a dB number".to_string(),
+                        }
+                    }
+                });
             }
         }
         // Everything the corner needed is drawn; the rest of this
@@ -3720,82 +3890,88 @@ impl RackUi {
         // splits it.
         let lane_half = if lanes > 1 { 1.2 } else { 3.0 };
         let bg_half = if lanes > 1 { 2.75 } else { 3.0 };
-        ctx.rectangle(
-            track[0],
-            track[1],
-            bg_half,
-            56.0,
-            if clip {
-                if hovered {
-                    style::CLIP_TRACK_HOVER
-                } else {
-                    style::CLIP_TRACK
-                }
-            } else if hovered {
-                style::PLOT_HOVER
-            } else {
-                style::PLOT
-            },
-            0.3,
-        );
-        let lane_x = |lane: usize| track[0] + lane_offset(lane, lanes);
-        for (lane, &(lane_level, _, lane_clip)) in lane_readings.iter().enumerate().take(lanes) {
-            let t = ((lane_level.max(-48.0) + 48.0) / 48.0).clamp(0.0, 1.0);
-            if t > 0.0 {
-                ctx.rectangle(
-                    lane_x(lane),
-                    track[1] - 56.0 + 56.0 * t,
-                    lane_half,
-                    56.0 * t,
-                    if lane_clip {
-                        nice_common::knob::RED
-                    } else {
-                        LEVEL
-                    },
-                    0.3,
-                );
-            }
-        }
-        // Gray marks every 6 dB: the meter's own scale runs −48 to
-        // 0 over the 112 px track, so a mark lands every 14 px.
-        for step in 1..8 {
+        // The meter's column answers the band: the bar is cut where the
+        // glass cuts it, and every mark, lane and line on it stands only
+        // where it itself still fits. A meter scrolled wholly past the
+        // edge is simply not there.
+        if let Some((by, bhalf)) = band.rect(track[1], 56.0) {
             ctx.rectangle(
                 track[0],
-                track[1] - 56.0 + 14.0 * step as f32,
+                by,
                 bg_half,
-                0.5,
-                if clip { style::TICK_CLIP } else { style::WIRE },
-                0.3,
-            );
-        }
-        for (lane, &(_, lane_peak, lane_clip)) in lane_readings.iter().enumerate().take(lanes) {
-            let p = ((lane_peak.max(-48.0) + 48.0) / 48.0).clamp(0.0, 1.0);
-            // Dimmed to slate so the white gain line stays the one
-            // bright mark on the track. A stereo meter puts one peak
-            // line on each lane; the trim rides the wire, so its white
-            // line below spans both.
-            ctx.rectangle(
-                lane_x(lane),
-                track[1] - 56.0 + 112.0 * p,
-                if lanes > 1 { 1.45 } else { 4.5 },
-                1.0,
-                if lane_clip {
-                    nice_common::knob::RED
+                bhalf,
+                if clip {
+                    if hovered {
+                        style::CLIP_TRACK_HOVER
+                    } else {
+                        style::CLIP_TRACK
+                    }
+                } else if hovered {
+                    style::PLOT_HOVER
                 } else {
-                    style::PEAK_HOLD
+                    style::PLOT
                 },
                 0.3,
             );
-        }
-        if !paused {
-            ctx.rectangle(
-                track[0],
-                gain_line_y(gain_db, track[1]),
-                4.5,
-                0.5,
-                style::TRIM_LINE,
-                0.3,
-            );
+            let lane_x = |lane: usize| track[0] + lane_offset(lane, lanes);
+            for (lane, &(lane_level, _, lane_clip)) in lane_readings.iter().enumerate().take(lanes)
+            {
+                let t = ((lane_level.max(-48.0) + 48.0) / 48.0).clamp(0.0, 1.0);
+                if t > 0.0
+                    && let Some((ly, lhalf)) = band.rect(track[1] - 56.0 + 56.0 * t, 56.0 * t)
+                {
+                    ctx.rectangle(
+                        lane_x(lane),
+                        ly,
+                        lane_half,
+                        lhalf,
+                        if lane_clip {
+                            nice_common::knob::RED
+                        } else {
+                            LEVEL
+                        },
+                        0.3,
+                    );
+                }
+            }
+            // Gray marks every 6 dB: the meter's own scale runs −48 to
+            // 0 over the 112 px track, so a mark lands every 14 px.
+            for step in 1..8 {
+                if let Some((my, mhalf)) = band.rect(track[1] - 56.0 + 14.0 * step as f32, 0.5) {
+                    ctx.rectangle(
+                        track[0],
+                        my,
+                        bg_half,
+                        mhalf,
+                        if clip { style::TICK_CLIP } else { style::WIRE },
+                        0.3,
+                    );
+                }
+            }
+            for (lane, &(_, lane_peak, lane_clip)) in lane_readings.iter().enumerate().take(lanes) {
+                let p = ((lane_peak.max(-48.0) + 48.0) / 48.0).clamp(0.0, 1.0);
+                // Dimmed to slate so the white gain line stays the one
+                // bright mark on the track. A stereo meter puts one peak
+                // line on each lane; the trim rides the wire, so its white
+                // line below spans both.
+                if let Some((py, phalf)) = band.rect(track[1] - 56.0 + 112.0 * p, 1.0) {
+                    ctx.rectangle(
+                        lane_x(lane),
+                        py,
+                        if lanes > 1 { 1.45 } else { 4.5 },
+                        phalf,
+                        if lane_clip {
+                            nice_common::knob::RED
+                        } else {
+                            style::PEAK_HOLD
+                        },
+                        0.3,
+                    );
+                }
+            }
+            if !paused && let Some((ty, thalf)) = band.rect(gain_line_y(gain_db, track[1]), 0.5) {
+                ctx.rectangle(track[0], ty, 4.5, thalf, style::TRIM_LINE, 0.3);
+            }
         }
     }
 }
@@ -5088,42 +5264,52 @@ impl RackUi {
             && self.choosing.is_none()
             && hit(mouse, input.x, layout.flow, CARD_WIDTH / 2.0, TRACK_HALF);
         if in_visible {
-            ctx.rectangle(
-                input.x,
-                layout.flow,
-                CARD_WIDTH / 2.0,
-                56.0,
-                if in_hover {
-                    style::CARD_HOVER
-                } else {
-                    style::CARD
-                },
-                0.2,
-            );
-            ctx.text(
-                input.x,
-                layout.flow + NAME_TEXT_Y,
-                &self.font,
-                "IN",
-                18.0,
-                650.0,
-                style::GREEN,
-                0.2,
-            );
-            ctx.text(
-                input.x,
-                layout_text_y(layout.flow),
-                &self.font,
-                format!(
-                    "{} · {} ch",
-                    rate_text(route.input_rate),
-                    route.input.count()
-                ),
-                12.0,
-                500.0,
-                style::MUTED,
-                0.21,
-            );
+            if let Some((fy, fhalf)) = layout.band.rect(layout.flow, 56.0) {
+                ctx.rectangle(
+                    input.x,
+                    fy,
+                    CARD_WIDTH / 2.0,
+                    fhalf,
+                    if in_hover {
+                        style::CARD_HOVER
+                    } else {
+                        style::CARD
+                    },
+                    0.2,
+                );
+            }
+            if layout.band.sees(layout.flow + NAME_TEXT_Y, 12.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        input.x,
+                        layout.flow + NAME_TEXT_Y,
+                        &self.font,
+                        "IN",
+                        18.0,
+                        650.0,
+                        style::GREEN,
+                        0.2,
+                    );
+                });
+            }
+            if layout.band.sees(layout_text_y(layout.flow), 8.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        input.x,
+                        layout_text_y(layout.flow),
+                        &self.font,
+                        format!(
+                            "{} · {} ch",
+                            rate_text(route.input_rate),
+                            route.input.count()
+                        ),
+                        12.0,
+                        500.0,
+                        style::MUTED,
+                        0.21,
+                    );
+                });
+            }
         }
         // The trim corner at the card's right edge keeps its own clicks,
         // exactly like the `OUT` card's: without this veto, opening the
@@ -5194,33 +5380,40 @@ impl RackUi {
                 wire,
                 route.input.count().clamp(1, 2),
                 &[],
+                layout.band,
             );
-            ctx.rectangle(
-                in_stub,
-                layout.flow,
-                STUB_HALF,
-                STUB_TALL,
-                stub_color(self.wire_meters.get(&input_key), gate, wire),
-                0.25,
-            );
+            if let Some((sy, shalf)) = layout.band.rect(layout.flow, STUB_TALL) {
+                ctx.rectangle(
+                    in_stub,
+                    sy,
+                    STUB_HALF,
+                    shalf,
+                    stub_color(self.wire_meters.get(&input_key), gate, wire),
+                    0.25,
+                );
+            }
             // The head of the render chain: nothing has arrived, and the
             // amber is the rack's own canvas pass — the cost every frame
             // carries before the first plugin paints, counted here once
             // and carried green by every bar downstream. Hovering opens
             // the same render line the rest of the chain wears.
-            if let Some(meter) = self.timing_meters.get(&INPUT_JACK) {
-                meter.draw(
-                    ctx,
-                    &self.font,
-                    [input.x, layout.flow],
-                    CARD_WIDTH,
-                    in_timing_hover
-                        && self.drag.is_none()
-                        && self.choosing.is_none()
-                        && self.overlay.is_none()
-                        && self.gain_edit.is_none(),
-                    self.ui_load.frame_ms(),
-                );
+            if layout.band.sees(layout.flow - 58.0, 9.0)
+                && let Some(meter) = self.timing_meters.get(&INPUT_JACK)
+            {
+                banded(ctx, layout.band, |ctx| {
+                    meter.draw(
+                        ctx,
+                        &self.font,
+                        [input.x, layout.flow],
+                        CARD_WIDTH,
+                        in_timing_hover
+                            && self.drag.is_none()
+                            && self.choosing.is_none()
+                            && self.overlay.is_none()
+                            && self.gain_edit.is_none(),
+                        self.ui_load.frame_ms(),
+                    );
+                });
             }
         }
         // The wire arrives from the rack's `IN` card's own stub. The run
@@ -5249,7 +5442,6 @@ impl RackUi {
                         && pause_target.is_none()
                         && bypass_target.is_none(),
                     clicked,
-                    on_mark,
                     gate,
                 },
                 &marks,
@@ -5273,7 +5465,6 @@ impl RackUi {
                 column.split - if groups[0].len() > 1 { RING_CLEAR } else { 0.0 }
             });
             let input_wire_toggled = broke
-                && !on_mark
                 && bypass_target.is_none()
                 && pause_target.is_none()
                 && wire_hit(mouse, in_stub, input_end, layout.flow, in_stub);
@@ -5344,7 +5535,7 @@ impl RackUi {
                     &marks,
                     &self.mark_offsets,
                 ) {
-                    wire_segment(ctx, from, to, layout.flow, wire, lanes, &gaps);
+                    wire_segment(ctx, from, to, layout.flow, wire, lanes, &gaps, layout.band);
                 }
                 if shared {
                     // The risers, branch by branch: each one drops from the
@@ -5355,7 +5546,7 @@ impl RackUi {
                     // riser, not two — its second conductor stays at the
                     // split column, because the join happens at that
                     // column's mixer and nowhere on the way down.
-                    let row = |y: f32| y.max(layout.bottom).min(layout.top);
+                    let row = |y: f32| y.max(layout.band.floor).min(layout.band.ceil);
                     for (branch, lane) in stage.iter().zip(group) {
                         // Every lane hands to its own rings: a lane that opens
                         // or closes mid-stage drops and climbs at the boundary
@@ -5376,6 +5567,7 @@ impl RackUi {
                                     row(head.y),
                                     wire,
                                     self.wire_lanes(rack, head.id.0, false),
+                                    layout.band,
                                 );
                             }
                             let climb = row(tail.y) - layout.flow;
@@ -5387,6 +5579,7 @@ impl RackUi {
                                     layout.flow + climb.signum() * RING_CLEAR,
                                     wire,
                                     self.wire_lanes(rack, tail.id.0, true),
+                                    layout.band,
                                 );
                             }
                         }
@@ -5434,11 +5627,11 @@ impl RackUi {
                                 .fold(24.0, f32::min);
                             let path = bypass_path(slot.x, slot.y, (gap / 2.0).min(12.0));
                             for segment in path.windows(2) {
-                                ctx.line(
-                                    segment[0][0],
-                                    segment[0][1],
-                                    segment[1][0],
-                                    segment[1][1],
+                                banded_line(
+                                    ctx,
+                                    layout.band,
+                                    segment[0],
+                                    segment[1],
                                     nice_common::knob::AMBER,
                                     2.0,
                                     0.18,
@@ -5463,12 +5656,20 @@ impl RackUi {
                             if broke
                             && bypass_target.is_none()
                             && pause_target.is_none()
-                            // A circle standing on the wire is not a wire to
-                            // break: it is the mark of a conversion, and it
-                            // never sits over a stub box, so nothing else
-                            // loses its click to it.
-                            && !on_mark
-                            && !rack.bypassed(slot.id.0)
+                            // A conversion circle standing on a wire is a
+                            // left-hand handle only: the right button reads
+                            // the cable beneath it, because the circle is
+                            // drawn on the wire and not instead of it.
+                            // A bypassed card's cables are still its cables.
+                            // The dry route around the card is the engine's
+                            // answer to a bypass, not the operator's to the
+                            // wire: a break made here is held, stays silent
+                            // while the bypass lasts, and takes effect the
+                            // moment the card returns — which is exactly what
+                            // the structured canvas has always done, and what
+                            // the right hand's one job promises everywhere
+                            // else. The stub itself belongs to bypass as
+                            // before: `bypass_target` above outranks this.
                             && wire_hit(mouse, from, to, slot.y, bx)
                             {
                                 // The wire as a whole is the target, not just its box:
@@ -5524,7 +5725,16 @@ impl RackUi {
                             for (from, to, width) in
                                 width_runs(inner, outer, lanes, slot.y, &marks, &self.mark_offsets)
                             {
-                                wire_segment(ctx, from, to, slot.y, wire, width, &gaps);
+                                wire_segment(
+                                    ctx,
+                                    from,
+                                    to,
+                                    slot.y,
+                                    wire,
+                                    width,
+                                    &gaps,
+                                    layout.band,
+                                );
                             }
                             // The stub box is the whole of a minimised meter's
                             // face, so it carries everything the rack knows about
@@ -5534,7 +5744,9 @@ impl RackUi {
                             // over the gate, and the plain wire colour while nothing is
                             // passing.
                             let stub_color = stub_color(self.wire_meters.get(&key), gate, wire);
-                            ctx.rectangle(bx, slot.y, STUB_HALF, STUB_TALL, stub_color, 0.25);
+                            if let Some((sy, shalf)) = layout.band.rect(slot.y, STUB_TALL) {
+                                ctx.rectangle(bx, sy, STUB_HALF, shalf, stub_color, 0.25);
+                            }
                         }
                     }
                 }
@@ -5572,11 +5784,9 @@ impl RackUi {
             if broke
             && bypass_target.is_none()
             && pause_target.is_none()
-            // As with a card's own wires: a circle parked on the master wire
-            // is a mark, not a link to break. Only the card's face and the
-            // card's stub can mute the output from here, and a circle is kept
-            // clear of both.
-            && !on_mark
+            // As with a card's own wires: a circle on the master wire is
+            // a mark the left hand can slide, and the right button cuts
+            // the wire it stands on like any other.
             && ((out_visible && out_hover) || wire_hit(mouse, mfrom, mto, layout.flow, out_stub))
             {
                 self.toggle_wire(rack, MASTER_WIRE_KEY, false);
@@ -5595,7 +5805,7 @@ impl RackUi {
                 &marks,
                 &self.mark_offsets,
             ) {
-                wire_segment(ctx, from, to, layout.flow, wire, lanes, &gaps);
+                wire_segment(ctx, from, to, layout.flow, wire, lanes, &gaps, layout.band);
             }
         }
         // The conversions themselves, drawn last among the wires so a circle
@@ -5613,20 +5823,40 @@ impl RackUi {
             } else {
                 wire
             };
-            ctx.circle(x, y, MARK_RADIUS, color, 0.15);
-            ctx.circle(x, y, MARK_RADIUS - 2.0, style::BACKDROP, 0.16);
-            // The pins start just inside the ring and run past it, onto the
-            // wire they count, so a pin and the lane it belongs to meet.
-            for (pins, ahead) in [(mark.inputs, -mark.forward), (mark.outputs, mark.forward)] {
-                let (root, tip) = (4.0 * ahead, (MARK_RADIUS + 2.0) * ahead);
-                for lane in 0..pins.clamp(1, 2) {
-                    let offset = lane_offset(lane, pins);
-                    if mark.vertical {
-                        ctx.line(x + offset, y + root, x + offset, y + tip, color, 1.8, 0.22);
-                    } else {
-                        ctx.line(x + root, y + offset, x + tip, y + offset, color, 1.8, 0.22);
+            if layout.band.sees(y, MARK_RADIUS + 2.0) {
+                banded(ctx, layout.band, |ctx| {
+                    // The disc cannot be answered to the band as a box can,
+                    // so it takes the glass' own shear: the canvas clip cuts
+                    // its pixels at the band's edge, and only a disc the band
+                    // hides wholly leaves the frame - `sees` keeps the click
+                    // and the drawing saying the same thing.
+                    ctx.circle(x, y, MARK_RADIUS, color, 0.15);
+                    ctx.circle(x, y, MARK_RADIUS - 2.0, style::BACKDROP, 0.16);
+                    // The pins start just inside the ring and run past it, onto the
+                    // wire they count, so a pin and the lane it belongs to meet.
+                    for (pins, ahead) in
+                        [(mark.inputs, -mark.forward), (mark.outputs, mark.forward)]
+                    {
+                        let (root, tip) = (4.0 * ahead, (MARK_RADIUS + 2.0) * ahead);
+                        for lane in 0..pins.clamp(1, 2) {
+                            let offset = lane_offset(lane, pins);
+                            if mark.vertical {
+                                if let Some((lo, hi)) = layout.band.span(y + root, y + tip) {
+                                    ctx.line(x + offset, lo, x + offset, hi, color, 1.8, 0.22);
+                                }
+                            } else if let Some((cy, chalf)) = layout.band.rect(y + offset, 0.9) {
+                                ctx.rectangle(
+                                    x + (root + tip) / 2.0,
+                                    cy,
+                                    (tip - root).abs() / 2.0,
+                                    chalf,
+                                    color,
+                                    0.22,
+                                );
+                            }
+                        }
                     }
-                }
+                });
             }
         }
         // The `OUT` card's face is also its way into the device page: a
@@ -5656,71 +5886,85 @@ impl RackUi {
         // off it or deleted from it — the face is where the trim corner
         // lives and where a right-click finds the mute switch.
         if out_visible {
-            ctx.rectangle(
-                out.x,
-                layout.flow,
-                CARD_WIDTH / 2.0,
-                56.0,
-                if out_hover {
-                    style::CARD_HOVER
-                } else {
-                    style::CARD
-                },
-                0.2,
-            );
-            ctx.text(
-                out.x,
-                layout.flow + NAME_TEXT_Y,
-                &self.font,
-                "OUT",
-                18.0,
-                650.0,
-                style::GREEN,
-                0.2,
-            );
-            ctx.text(
-                out.x,
-                layout_text_y(layout.flow),
-                &self.font,
-                match self
-                    .timing_meters
-                    .get(&NodeId(MASTER_WIRE_KEY))
-                    .and_then(TimingMeter::reading)
-                {
-                    Some(total) => format!(
-                        "{} · {} ch · {:.1}%",
-                        rate_text(route.output_rate),
-                        route.output.count(),
-                        total * 100.0
-                    ),
-                    None => format!(
-                        "{} · {} ch",
-                        rate_text(route.output_rate),
-                        route.output.count()
-                    ),
-                },
-                12.0,
-                500.0,
-                style::MUTED,
-                0.21,
-            );
+            if let Some((fy, fhalf)) = layout.band.rect(layout.flow, 56.0) {
+                ctx.rectangle(
+                    out.x,
+                    fy,
+                    CARD_WIDTH / 2.0,
+                    fhalf,
+                    if out_hover {
+                        style::CARD_HOVER
+                    } else {
+                        style::CARD
+                    },
+                    0.2,
+                );
+            }
+            if layout.band.sees(layout.flow + NAME_TEXT_Y, 12.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        out.x,
+                        layout.flow + NAME_TEXT_Y,
+                        &self.font,
+                        "OUT",
+                        18.0,
+                        650.0,
+                        style::GREEN,
+                        0.2,
+                    );
+                });
+            }
+            if layout.band.sees(layout_text_y(layout.flow), 8.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        out.x,
+                        layout_text_y(layout.flow),
+                        &self.font,
+                        match self
+                            .timing_meters
+                            .get(&NodeId(MASTER_WIRE_KEY))
+                            .and_then(TimingMeter::reading)
+                        {
+                            Some(total) => format!(
+                                "{} · {} ch · {:.1}%",
+                                rate_text(route.output_rate),
+                                route.output.count(),
+                                total * 100.0
+                            ),
+                            None => format!(
+                                "{} · {} ch",
+                                rate_text(route.output_rate),
+                                route.output.count()
+                            ),
+                        },
+                        12.0,
+                        500.0,
+                        style::MUTED,
+                        0.21,
+                    );
+                });
+            }
             // The rack's whole audio budget, drawn exactly like a card's
             // own bar: purple is spent before the last card ran, green
             // is that card, and hovering opens the same budget tooltip.
             let out_timing_hover = hit(mouse, out.x, layout.flow - 58.0, CARD_WIDTH / 2.0, 9.0);
-            if let Some(meter) = self.timing_meters.get(&NodeId(MASTER_WIRE_KEY)) {
-                meter.draw(
-                    ctx,
-                    &self.font,
-                    [out.x, layout.flow],
-                    CARD_WIDTH,
-                    out_timing_hover
-                        && self.drag.is_none()
-                        && self.choosing.is_none()
-                        && self.overlay.is_none()
-                        && self.gain_edit.is_none(),
-                    self.ui_load.frame_ms(),
-                );
+            if layout.band.sees(layout.flow - 58.0, 9.0)
+                && let Some(meter) = self.timing_meters.get(&NodeId(MASTER_WIRE_KEY))
+            {
+                banded(ctx, layout.band, |ctx| {
+                    meter.draw(
+                        ctx,
+                        &self.font,
+                        [out.x, layout.flow],
+                        CARD_WIDTH,
+                        out_timing_hover
+                            && self.drag.is_none()
+                            && self.choosing.is_none()
+                            && self.overlay.is_none()
+                            && self.gain_edit.is_none(),
+                        self.ui_load.frame_ms(),
+                    );
+                });
             }
         }
         // The master output's stub, folded and unfolded by a click
@@ -5750,14 +5994,16 @@ impl RackUi {
             meter.open = !meter.open;
             self.acknowledge_clip(rack, MeterPos::Wire(MASTER_WIRE_KEY, false));
         }
-        ctx.rectangle(
-            out_stub,
-            layout.flow,
-            STUB_HALF,
-            STUB_TALL,
-            stub_color(self.wire_meters.get(&master_key), gate, wire),
-            0.25,
-        );
+        if let Some((sy, shalf)) = layout.band.rect(layout.flow, STUB_TALL) {
+            ctx.rectangle(
+                out_stub,
+                sy,
+                STUB_HALF,
+                shalf,
+                stub_color(self.wire_meters.get(&master_key), gate, wire),
+                0.25,
+            );
+        }
         // A press on a corner readout belongs to that readout: it
         // stands inside its card's hover rect, so without this veto the
         // opening click would also grab the card and start a drag. The
@@ -5789,77 +6035,99 @@ impl RackUi {
             let y = slot.y;
             let hover = hit(mouse, x, y, CARD_WIDTH / 2.0, 56.0);
             let paused = rack.paused(card.id.0);
-            ctx.rectangle(
-                x,
-                y,
-                CARD_WIDTH / 2.0,
-                56.0,
-                if paused {
-                    style::CARD_PAUSED
-                } else if self.drag == Some(card.id) {
-                    style::CARD_DRAG
-                } else if hover {
-                    style::CARD_HOVER
-                } else {
-                    style::CARD
-                },
-                0.2,
-            );
-            ctx.text(
-                x,
-                y + NAME_TEXT_Y,
-                &self.font,
-                short(&card.name, 16),
-                18.0,
-                600.0,
-                if paused {
-                    nice_common::knob::MUTED
-                } else {
-                    style::TEXT
-                },
-                0.21,
-            );
-            ctx.text(
-                x,
-                layout_text_y(y),
-                &self.font,
-                if paused {
-                    "PAUSED".into()
-                } else {
-                    format!("{} → {}", card.inputs, card.outputs)
-                },
-                12.0,
-                500.0,
-                style::MUTED,
-                0.21,
-            );
-            let timing_hover = hit(mouse, x, y - 58.0, CARD_WIDTH / 2.0, 9.0);
-            if let Some(meter) = self.timing_meters.get(&card.id) {
-                meter.draw(
-                    ctx,
-                    &self.font,
-                    [x, y],
-                    CARD_WIDTH,
-                    timing_hover
-                        && self.drag.is_none()
-                        && self.choosing.is_none()
-                        && self.overlay.is_none()
-                        && self.gain_edit.is_none(),
-                    frame_ms,
+            // The card answers the band like everything else on the canvas:
+            // a card half off the foot is drawn to its edge and no further,
+            // and the words on it stand or fall by whether their own line
+            // fits the glass.
+            if let Some((fy, fhalf)) = layout.band.rect(y, 56.0) {
+                ctx.rectangle(
+                    x,
+                    fy,
+                    CARD_WIDTH / 2.0,
+                    fhalf,
+                    if paused {
+                        style::CARD_PAUSED
+                    } else if self.drag == Some(card.id) {
+                        style::CARD_DRAG
+                    } else if hover {
+                        style::CARD_HOVER
+                    } else {
+                        style::CARD
+                    },
+                    0.2,
                 );
+            }
+            if layout.band.sees(y + NAME_TEXT_Y, 12.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        x,
+                        y + NAME_TEXT_Y,
+                        &self.font,
+                        short(&card.name, 16),
+                        18.0,
+                        600.0,
+                        if paused {
+                            nice_common::knob::MUTED
+                        } else {
+                            style::TEXT
+                        },
+                        0.21,
+                    );
+                });
+            }
+            if layout.band.sees(layout_text_y(y), 8.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        x,
+                        layout_text_y(y),
+                        &self.font,
+                        if paused {
+                            "PAUSED".into()
+                        } else {
+                            format!("{} → {}", card.inputs, card.outputs)
+                        },
+                        12.0,
+                        500.0,
+                        style::MUTED,
+                        0.21,
+                    );
+                });
+            }
+            let timing_hover = hit(mouse, x, y - 58.0, CARD_WIDTH / 2.0, 9.0);
+            if layout.band.sees(y - 58.0, 9.0)
+                && let Some(meter) = self.timing_meters.get(&card.id)
+            {
+                banded(ctx, layout.band, |ctx| {
+                    meter.draw(
+                        ctx,
+                        &self.font,
+                        [x, y],
+                        CARD_WIDTH,
+                        timing_hover
+                            && self.drag.is_none()
+                            && self.choosing.is_none()
+                            && self.overlay.is_none()
+                            && self.gain_edit.is_none(),
+                        frame_ms,
+                    );
+                });
             }
             let rx = x + CARD_WIDTH / 2.0 - 14.0;
             let ry = y + 42.0;
-            ctx.text(
-                rx,
-                ry,
-                &self.font,
-                "×",
-                18.0,
-                600.0,
-                style::DELETE_INK,
-                0.22,
-            );
+            if layout.band.sees(ry, 12.0) {
+                banded(ctx, layout.band, |ctx| {
+                    ctx.text(
+                        rx,
+                        ry,
+                        &self.font,
+                        "×",
+                        18.0,
+                        600.0,
+                        style::DELETE_INK,
+                        0.22,
+                    );
+                });
+            }
             if !rack.busy() && self.choosing.is_none() && !readout_press {
                 if clicked && hit(mouse, rx, ry, 12.0, 12.0) {
                     remove = Some(card.id);
@@ -6250,6 +6518,7 @@ impl RackUi {
                     [wire_box_x(slot.x, side), slot.y],
                     gain_center(slot.x, slot.y, side),
                     paused,
+                    layout.band,
                 );
             }
         }
@@ -6271,6 +6540,7 @@ impl RackUi {
                 [out_stub, layout.flow],
                 gain_center(out.x, layout.flow, false),
                 false,
+                layout.band,
             );
         }
         // The `IN` card carries its twin for the capture entering the
@@ -6289,6 +6559,7 @@ impl RackUi {
                 [in_stub, layout.flow],
                 gain_center(layout.input.x, layout.flow, true),
                 false,
+                layout.band,
             );
         }
         let fit = (w / 1000.0).clamp(0.45, 1.0);
@@ -7746,6 +8017,7 @@ mod tests {
             bottom: -150.0,
             flow: 0.0,
             max_vertical: 0.0,
+            band: Band::WIDE,
         };
         let runs = wire_runs(&groups, &frame, None, &jacks(Channels::Stereo));
         assert_eq!(runs.len(), 3);

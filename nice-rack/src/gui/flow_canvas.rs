@@ -17,7 +17,6 @@ pub(super) struct PaintInput {
     pub mouse: Option<[f32; 2]>,
     pub broke: bool,
     pub clicked: bool,
-    pub on_mark: bool,
     pub gate: f32,
 }
 pub(super) struct Canvas {
@@ -97,6 +96,10 @@ impl Canvas {
                 bottom,
                 flow: centre,
                 max_vertical,
+                band: Band {
+                    floor: apron_line(bottom, w),
+                    ceil: top,
+                },
             },
             forks: Vec::new(),
             cables: Vec::new(),
@@ -477,6 +480,29 @@ impl Canvas {
             })
             .collect()
     }
+    /// The wire a right-press on empty cable claims: the owner of the
+    /// first cable with a horizontal stretch under the point. Vertical
+    /// risers belong to no wire, and a cable's own metered end owns the
+    /// break made on its run.
+    pub(super) fn break_owner(&self, mouse: Option<[f32; 2]>) -> Option<(NodeId, bool)> {
+        self.cables.iter().find_map(|cable| {
+            self.segments(cable)
+                .iter()
+                .any(|(a, b)| {
+                    (a[1] - b[1]).abs() < 0.5
+                        && b[0] > a[0]
+                        && hit(
+                            mouse,
+                            (a[0] + b[0]) / 2.0,
+                            a[1],
+                            (b[0] - a[0]) / 2.0,
+                            BREAK_HALF,
+                        )
+                })
+                .then(|| Self::owner(cable))
+                .flatten()
+        })
+    }
     pub fn paint(
         &self,
         ui: &mut RackUi,
@@ -489,31 +515,16 @@ impl Canvas {
             mouse,
             broke,
             clicked,
-            on_mark,
             gate,
         } = input;
         let color = style::WIRE;
-        if broke && !on_mark {
-            let owner = self.cables.iter().find_map(|cable| {
-                self.segments(cable)
-                    .iter()
-                    .any(|(a, b)| {
-                        (a[1] - b[1]).abs() < 0.5
-                            && b[0] > a[0]
-                            && hit(
-                                mouse,
-                                (a[0] + b[0]) / 2.0,
-                                a[1],
-                                (b[0] - a[0]) / 2.0,
-                                BREAK_HALF,
-                            )
-                    })
-                    .then(|| Self::owner(cable))
-                    .flatten()
-            });
-            if let Some((id, side)) = owner {
-                ui.toggle_wire(rack, id.0, side);
-            }
+        // The right button reads the cable. A conversion circle standing
+        // on a lane's short lead parks at its middle — exactly where the
+        // finger points — and it is a left-hand handle only: beneath the
+        // ring the cable is the same cable, and it answers the cut like
+        // any other stretch of itself.
+        if broke && let Some((id, side)) = self.break_owner(mouse) {
+            ui.toggle_wire(rack, id.0, side);
         }
         let mut gaps = self.gaps(|id, side| ui.wire_open(&*rack, id, side));
         for slot in &self.frame.slots {
@@ -529,11 +540,11 @@ impl Canvas {
                     y: slot.y,
                 });
                 for segment in bypass_path(slot.x, slot.y, 10.0).windows(2) {
-                    ctx.line(
-                        segment[0][0],
-                        segment[0][1],
-                        segment[1][0],
-                        segment[1][1],
+                    banded_line(
+                        ctx,
+                        self.frame.band,
+                        segment[0],
+                        segment[1],
                         nice_common::knob::AMBER,
                         2.0,
                         0.18,
@@ -547,10 +558,18 @@ impl Canvas {
                     for (from, to, lanes) in
                         width_runs(a[0], b[0], cable.from.lanes, a[1], marks, &ui.mark_offsets)
                     {
-                        wire_segment(ctx, from, to, a[1], color, lanes, &gaps);
+                        wire_segment(ctx, from, to, a[1], color, lanes, &gaps, self.frame.band);
                     }
                 } else {
-                    wire_riser(ctx, a[0], a[1], b[1], color, cable.from.lanes);
+                    wire_riser(
+                        ctx,
+                        a[0],
+                        a[1],
+                        b[1],
+                        color,
+                        cable.from.lanes,
+                        self.frame.band,
+                    );
                 }
             }
         }
@@ -561,7 +580,13 @@ impl Canvas {
             for side in [false, true] {
                 let x = wire_box_x(slot.x, side);
                 let key = (slot.id.0, side);
-                if clicked && ui.choosing.is_none() && hit(mouse, x, slot.y, STUB_HALF, STUB_TALL) {
+                // The stub answers the band like every other shape: cut to
+                // the glass where it crosses, and silent to the click when
+                // no part of it survives to be seen.
+                let Some((sy, shalf)) = self.frame.band.rect(slot.y, STUB_TALL) else {
+                    continue;
+                };
+                if clicked && ui.choosing.is_none() && hit(mouse, x, sy, STUB_HALF, shalf) {
                     let meter = ui
                         .wire_meters
                         .entry(key)
@@ -571,9 +596,9 @@ impl Canvas {
                 }
                 ctx.rectangle(
                     x,
-                    slot.y,
+                    sy,
                     STUB_HALF,
-                    STUB_TALL,
+                    shalf,
                     stub_color(ui.wire_meters.get(&key), gate, color),
                     0.25,
                 );
