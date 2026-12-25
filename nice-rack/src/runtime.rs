@@ -1307,6 +1307,13 @@ pub struct Runtime {
     /// wires unmeasured instead of making the audio side allocate.
     pub wires: Arc<crate::routing::audio::WireLevels>,
     pub timings: Arc<crate::routing::audio::ProcessingTimes>,
+    /// The surgical lens. One ward, attached to every chain built the way
+    /// the wire table is, and aimed by a click: `Ward` keeps its own
+    /// status atomics, so nothing else here carries the mode's state.
+    pub surg: Arc<crate::surg::Ward>,
+    /// The sample rate the running chain was built at — the clock a ward
+    /// must close its periods under. Zero: no chain has been built yet.
+    pub live_rate: f64,
     pub(crate) session: Option<LiveSession>,
     /// The session the chain before this one was built from, held between the
     /// moment it came off the transport and the moment the next chain is ready.
@@ -1556,6 +1563,8 @@ impl Runtime {
             // Two slots per plugin; a few hundred cards is ample headroom.
             wires: Arc::new(crate::routing::audio::WireLevels::new(512)),
             timings: Arc::new(crate::routing::audio::ProcessingTimes::new(256)),
+            surg: Arc::new(crate::surg::Ward::new()),
+            live_rate: 0.0,
             session: None,
             retired: None,
             editor_geometry: settings
@@ -2467,6 +2476,15 @@ impl Runtime {
                 }
                 self.restate_wires(&opening.action.cards);
                 audio.attach_processing_times(self.timings.clone(), rate);
+                // The ward rides every chain the way the wire table does:
+                // a disarmed lens costs the walk a relaxed load per node
+                // per block, and an armed one keeps measuring straight
+                // through rebuilds — except a rebuild at a new rate,
+                // which retires the session, since a period of the wrong
+                // clock is a wrong number that looks right.
+                audio.attach_audition(self.surg.clone());
+                self.surg.rebase(rate);
+                self.live_rate = rate;
                 match line {
                     Line::Rings(endpoints) => {
                         self.worker = Some(spawn_dsp(audio, endpoints, self.levels.clone(), route));
@@ -2731,6 +2749,25 @@ impl Runtime {
             self.bypassed.remove(&id);
         }
         self.wires.set_bypassed(NodeId(id), bypassed);
+    }
+    /// Aim the ward at `card` and start `program`, at the rate the running
+    /// chain was built at. Refused, with a reason the panel can say: the
+    /// lens measures a live chain and no other, and it measures a card the
+    /// rack actually holds.
+    pub fn surg_arm(&self, card: NodeId, program: crate::surg::Program) -> Result<(), String> {
+        if self.live_rate == 0.0 {
+            return Err("the ward measures a running chain: open a transport first".into());
+        }
+        if !self.cards.iter().any(|held| held.id == card) {
+            return Err("that card is not in the rack any more".into());
+        }
+        self.surg.arm(card, program, self.live_rate)
+    }
+    /// Lower the lens. A finished program lowered itself; this is the
+    /// operator's way out of one still reading, and the panel's way of
+    /// letting go of a card that left the rack mid-sweep.
+    pub fn surg_disarm(&self) {
+        self.surg.disarm();
     }
     /// What the rack remembers for one wire, in dB: the trim a resumed rack
     /// opens its meter at, and what gets saved back out. `None` means the rack

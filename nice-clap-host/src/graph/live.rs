@@ -106,6 +106,17 @@ impl LiveAudio {
             rack.attach_wire_levels(levels);
         }
     }
+
+    /// Hand the measurement lens to the prepared graph. The same control-
+    /// thread rule as every other attach: the lens crosses with the plan.
+    pub fn attach_audition(
+        &mut self,
+        audition: std::sync::Arc<dyn nice_rack_engine::audio::Audition>,
+    ) {
+        if let Some(rack) = &mut self.rack {
+            rack.attach_audition(audition);
+        }
+    }
 }
 impl LiveSession {
     pub fn latency_samples(&self) -> usize {

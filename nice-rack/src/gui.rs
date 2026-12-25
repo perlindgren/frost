@@ -260,6 +260,23 @@ pub struct RackUi {
     /// alphabet has nothing to offer here, and the door leaves exactly what
     /// the commit's `parse::<f32>` can read.
     gain_input: frost::TextInput,
+    /// Surg mode: the ward page takes the whole window the way the
+    /// settings page does, so this is the same kind of flag - open is
+    /// drawn early and everything under it returns.
+    surg_page: bool,
+    /// The latch `AIM` sets and a card click spends: while it stands,
+    /// the next card clicked wears the lens instead of opening its
+    /// editor, and the ward's toolbar button keeps its amber for it.
+    surg_aim: bool,
+    /// The measurement program the page's chips arrange. Draft in the
+    /// same sense as the settings page's: it becomes a live session only
+    /// when a run starts, and an armed run keeps the program it started
+    /// with - the page reads the ward's copy, not this one, for what a
+    /// standing table means.
+    surg_draft: crate::surg::Program,
+    /// Escape's own latch, so one held key is one Back, as on the
+    /// settings page.
+    surg_esc: bool,
     size: Option<(u32, u32)>,
     windows: crate::editors::Windows,
     overlay: Option<NodeId>,
@@ -2430,6 +2447,10 @@ pub(crate) fn canvas(
         gain_edit: None,
         gain_click: GainClick::default(),
         gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
+        surg_page: false,
+        surg_aim: false,
+        surg_draft: crate::surg::Program::default(),
+        surg_esc: false,
         size: None,
         windows: Default::default(),
         render_paint: Default::default(),
@@ -4405,6 +4426,13 @@ impl RackUi {
             && !editor_open
             && self.choosing.is_none();
         self.pressed_right = right_down;
+        if self.surg_page {
+            // The ward panel takes the whole window the way the settings
+            // page does: while it reads, the canvas hears nothing, and
+            // the frame returns from here.
+            self.ward_page(rack, ctx, clicked, w, h, mouse);
+            return;
+        }
         if self.settings_page {
             // The page's draft, and its record of what the machine's audio is. A
             // rack that opened devices reads this machine's file, because that file
@@ -4656,7 +4684,13 @@ impl RackUi {
         let title_end =
             -w / 2.0 + 110.0 + ctx.text_width(&self.font, "NICE RACK", 28.0, 650.0) / 2.0;
         let tools_left = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
-        let available = (tools_left - title_end - 24.0).max(0.0);
+        // The ward's toggle stands at the left end of the window tools.
+        // It is a word, not an icon — the icon font keeps its five glyphs
+        // for the arrows and the disk, and SURG is the word the mode is
+        // named by; it wears the ward's amber while a page is open, an
+        // aim is latched, or a session is reading.
+        let surg_x = tools_left - 46.0;
+        let available = (surg_x - 46.0 - title_end).max(0.0);
         let label_width = line.width(ctx, &self.font, 14.0, 600.0).max(1.0);
         let label_scale = (available / label_width).min(1.0);
         let load_x = (title_end + tools_left) / 2.0;
@@ -4758,6 +4792,41 @@ impl RackUi {
             // through the same door the chord uses, where the rack is allowed
             // to stop the audio it has to rebuild.
             self.history_pending.note(direction);
+        }
+        let ward_lit =
+            self.surg_page || self.surg_aim || rack.surg.state() != crate::surg::State::Idle;
+        let surg_hot = self.choosing.is_none() && hit(mouse, surg_x, gy, 26.0, 11.0);
+        ctx.rectangle(
+            surg_x,
+            gy,
+            26.0,
+            11.0,
+            if surg_hot {
+                style::PANEL_HOVER
+            } else {
+                style::PANEL
+            },
+            0.2,
+        );
+        ctx.text(
+            surg_x,
+            gy,
+            &self.font,
+            "SURG",
+            14.0,
+            650.0,
+            if ward_lit { style::AMBER } else { style::LIVE },
+            0.25,
+        );
+        if clicked && surg_hot {
+            self.surg_page = true;
+            self.settings_page = false;
+            self.drag = None;
+            // Like the cog's: the page owns the window, and a dB editor
+            // would have no corner left to draw in.
+            self.gain_edit = None;
+            self.gain_input.set_focus(false);
+            return;
         }
         let cog = hit(mouse, gx, gy, 18.0, 18.0);
         ctx.text(
@@ -5826,6 +5895,12 @@ impl RackUi {
             );
         }
         if let Some(id) = remove {
+            // A card that leaves the rack leaves the lens with it: the
+            // ward holds an id the walk will never ask about again, but
+            // the page would go on naming a card that is gone.
+            if rack.surg.target() == Some(id) {
+                rack.surg_disarm();
+            }
             let cards = rack
                 .cards
                 .iter()
@@ -5854,7 +5929,26 @@ impl RackUi {
             && !self.moved
             && let Some(id) = self.drag.take()
         {
-            if rack
+            if self.surg_aim {
+                // The ward's aim outranks the editor's window: a click
+                // spent aiming the lens is not also a click opening a
+                // plugin. A refused aim (no transport, a card gone) keeps
+                // the latch lit — the next card may still answer — and
+                // says why in the status line.
+                match rack.surg_arm(id, self.surg_draft) {
+                    Ok(()) => {
+                        self.surg_aim = false;
+                        self.surg_page = true;
+                        let name = rack
+                            .cards
+                            .iter()
+                            .find(|card| card.id == id)
+                            .map_or_else(|| "the card".to_string(), |card| card.name.clone());
+                        rack.message = format!("the ward reads {name}");
+                    }
+                    Err(why) => rack.message = why,
+                }
+            } else if rack
                 .session
                 .as_mut()
                 .is_some_and(|s| s.editor_supported(id))
@@ -6500,6 +6594,435 @@ impl RackUi {
         {
             rack_window_input::root_window(&window)
                 .is_some_and(|owner| self.frames.open(rack, id, scale, owner))
+        }
+    }
+}
+
+/// One of the ward page's chips: a word that stands for a program
+/// choice. Chosen chips wear the ward's amber, hot ones the live green,
+/// and a press on the word is the pick — the chip reports it so the page
+/// can move the draft, the same way the settings page's rows answer where
+/// they are drawn.
+#[allow(clippy::too_many_arguments)]
+fn ward_chip(
+    ctx: &mut Context,
+    font: &Arc<[u8]>,
+    mouse: Option<[f32; 2]>,
+    label: &str,
+    x: f32,
+    y: f32,
+    chosen: bool,
+    clicked: bool,
+    size: f32,
+) -> bool {
+    let half = ctx.text_width(font, label, size, 650.0) / 2.0 + 10.0;
+    let hot = hit(mouse, x, y, half, size * 0.8);
+    ctx.rectangle(
+        x,
+        y,
+        half,
+        size * 0.75,
+        if hot {
+            style::PANEL_HOVER
+        } else {
+            style::PANEL
+        },
+        0.4,
+    );
+    ctx.text(
+        x,
+        y,
+        font,
+        label,
+        size,
+        650.0,
+        if chosen {
+            style::AMBER
+        } else if hot {
+            style::LIVE
+        } else {
+            style::MUTED
+        },
+        0.42,
+    );
+    clicked && hot
+}
+
+/// The hertz a column header wears: thousands get the kilo-word, and
+/// nothing wears digits it did not earn.
+fn ward_hz(hz: f64) -> String {
+    if hz >= 1_000.0 {
+        let k = hz / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{:.0}k", k)
+        } else {
+            format!("{:.1}k", k)
+        }
+    } else {
+        format!("{:.0}", hz)
+    }
+}
+
+impl RackUi {
+    /// The ward panel: the program's chips, the live status, and the
+    /// table the audio thread is filling. Drawn the way the settings page
+    /// is — the whole window, its own clicks, Escape as Back — and for the
+    /// same reason: a measurement wants the operator's eye, not a corner.
+    fn ward_page(
+        &mut self,
+        rack: &mut Runtime,
+        ctx: &mut Context,
+        clicked: bool,
+        w: f32,
+        h: f32,
+        mouse: Option<[f32; 2]>,
+    ) {
+        let ward = rack.surg.clone();
+        let fit = (w / 900.0).min(h / 660.0).max(0.45);
+        let size = 15.0 * fit;
+        let lx = -w / 2.0 + 24.0 * fit;
+        let mut y = h / 2.0 - 36.0 * fit;
+        let step = 30.0 * fit;
+        let font = self.font.clone();
+
+        // What the ward stands on, in its own words: the state atom says
+        // what the next block will do, the target says whose card it will
+        // do it to, and the progress says how much of the promise is kept.
+        let state = ward.state();
+        let (done, total) = ward.progress();
+        let aimed = ward.target().map(|id| {
+            rack.cards
+                .iter()
+                .find(|card| card.id == id)
+                .map_or_else(|| "a card gone".to_string(), |card| card.name.clone())
+        });
+
+        // The title says who is under the lens, or that nobody is yet.
+        let title = match &aimed {
+            Some(name) => format!("SURG — {name}"),
+            None if self.surg_aim => "SURG — aiming".to_string(),
+            None => "SURG".to_string(),
+        };
+        ctx.text(0.0, y, &font, title, 24.0 * fit, 700.0, style::TEXT, 0.9);
+        y -= step;
+        let note = if ward.retired() {
+            "the chain rebuilt at a new rate and retired the session — aim again"
+        } else if matches!(
+            state,
+            crate::surg::State::Settling
+                | crate::surg::State::Measuring
+                | crate::surg::State::Clicking
+        ) {
+            "the ward is reading: the tone rides the rack's output until the last step"
+        } else if self.surg_aim {
+            "click a card in the rack: it will wear the lens and the ward will run"
+        } else {
+            "set the program, then aim the lens at a card or run the last one again"
+        };
+        ctx.text(
+            0.0,
+            y,
+            &font,
+            note,
+            13.0 * fit,
+            550.0,
+            if ward.retired() {
+                style::AMBER
+            } else {
+                style::MUTED
+            },
+            0.85,
+        );
+        y -= step * 1.4;
+
+        // The program's chips, in the words the witnesses speak in. Every
+        // chip moves the draft; a running ward keeps the program it was
+        // armed with, and the table below belongs to that one.
+        let d = &mut self.surg_draft;
+        let chip = |label: &str, x: &mut f32, chosen: bool, y: f32, ctx: &mut Context| {
+            let pressed = ward_chip(ctx, &font, mouse, label, *x, y, chosen, clicked, size);
+            let width = ctx.text_width(&font, label, size, 650.0);
+            *x += width + 20.0 * fit;
+            pressed
+        };
+        let row = |label: &str, y: f32, ctx: &mut Context| {
+            let width = ctx.text_width(&font, label, size, 550.0);
+            ctx.text(
+                lx + width / 2.0,
+                y,
+                &font,
+                label,
+                size,
+                550.0,
+                style::TEXT,
+                0.9,
+            );
+        };
+        let label_x = {
+            let width = ctx.text_width(&font, "Ladder", size, 550.0);
+            lx + width + 40.0 * fit
+        };
+        row("Band", y, ctx);
+        let mut cx = label_x;
+        for (lo, hi, label) in [
+            (80.0, 8_000.0, "guitar 80–8k"),
+            (60.0, 12_000.0, "wide 60–12k"),
+            (20.0, 20_000.0, "full 20–20k"),
+        ] {
+            if chip(
+                label,
+                &mut cx,
+                (d.from_hz - lo).abs() < 1.0 && (d.to_hz - hi).abs() < 1.0,
+                y,
+                ctx,
+            ) {
+                d.from_hz = lo;
+                d.to_hz = hi;
+            }
+        }
+        y -= step;
+        row("Stops", y, ctx);
+        let mut cx = label_x;
+        for stops in [6, 12, 18, 24] {
+            if chip(&format!("{stops}"), &mut cx, d.stops == stops, y, ctx) {
+                d.stops = stops;
+            }
+        }
+        y -= step;
+        row("Ladder", y, ctx);
+        let mut cx = label_x;
+        for (from, to, rungs, label) in [
+            (-48.0, -6.0, 3, "−48…−6 ×3"),
+            (-24.0, 0.0, 2, "−24…0 ×2"),
+            (-12.0, -12.0, 1, "one −12"),
+        ] {
+            let chosen =
+                (d.from_db - from).abs() < 0.01 && (d.to_db - to).abs() < 0.01 && d.rungs == rungs;
+            if chip(label, &mut cx, chosen, y, ctx) {
+                d.from_db = from;
+                d.to_db = to;
+                d.rungs = rungs;
+            }
+        }
+        if chip(
+            if d.latency { "click ✓" } else { "click" },
+            &mut cx,
+            d.latency,
+            y,
+            ctx,
+        ) {
+            d.latency = !d.latency;
+        }
+        y -= step * 1.4;
+
+        // The live status: one line the audio thread's atomics answer,
+        // read fresh every frame like every meter on the rack.
+        let status = match state {
+            crate::surg::State::Idle if self.surg_aim => {
+                "the lens is up for the next click".to_string()
+            }
+            crate::surg::State::Idle => "the lens is down".to_string(),
+            crate::surg::State::Settling => format!("settling {done}/{total}"),
+            crate::surg::State::Measuring => format!("measuring {done}/{total}"),
+            crate::surg::State::Clicking => "chasing the click".to_string(),
+            crate::surg::State::Done => format!("read — {total} steps"),
+        };
+        ctx.text(
+            0.0,
+            y,
+            &font,
+            status,
+            16.0 * fit,
+            650.0,
+            if state == crate::surg::State::Done {
+                style::GREEN
+            } else if state == crate::surg::State::Idle {
+                style::MUTED
+            } else {
+                style::AMBER
+            },
+            0.9,
+        );
+        y -= step;
+        if let Some(samples) = ward.latency() {
+            let ms = if rack.live_rate > 0.0 {
+                samples as f64 * 1_000.0 / rack.live_rate
+            } else {
+                0.0
+            };
+            ctx.text(
+                0.0,
+                y,
+                &font,
+                format!("click flight: {samples} samples — {ms:.2} ms"),
+                14.0 * fit,
+                550.0,
+                style::TEXT,
+                0.9,
+            );
+            y -= step;
+        }
+
+        // The table: the ward's own program (not the draft — a draft edit
+        // must not reinterpret a standing table), rung by rung. `·` is a
+        // step not yet read, `—` one whose fundamental never came: the
+        // difference is between patience and a number nobody earned.
+        if let Some(program) = ward.program() {
+            let stops = program.stops.min(crate::surg::MAX_STOPS);
+            let rungs = program.rungs.min(crate::surg::MAX_RUNGS);
+            let cw = (((w - 48.0 * fit) / stops as f32) - 6.0).clamp(26.0 * fit, 68.0 * fit);
+            let csize = size.min(cw / 2.7);
+            let first = cw / 2.0 + 24.0 * fit;
+            let hz = nice_surg::plan::stops(rack.live_rate, program.from_hz, program.to_hz, stops);
+            let column =
+                |i: usize| first + (i as f32 + 0.5) * (cw + 6.0) - stops as f32 * (cw + 6.0) / 2.0;
+            let cell = |label: String, x: f32, cy: f32, color: frost::Color, ctx: &mut Context| {
+                ctx.text(x, cy, &font, label, csize, 550.0, color, 0.9);
+            };
+            let mark = |label: &str, y: f32, ctx: &mut Context| {
+                let width = ctx.text_width(&font, label, size, 550.0);
+                ctx.text(
+                    lx + width / 2.0,
+                    y,
+                    &font,
+                    label,
+                    size,
+                    550.0,
+                    style::MUTED,
+                    0.9,
+                );
+            };
+            mark("dB", y, ctx);
+            for (i, stop) in hz.iter().enumerate().take(stops) {
+                cell(ward_hz(stop.frequency), column(i), y, style::MUTED, ctx);
+            }
+            y -= step * 0.9;
+            for rung in 0..rungs {
+                let level = if program.rungs == 1 {
+                    program.from_db
+                } else {
+                    program.from_db
+                        + (program.to_db - program.from_db) * rung as f64
+                            / (program.rungs - 1) as f64
+                };
+                let word = format!("{level:.0} dB");
+                let width = ctx.text_width(&font, word.as_str(), size, 550.0);
+                ctx.text(
+                    lx + width / 2.0,
+                    y,
+                    &font,
+                    word,
+                    size,
+                    550.0,
+                    style::TEXT,
+                    0.9,
+                );
+                for stop in 0..stops {
+                    let read = match ward.step(rung, stop) {
+                        None => ("·".to_string(), style::EMPTY),
+                        Some(step) if step.gain_db.is_nan() => ("—".to_string(), style::MUTED),
+                        Some(step) => (format!("{:+.1}", step.gain_db), style::TEXT),
+                    };
+                    cell(read.0, column(stop), y, read.1, ctx);
+                }
+                y -= step * 0.9;
+            }
+            y -= step * 0.4;
+            mark("THD", y, ctx);
+            for stop in 0..stops {
+                let read = match ward.step(0, stop) {
+                    None => ("·".to_string(), style::EMPTY),
+                    Some(step) if step.thd.is_nan() => ("—".to_string(), style::MUTED),
+                    Some(step) => (format!("{:.1}%", step.thd * 100.0), style::TEXT),
+                };
+                cell(read.0, column(stop), y, read.1, ctx);
+            }
+            y -= step * 0.9;
+            for rung in 1..rungs {
+                for stop in 0..stops {
+                    let read = match ward.step(rung, stop) {
+                        None => ("·".to_string(), style::EMPTY),
+                        Some(step) if step.thd.is_nan() => ("—".to_string(), style::MUTED),
+                        Some(step) => (format!("{:.1}%", step.thd * 100.0), style::TEXT),
+                    };
+                    cell(read.0, column(stop), y, read.1, ctx);
+                }
+                y -= step * 0.9;
+            }
+        }
+
+        // The four words at the bottom, in the settings page's places:
+        // Back left, the ward's own verbs right.
+        let by = -h / 2.0 + 30.0 * fit;
+        let escape = ctx.key_down(frost::KeyCode::Escape);
+        let escaped = escape && !self.surg_esc;
+        self.surg_esc = escape;
+        let back = hit(mouse, -w / 2.0 + 90.0 * fit, by, 55.0 * fit, 14.0 * fit);
+        let aim = hit(mouse, w / 2.0 - 52.0 * fit, by, 40.0 * fit, 14.0 * fit);
+        let run = hit(mouse, w / 2.0 - 132.0 * fit, by, 36.0 * fit, 14.0 * fit);
+        let stop = hit(mouse, w / 2.0 - 206.0 * fit, by, 34.0 * fit, 14.0 * fit);
+        for (label, x, half, hot) in [
+            ("BACK", -w / 2.0 + 90.0 * fit, 55.0 * fit, back),
+            ("AIM", w / 2.0 - 52.0 * fit, 40.0 * fit, aim),
+            ("RUN", w / 2.0 - 132.0 * fit, 36.0 * fit, run),
+            ("STOP", w / 2.0 - 206.0 * fit, 34.0 * fit, stop),
+        ] {
+            ctx.rectangle(
+                x,
+                by,
+                half,
+                14.0 * fit,
+                if hot {
+                    style::PANEL_HOVER
+                } else {
+                    style::PANEL
+                },
+                0.4,
+            );
+            ctx.text(
+                x,
+                by,
+                &font,
+                label,
+                size,
+                650.0,
+                if hot { style::AMBER } else { style::TEXT },
+                0.42,
+            );
+        }
+        if !(clicked || escaped) {
+            return;
+        }
+        if escaped || back {
+            // Back lowers the lens: a tone left running behind a closed
+            // page is a wrong number no one is watching. The table stays
+            // readable when the page reopens, until the next arm.
+            rack.surg_disarm();
+            rack.surg.acknowledge_retired();
+            self.surg_page = false;
+            self.surg_aim = false;
+        } else if aim {
+            self.surg_aim = true;
+            self.surg_page = false;
+            rack.message = "the ward is aimed at the next card you click".to_string();
+        } else if run {
+            match ward.target() {
+                None => rack.message = "aim the lens at a card first".to_string(),
+                Some(id) => {
+                    let name = rack
+                        .cards
+                        .iter()
+                        .find(|card| card.id == id)
+                        .map_or_else(|| "the card".to_string(), |card| card.name.clone());
+                    match rack.surg_arm(id, self.surg_draft) {
+                        Ok(()) => rack.message = format!("the ward reads {name}"),
+                        Err(why) => rack.message = why,
+                    }
+                }
+            }
+        } else if stop {
+            rack.surg_disarm();
+            rack.message = "the lens is lowered".to_string();
         }
     }
 }

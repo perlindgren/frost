@@ -339,6 +339,9 @@ mod gui;
 mod history;
 mod persistence;
 pub mod runtime;
+/// The ward: surg mode's lens, its plan, and its result table. Public
+/// because `Runtime` lends the ward to the GUI to arm, read and lower.
+pub mod surg;
 pub use gui::run;
 
 fn now_ms() -> u64 {

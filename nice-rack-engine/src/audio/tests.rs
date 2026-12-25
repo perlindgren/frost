@@ -118,6 +118,125 @@ fn quiet(buffer: &[f32]) -> bool {
     buffer.iter().all(|sample| *sample == 0.0)
 }
 
+// The lens. It asks for one card by id, replaces that card's input with
+// a ramp that ends at full scale, and remembers how loud its tap was —
+// just enough honesty for the walk to be caught overwriting a wire it
+// was never given, or ignoring one it was.
+
+struct Lens {
+    target: AtomicU64,
+    feeds: AtomicU64,
+    taps: AtomicU64,
+    loudest_tap: std::sync::Mutex<f32>,
+}
+
+impl Lens {
+    fn watching(id: NodeId) -> Arc<Self> {
+        Arc::new(Self {
+            target: AtomicU64::new(id.0),
+            feeds: AtomicU64::new(0),
+            taps: AtomicU64::new(0),
+            loudest_tap: std::sync::Mutex::new(0.0),
+        })
+    }
+}
+
+impl Audition for Lens {
+    fn watching(&self, id: NodeId) -> bool {
+        self.target.load(Ordering::Relaxed) == id.0
+    }
+    fn feed(&self, input: &mut AudioBuffer, frames: usize) {
+        self.feeds.fetch_add(1, Ordering::Relaxed);
+        for channel in input.channel_slices_mut(frames) {
+            for (frame, sample) in channel.iter_mut().enumerate() {
+                *sample = frame as f32 / frames as f32;
+            }
+        }
+    }
+    fn tap(&self, output: &AudioBuffer, frames: usize) {
+        self.taps.fetch_add(1, Ordering::Relaxed);
+        let mut peak = self.loudest_tap.lock().unwrap();
+        for frame in 0..output.channels() {
+            for sample in output.channel(frame, frames) {
+                *peak = peak.max(sample.abs());
+            }
+        }
+    }
+}
+
+/// The walk lets the lens speak at exactly one card's mouth: that card's
+/// instance hears the ramp (and every card downstream of it does), the
+/// other card never is asked, and the tap heard the instance's own voice.
+#[test]
+fn the_lens_speaks_at_one_mouth_and_no_other() {
+    let (left, right) = tone();
+    let (mut prepared, _levels) = rack(2);
+    let lens = Lens::watching(NodeId(1));
+    prepared.attach_audition(lens.clone());
+    let (out_left, _) = run(&mut prepared, &left, &right);
+    assert_eq!(lens.feeds.load(Ordering::Relaxed), 1, "asked once");
+    assert_eq!(lens.taps.load(Ordering::Relaxed), 1, "tapped once");
+    assert!(
+        *lens.loudest_tap.lock().unwrap() > 0.9,
+        "the tap missed the ramp the lens fed"
+    );
+    // The ramp rode the whole line out: a near-full-scale last frame,
+    // not the tone the wires carried in.
+    assert!(out_left[FRAMES - 1] > 0.9, "the ramp never got out");
+    assert!(
+        out_left
+            .iter()
+            .zip(&left)
+            .all(|(o, i)| (o - i).abs() > 1e-6 || o == &0.0),
+        "the tone slipped past a lens that replaced it"
+    );
+    // A lens nobody watches asks for nothing and changes nothing.
+    let (mut quiet_rack, _) = rack(2);
+    let idle = Lens::watching(NodeId(999));
+    quiet_rack.attach_audition(idle.clone());
+    let (quiet_left, _) = run(&mut quiet_rack, &left, &right);
+    assert_eq!(idle.feeds.load(Ordering::Relaxed), 0);
+    assert_eq!(quiet_left, left, "an idle lens changed the sound");
+}
+
+/// A bypassed or paused card is never watched: the bypass's dry wire and
+/// the pause's silence are the routing, and a lens that measured either
+/// would report the switch, not the effect.
+#[test]
+fn a_lens_never_measures_the_dry_wire_or_a_pause() {
+    let (left, right) = tone();
+    let (mut prepared, levels) = rack(2);
+    let second = NodeId(3);
+    let lens = Lens::watching(second);
+    prepared.attach_audition(lens.clone());
+
+    levels.set_bypassed(second, true);
+    let (out_left, _) = run(&mut prepared, &left, &right);
+    assert_eq!(
+        lens.feeds.load(Ordering::Relaxed),
+        0,
+        "the lens stood at a bypassed card"
+    );
+    assert_eq!(out_left, left, "bypass must still carry the tone dry");
+
+    levels.set_bypassed(second, false);
+    levels.set_paused(second, true);
+    run(&mut prepared, &left, &right);
+    assert_eq!(
+        lens.feeds.load(Ordering::Relaxed),
+        0,
+        "the lens stood at a paused card"
+    );
+
+    levels.set_paused(second, false);
+    run(&mut prepared, &left, &right);
+    assert_eq!(
+        lens.feeds.load(Ordering::Relaxed),
+        1,
+        "a sounding card is watched again"
+    );
+}
+
 /// The same rack, wire by wire, says the same thing with the switch as the
 /// cables say without it: closed passes, open does not.
 #[test]

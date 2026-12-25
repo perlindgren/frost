@@ -32,6 +32,11 @@ serde = { version = "1", features = ["derive"] }
 ron = "=0.12.2"
 
 nice-clap-host = { path = "../nice-clap-host" }
+# The instruments surg mode reads through: tones that know their period,
+# whole-period probes, the plan's stops and ladders, and the click's
+# catcher. std-only, and depended on by nothing else here — the ward is
+# its first user and the fuzz witnesses its next.
+nice-surg = { path = "../nice-surg" }
 # The framework this rack's own body is written against — the same one every plugin
 # this rack can host is written against. `vst3` for the second entry point a host can
 # look up, and `assert_process_allocs` because a rack's `process` hands blocks to

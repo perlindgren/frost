@@ -64,6 +64,33 @@ pub struct ProcessorSlot {
     /// Fixed for this plan; dry bypass preserves the processor's latency.
     pub bypassed: bool,
 }
+
+/// A measurement lens held up to one live instance. The engine owns no
+/// arithmetic: it asks each Plugin node, once per block, whether the lens
+/// is watching it, lets the lens replace the summed input immediately
+/// before the instance is called, and lets it tap the true output
+/// immediately after — ahead of the wire's output trim, so the reading is
+/// the instance's own, and behind the input trim and the cable break, so
+/// the lens speaks over whatever the wire was carrying. A bypassed or
+/// paused instance is never watched: a bypass hands the downstream a dry
+/// wire and a pause hands it silence, and a lens that measured either
+/// would be reporting the routing, not the effect.
+///
+/// All synchronization belongs to the implementor — the methods take
+/// `&self` so the walker can share the lens while it still owns the node
+/// buffers, and the engine promises only to call from the audio thread.
+pub trait Audition: Send + Sync {
+    /// Whether the lens stands at this node's mouth for this block. The
+    /// engine asks every Plugin node, every block, idle included, so an
+    /// implementation's `false` must be the cheapest answer it knows.
+    fn watching(&self, id: NodeId) -> bool;
+    /// Immediately before the instance is called, with the summed input:
+    /// the lens overwrites it with the signal it wants measured.
+    fn feed(&self, input: &mut AudioBuffer, frames: usize);
+    /// Immediately after the instance wrote its output, before the output
+    /// trim: the lens taps the instance's own voice.
+    fn tap(&self, output: &AudioBuffer, frames: usize);
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessError {
     InvalidBlockSize,
@@ -646,6 +673,9 @@ pub struct PreparedRack {
     /// control thread attaches one, so an unobserved plan pays nothing.
     wires: Arc<WireLevels>,
     timings: Option<(Arc<ProcessingTimes>, f64)>,
+    /// The measurement lens, if a control thread attached one. Asked once
+    /// per Plugin node per block; the answer no costs an atomic read.
+    audition: Option<Arc<dyn Audition>>,
 }
 impl PreparedRack {
     pub fn prepare(
@@ -777,6 +807,7 @@ impl PreparedRack {
                 .unwrap_or(0),
             wires: Arc::new(WireLevels::default()),
             timings: None,
+            audition: None,
         })
     }
     /// The output buses of this plan in external buffer-group order: each
@@ -878,6 +909,12 @@ impl PreparedRack {
         }
         self.timings = Some((times, sample_rate));
     }
+    /// Attach the measurement lens before transferring this plan to its
+    /// worker. Like every attach, a control-thread step: the lens crosses
+    /// with the plan, and the walk asks it in place each block.
+    pub fn attach_audition(&mut self, audition: Arc<dyn Audition>) {
+        self.audition = Some(audition);
+    }
     pub fn latency_samples(&self) -> usize {
         self.latency
     }
@@ -911,6 +948,7 @@ impl PreparedRack {
             return Err(ProcessError::InvalidBuffers);
         }
         let wires = &self.wires;
+        let audition = self.audition.as_deref();
         let started = self.timings.as_ref().map(|_| Instant::now());
         let deadline = self
             .timings
@@ -991,18 +1029,31 @@ impl PreparedRack {
                     let processor = node.processor.as_mut().unwrap();
                     // Bypass changes routing, not time: keep the effect's
                     // history current with actual input. Only Pause suspends DSP.
+                    // The lens stands at a sounding instance only: the
+                    // bypassed arm hands the downstream a dry wire and the
+                    // paused arm silence, and a lens that measured either
+                    // would be reporting the routing, not the effect.
+                    let lens = (!bypassed && !paused)
+                        .then(|| audition.filter(|a| a.watching(node.id)))
+                        .flatten();
                     if !paused {
+                        if let Some(lens) = lens {
+                            lens.feed(&mut node.input, frames);
+                        }
                         processor
                             .processor
                             .process(&node.input, &mut node.output, frames)
                             .map_err(|_| ProcessError::NodeFailed(node.id))?;
+                        if let Some(lens) = lens {
+                            lens.tap(&node.output, frames);
+                        }
                     }
                     if bypassed {
                         // Overwrite every wet sample with latency-matched dry
                         // audio, including when Pause is independently enabled.
                         node.bypass.dry(&node.input, &mut node.output, frames);
                     }
-                    if let Some(trim) = wire_out.filter(|_| !bypassed && !paused) {
+                    if let Some(trim) = wire_out.filter(|_| !paused) {
                         apply_gain(&mut node.output, frames, wires.gain(trim));
                     }
                     let departure = wire_out.is_some().then(|| {
