@@ -185,7 +185,11 @@ impl Dial {
             Dial::DrumSwell => "LENGTH OF SWELL",
             Dial::DrumVolume => "VOLUME",
             Dial::DrumTone => "BASS/TREBLE",
-            Dial::DrumOutput => "OUTPUT",
+            // The foot's word law: the meters are `IN` and `OUT`, and the
+            // trim that stands between them is captioned with the output's
+            // word too - the row speaks those two words and no others,
+            // here and in every panel of the family.
+            Dial::DrumOutput => "OUT",
             Dial::Tempo => "TEMPO",
             Dial::TapGain(_) => "TAP GAIN",
             Dial::TapPosition(_) => "TAP TIMING",
@@ -2295,6 +2299,11 @@ impl Layout {
     /// therefore hangs outside the window, so the row is built from the borders
     /// in and what does not fit comes off the bars, never over the edge.
     ///
+    /// The house word law holds on both feet: `IN` reads from the left border
+    /// and its rail stands after it, `OUT` reads from the right border and its
+    /// rail stands before it. The words live at the edges and nowhere between
+    /// the rails.
+    ///
     /// `dial` is the width to reserve at the row's centre for the drum's output
     /// trim — its sweep and the caption and readout hanging under it — and the
     /// bars shorten for it before they come near it. The tape row passes
@@ -2319,8 +2328,8 @@ impl Layout {
             half,
             in_label: left + in_label / 2.0,
             in_bar: left + in_label + gap + numeral + half,
-            out_bar: right - numeral - half,
-            out_label: right - 2.0 * numeral - 2.0 * half - gap - out_label / 2.0,
+            out_bar: right - out_label - gap - numeral - half,
+            out_label: right - out_label / 2.0,
         }
     }
 }
@@ -2443,7 +2452,7 @@ impl Process for EchoUi {
         let y_title = layout.title_y;
         let y_meter = if drum {
             // The meters ride on the trim's caption line rather than the
-            // knob's: the knob widget hangs `OUTPUT` at radius + 14·fit =
+            // knob's: the knob widget hangs `OUT` at radius + 14·fit =
             // 44·fit under the centre, which stands on the row line, so the
             // bar — and the `IN` and `OUT` labels that ride it — drop by
             // that much to join it.
@@ -3847,7 +3856,7 @@ mod tests {
             let numeral = 15.0 * l.fit;
             // The caller's reservation: the full-size knob's sweep, wider of
             // that and the caption and readout hanging under it, plus the
-            // breathing margin. 30·fit overstates the measured `OUTPUT`
+            // breathing margin. 30·fit overstates the measured `OUT`
             // half-width, so this is the pessimism test.
             let reach = 2.0 * ((30.0 * l.fit * 1.3).max(30.0 * l.fit) + 16.0 * l.fit);
             let plain = l.meter_row(21.0 * l.fit, 30.0 * l.fit, numeral, 0.0);
@@ -4630,8 +4639,8 @@ mod tests {
                     "the two bars cross at {width}"
                 );
                 assert!(
-                    row.in_label < row.in_bar - row.half && row.out_label < row.out_bar,
-                    "a label sits on top of its own bar at {width}"
+                    row.in_label < row.in_bar - row.half && row.out_label > row.out_bar + row.half,
+                    "a word stands between its bar and the centre at {width}"
                 );
             }
         }

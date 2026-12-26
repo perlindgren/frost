@@ -950,7 +950,11 @@ impl Process for PhaseUi {
         // both the drawing and the hit tests below read these numbers, so
         // what you can click is exactly what you can see.
         let y_title = h / 2.0 - 30.0 * fit;
-        let y_meter = h / 2.0 - 92.0 * fit;
+        // The family's foot: the bar twenty-eight of fit above the bottom
+        // edge, the house numerals sixteen under it - the same row every
+        // other panel's meters stand on, and the row the chrome above was
+        // moved off so the foot could hold it alone.
+        let y_meter = -h / 2.0 + 28.0 * fit;
         let y_knob = 6.0 * fit;
         let knob_radius = 24.0 * fit;
         let knob_pitch = ((w - 80.0 * fit) / 5.0).min(132.0 * fit);
@@ -1002,12 +1006,15 @@ impl Process for PhaseUi {
             height: plate_height,
             fit,
         };
-        // The settings cog sits in the empty corner below the OUT knob —
-        // the title row's right end belongs to the mode buttons — and only
-        // where the app owns its audio: a plugin's devices belong to its
-        // host, so there would be nothing behind the door to open.
+        // The settings cog and the history pair ride a chrome line of their
+        // own under the model row, right-aligned under the rows above: the
+        // family hangs its window furniture from the top of the panel, and
+        // the foot stands free for the meters. The cog answers only where
+        // the app owns its audio — a plugin's devices belong to its host,
+        // so there would be nothing behind the door to open.
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
-        let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
+        let y_chrome = y_model - 38.0 * fit;
+        let (cog_x, cog_y) = (w / 2.0 - 24.0 * fit - 16.0, y_chrome);
         // Shared Rack-sized icons; Load/Save inherit these dimensions too.
         let arrows = Pair::toolbar(
             [cog_x - 84.0, cog_y],
@@ -1334,12 +1341,19 @@ impl Process for PhaseUi {
             }
         }
 
-        // Meters, and the modulator between them: input and output use the
-        // shared dB scale; the LFO gets its own bare bar because a phase
-        // angle is not a level anybody would want in dBFS. It swings from
-        // the centre out, the way either shape leaves its midpoint.
-        let meter_half = (w * 0.17).min(165.0 * fit);
-        let meter_x = w / 2.0 - 24.0 * fit - meter_half;
+        // Meters, on that foot and anchored outward: `IN` at the left
+        // border and the input rail after it, `OUT` at the right border and
+        // its rail before it, the channel between the rails the only part
+        // of the row that grows with the window. The LFO keeps its bare
+        // bar in the middle - a phase angle is not a level anybody would
+        // want in dBFS - and swings from the centre out, the way either
+        // shape leaves its midpoint.
+        let lfo_half = (w * 0.10).min(90.0 * fit);
+        let in_word = "IN";
+        let out_word = "OUT";
+        let in_w = self.text_width(ctx, in_word, 13.0 * fit);
+        let out_w = self.text_width(ctx, out_word, 13.0 * fit);
+        let (meter_half, meter_x) = meter_row(w, fit, in_w, out_w, lfo_half);
         self.input_meter.draw(
             ctx,
             &self.font,
@@ -1356,23 +1370,23 @@ impl Process for PhaseUi {
             fit,
             nice_common::meter::OUTGOING,
         );
+        let word_edge = 14.0 * fit;
         self.text(
             ctx,
-            -meter_x,
-            y_meter + 16.0 * fit,
-            "INPUT".into(),
+            -w / 2.0 + word_edge + in_w / 2.0,
+            y_meter,
+            in_word.into(),
             13.0 * fit,
             MUTED,
         );
         self.text(
             ctx,
-            meter_x,
-            y_meter + 16.0 * fit,
-            "OUTPUT".into(),
+            w / 2.0 - word_edge - out_w / 2.0,
+            y_meter,
+            out_word.into(),
             13.0 * fit,
             MUTED,
         );
-        let lfo_half = (w * 0.10).min(90.0 * fit);
         ctx.rectangle(
             0.0,
             y_meter,
@@ -1524,10 +1538,9 @@ impl Process for PhaseUi {
                 1.0,
             );
         }
-        // The arrows, after the cog and last over the corner they share with it,
-        // so that the line of news the app prints along the bottom — which
-        // reaches this far, and is painted under both — cannot come between the
-        // pointer and a step.
+        // The arrows, after the cog and last over the chrome line they share
+        // with it, so that a press meant for a step answers the step first,
+        // with the cog's plate and every row below it drawn under them.
         nice_common::presets::draw_pending(ctx, &self.icon_font, &arrows);
         arrows.draw(ctx, &self.icon_font, &self.history, mouse);
 
@@ -1535,17 +1548,21 @@ impl Process for PhaseUi {
         // a host would otherwise be the player's only channel for.
         #[cfg(feature = "standalone")]
         {
+            // The line of news takes the aisle between the meter row and the
+            // sweep rail: the foot belongs to the meters now and the chrome
+            // has gone up to its line, so the news stands where the sweep's
+            // numbers leave off, and the drops tally at its right end.
             let message: String = self.message.chars().take(75).collect();
+            let y_news = -h / 2.0 + 44.0 * fit;
             if !message.is_empty() {
-                let mx = cog_x - 140.0 * fit;
-                self.text(ctx, mx, -h / 2.0 + 24.0, message, 12.0 * fit, AMBER);
+                self.text(ctx, 0.0, y_news, message, 12.0 * fit, AMBER);
             }
             let drops = self.shared.dropped.load(Ordering::Relaxed);
             if drops > 0 {
                 self.text(
                     ctx,
-                    cog_x,
-                    -h / 2.0 + 6.0,
+                    w / 2.0 - 26.0 * fit,
+                    y_news,
                     format!("DROPS {drops}"),
                     10.0 * fit,
                     MUTED,
@@ -1646,12 +1663,27 @@ fn sweep_range() -> String {
 
 /// baseview's button names to frost's; anything frost has no word for is
 /// simply not a button.
+/// The meter row's law, measured inward from the borders the family's way:
+/// word at the edge, air, rail — each rail anchored at the border it reads
+/// from, so the margins hold whatever the window and every pixel the window
+/// gains stands in the channel between the rails, where the modulator
+/// swings. The rails share one half-width — the family's meter half, the
+/// cap this panel has always set on its bars — and both bow to the centre
+/// bar before crossing it. Returns the shared half and each rail's centre
+/// distance from the middle of the glass.
+fn meter_row(w: f32, fit: f32, in_w: f32, out_w: f32, bar_half: f32) -> (f32, f32) {
+    let (edge, air) = (14.0 * fit, 8.0 * fit);
+    let margin = edge + in_w.max(out_w) + air;
+    let half = (165.0 * fit).min((w / 2.0 - margin - bar_half - air).max(0.0) / 2.0);
+    (half, w / 2.0 - margin - half)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Command, Direction, FEEDBACK_CAPTION, FEEDBACK_POSITIONS, History, Ink, Knob, LAW_CAPTION,
-        Pair, Plate, Rail, SHAPE_CAPTION, Step, dsp, format_hz, format_speed, high_half_of_travel,
-        model_row, stage_plate, stage_readout, sweep_range, title_row,
+        Pair, Plate, SHAPE_CAPTION, Step, dsp, format_hz, format_speed, high_half_of_travel,
+        meter_row, model_row, stage_plate, stage_readout, sweep_range, title_row,
     };
 
     #[test]
@@ -2161,23 +2193,33 @@ mod tests {
 
     /// The pair as the panel places it, so the test argues about the numbers the
     /// drawing uses rather than about a copy of the idea.
-    fn arrows(w: f32, h: f32) -> Pair {
-        Pair::toolbar([w / 2.0 - 26.0 - 84.0, -h / 2.0 + 24.0], Ink::default())
+    fn arrows(w: f32, h: f32) -> (f32, Pair) {
+        let fit = (w / 860.0).clamp(0.45, 1.0);
+        let y_chrome = h / 2.0 - 92.0 * fit;
+        let cog_x = w / 2.0 - 24.0 * fit - 16.0;
+        (
+            cog_x,
+            Pair::toolbar([cog_x - 84.0, y_chrome], Ink::default()),
+        )
     }
 
     #[test]
-    fn the_arrows_stand_in_the_corner_beside_the_cog() {
+    fn the_chrome_line_clears_the_rows_around_it() {
+        // The cog and the pair, placed as `process` places them on the chrome
+        // line under the model row: the boxes answer only themselves, sit
+        // inside the window, and leave both the model plates above and the
+        // knobs below to their own pixels.
         for (w, h) in [
             (crate::MIN_SIZE.width, crate::MIN_SIZE.height),
-            (860.0f32, 560.0),
+            (860.0f32, 440.0),
             (1_600.0, 1_000.0),
         ] {
             let fit = (w / 860.0).clamp(0.45, 1.0);
-            let (cog_x, cog_y) = (w / 2.0 - 26.0, -h / 2.0 + 24.0);
-            let arrows = arrows(w, h);
-            // Clear of the cog's box. The cog answers a pointer anywhere within
-            // sixteen pixels of its centre, and a press meant for an arrow must
-            // not open the audio page — nor the other way round.
+            let (cog_x, arrows) = arrows(w, h);
+            let y_chrome = arrows.at[1];
+            // The cog answers a pointer anywhere within sixteen pixels of
+            // its centre; a press meant for an arrow must not open the
+            // audio page — nor the other way round.
             assert!(
                 arrows.redo()[0] + arrows.touch < cog_x - 16.0,
                 "the redo's box reaches under the cog at {w} x {h}: it ends at {}, \
@@ -2185,39 +2227,78 @@ mod tests {
                 arrows.redo()[0] + arrows.touch,
                 cog_x - 16.0
             );
-            // And clear of everything the bottom row has left: the rail, and the
-            // frequency printed at its right end — centred thirty fits past the
-            // rail's end, and half of eight glyphs of twelve pixels wide, which
-            // is the widest string the rail can be asked to print.
-            let rail = Rail::new(
-                -w / 2.0 + 84.0 * fit,
-                w / 2.0 - 168.0 * fit,
-                -h / 2.0 + (52.0 * fit).max(64.0),
-                7.0 * fit,
-            );
-            let printed = rail.x_left + 2.0 * rail.half + 58.0 * fit;
             assert!(
-                (arrows.at[0] - 2.0 * arrows.pitch - arrows.touch > printed)
-                    || (rail.y - 13.0 * fit > arrows.at[1] + arrows.touch),
-                "the undo's box reaches the rail at {w} x {h}: it begins at {}, the \
-                 rail and its label end at {}",
-                arrows.at[0] - arrows.touch,
-                printed
+                arrows.at[0] + arrows.touch < arrows.redo()[0] - arrows.touch,
+                "the two arrows crowd each other at {w} x {h}"
             );
-            // Inside the window on every side, click box included: a target the
-            // pointer slides off is a target nobody hits.
+            // Above: the model row's plates, whose ink reaches seven and a
+            // half fits under its line. The boxes stop short of it.
+            let y_model = h / 2.0 - 54.0 * fit;
+            assert!(
+                y_chrome + arrows.touch < y_model - 7.0 * fit,
+                "the chrome reaches the model row at {w} x {h}: its ceiling is {}, \
+                 the plates reach {}",
+                y_chrome + arrows.touch,
+                y_model - 7.0 * fit
+            );
+            // Below: the knobs' hit squares, which reach four pixels beyond
+            // the face's radius because that is what `knob::contains` asks.
+            let knobs_top = 6.0 * fit + 24.0 * fit + 4.0;
+            assert!(
+                y_chrome - arrows.touch > knobs_top,
+                "the chrome reaches the knobs at {w} x {h}: its floor is {}, \
+                 the row's top is {}",
+                y_chrome - arrows.touch,
+                knobs_top
+            );
+            // Inside the window on every side, click box included: a target
+            // the pointer slides off is a target nobody hits.
             assert!(
                 arrows.at[0] - arrows.touch > -w / 2.0,
                 "off the left at {w} x {h}"
             );
+            assert!(cog_x + 16.0 < w / 2.0, "off the right at {w} x {h}");
+        }
+    }
+
+    /// The meters' foot, measured: word at the border, air, rail - the rail
+    /// anchored there whatever the window, the channel between the rails the
+    /// only stretch that scales, and the modulator's bar keeping its own
+    /// room at the centre before a rail may crowd it.
+    #[test]
+    fn the_meter_row_anchors_at_the_borders_and_yields_to_the_lfo() {
+        let (in_w, out_w) = (18.0, 26.0);
+        let mut channel = 0.0;
+        for w in [crate::MIN_SIZE.width, 860.0f32, 1_600.0] {
+            let fit = (w / 860.0).clamp(0.45, 1.0);
+            let bar = (w * 0.10).min(90.0 * fit);
+            let (half, meter_x) = meter_row(w, fit, in_w, out_w, bar);
+            let edge = 14.0 * fit;
+            // The rail's outer end keeps word, air and edge off its border.
+            let outer = meter_x + half;
             assert!(
-                arrows.redo()[0] + arrows.touch < w / 2.0,
-                "off the right at {w} x {h}"
+                (w / 2.0 - outer - (edge + out_w + 8.0 * fit)).abs() < 1e-3,
+                "{w}: the output rail drifted off its border"
+            );
+            // The word, printed at its edge, keeps the air between it and
+            // the rail's outer end.
+            assert!(
+                outer <= w / 2.0 - edge - out_w - 7.0 * fit,
+                "{w}: the rail reaches the word's box"
+            );
+            // The channel between the rails is the lfo's, with air, and it
+            // grows with the window - the rails do not.
+            let next = meter_x - half;
+            assert!(
+                next > bar + 7.0 * fit,
+                "{w}: the rail crowds the modulator's bar"
             );
             assert!(
-                cog_y - arrows.touch > -h / 2.0,
-                "off the bottom at {w} x {h}"
+                2.0 * next > channel,
+                "{w}: the channel did not grow with the window"
             );
+            channel = 2.0 * next;
+            assert!(half > 0.0, "{w}: the rails gave up the glass entirely");
         }
     }
 }

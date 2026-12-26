@@ -1732,13 +1732,14 @@ impl Process for DistUi {
         self.shared
             .meters
             .tick(&mut self.input_meter, &mut self.output_meter, now);
-        // The meters ride the two bottom corners by nice-echo's row law:
-        // the family's margin at each edge, `IN` standing where the panel's
-        // first line starts, the bar following its label and the `−48` that
-        // reaches half a numeral past the bar's end, and the right bar
-        // mirrored inward from the other edge. A window too narrow for the
-        // strip it wants takes the difference out of both bars, never over
-        // the edge.
+        // The meters ride the two bottom corners by the house word law:
+        // the family's margin at each edge, `IN` reading from the left
+        // border with the bar — after its `−48`, which reaches half a
+        // numeral past the bar's end — following it, and `OUT` reading
+        // from the right border with its bar mirrored before it. The
+        // words live at the edges and never between the rails. A window
+        // too narrow for the strip it wants takes the difference out of
+        // both bars, never over the edge.
         let (in_label, out_label) = ("IN", "OUT");
         let scale = 12.0 * fit;
         let in_w = self.fit_width(ctx, in_label, 12.0, fit);
@@ -1769,7 +1770,7 @@ impl Process for DistUi {
         );
         self.text(
             ctx,
-            right - 2.0 * numeral - 2.0 * half - gap - out_w / 2.0,
+            right - out_w / 2.0,
             meter_y,
             out_label.into(),
             scale,
@@ -1778,7 +1779,7 @@ impl Process for DistUi {
         self.output_meter.draw_at(
             ctx,
             &self.font,
-            [right - numeral - half, meter_y],
+            [right - out_w - gap - numeral - half, meter_y],
             half,
             fit,
             OUTGOING,
@@ -2562,7 +2563,7 @@ mod tests {
         let right = w / 2.0 - 22.0 * fit;
         (
             left + in_w + gap + numeral + half,
-            right - numeral - half,
+            right - out_w - gap - numeral - half,
             half,
             numeral,
             -h / 2.0 + METER_BAND * fit,
@@ -2602,6 +2603,14 @@ mod tests {
             assert!(
                 in_bar + half < out_bar - half,
                 "the two bars collide across the middle at {w} x {h}"
+            );
+            // The house word law: the words ride the borders, each rail
+            // stands between its word and the middle, and nothing of the
+            // pair ever stands between the rails.
+            let out_word_centre = w / 2.0 - 22.0 * fit - 1.5 * (10.0 * fit);
+            assert!(
+                out_word_centre - 1.5 * (10.0 * fit) > out_bar + half + numeral,
+                "the OUT word stands on the output's scale at {w} x {h}"
             );
             // The numerals print `NUMERALS_BELOW` of fit under the bar — the
             // close row the echo's drum panel hangs — and the band was

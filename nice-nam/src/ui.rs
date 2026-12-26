@@ -711,15 +711,21 @@ impl Process for NamUi {
             .meters
             .tick(&mut self.input_meter, &mut self.output_meter, now);
         // The family's foot: the bar at twenty-eight of fit above the edge,
-        // the house numerals under it, the INPUT and OUTPUT words riding
-        // above — the same row nice-echo's drum proved and every other
-        // panel's meters now stand on.
+        // the house numerals under it, and the IN and OUT words riding the
+        // same line outside the rails - each rail anchored at the border it
+        // reads from, the channel between them the only stretch that grows
+        // with the window. The same law nice-rack's master pair keeps, and
+        // the row every other panel's meters now stand on.
         let meter_y = -h / 2.0 + 28.0 * fit;
-        let half = w * 0.20;
+        let in_word = "IN";
+        let out_word = "OUT";
+        let in_w = ctx.text_width(&self.font, in_word, 14.0 * fit, TEXT_WEIGHT);
+        let out_w = ctx.text_width(&self.font, out_word, 14.0 * fit, TEXT_WEIGHT);
+        let (half, meter_x) = meter_row(w, fit, in_w, out_w);
         let input_hover = self.input_meter.draw(
             ctx,
             &self.font,
-            [-w / 4.0, meter_y],
+            [-meter_x, meter_y],
             half,
             fit,
             nice_common::meter::INCOMING,
@@ -727,23 +733,32 @@ impl Process for NamUi {
         self.output_meter.draw(
             ctx,
             &self.font,
-            [w / 4.0, meter_y],
+            [meter_x, meter_y],
             half,
             fit,
             nice_common::meter::OUTGOING,
         );
-        for (x, label) in [(-w / 4.0, "INPUT"), (w / 4.0, "OUTPUT")] {
-            ctx.text(
-                x,
-                meter_y + 20.0 * fit,
-                &self.font,
-                label,
-                14.0 * fit,
-                TEXT_WEIGHT,
-                TEXT,
-                1.0,
-            );
-        }
+        let word_edge = 14.0 * fit;
+        ctx.text(
+            -w / 2.0 + word_edge + in_w / 2.0,
+            meter_y,
+            &self.font,
+            in_word,
+            14.0 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            1.0,
+        );
+        ctx.text(
+            w / 2.0 - word_edge - out_w / 2.0,
+            meter_y,
+            &self.font,
+            out_word,
+            14.0 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            1.0,
+        );
         if !self.gate_open && input_hover {
             nice_common::tooltip::draw(
                 ctx,
@@ -922,9 +937,25 @@ impl Process for NamUi {
     }
 }
 
+/// The meter row's law, as the rack's master pair and the phase and wah
+/// keep it, measured inward from the borders: word at the edge, air, rail -
+/// each rail anchored at the border it reads from, so the margins hold
+/// whatever the window and the channel between the rails is the one stretch
+/// allowed to scale with the glass. The rails share the family's meter half
+/// and keep a gutter at the middle before they may meet. Returns the shared
+/// half and each rail's centre distance from the middle of the panel.
+fn meter_row(w: f32, fit: f32, in_w: f32, out_w: f32) -> (f32, f32) {
+    let (edge, air) = (14.0 * fit, 8.0 * fit);
+    let margin = edge + in_w.max(out_w) + air;
+    let half = (165.0 * fit).min((w / 2.0 - margin - 24.0).max(0.0) / 2.0);
+    (half, w / 2.0 - margin - half)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Command, Direction, ELLIPSIS, History, Ink, Pair, Step, elide_middle, wrap};
+    use super::{
+        Command, Direction, ELLIPSIS, History, Ink, Pair, Step, elide_middle, meter_row, wrap,
+    };
 
     /// A ruler on which every character is ten units wide, so that fitting is
     /// arithmetic. These hold the algorithm to its contract; what a string of this
@@ -1162,6 +1193,43 @@ mod tests {
                 arrows.at[0] - arrows.touch > 120.5,
                 "the centred selector would reach the pair at {w} x {h}"
             );
+        }
+    }
+
+    /// The meters' foot, measured: word at the border, air, rail - the rail
+    /// anchored there whatever the window, the channel between the rails the
+    /// only stretch that grows, and the middle gutter kept before a rail may
+    /// cross it.
+    #[test]
+    fn the_meter_row_anchors_at_the_borders() {
+        let (in_w, out_w) = (18.0, 26.0);
+        let mut channel = 0.0;
+        for w in [640.0f32, 900.0, 1_600.0] {
+            let fit = (w / 900.0).clamp(0.45, 1.0);
+            let (half, meter_x) = meter_row(w, fit, in_w, out_w);
+            let edge = 14.0 * fit;
+            // The rail's outer end keeps word, air and edge off its border.
+            let outer = meter_x + half;
+            assert!(
+                (w / 2.0 - outer - (edge + out_w.max(in_w) + 8.0 * fit)).abs() < 1e-3,
+                "{w}: the rail drifted off its border"
+            );
+            // The word, printed at its edge, keeps the air between it and
+            // the rail's outer end.
+            assert!(
+                outer <= w / 2.0 - edge - out_w - 7.0 * fit,
+                "{w}: the rail reaches the word's box"
+            );
+            // The middle gutter stands between the rails in every window,
+            // and the channel between them grows as the window does.
+            let next = meter_x - half;
+            assert!(next > 23.0, "{w}: the rails crossed the middle");
+            assert!(
+                2.0 * next > channel,
+                "{w}: the channel between the rails did not grow with the window"
+            );
+            channel = 2.0 * next;
+            assert!(half > 0.0, "{w}: the rails gave up the glass entirely");
         }
     }
 }

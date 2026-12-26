@@ -63,6 +63,15 @@ fn is_clap(path: &Path) -> bool {
 /// the meter is clicked, because in a rack the meter that caught the clip
 /// is often not the one the operator is looking at. The engine keeps its
 /// own linear copy so the trim survives a closed meter and rack rebuilds.
+///
+/// TODO (meter mode for intentional clipping — the crate docs state the
+/// law): this wire should latch only when it feeds the rack's `OUT` jack,
+/// the one meter whose over-full level a converter downstream pays for.
+/// Every wire inside the rack should report over full scale as a hot,
+/// non-latching red on a scale that reads past 0 dBFS, because driving a
+/// modeled box past its knees is content the operator chose — and the
+/// wire trim living beside this meter is exactly that drive, saved with
+/// the rack.
 struct WireMeter {
     /// One peak-hold per drawn lane. A stereo wire — and the engine folds
     /// any wider wire into its second lane — shows lane 0 and lane 1 side
@@ -1918,11 +1927,13 @@ fn geometry(groups: &[Vec<GuiLane>], w: f32, h: f32, scroll: f32, vertical: f32)
         },
     }
 }
-/// The clearance from the foot's apron line down to the master meters'
-/// label row, mirroring the hint text's clearance above the card band:
-/// the same 18 px of air, once keeping the cards off the words that
-/// teach the drag, once keeping a clipped card off the words that name
-/// the meters.
+/// The clearance from the foot's apron line down to the master meters' rail
+/// row, mirroring the hint text's clearance above the card band: the same
+/// 18 px of air, once keeping the cards off the words that teach the drag,
+/// once keeping a clipped card off the rails, the markers they hold and the
+/// `IN` and `OUT` standing beside them. The words used to own a row of
+/// their own above the bars; when they moved onto the rails' line, that
+/// row came off the apron and the card canvas grew by exactly its 24 px.
 const HINT_CLEAR: f32 = 18.0;
 
 /// The foot's apron line, in user space: everything the canvas draws below
@@ -1932,7 +1943,32 @@ const HINT_CLEAR: f32 = 18.0;
 /// the paint pass and [`visible`] have it.
 fn apron_line(bottom: f32, w: f32) -> f32 {
     let fit = (w / 1000.0).clamp(0.45, 1.0);
-    bottom - FOOT + 28.0 * fit + 24.0 + HINT_CLEAR
+    bottom - FOOT + 28.0 * fit + HINT_CLEAR
+}
+
+/// How far a master row's word stands inside the border, and how much air
+/// it keeps from the rail it names. Unscaled, like the 13-unit word itself:
+/// the row is read as furniture of the frame, not of the glass.
+const METER_WORD_EDGE: f32 = 14.0;
+const METER_WORD_AIR: f32 = 10.0;
+
+/// The master rails' row: word, air, rail - measured inward from each
+/// border, so the input rail is anchored at the left edge and the output's
+/// at the right, each keeping the same margins whatever the window. Every
+/// pixel the window gains is left standing in the channel between them,
+/// which is the one stretch allowed to scale with the glass. The rails
+/// share one half-width - the family's meter half, the measure wah and
+/// phase cap theirs at - so the pair reads on one scale at every width,
+/// and the centre line is a sill the rails bow to before crossing.
+/// Returns the two rail centres and their shared half.
+fn master_rails(w: f32, fit: f32, in_w: f32, out_w: f32) -> (f32, f32, f32) {
+    let half =
+        (165.0 * fit).min(w / 2.0 - METER_WORD_EDGE - in_w.max(out_w) - METER_WORD_AIR - 24.0);
+    (
+        -w / 2.0 + METER_WORD_EDGE + in_w + METER_WORD_AIR + half,
+        w / 2.0 - METER_WORD_EDGE - out_w - METER_WORD_AIR - half,
+        half,
+    )
 }
 
 /// The canvas' clip band: everything the rack draws for the canvas lives
@@ -6840,19 +6876,29 @@ impl RackUi {
         // its own bottom line — its scrim hides these rails while it
         // speaks, so the two never share the row.
         let y = -h / 2.0 + 28.0 * fit;
+        // The words that name the rails ride the rails' own line, measured
+        // from the borders inward the way nice-echo lays its meter row out:
+        // `IN` outside the input rail, `OUT` outside the output's. Each rail
+        // is anchored at the border it reads from, and every pixel the
+        // window gains stands in the space between them.
+        let in_word = "IN";
+        let out_word = "OUT";
+        let in_w = ctx.text_width(&self.font, in_word, 13.0, 550.0);
+        let out_w = ctx.text_width(&self.font, out_word, 13.0, 550.0);
+        let (in_x, out_x, half) = master_rails(w, fit, in_w, out_w);
         let over_input = self.input.draw(
             ctx,
             &self.font,
-            [-w / 4.0, y],
-            w * 0.20,
+            [in_x, y],
+            half,
             fit,
             nice_common::meter::INCOMING,
         );
         let over_output = self.output.draw(
             ctx,
             &self.font,
-            [w / 4.0, y],
-            w * 0.20,
+            [out_x, y],
+            half,
             fit,
             nice_common::meter::OUTGOING,
         );
@@ -6866,18 +6912,26 @@ impl RackUi {
         if clicked && over_output {
             self.acknowledge_clip(rack, MeterPos::MasterOut);
         }
-        for (x, label) in [(-w / 4.0, "INPUT"), (w / 4.0, "OUTPUT")] {
-            ctx.text(
-                x,
-                y + 24.0,
-                &self.font,
-                label,
-                13.0,
-                550.0,
-                style::LIVE,
-                0.2,
-            );
-        }
+        ctx.text(
+            -w / 2.0 + METER_WORD_EDGE + in_w / 2.0,
+            y,
+            &self.font,
+            in_word,
+            13.0,
+            550.0,
+            style::LIVE,
+            0.2,
+        );
+        ctx.text(
+            w / 2.0 - METER_WORD_EDGE - out_w / 2.0,
+            y,
+            &self.font,
+            out_word,
+            13.0,
+            550.0,
+            style::LIVE,
+            0.2,
+        );
         // What the rack has to say about itself is drawn nowhere here. The
         // words are the caption's — the preset, the star, the last fact —
         // and this rack's own pass already speaks them: in the title bar for
@@ -9733,9 +9787,11 @@ mod tests {
     fn a_card_hanging_off_the_foot_is_clipped_not_crossing() {
         // Clipped, not culled - and clipped against the meters, not across
         // them: the apron line stands the hint text's own clearance above
-        // the master meters' label row, and `visible` answers from that
-        // line. A card poking a finger below it is drawn and masked; a
-        // card wholly below it is gone, clicks and all.
+        // the master rails' row - the words that name them stand on that
+        // line now, so the row has no label line left to keep off - and
+        // `visible` answers from that line. A card poking a finger below it
+        // is drawn and masked; a card wholly below it is gone, clicks and
+        // all.
         let (top, bottom, w) = (200.0, -100.0, 1200.0);
         let slot = |y: f32| Slot {
             id: NodeId(1),
@@ -9745,8 +9801,8 @@ mod tests {
         let apron = apron_line(bottom, w);
         let fit = (w / 1000.0).clamp(0.45, 1.0);
         assert!(
-            (apron - (bottom - FOOT + 28.0 * fit + 24.0) - HINT_CLEAR).abs() < 0.01,
-            "the apron keeps the hint text's clearance above the meters' labels"
+            (apron - (bottom - FOOT + 28.0 * fit) - HINT_CLEAR).abs() < 0.01,
+            "the apron keeps the hint text's clearance above the master rails' row"
         );
         assert!(
             visible(&slot(top - 56.0), top, bottom, w),
@@ -9768,6 +9824,40 @@ mod tests {
             !visible(&slot(apron - 80.0), top, bottom, w),
             "a card wholly below the apron - and behind its meters - is gone"
         );
+    }
+
+    #[test]
+    fn the_master_rails_are_anchored_outward_and_their_channel_grows_inward() {
+        // Word, air, rail off each border: each rail's outer end keeps its
+        // margins whatever the window, the pair shares one half so it reads
+        // on one scale, and the space between the rails - never the rails -
+        // is what the wider window buys. Measured with stand-in word widths;
+        // the drawing feeds in the font's own.
+        let (in_w, out_w) = (18.0, 26.0);
+        let mut channel = 0.0;
+        for w in [480.0f32, 1000.0, 2000.0] {
+            let fit = (w / 1000.0).clamp(0.45, 1.0);
+            let (in_x, out_x, half) = master_rails(w, fit, in_w, out_w);
+            assert!(
+                (in_x - half + w / 2.0 - (METER_WORD_EDGE + in_w + METER_WORD_AIR)).abs() < 1e-3,
+                "{w}: the input rail drifted off its border"
+            );
+            assert!(
+                (w / 2.0 - (out_x + half) - (METER_WORD_EDGE + out_w + METER_WORD_AIR)).abs()
+                    < 1e-3,
+                "{w}: the output rail drifted off its border"
+            );
+            let next = out_x - half - (in_x + half);
+            assert!(
+                next > channel,
+                "{w}: the channel between the rails did not grow with the window"
+            );
+            channel = next;
+            assert!(
+                half > 0.0 && next >= 24.0,
+                "{w}: the rails crossed the glass"
+            );
+        }
     }
 
     #[test]

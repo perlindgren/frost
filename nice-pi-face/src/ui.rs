@@ -831,10 +831,13 @@ impl Layout {
     /// `numeral` half the width of the widest numeral the meter paints — the
     /// widget centres a numeral on its tick, so the `-48` at one end and the `0`
     /// at the other reach half a numeral past the bar. A bar drawn to the border
-    /// therefore hangs outside the window, and that is exactly what the output
-    /// meter did: its end was 147 px past the right border at the design width,
-    /// because its place had been accumulated from the centre as though the row
-    /// began there instead of at the left border.
+    /// therefore hangs outside the window, so the row is built from the borders
+    /// in and what does not fit comes off the bars, never over the edge.
+    ///
+    /// The house word law holds on both feet: `IN` reads from the left border
+    /// and its rail stands after it, `OUT` reads from the right border and its
+    /// rail stands before it. The words live at the edges and nowhere between
+    /// the rails.
     fn meter_row(&self, in_label: f32, out_label: f32, numeral: f32) -> MeterRow {
         // The control columns' own gutter, so `IN` starts where the first
         // column starts.
@@ -854,8 +857,8 @@ impl Layout {
             half,
             in_label: left + in_label / 2.0,
             in_bar: left + in_label + gap + numeral + half,
-            out_bar: right - numeral - half,
-            out_label: right - 2.0 * numeral - 2.0 * half - gap - out_label / 2.0,
+            out_bar: right - out_label - gap - numeral - half,
+            out_label: right - out_label / 2.0,
         }
     }
 }
@@ -1479,8 +1482,8 @@ mod tests {
                     "the two bars cross at {width}"
                 );
                 assert!(
-                    row.in_label < row.in_bar - row.half && row.out_label < row.out_bar,
-                    "a label sits on top of its own bar at {width}"
+                    row.in_label < row.in_bar - row.half && row.out_label > row.out_bar + row.half,
+                    "a word stands between its bar and the centre at {width}"
                 );
             }
         }

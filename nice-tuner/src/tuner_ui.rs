@@ -11,8 +11,8 @@
 //!  82.4Hz   ╲ (ring)  ╱           right; the trace carries the tube
 //!           ╭─○──○─╮              alone; the dial row hangs on the
 //!           ╰6     6╯             lower rule — count left, note right
-//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −138.5
-//!     ▂▃▅─────────────────── out  one rail — the listening one, y −191, ruler
+//!   ├───────┼────┤              gauge ticks + in-tune band + needle, y −143.5
+//!     ▂▃▅─────────────────── out  one rail — the listening one, y −201, ruler
 //!                               ending where the `Hz` above ends; the word at
 //!                               its end is the mute switch, click it
 //! ```
@@ -340,8 +340,8 @@ const GRID_STEP: f32 = HALF_WAVE / 2.0;
 /// Collar ring around the waveform view, radius in fit units, concentric with
 /// the trace box. Sized by the tightest clearances, both directly above and
 /// below the ring's vertical extremes: its lowest point (y = −86) rests in
-/// the free band over the needle's stroke (which tops out at y ≈ −122.5 under
-/// the gauge at −138.5, over thirty-five units of air), and its crest
+/// the free band over the needle's stroke (which tops out at y ≈ −127.5 under
+/// the gauge at −143.5, over thirty-five units of air), and its crest
 /// (y = +199, thirty units under the top border at the design aspect) is
 /// clear of the toolbar line the icons and the preset name share. That line
 /// hangs `24·s` — thirty-two face units at any window at or above the
@@ -492,14 +492,16 @@ const MUTE_ROOM: f32 = 35.0;
 /// on the face's centre line whatever the rail measures.
 const METER_HALF: f32 = ROW_REACH - MUTE_ROOM;
 /// The two ruled lines under the ring, in fit units. Each sits as far under the
-/// last of the ink above it as that sits under the ring's foot — 52.5 units
+/// last of the ink above it as that sits under the ring's foot — 57.5 units
 /// each way, the ring's foot being `WAVE_CY − RING_R` at −86 — so the foot, the
 /// gauge and the rail read as one ruled column of evenly-spaced lines. The rail
-/// is the canvas's lowest ink: `METER_Y` less the scale numerals the meter
-/// widget hangs 26 units under its bar, and those digits' own eight units,
-/// leaves the drum's four-unit margin to the bottom border (see [`DESIGN_H`]).
-const GAUGE_Y: f32 = -138.5;
-const METER_Y: f32 = -191.0;
+/// keeps the family's foot: its bar stands 28 units above the bottom border,
+/// the house row `nice_common::meter::NUMERALS_BELOW` hangs the scale's numerals
+/// 16 under it — twelve of border to their row, the same margin `nice-echo`
+/// keeps — and those digits' own eight units leave the drum's four-unit margin
+/// to the bottom border (see [`DESIGN_H`]).
+const GAUGE_Y: f32 = -143.5;
+const METER_Y: f32 = -201.0;
 
 /// The window's smallest `fit`. The editor's aspect lock lets it shrink to
 /// `MIN_SIZE`, 480 units of the 640-unit design canvas wide, so `fit` bottoms
@@ -1615,7 +1617,7 @@ impl Process for TunerUi {
         let band_half = cents_to_units(in_tune_cents, knee) * fit;
         let gauge_half = cents_to_units(50.0, knee) * fit;
         // The three ruled lines, from the constants that own them: the ring's
-        // foot, the gauge and the rail, 52.5 units apart each way, the rail's
+        // foot, the gauge and the rail, 57.5 units apart each way, the rail's
         // row ending the canvas on the drum's bottom margin.
         let meter_y = METER_Y * fit;
         let column_x = COLUMN_X * fit;
@@ -1918,18 +1920,21 @@ impl Process for TunerUi {
         // reach, the rail takes the rest of it, and the ruler's own middle —
         // −24 dB — stands on the face's centre line, because the widget draws
         // the bar and its ruler symmetrically about the rail's centre.
-        self.meter.draw_at(
+        // The house row, like the family's other feet: the bar stands
+        // twenty-eight above the bottom border and the numerals hang the
+        // house sixteen under it. What used to be the one stated exception
+        // — the drop measured through at twenty-six — is gone; the ten
+        // units it borrowed came out of the ruled column instead, whose
+        // gaps now stand 57.5 each way, and the chain of crest, ring,
+        // gauge, rail and numerals stays closed by the witness in this
+        // file exactly as before.
+        self.meter.draw(
             ctx,
             font,
             [0.0, meter_y],
             METER_HALF * fit,
             fit,
             nice_common::meter::INCOMING,
-            // The one stated exception to the house row: this panel's bottom
-            // margin is measured *through* the drop — crest, ring, gauge, rail
-            // and numerals hang on one chain of gaps, closed at twenty-six by
-            // the witness in this file. The row stays the tuner's, and says so.
-            26.0,
         );
         // The mute truth lives in one quiet word outboard of the rail's
         // right end: `out` in the caption's ink while the output answers,
@@ -6483,24 +6488,24 @@ mod tests {
 
     /// The drum's bottom margin, in this face: four fit units between the
     /// window's lower edge and the deepest ink the canvas prints. That ink is
-    /// the meter's numerals — `nice_common::meter` hangs their row 26 units
-    /// under its bar at every size, and a numeral sixteen units tall reaches
-    /// eight more under the row it is centred on, the same 68-unit drop the
-    /// drum's own margin test measures. Pinned across window sizes, as
-    /// `nice-echo` pins its own — along with the two clearances the height cut
-    /// could have spent instead: the air over the ring's crest, and the even
-    /// spacing of the three ruled lines.
+    /// the meter's numerals — the bar stands the house twenty-eight above the
+    /// bottom border, `nice_common::meter` hangs their row the house
+    /// [`nice_common::meter::NUMERALS_BELOW`] under it at every size, and a
+    /// numeral sixteen units tall reaches eight more under the row it is
+    /// centred on: the same foot `nice-echo`'s meter row keeps. Pinned across
+    /// window sizes, as `nice-echo` pins its own — along with the two
+    /// clearances the height cut could have spent instead: the air over the
+    /// ring's crest, and the even spacing of the three ruled lines.
     #[test]
     fn the_canvas_ends_a_drums_margin_under_its_lowest_ink() {
-        const NUMERALS_BELOW: f32 = 26.0;
         const NUMERAL_HALF_HEIGHT: f32 = 8.0;
         const CREST_MARGIN: f32 = 30.0;
-        const RULE_GAP: f32 = 52.5;
+        const RULE_GAP: f32 = 57.5;
         let aspect = super::DESIGN_W / super::DESIGN_H;
         for w in [super::DESIGN_W, 480.0, 1_600.0] {
             let h = w / aspect;
             let fit = (w / super::DESIGN_W).min(h / super::DESIGN_H).max(0.35);
-            let feet = (METER_Y - NUMERALS_BELOW - NUMERAL_HALF_HEIGHT) * fit;
+            let feet = (METER_Y - nice_common::meter::NUMERALS_BELOW - NUMERAL_HALF_HEIGHT) * fit;
             assert!(
                 (feet + h / 2.0 - 4.0 * fit).abs() < 1e-3,
                 "{w} wide: {} of air under the numerals, the drum leaves {}",
