@@ -16,6 +16,12 @@ audio-io = ["devices", "standalone"]
 # `AtomicCell` story wherever a plugin runs.
 widgets = ["dep:frost", "dep:crossbeam"]
 ui = ["devices", "widgets", "dep:crossbeam"]
+# The shared spectrum analyser (`spectrum`): the transform, the window, the
+# sample histories and the log axis behind every panel's spectrum picture —
+# nice-eq's under its faders, nice-wah's under its treadle. No frost here:
+# the analyser answers "how loud is each column", and every panel keeps its
+# own ink.
+spectrum = ["dep:realfft"]
 devices = ["dep:cpal", "dep:jack", "dep:core-audio-device"]
 asio-host = ["devices", "dep:azo", "dep:crossbeam"]
 # The parts a standalone application needs from its host: the command endpoint
@@ -28,6 +34,11 @@ crossbeam = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 ron = "=0.12.2"
 rtrb = { version = "0.4", optional = true }
+# The shared spectrum analyser's transform (`spectrum`): rustfft's plans are
+# built, sized and dropped by the editor thread and never by an audio
+# callback, where an allocation is a finding — the reason nice-eq chose it,
+# now the reason the whole family shares it.
+realfft = { version = "3.5.1", optional = true }
 
 [target.'cfg(not(windows))'.dependencies]
 # cpal is the *other* road — CoreAudio/ALSA/JACK, two independently clocked

@@ -35,6 +35,16 @@ pub mod history;
 pub mod resample;
 pub mod settings;
 pub use settings::{OutputChannels, Preferences, Settings, WindowGeom};
+/// The shared spectrum picture — frame, axis, curves — on top of the
+/// analyser. Needs the widgets' `frost` for ink and the analyser for the
+/// numbers the ink says; a plugin that shows no spectrum carries neither.
+#[cfg(all(feature = "spectrum", feature = "widgets"))]
+pub mod fftview;
+/// The shared spectrum analyser: the transform, the histories and the log axis
+/// behind every panel's spectrum picture. Gated on its one dependency, because
+/// a plugin that never draws a spectrum should not carry an FFT.
+#[cfg(feature = "spectrum")]
+pub mod spectrum;
 /// The family's one palette, every colour named for what it does. Gated with
 /// the widgets that draw it, because its only dependency is `frost`'s `Color`.
 #[cfg(feature = "widgets")]
