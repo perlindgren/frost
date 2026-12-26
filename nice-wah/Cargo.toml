@@ -39,10 +39,14 @@ unsafe = ["nice-plugin/unsafe"]
 nice-plugin = { path = "../nice-plugin" }
 crossbeam = "0.8"
 plugin-buffer = { path = "../nice-tuner/crates/plugin-buffer", optional = true }
-nice-common = { path = "../nice-common", features = ["widgets"] }
+nice-common = { path = "../nice-common", features = ["widgets", "spectrum"] }
 nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "assert_process_allocs"] }
 frost = { path = ".." }
 serde = { version = "1", features = ["derive"], optional = true }
+# The analyser's sample feed: audio thread pushes, editor frame drains —
+# nice-eq's handoff for its spectrum, for the same reason, and the strip
+# under the treadle is the same picture drawn from the same ring law.
+rtrb = "0.4"
 
 [dev-dependencies]
 allocation-counter = "=0.8.1"

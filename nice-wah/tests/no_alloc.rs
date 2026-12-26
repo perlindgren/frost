@@ -23,6 +23,7 @@
 mod dsp;
 
 use dsp::*;
+use nice_common::oversample::Oversampling;
 
 #[test]
 fn a_block_costs_nothing_to_the_allocator() {
@@ -60,4 +61,53 @@ fn moving_the_controls_costs_nothing_either() {
         }
     });
     assert_eq!(counted.count_total, 0, "automation allocates");
+}
+
+/// The oversampled paths carry the same contract: the resampler is fixed
+/// arrays and the taps are a stack table, so a block at any ratio — and
+/// the walk from one ratio to the next, which rebuilds the taps and the
+/// resampler's memory at silence — must not touch the allocator either.
+#[test]
+fn every_ratio_costs_nothing_to_the_allocator() {
+    for mode in Oversampling::ALL {
+        let controls = Controls {
+            oversampling: mode,
+            ..Controls::default()
+        };
+        let mut wah = Wah::new(48_000.0, &controls);
+        let input = [0.25f32; BLOCK];
+        let mut output = [0.0f32; BLOCK];
+        // One block to settle past the first-run coefficient build, then
+        // measure steady state.
+        wah.process_mono(&controls, &input, &mut output);
+        let counted = allocation_counter::measure(|| {
+            for _ in 0..64 {
+                wah.process_mono(&controls, &input, &mut output);
+            }
+        });
+        assert_eq!(
+            counted.count_total, 0,
+            "{mode:?} allocates on the audio thread"
+        );
+    }
+}
+
+/// Switching ratios mid-note is the rebuild's own path: fade out, rebuild
+/// at silence, fade back. A lazily-sized buffer would show up right here.
+#[test]
+fn walking_the_ratios_costs_nothing_either() {
+    let mut wah = Wah::new(48_000.0, &Controls::default());
+    let input = [0.25f32; BLOCK];
+    let mut output = [0.0f32; BLOCK];
+    let counted = allocation_counter::measure(|| {
+        for i in 0..64 {
+            let controls = Controls {
+                oversampling: Oversampling::ALL[i % Oversampling::ALL.len()],
+                position: (i % 16) as f32 / 15.0,
+                ..Controls::default()
+            };
+            wah.process_mono(&controls, &input, &mut output);
+        }
+    });
+    assert_eq!(counted.count_total, 0, "switching the ratio allocates");
 }

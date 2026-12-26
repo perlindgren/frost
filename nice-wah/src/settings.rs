@@ -1,9 +1,12 @@
 //! Standalone wah preferences, kept in the same file as the audio settings.
 //!
-//! The seven parameters are what the standalone remembers between runs. Each
-//! is an `Option`: `None` means the knob was never moved and the parameter's
-//! own default answers, so the file records the player's moves rather than a
-//! second copy of the plugin that could drift from the first.
+//! The seven parameters, the strip's four switches, the two switches of
+//! the header — circuit and oversampling — and the voice the pedal-type
+//! field wears are what the standalone remembers between runs. Each is an
+//! `Option`: `None` means the control was
+//! never moved and the parameter's own default answers, so the file records
+//! the player's moves rather than a second copy of the plugin that could
+//! drift from the first.
 use serde::{Deserialize, Serialize};
 
 pub use nice_common::settings::{OUR_INPUT_LATENCY_DEFAULT, OutputChannels, WindowGeom};
@@ -20,6 +23,26 @@ pub struct WahPreferences {
     pub resonance: Option<f32>,
     pub taper: Option<f32>,
     pub out_db: Option<f32>,
+    /// The strip's switches, as the host's integers. `fft_size` is nice-eq's
+    /// name for the window switch in the settings file: `size` alone beside a
+    /// window geometry would say the wrong thing about the same number.
+    pub scope: Option<i32>,
+    pub source: Option<i32>,
+    pub style: Option<i32>,
+    pub fft_size: Option<i32>,
+    /// Which of the four circuits the pedal was left as, and how finely
+    /// its saturating stages were being computed — both as the host's
+    /// integers, same as the strip's switches.
+    pub circuit: Option<i32>,
+    pub oversampling: Option<i32>,
+    /// The voice the pedal-type field was wearing — not a parameter (no
+    /// host can move it) but what the player picked, and the set of
+    /// numbers double-clicked dials go home to. As a voice index.
+    pub voice: Option<i32>,
+    /// The slot the last save or load named. A name is part of what the
+    /// player left, not a second copy of the plugin: `None` means the
+    /// picture on the glass belongs to no slot, and the file says so.
+    pub current_preset: Option<String>,
 }
 
 impl nice_common::Preferences for WahPreferences {
@@ -34,6 +57,14 @@ impl nice_common::Preferences for WahPreferences {
             && self.resonance.is_none()
             && self.taper.is_none()
             && self.out_db.is_none()
+            && self.scope.is_none()
+            && self.source.is_none()
+            && self.style.is_none()
+            && self.fft_size.is_none()
+            && self.circuit.is_none()
+            && self.oversampling.is_none()
+            && self.voice.is_none()
+            && self.current_preset.is_none()
     }
 }
 
@@ -52,6 +83,7 @@ mod tests {
                 resonance: Some(4.0),
                 taper: Some(-0.2),
                 out_db: Some(3.5),
+                voice: Some(4),
                 ..Default::default()
             },
             ..Default::default()

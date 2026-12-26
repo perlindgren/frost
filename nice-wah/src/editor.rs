@@ -31,6 +31,16 @@ impl nice_plugin::WindowState for WahSharedState {
     fn scale_factor(&self) -> f64 {
         WahSharedState::scale_factor(self)
     }
+    fn resize_hint(&self) -> Option<nice_plug::editor::ResizeHint> {
+        let mut hint = RESIZE_HINT;
+        // Native maximize owns the outer rectangle. Normal windows remain
+        // aspect-locked; maximized content adapts to the limiting dimension.
+        hint.preserve_aspect_ratio = !self.maximized.load(Ordering::Relaxed);
+        Some(hint)
+    }
+    fn maximized_changed(&self, maximized: bool) {
+        self.maximized.store(maximized, Ordering::Relaxed);
+    }
     fn resized(&self, size: nice_plugin::WindowSize) {
         self.logical_size.store(size.logical.cast());
         self.scale_factor.store(size.scale_factor);
@@ -59,5 +69,17 @@ impl nice_plugin::WindowState for WahSharedState {
     #[cfg(feature = "standalone")]
     fn save_geometry(&self, geometry: nice_common::WindowGeom) -> Result<(), String> {
         crate::settings::Settings::save_window(geometry)
+    }
+    /// The caption this panel offers above its window — the kept preset
+    /// name and this frame's news, left by the view in `window_title` each
+    /// frame. A window this process owns is renamed from it; a host of this
+    /// family takes it for the frame above the editor and says so through
+    /// `host_took_title`, which is what tells the panel to keep its own
+    /// amber line off the drawing.
+    fn title_suffix(&self) -> Option<String> {
+        self.window_title.lock().unwrap().clone()
+    }
+    fn host_took_title(&self, taken: bool) {
+        self.title_taken.store(taken, Ordering::Relaxed);
     }
 }
