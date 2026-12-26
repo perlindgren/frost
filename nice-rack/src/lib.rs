@@ -1,4 +1,44 @@
 //! Standalone frost rack GUI and safe main-thread audio controller.
+//!
+//! ## The signal domain: full scale is a level, not a wall
+//!
+//! Nothing on the path between two cards clamps audio. The graph carries
+//! plain `f32`, and the only operations the engine performs on samples are
+//! the wire trims — pure gain, ±[`TRIM_DB`] dB — the mixers' sums, and the
+//! cuts that write silence; a `4.0` that leaves a boost arrives at the
+//! next card as `4.0`. The first ceiling the audio meets is wherever it
+//! leaves the rack: the device's converter, or the host that quantises
+//! it. A true-peak reading above 0 dBFS on an internal wire is therefore
+//! a measurement, not a fault, and feeding one is allowed.
+//!
+//! It is also a feature. The family's modeled boxes document headroom
+//! above full scale on purpose: a wah's input buffer, coil and output
+//! stage distort *musically* when the signal crosses their knees, and the
+//! boost-into-the-filter idiom — a gain stage in front driving the box —
+//! is how players have always made those boxes sing. Inside this rack the
+//! gain stage can be as little as a trim on the wire into the card, and a
+//! trim is gain staging, which the rack saves: every one rides in the
+//! file's [`SavedPlugin`] record and in the host's state blob, so a patch
+//! that leans on deliberate clipping comes back leaning the same way —
+//! which is what a boost sitting in the host's next slot cannot promise.
+//!
+//! What the meters do about over-full levels has not caught up with the
+//! domain they meter: every wire's peak-hold is the latching kind, so
+//! deliberate drive reads as an unacknowledged error exactly where an
+//! over-hot *output* is one. The honest law is destination-classified —
+//! over full scale is a cost only where a converter downstream pays it,
+//! at the `OUT` jack; inside, it is content.
+//!
+//! TODO: a meter mode for intentional clipping. Internal wires would show
+//! a hot level rather than a latched clip — non-latching red while the
+//! marker stands above full scale, released as it falls, the way a
+//! plugin's own meter behaves — and the metered scale would read past
+//! 0 dBFS instead of pinning at the top, so an operator driving a box can
+//! see how far over the box is being fed. The family's precedent is the
+//! wah's response strip, raised to +24 dB — one overshoot budget with the
+//! trim's own ±[`TRIM_DB`], stated once at each end of the chain.
+//! Latching stays the law of the output jack alone, the meter that faces
+//! the converter.
 #![deny(unsafe_code)]
 
 pub use nice_rack_engine as routing;
