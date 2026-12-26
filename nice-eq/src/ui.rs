@@ -18,14 +18,18 @@
 //! nothing was computed, and A-4 records why the picture is drawn from maxima
 //! rather than from an average.
 use crate::dsp::{self, BANDS, MAX_DB, Scope, Tap};
-use crate::spectrum::{self, Analyser, FftSize, Slot, Style};
 use crate::{EqParams, EqSharedState};
 use crossbeam::atomic::AtomicCell;
 use frost::{Color, Context, Process, Scene, SceneNode, Shape};
 use nice_common::chord::Chords;
+use nice_common::fftview::{
+    self, AxisCache, Control, GroupKind, GroupSpec, Plot, RowHit, SettingsRow, Surface,
+    View as SpectrumView, hz_caption,
+};
 use nice_common::history::buttons::{Ink, Pair};
 use nice_common::history::{Command, Direction, History};
 use nice_common::meter::PeakMeter;
+use nice_common::spectrum::{Analyser, FftSize, Slot, Style, Taps};
 use nice_plug::context::gui::GuiContext;
 use nice_plug::prelude::{FloatParam, IntParam};
 use nice_plugin::controls;
@@ -57,9 +61,9 @@ const DOUBLE_CLICK_MS: std::time::Duration = std::time::Duration::from_millis(35
 const MAX_DRAIN: usize = 32_768;
 
 // The palette collects the colours now; the names here are the ones the panel
-// grew up with, each bound to the role it was always drawing. Even the
-// analyser's own world is a pair of roles — `GRID` and `PLOT` exist because a
-// light skin must lighten the hairlines and lift the floor like anything else.
+// grew up with, each bound to the role it was always drawing. The analyser's
+// own inks — the grid, the plot ground, the over-full red — went to the
+// shared view with the picture (`nice_common::fftview`).
 const BG: Color = nice_common::style::STAGE;
 /// The face of every cap, plate and button.
 const PANEL: Color = nice_common::style::PANEL;
@@ -70,13 +74,8 @@ const BORE: Color = nice_common::style::BORE;
 const GREEN: Color = nice_common::style::GREEN;
 /// The house amber: the output, a grabbed control, a held peak.
 const AMBER: Color = nice_common::style::AMBER;
-const RED: Color = nice_common::style::RED;
 const TEXT: Color = nice_common::style::TEXT;
 const MUTED: Color = nice_common::style::MUTED;
-/// The grid's own ink: the dB lines across the analyser, the decade steps of
-/// its frequency axis, and — at half of it, which is all `Color` has for
-/// faintness — the minors between them.
-const GRID: Color = nice_common::style::GRID;
 /// The canvas every layout number on this panel is drawn against: the default
 /// window, the aspect the window is locked to, and the denominator of `fit`
 /// are all this one rectangle (nice-tuner's arrangement — proportions live in
@@ -214,22 +213,12 @@ impl Fader {
     }
 }
 
-/// What the panel prints for a frequency: the way the machine prints it on its
-/// escutcheon, `1.6k` for a band at 1 600 hertz. One formatter, because the
-/// caption under a rail and the numeral on the axis below it are one frequency
-/// and must not be spelled two ways.
-fn hz_caption(hz: f32) -> String {
-    if hz >= 1_000.0 {
-        format!("{:.1}k", hz / 1_000.0).replace(".0k", "k")
-    } else {
-        format!("{hz:.0}")
-    }
-}
-
 /// The four stepped settings of the analyser and the one of the ladder. Each
-/// one is a switch on the machine, and each one is drawn as the segments it
-/// has, because a player should be able to see how many positions there are
-/// without clicking through them.
+/// one is a switch on the machine, and each one is drawn as a dropdown field
+/// printing the position it is on: the list shows every position at once,
+/// which is the same promise the old segment strip made — see how many
+/// places a switch has without clicking through them — kept by the house
+/// widget instead of by a second one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Setting {
     Mode,
@@ -529,161 +518,13 @@ impl Rails {
     }
 }
 
-/// The analyser's frame: the decades across, the decibels down. Everything
-/// about the picture — gridlines, curves, the pointer's frequency — comes off
-/// these four numbers, so the axis and the hit test are the same statement.
-struct Plot {
-    left: f32,
-    right: f32,
-    top: f32,
-    bottom: f32,
-    /// The x that the picture's dBFS numerals end on, right-aligned, and with
-    /// them the row's ±15 scale: one column of numbers down the panel's left
-    /// hand side, a pad outside the frame. Both scales are drawn from here, so
-    /// they cannot drift into two columns.
-    scale_x: f32,
-}
+/// The decibels the picture prints down the frame's left edge: every
+/// twenty-fourth, from full scale to the frame's own floor.
+const DB_LEVELS: [f32; 4] = [0.0, -24.0, -48.0, -72.0];
 
-impl Plot {
-    fn width(&self) -> f32 {
-        (self.right - self.left).max(1.0)
-    }
-
-    /// The x for a frequency, on the log axis the analyser was reduced on.
-    fn x_of(&self, hz: f32) -> f32 {
-        spectrum::hz_to_x(hz, self.left, self.width())
-    }
-
-    /// The frequency under a pointer x.
-    fn hz_at(&self, x: f32) -> f32 {
-        spectrum::x_to_hz(x, self.left, self.width())
-    }
-
-    /// The y for a level in dBFS: the top of the frame is full scale and the
-    /// bottom is the picture's own floor, [`VIEW_FLOOR_DB`]. Anything under it
-    /// is drawn on the floor line, which is what a capped view means: the
-    /// analyser still measures twelve decibels deeper, and the picture says so
-    /// by having no room for it.
-    fn y_of(&self, db: f32) -> f32 {
-        let t = (db - VIEW_FLOOR_DB) / (0.0 - VIEW_FLOOR_DB);
-        self.bottom + t.clamp(0.0, 1.0) * (self.top - self.bottom)
-    }
-
-    fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.left && x <= self.right && y >= self.bottom && y <= self.top
-    }
-
-    /// One value per horizontal pixel of the frame: the reduction the
-    /// analyser offers is per column, and a column per pixel is what makes the
-    /// interpolated view a curve rather than a fence.
-    fn columns(&self) -> usize {
-        (self.width().ceil() as usize).clamp(8, 2_048)
-    }
-}
-
-/// The frequencies the analyser's axis has something to say about between its
-/// ends: every minor of every decade the frame spans — 50 … 90 Hz, then 100 …
-/// 900, 1 k … 9 k, and 10 k with 20 k at the top of the last one. The second
-/// field marks a decade's own step (100, 1 k, 10 k) and the axis's top: the
-/// reference points every other numeral is read against. Twenty-five of them,
-/// because the axis begins at 50 Hz: the decades of tens start whole, at 100.
-fn axis_minors() -> Vec<(f32, bool)> {
-    let mut out = Vec::with_capacity(25);
-    for decade in 1..=4 {
-        for mantissa in 1..=9u32 {
-            let hz = mantissa as f32 * 10f32.powi(decade);
-            if hz > spectrum::FHI {
-                break;
-            }
-            if hz >= spectrum::FLO {
-                out.push((hz, mantissa == 1 || hz == spectrum::FHI));
-            }
-        }
-    }
-    out
-}
-
-/// Which of the axis's marks get a numeral, and where each one is centred.
-/// A decade step always does; a minor only when its measured width fits in the
-/// room left by the numeral printed before it *and* in the room before the next
-/// decade step, so a minor gives way to a reference point and never the other
-/// way round — which is why the same twenty-five marks carry their own names at
-/// one window size and stand as bare lines at another. `marks` is the axis's own
-/// `(x, width, is a decade step)` left to right, `frame` the plot's edges that no
-/// numeral may hang over, and `pad` the room kept between two numerals. The
-/// widths come from the real text metric when the panel draws and from a stated
-/// one in the test, which is the only way this crowding rule can be tested at
-/// all.
-fn printable(marks: &[(f32, f32, bool)], frame: (f32, f32), pad: f32) -> Vec<(usize, f32)> {
-    // Where a numeral's left edge lands once it has been pulled inside the
-    // frame — 50 Hz and 20 kHz sit on the ends of it, so their words cannot be
-    // centred on their own ticks.
-    let left_of =
-        |m: &(f32, f32, bool)| m.0.clamp(frame.0 + m.1 * 0.5, frame.1 - m.1 * 0.5) - m.1 * 0.5;
-    let steps: Vec<(f32, f32)> = marks
-        .iter()
-        .filter(|m| m.2)
-        .map(|m| (m.0, left_of(m)))
-        .collect();
-    let mut printed = Vec::new();
-    let mut used = f32::MIN;
-    for (index, mark) in marks.iter().enumerate() {
-        let left = left_of(mark);
-        // The next decade step along the axis, found by position rather than by
-        // where the room runs out: a minor pressed up against a step has its own
-        // centre inside that step's word, and measuring from there would hand the
-        // argument to the step a decade away and drop the one being crowded.
-        let next = steps
-            .iter()
-            .find(|(x, _)| *x > mark.0)
-            .map(|(_, edge)| *edge);
-        if left >= used + pad && next.is_none_or(|edge| left + mark.1 + pad <= edge) {
-            printed.push((index, left + mark.1 * 0.5));
-            used = left + mark.1;
-        }
-    }
-    printed
-}
-
-/// Static grid labels and their measured placement. The font bytes are fixed
-/// for the life of this panel, and everything that moves — the axis bounds
-/// and the label scale a resize carries — stands in the key beside the
-/// answers it guards (nice-tuner's law for a cached derivation).
-#[derive(Default)]
-struct AxisCache {
-    key: Option<[u32; 3]>,
-    marks: Vec<(f32, f32, bool)>,
-    captions: Vec<String>,
-    printed: Vec<(usize, f32)>,
-    decibels: Vec<(f32, String, f32)>,
-}
-impl AxisCache {
-    /// `measure` answers at the panel's design sizes — the `fit_width` law —
-    /// so the marks, the printed row and the numerals carry `fit` from
-    /// measurements that never step: a dragged window rescales them instead
-    /// of re-popping them at every raster crossing.
-    fn update(&mut self, plot: &Plot, fit: f32, mut measure: impl FnMut(&str) -> f32) {
-        let key = [plot.left.to_bits(), plot.right.to_bits(), fit.to_bits()];
-        if self.key == Some(key) {
-            return;
-        }
-        self.marks.clear();
-        self.captions.clear();
-        self.decibels.clear();
-        for (hz, step) in axis_minors() {
-            let caption = hz_caption(hz);
-            self.marks.push((plot.x_of(hz), measure(&caption), step));
-            self.captions.push(caption);
-        }
-        self.printed = printable(&self.marks, (plot.left, plot.right), 6.0 * fit);
-        for level in [0.0, -24.0, -48.0, -72.0] {
-            let caption = format!("{level:.0}");
-            let width = measure(&caption);
-            self.decibels.push((level, caption, width));
-        }
-        self.key = Some(key);
-    }
-}
+// The picture's own furniture — `Plot`, `AxisCache` and the axis rules — is
+// shared with every panel that draws it, and lives in `nice_common::fftview`;
+// it is imported at the top of this file.
 
 /// The two meters along the bottom edge of the panel, one at each end of it,
 /// so the row reads in the direction the signal travels: what came in under the
@@ -745,7 +586,12 @@ impl Layout {
         let fit = (w / DESIGN_W).min(h / DESIGN_H).max(0.45);
         let title_h = 44.0 * fit;
         let label_h = 20.0 * fit;
-        let settings_h = 30.0 * fit;
+        // The band the switch fields stand in: the dropdown's own box is
+        // twenty-four fit units tall, and the coefficients below hang it
+        // ten of fit clear of the faders' captions above and the picture's
+        // top edge below — the house air, carried by a wider band now that
+        // the row prints boxes instead of twelve-unit segment strips.
+        let settings_h = 40.0 * fit;
         let pad = 14.0 * fit;
         let y_title = h / 2.0 - 26.0 * fit;
         let available = (h - title_h - label_h - settings_h - 2.0 * pad).max(120.0 * fit);
@@ -782,8 +628,8 @@ impl Layout {
         let plot_top = y_settings - settings_h * 0.6;
         // The frame begins inside the gutter, because the decibels are printed
         // outside it now. The right hand inset is what it always was: the trim
-        // stands one strip inside the frame and the output meter is flush with
-        // it, so the row and the picture still end at one place.
+        // stands one strip inside the frame, and the meter row's words read
+        // from the borders at either end of it.
         let left = -w / 2.0 + GUTTER * fit;
         let plot = Plot {
             left,
@@ -791,6 +637,8 @@ impl Layout {
             top: plot_top,
             bottom: (plot_top - plot_h).max(-h / 2.0 + meter_band + axis_band),
             scale_x: left - 6.0 * fit,
+            floor_db: VIEW_FLOOR_DB,
+            headroom_db: 0.0,
         };
         // The rails stand on that axis, which is the whole of the alignment: a
         // rail sits over the frequencies it moves, and the space to the left of
@@ -835,12 +683,13 @@ impl Layout {
                 y: -h / 2.0 + meter_band - 20.0 * fit,
                 half: meter_half,
                 label_gap: meter_label_gap,
-                // The input's label stands a hand's width inside the left edge
-                // and its bar begins a `label_gap` further on; the output's bar
-                // is flush with the plot's right edge, so the two ends of the
-                // row line up with the picture above them.
+                // The house word law: `IN` reads from the left edge and
+                // its bar begins a `label_gap` further on; `OUT` reads
+                // from the right edge and its bar stands the same hand's
+                // width before it. The words live at the borders and
+                // never between the rails.
                 input: -w / 2.0 + 24.0 * fit + meter_label_gap + meter_half,
-                output: w / 2.0 - 26.0 * fit - meter_half,
+                output: w / 2.0 - 24.0 * fit - meter_label_gap - meter_half,
             },
         }
     }
@@ -873,6 +722,13 @@ pub struct EqUi {
     /// The presses this window has seen on its rails, for the double click that
     /// puts one back to zero.
     rail_click: RailClick,
+    /// Which switch's list stands open, with the popup's own scroll memory.
+    /// One list at a time: the row and its popups are one chooser, and a
+    /// panel showing two would have two answers to "which one is this click
+    /// for?" — the same law the preset module's list keeps.
+    setting_menu: Option<Setting>,
+    setting_scroll: f32,
+    setting_dragging: bool,
     /// The analyser and its halves of the feed. The consumers are borrowed
     /// from the plugin for as long as this window exists and handed back on
     /// drop, so a closed editor leaves the audio thread a place to write that
@@ -955,6 +811,9 @@ impl EqUi {
             hovered: None,
             armed: None,
             rail_click: RailClick::default(),
+            setting_menu: None,
+            setting_scroll: 0.0,
+            setting_dragging: false,
             analyser: Analyser::new(),
             axis: AxisCache::default(),
             feed,
@@ -1535,27 +1394,20 @@ impl Process for EqUi {
             plot,
             meters,
         } = Layout::new(w, h, ladder.bands());
-        // The settings row, measured rather than guessed: each group is its
-        // caption and its segments, and the whole row is laid out from the
-        // left of the plot so it reads as the plot's own controls.
-        let segment = 17.0 * fit;
-        let gap = 3.0 * fit;
-        let caption_size = 11.0 * fit;
-        let mut group_x = [0.0f32; Setting::ALL.len()];
-        let mut group_caption_w = [0.0f32; Setting::ALL.len()];
-        let mut group_strip_w = [0.0f32; Setting::ALL.len()];
-        {
-            let mut x = plot.left;
-            for (index, setting) in Setting::ALL.iter().enumerate() {
-                let caption_w = self.fit_width(ctx, setting.caption(), 11.0, fit);
-                let strip_w = setting.positions().len() as f32 * segment
-                    + (setting.positions().len() - 1) as f32 * gap;
-                group_caption_w[index] = caption_w;
-                group_strip_w[index] = strip_w;
-                group_x[index] = x + caption_w + 8.0 * fit;
-                x = group_x[index] + strip_w + 22.0 * fit;
-            }
-        }
+        // The settings row, laid out by the family's shared row that
+        // nice-wah's strip header uses too: each group is its caption and
+        // its dropdown field — measured through the dropdown's own law, the
+        // voice field's own call — and the same numbers answer the pointer,
+        // anchor the popup and print the ink afterwards. The whole row is
+        // laid out from the left of the plot so it reads as the plot's own
+        // controls.
+        let groups: Vec<(&'static str, Control)> = Setting::ALL
+            .iter()
+            .map(|setting| (setting.caption(), Control::Field(setting.positions())))
+            .collect();
+        let row = SettingsRow::measure(&groups, y_settings, plot.left, fit, |text, size| {
+            self.fit_width(ctx, text, size / fit, fit)
+        });
         let cog = crate::STANDALONE_MODE.load(Ordering::Relaxed);
         let (cog_x, cog_y) = (w / 2.0 - 26.0 * fit, y_settings);
         // The corner chrome by the toolbar law: the family's fixed 28-on-42
@@ -1593,7 +1445,11 @@ impl Process for EqUi {
         // preset list and its name field hold the panel exactly as a popup
         // would: nothing behind them answers a press. The module reads the
         // pointer itself from the context, so its own flows keep running.
-        let mouse = if self.saver.active() {
+        // A switch's open list holds it the same way — hover, grab and the
+        // arming of a click all go quiet, and the popup reads the pointer
+        // from the context itself when its turn at the frame's end comes.
+        let settings_list_up = self.setting_menu.is_some();
+        let mouse = if self.saver.active() || settings_list_up {
             None
         } else {
             ctx.mouse_position()
@@ -1692,19 +1548,12 @@ impl Process for EqUi {
             if plot.contains(mx, my) {
                 hover = Some(Hover::Plot);
             }
-            for (index, setting) in Setting::ALL.iter().enumerate() {
-                let centre = group_x[index] + group_strip_w[index] * 0.5;
-                if (mx - centre).abs() <= group_strip_w[index] * 0.5 + 6.0 * fit
-                    && (my - y_settings).abs() <= 10.0 * fit
-                {
-                    hover = Some(Hover::Setting(*setting));
-                }
-                let caption_cx = group_x[index] - 8.0 * fit - group_caption_w[index] * 0.5;
-                if (mx - caption_cx).abs() <= group_caption_w[index] * 0.5 + 6.0 * fit
-                    && (my - y_settings).abs() <= 10.0 * fit
-                {
-                    hover = Some(Hover::Setting(*setting));
-                }
+            // The row's own hit law, shared with nice-wah's strip header:
+            // caption box or dropdown field, each with its slack, and a
+            // group wins over the picture beneath it because it is nearer
+            // the hand.
+            if let Some(RowHit::Group(index)) = row.hit(mx, my) {
+                hover = Some(Hover::Setting(Setting::ALL[index]));
             }
             for (index, fader) in Fader::ALL.iter().enumerate() {
                 if rails.contains(index, mx, my) {
@@ -1788,10 +1637,15 @@ impl Process for EqUi {
             }
             if let Some(click) = self.armed.take().filter(|armed| Some(*armed) == hover) {
                 match click {
+                    // A switch's field opens the house popup: the player
+                    // points at the position they want in a list that shows
+                    // them all, rather than clicking a strip round and
+                    // round. The wheel still steps, and the scroll starts
+                    // whole at the position the switch is on.
                     Hover::Setting(setting) => {
-                        let current = self.setting_value(&params, setting);
-                        let next = Self::step_position(&params, setting, current, 1);
-                        self.set_setting(&params, setting, next);
+                        self.setting_menu = Some(setting);
+                        self.setting_scroll = 0.0;
+                        self.setting_dragging = false;
                     }
                     // The request for this panel asked for the resolution to be
                     // chosen by clicking the picture itself. It still is, even
@@ -2018,66 +1872,60 @@ impl Process for EqUi {
             );
         }
 
-        // The settings: caption, segments, and the position's name where a
-        // strip of six says nothing on its own.
-        for (index, setting) in Setting::ALL.iter().enumerate() {
-            let value = self.setting_value(&params, *setting);
-            let (min, max) = setting.bounds(&params);
-            let active = value.clamp(min, max) - min;
-            let hot = self.hovered == Some(Hover::Setting(*setting));
-            self.text(
-                ctx,
-                group_x[index] - 8.0 * fit - group_caption_w[index] * 0.5,
-                y_settings,
-                setting.caption().into(),
-                caption_size,
-                if hot { AMBER } else { MUTED },
-            );
-            for position in 0..setting.positions().len() {
-                let sx = group_x[index] + segment * 0.5 + position as f32 * (segment + gap);
-                let on = position as i32 == active;
-                ctx.rectangle(
-                    sx,
-                    y_settings,
-                    segment * 0.5,
-                    6.0 * fit,
-                    if on { GREEN } else { BORE },
-                    0.4,
-                );
-            }
-            if setting.positions().len() > 3 {
-                let mut readout = setting.readout(&params, value);
-                // The window's resolution, spelled out next to the length it
-                // comes from: a transform of N samples at this rate answers in
-                // bins `rate / N` hertz wide, which is the finest thing the
-                // picture can show however it is drawn. Only the window's strip
-                // has a number of its own to say, and only here does the rate
-                // belong in the sentence — the position's name alone answers
-                // "how long", and this is the half that answers "so what".
+        // The settings: the family's shared row, caption and dropdown
+        // field. The field prints the position it is on; the window's
+        // resolution — a transform of N samples at this rate answers in
+        // bins `rate / N` hertz wide, the finest thing the picture can
+        // show however it is drawn — rides after the field, since only
+        // there does the rate belong in the sentence.
+        let names: Vec<String> = Setting::ALL
+            .iter()
+            .map(|setting| {
+                let value = self.setting_value(&params, *setting);
+                setting.readout(&params, value)
+            })
+            .collect();
+        let readouts: Vec<String> = Setting::ALL
+            .iter()
+            .map(|setting| {
+                let value = self.setting_value(&params, *setting);
                 if matches!(setting, Setting::Size) && self.rate > 0.0 {
                     let bins = self.rate / FftSize::from_param(value).len() as f32;
-                    readout.push_str(&format!(" — {bins:.1} Hz bins"));
+                    format!("— {bins:.1} Hz bins")
+                } else {
+                    String::new()
                 }
-                let w_read = self.fit_width(ctx, &readout, 11.0, fit);
-                self.text(
-                    ctx,
-                    group_x[index] + group_strip_w[index] + 8.0 * fit + w_read * 0.5,
-                    y_settings,
-                    readout,
-                    11.0 * fit,
-                    if hot { AMBER } else { TEXT },
-                );
-            }
-        }
+            })
+            .collect();
+        let specs: Vec<GroupSpec<'_>> = Setting::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, setting)| GroupSpec {
+                caption: setting.caption(),
+                kind: GroupKind::Dropdown {
+                    value: names[index].as_str(),
+                    hot: self.hovered == Some(Hover::Setting(*setting)),
+                    open: self.setting_menu == Some(*setting),
+                },
+                readout: if readouts[index].is_empty() {
+                    None
+                } else {
+                    Some(readouts[index].as_str())
+                },
+            })
+            .collect();
+        row.draw(ctx, &self.font, &specs);
 
         self.draw_spectrum(ctx, &plot, &params, fit);
 
         // The meters, at the bottom of the panel and at either end of it: the
         // green bar under the left end is what came in, the amber bar under the
         // right end is what this panel is sending on, and the middle of the row
-        // is left empty for the app's own counter. Each label stands to the left
-        // of its bar and level with it, while the scale's own numbers run on the
-        // line below, so the row reads left to right as the signal does.
+        // is left empty for the app's own counter. The house word law rules
+        // the row: `IN` reads from the left border with its rail after it,
+        // `OUT` reads from the right border with its rail before it, and the
+        // scale's own numbers run on the line below, so the row reads left to
+        // right as the signal does.
         self.text(
             ctx,
             meters.input - meters.half - meters.label_gap,
@@ -2096,7 +1944,7 @@ impl Process for EqUi {
         );
         self.text(
             ctx,
-            meters.output - meters.half - meters.label_gap,
+            meters.output + meters.half + meters.label_gap,
             meters.y,
             "OUT".into(),
             11.0 * fit,
@@ -2252,9 +2100,55 @@ impl Process for EqUi {
             }
         }
 
+        // A switch's list, hung from the field that opened it and drawn by
+        // the family's one dropdown call: a pick writes through
+        // `set_setting` — the door the wheel and the host already use — and
+        // closes the list; a press outside it, or Escape, closes it without
+        // writing. The frame's press belongs to the list only if the list
+        // was already up when the frame began, so the press that opened it
+        // cannot also pick its first row.
+        if let Some(setting) = self.setting_menu {
+            let index = Setting::ALL
+                .iter()
+                .position(|s| *s == setting)
+                .unwrap_or_default();
+            let (anchor, half) = row.field(index);
+            let items: Vec<(String, String)> = setting
+                .positions()
+                .iter()
+                .map(|name| (name.to_string(), name.to_string()))
+                .collect();
+            let (min, max) = setting.bounds(&params);
+            let value = self.setting_value(&params, setting);
+            let response = nice_common::dropdown::draw_dropdown(
+                ctx,
+                &self.font,
+                [w, h],
+                fit,
+                nice_common::dropdown::Placement::Row(anchor, half),
+                0.95,
+                pressed && settings_list_up,
+                &items,
+                (value.clamp(min, max) - min) as usize,
+                "",
+                setting.caption(),
+                false,
+                &mut self.setting_scroll,
+                &mut self.setting_dragging,
+            );
+            if let Some(picked) = response.picked {
+                self.set_setting(&params, setting, min + picked as i32);
+                self.setting_menu = None;
+            } else if (pressed && settings_list_up && !response.consumed)
+                || ctx.key_down(frost::KeyCode::Escape)
+            {
+                self.setting_menu = None;
+            }
+        }
+
         // A tooltip last, above everything, for whatever the pointer rests on
-        // while nothing is being dragged.
-        if self.drag.is_none() {
+        // while nothing is being dragged and no list is open.
+        if self.drag.is_none() && self.setting_menu.is_none() {
             let tip = match hover {
                 Some(Hover::Fader(fader)) => Some(format!(
                     "{}: {:+.1} dB",
@@ -2262,10 +2156,9 @@ impl Process for EqUi {
                     self.fader_value(&params, fader)
                 )),
                 Some(Hover::Setting(setting)) => Some(format!(
-                    "{} — {} ({} positions, click to step)",
+                    "{} — {} (click to choose, wheel to step)",
                     setting.tip(),
                     setting.readout(&params, self.setting_value(&params, setting)),
-                    setting.positions().len()
                 )),
                 Some(Hover::Plot) => {
                     let at = mouse.map(|[mx, _]| format_hz(plot.hz_at(mx)));
@@ -2291,278 +2184,59 @@ fn fine_shift(ctx: &Context) -> bool {
 }
 
 impl EqUi {
-    /// The analyser: its frame, its axis, and the curves this frame measured.
-    ///
-    /// Nothing here is on the audio thread, and the order of the drawing is
-    /// the whole of the `all` setting's idea: every window is measured from
-    /// the same history, the short ones first and the selected one last, so
-    /// the one the player asked for is the one on top and the others are the
-    /// context around it. Both taps get their own ink and are never blended,
-    /// because the question "what came in and what went out" only has an
-    /// answer if the two stay two.
+    /// The analyser: the whole picture, drawn through the family's shared
+    /// view (`nice_common::fftview`) so every law in it - the z ranks, the
+    /// one ink at two opacities, the crowding rule for numerals, the order
+    /// of the `all` overlays, the waiting words, the legend - is stated
+    /// once for the family instead of once per panel: this is the same
+    /// picture nice-wah draws under its treadle. What stays here is only
+    /// what belongs to this panel: which switches are on, which ends the
+    /// meters are watching for the over-full line, and the plot's own
+    /// numerals density.
     fn draw_spectrum(&mut self, ctx: &mut Context, plot: &Plot, params: &EqParams, fit: f32) {
-        let scope = Scope::from_param(self.setting_value(params, Setting::Scope));
         let tap = Tap::from_param(self.setting_value(params, Setting::Tap));
-        let style = Style::from_param(self.setting_value(params, Setting::Style));
-        let size = FftSize::from_param(self.setting_value(params, Setting::Size));
-        let rate = self.rate;
         // Whether either watched end is over full scale right now. The top line
         // of this frame *is* zero dBFS, so a curve running off it is a finding,
-        // and the line is drawn in the set's over-full colour while it is.
+        // and the shared view draws that line in the set's over-full colour
+        // while it is.
         let now = nice_common::timing::now_ms();
         let live = self.shared.meters.live(now);
         let hot = live
             && ((tap.wants_input() && self.shared.meters.input_peak.load() > 1.0)
                 || (tap.wants_output() && self.shared.meters.output_peak.load() > 1.0));
-
-        // The frame and the grid first: a picture with no axis is a shape. The
-        // decibels are printed outside the frame, in the panel's own column of
-        // numerals and on the edge that column is right-aligned on: inside the
-        // picture they were the only ink in the corner they stood in, at a size
-        // chosen to fit there, and a scale that has to fit inside what it measures
-        // is a scale drawn at two sizes instead of one.
-        let width = plot.width();
-        let height = (plot.top - plot.bottom).max(1.0);
-        ctx.rectangle(
-            (plot.left + plot.right) * 0.5,
-            (plot.top + plot.bottom) * 0.5,
-            width * 0.5,
-            height * 0.5,
-            nice_common::style::PLOT,
-            0.2,
-        );
-        let scale_size = NUMERAL_SIZE * fit;
-        self.axis.update(plot, fit, |caption| {
-            ctx.text_width(&self.font, caption, NUMERAL_SIZE, TEXT_WEIGHT) * fit
-        });
-        for (level, caption, words) in &self.axis.decibels {
-            let level = *level;
-            let y = plot.y_of(level);
-            let full = level == 0.0;
-            ctx.rectangle(
-                (plot.left + plot.right) * 0.5,
-                y,
-                width * 0.5,
-                0.6 * fit,
-                if full {
-                    if hot { RED } else { BORE }
-                } else {
-                    GRID
-                },
-                0.22,
-            );
-            self.text(
-                ctx,
-                plot.scale_x - words * 0.5,
-                y,
-                caption.clone(),
-                scale_size,
-                if full && hot { RED } else { MUTED },
-            );
-        }
-        // The minors of the axis, every decade the frame spans: a line for each
-        // one, and a numeral for the ones there is room for. A logarithmic
-        // decade spends most of its width on its first few steps, so at the
-        // reference window 100 to 200 Hz is 97 pixels of axis while 800 to 900 is
-        // 16, and "900" is twenty-two of them wide at the size this panel sets its
-        // numerals. The lines are what the dense part of the axis is read by, the
-        // numerals what the open part is. The numerals stand under the frame now,
-        // in the band the layout bought for them, rather than on the floor line
-        // inside it: inside, the bottom row of the picture and its own lowest
-        // numerals were the same pixels, and a curve running down to the floor
-        // arrived on top of the numbers that say how far down it ran.
-        // `rectangle`'s last argument is a z, not an alpha, and faintness on this
-        // panel therefore comes from `Color.a` and nowhere else: a gridline's
-        // faintness is its ink and its rank is its z. That is what was wrong here.
-        // These lines were drawn at z = 0.13, under the plot's own ground — a solid
-        // rectangle at z = 0.2 — so twenty-eight lines went up and none of them
-        // arrived, and the ask came back as "put faint vertical grid lines at 50,
-        // 60, 70 …". They now sit at 0.21, above that ground and under the dB grid
-        // at 0.22, so a dB line wins every crossing instead of being chopped by it.
-        // The width is the dB grid's own — `rectangle` takes half-extents, so
-        // 0.6 * fit is the same 1.2 pixels that draws −24 and −48 — and so is the
-        // ink: a decade step is `GRID`, and a minor is the same colour at half its
-        // alpha, which over this ground composites to some seven counts above it
-        // against the step's fourteen. Two inks picked by eye would have been two
-        // kinds of line; one ink at two opacities is one grid with a hierarchy, and
-        // the alpha is the only thing between them.
-        let line = 0.6 * fit;
-        for &(x, _, step) in &self.axis.marks {
-            ctx.rectangle(
-                x,
-                (plot.top + plot.bottom) * 0.5,
-                line,
-                height * 0.5,
-                if step { GRID } else { Color { a: 0.5, ..GRID } },
-                0.21,
-            );
-        }
-        for &(index, centre) in &self.axis.printed {
-            self.text(
-                ctx,
-                centre,
-                plot.bottom - 13.0 * fit,
-                self.axis.captions[index].clone(),
-                scale_size,
-                if self.axis.marks[index].2 {
-                    MUTED
-                } else {
-                    // A caption the ruler does not print: ink that cannot be
-                    // used right now.
-                    nice_common::style::DISABLED
-                },
-            );
-        }
-
-        if matches!(scope, Scope::Off) {
-            self.text(
-                ctx,
-                (plot.left + plot.right) * 0.5,
-                (plot.top + plot.bottom) * 0.5,
-                "SPECTRUM OFF".into(),
-                13.0 * fit,
-                MUTED,
-            );
-            return;
-        }
-        let count = spectrum::sizes_for(scope, size, &mut self.sizes);
-        let columns = plot.columns();
-        let mut measured = 0usize;
-        // Input first, output on top of it: the amber curve is the answer, and
-        // the green one is the question it is an answer to.
-        for slot in Slot::BOTH {
-            let wanted = match slot {
-                Slot::In => tap.wants_input(),
-                Slot::Out => tap.wants_output(),
-            };
-            if !wanted {
-                continue;
-            }
-            let ink = match slot {
-                Slot::In => GREEN,
-                Slot::Out => AMBER,
-            };
-            for index in 0..count {
-                let window = self.sizes[index];
-                let selected = index + 1 == count;
-                if !self.analyser.ready(slot, window) {
-                    continue;
-                }
-                if self
-                    .analyser
-                    .measure(slot, window, rate, columns, &mut self.curve)
-                {
-                    measured += 1;
-                }
-                // An overlay the player did not select is context, so it goes
-                // behind at a quarter of its own ink — never a third colour,
-                // because a third colour would be a third thing being measured.
-                let color = if selected {
-                    ink
-                } else {
-                    Color { a: 0.25, ..ink }
-                };
-                self.draw_curve(ctx, plot, columns, style, color, fit);
-            }
-        }
-        if measured == 0 {
-            // The line says what it is waiting for, in the units the waiting is
-            // counted in: the window that was asked for, and how much of it has
-            // arrived since the stream started or its rate changed.
-            let slot = if tap.wants_input() {
-                Slot::In
-            } else {
-                Slot::Out
-            };
-            let (have, want) = (self.analyser.held(slot), size.len());
-            self.text(
-                ctx,
-                (plot.left + plot.right) * 0.5,
-                (plot.top + plot.bottom) * 0.5,
-                format!("WAITING FOR SIGNAL — {have} OF {want} SAMPLES"),
-                13.0 * fit,
-                MUTED,
-            );
-        }
-        // The legend, in the corner of the picture it belongs to: the taps are
-        // colours, and a colour that is not said is a colour that is guessed.
-        if matches!(tap, Tap::Both) {
-            self.text(
-                ctx,
-                plot.right - 34.0 * fit,
-                plot.top - 9.0 * fit,
-                "IN".into(),
-                10.0 * fit,
-                GREEN,
-            );
-            self.text(
-                ctx,
-                plot.right - 12.0 * fit,
-                plot.top - 9.0 * fit,
-                "OUT".into(),
-                10.0 * fit,
-                AMBER,
-            );
-        }
+        let view = SpectrumView {
+            scope: Scope::from_param(self.setting_value(params, Setting::Scope)),
+            taps: Taps::from(tap),
+            style: Style::from_param(self.setting_value(params, Setting::Style)),
+            size: FftSize::from_param(self.setting_value(params, Setting::Size)),
+            rate: self.rate,
+            hot,
+        };
+        let mut surface = Surface {
+            axis: &mut self.axis,
+            analyser: &mut self.analyser,
+            sizes: &mut self.sizes,
+            curve: &mut self.curve,
+            numeral: NUMERAL_SIZE,
+            levels: &DB_LEVELS,
+            // An equaliser's answer is a measured one: its curve is what the
+            // transform makes of the feed, and there is no second, computed
+            // line to draw over it.
+            response: None,
+        };
+        fftview::draw_view(ctx, &self.font, plot, &mut surface, view, fit);
         // The window's own resolution is not drawn here. It stood at the right
         // hand corner of this picture for as long as the picture had room for it,
         // and it reads better beside the selector that sets it: the number is
         // `rate / length`, and the length is what the player just clicked.
-    }
-
-    /// One measured curve, drawn either way. Both renderings read the same
-    /// array of per-column maxima, which is the reason switching between them
-    /// changes the picture's grammar and not its information.
-    fn draw_curve(
-        &self,
-        ctx: &mut Context,
-        plot: &Plot,
-        columns: usize,
-        style: Style,
-        color: Color,
-        fit: f32,
-    ) {
-        let step = plot.width() / columns as f32;
-        match style {
-            Style::Bars => {
-                for (index, &level) in self.curve.iter().enumerate().take(columns) {
-                    // A column at or under the picture's floor has no height
-                    // inside it to draw. The analyser measured it — its own floor
-                    // is twelve decibels lower than this frame's — and the frame
-                    // says so by having no room for it.
-                    if level <= VIEW_FLOOR_DB {
-                        continue;
-                    }
-                    let x = plot.left + (index as f32 + 0.5) * step;
-                    let y = plot.y_of(level);
-                    ctx.rectangle(
-                        x,
-                        (y + plot.bottom) * 0.5,
-                        (step * 0.38).max(0.7),
-                        (y - plot.bottom) * 0.5,
-                        color,
-                        0.3,
-                    );
-                }
-            }
-            Style::Line => {
-                let mut previous: Option<(f32, f32)> = None;
-                for (index, &level) in self.curve.iter().enumerate().take(columns) {
-                    let x = plot.left + (index as f32 + 0.5) * step;
-                    let y = plot.y_of(level);
-                    if let Some((px, py)) = previous {
-                        ctx.line(px, py, x, y, color, (1.4 * fit).max(0.8), 0.32);
-                    }
-                    previous = Some((x, y));
-                }
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nice_common::fftview::{axis_minors, printable};
+    use nice_common::spectrum;
 
     #[test]
     fn type_still_reads_at_the_smallest_window() {
@@ -2835,6 +2509,8 @@ mod tests {
             top: 0.0,
             bottom: -160.0,
             scale_x: -406.0,
+            floor_db: VIEW_FLOOR_DB,
+            headroom_db: 0.0,
         }
     }
 
@@ -2911,16 +2587,16 @@ mod tests {
             calls.set(calls.get() + 1);
             text.len() as f32 * 6.0
         };
-        cache.update(&plot, 1.0, measure);
+        cache.update(&plot, 1.0, &DB_LEVELS, measure);
         assert_eq!(calls.get(), 29);
         let placement = cache.printed.clone();
-        cache.update(&plot, 1.0, measure);
+        cache.update(&plot, 1.0, &DB_LEVELS, measure);
         assert_eq!(calls.get(), 29, "an unchanged frame remeasured the labels");
         assert_eq!(placement, cache.printed);
         plot.right += 100.0;
-        cache.update(&plot, 1.0, measure);
+        cache.update(&plot, 1.0, &DB_LEVELS, measure);
         assert_eq!(calls.get(), 58);
-        cache.update(&plot, 0.75, measure);
+        cache.update(&plot, 0.75, &DB_LEVELS, measure);
         assert_eq!(calls.get(), 87);
     }
 
@@ -3247,12 +2923,24 @@ mod tests {
                 rails,
                 plot,
                 y_settings,
+                y_labels,
                 ..
             } = Layout::new(w, h, dsp::Mode::G7.bands());
             assert!(plot.top < rails.bottom, "the plot is beside the faders");
             assert!(
                 y_settings < rails.bottom,
                 "the switches are beside the faders"
+            );
+            // A field's box is twenty-four of fit tall: its top keeps the
+            // house ten off the faders' caption ink, and its bottom the
+            // same ten off the picture's top edge.
+            assert!(
+                (y_labels - 6.0 * fit) - (y_settings + 12.0 * fit) >= 10.0 * fit - 1e-3,
+                "the switch fields stand on the captions at {w} x {h}"
+            );
+            assert!(
+                (y_settings - 12.0 * fit) - plot.top >= 10.0 * fit - 1e-3,
+                "the switch fields stand on the picture at {w} x {h}"
             );
             assert!(
                 rails.top - rails.bottom > 100.0 * fit,
@@ -3395,39 +3083,41 @@ mod tests {
                 "the input bar reaches the drop counter"
             );
             assert!(
-                meters.output - meters.half - meters.label_gap > 0.0,
-                "the OUT label stands where the drop counter goes"
+                meters.output + meters.half + meters.label_gap + 10.0 * fit < w / 2.0,
+                "the OUT label left the panel at {w} x {h}"
             );
         }
     }
 
     #[test]
     fn the_settings_row_ends_well_inside_the_panel() {
-        // Five captions and five strips, and one readout — the window's length
-        // and the bins it buys, which is the only part of the row that carries a
-        // number and therefore the only part that can grow. It must end short of
-        // the two arrows and the cog that close the row, whatever rate the
-        // interface is running at. A test has no font, so the words are measured
-        // with the metric the axis test states: seven pixels to a glyph, generous
-        // to the six-tenths this face sets.
+        // Five captions and five dropdown fields, and one readout — the
+        // bins the window buys, which is the only part of the row that
+        // carries a number and therefore the only part that can grow. It
+        // must end short of the cog that closes the row, whatever rate the
+        // interface is running at. Every field is measured through the
+        // dropdown's own law with the metric the axis test states: seven
+        // pixels to a glyph, generous to the six-tenths this face sets.
         let glyph = 7.0;
         for (w, h) in [(640.0f32, 460.0), (900.0, 560.0), (1_600.0, 1_000.0)] {
             let Layout { fit, plot, .. } = Layout::new(w, h, dsp::Mode::G7.bands());
-            let segment = 17.0 * fit;
-            let gap = 3.0 * fit;
-            let mut end = plot.left;
+            let mut estimate =
+                |text: &str, size: f32| glyph * text.chars().count() as f32 * (size / 12.0);
+            let mut x = plot.left;
+            let mut field_right = plot.left;
             for setting in Setting::ALL {
-                let positions = setting.positions().len();
-                end += setting.caption().len() as f32 * glyph * fit
-                    + 8.0 * fit
-                    + positions as f32 * segment
-                    + (positions - 1) as f32 * gap
-                    + 22.0 * fit;
+                let words: Vec<(&str, f32)> = setting
+                    .positions()
+                    .iter()
+                    .map(|name| (*name, 12.0 * fit))
+                    .collect();
+                let half = nice_common::dropdown::field_half_width(&mut estimate, &words, fit);
+                x += estimate(setting.caption(), 11.0 * fit) + 8.0 * fit + 2.0 * half + 22.0 * fit;
+                field_right = x - 22.0 * fit;
             }
-            // The longest readout there is: the longest window's name, and
-            // 48 kHz over 1 024 samples, which is the widest bin the panel can
-            // be asked to spell out.
-            end += "4k — 46.9 Hz bins".len() as f32 * glyph * fit + 8.0 * fit;
+            // The longest readout there is: 48 kHz over 1 024 samples,
+            // which is the widest bin the panel can be asked to spell out.
+            let end = field_right + 8.0 * fit + estimate("— 46.9 Hz bins", 11.0 * fit);
             // Short of the cog, and short of the two arrows that wanted this
             // row's last stretch: at the smallest window the longest row this
             // panel prints ends forty-eight pixels left of the cog's centre, the

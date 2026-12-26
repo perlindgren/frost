@@ -131,104 +131,15 @@ impl Mode {
     }
 }
 
-/// What the analyser under the sliders is asked to do. It lives here because
-/// the audio thread reads it: `Off` means the sample feed that the transform
-/// downstream would consume is not written at all, which is a statement about
-/// this thread's work, not about drawing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    /// No feed, no transform, no picture.
-    Off,
-    /// The selected transform length only.
-    Top,
-    /// Every length, overlaid: short windows for the fast picture, long ones
-    /// for the resolved one.
-    All,
-}
-
-impl Scope {
-    pub const ALL: [Scope; 3] = [Scope::Off, Scope::Top, Scope::All];
-
-    /// Out of range reads as `Top`: the position the panel opens on, and the
-    /// one that shows something. `Off` is reached by asking for it.
-    pub fn from_param(value: i32) -> Scope {
-        match value {
-            0 => Scope::Off,
-            2 => Scope::All,
-            _ => Scope::Top,
-        }
-    }
-
-    pub const fn to_param(self) -> i32 {
-        match self {
-            Scope::Off => 0,
-            Scope::Top => 1,
-            Scope::All => 2,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Scope::Off => "OFF",
-            Scope::Top => "TOP",
-            Scope::All => "ALL",
-        }
-    }
-}
-
-/// Which end of the box the analyser is pointed at. Like [`Scope`] it lives
-/// here because the audio thread acts on it: the feed is written at the tap
-/// that was asked for and not at the other one, so `In` costs one ring copy
-/// per block and `Both` costs two.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tap {
-    /// Before the cascade: what came in.
-    In,
-    /// After the cascade and the trim: what went out.
-    Out,
-    /// Both, in two colours, so the picture is the difference.
-    Both,
-}
-
-impl Tap {
-    pub const ALL: [Tap; 3] = [Tap::In, Tap::Out, Tap::Both];
-
-    /// Out of range reads as `Both`. Showing both halves is the one answer
-    /// that cannot mislead about which signal it is: the labels say so.
-    pub fn from_param(value: i32) -> Tap {
-        match value {
-            0 => Tap::In,
-            1 => Tap::Out,
-            _ => Tap::Both,
-        }
-    }
-
-    pub const fn to_param(self) -> i32 {
-        match self {
-            Tap::In => 0,
-            Tap::Out => 1,
-            Tap::Both => 2,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Tap::In => "IN",
-            Tap::Out => "OUT",
-            Tap::Both => "BOTH",
-        }
-    }
-
-    /// Whether the audio thread copies the dry lane into the analyser feed.
-    pub const fn wants_input(self) -> bool {
-        !matches!(self, Tap::Out)
-    }
-
-    /// Whether it copies the processed lane.
-    pub const fn wants_output(self) -> bool {
-        !matches!(self, Tap::In)
-    }
-}
+/// The analyser's scope and tap policy — the two switches the audio thread
+/// acts on — and the mapping of scope onto transform lengths, all of it in
+/// `nice_common::spectrum` now that nice-wah's strip asks the same questions
+/// with the same answers. Re-exported here because this module has always
+/// been where the thread's copy policy reads from, and the promise is that
+/// it keeps reading from here. The `no_alloc` test compiles this module on
+/// its own, and that target never calls the mapping — hence the allow.
+#[allow(unused_imports)]
+pub use nice_common::spectrum::{Scope, Tap, sizes_for};
 
 /// One block's control state, taken whole. The sample loop touches no
 /// parameter and no atomic because it has this instead.

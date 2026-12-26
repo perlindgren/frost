@@ -27,7 +27,6 @@ mod dsp;
 mod editor;
 #[cfg(feature = "standalone")]
 pub mod settings;
-mod spectrum;
 #[cfg(feature = "standalone")]
 pub mod standalone;
 mod ui;
@@ -36,6 +35,7 @@ use crossbeam::atomic::AtomicCell;
 use editor::EqEditor;
 use nice_common::meter::block_stats;
 use nice_common::meter::feed::MeterCells;
+use nice_common::spectrum;
 use nice_common::true_peak::TruePeak;
 use nice_plug::editor::dpi::LogicalSize;
 use rtrb::{Consumer, Producer, RingBuffer};

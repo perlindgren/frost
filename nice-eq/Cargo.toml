@@ -39,7 +39,7 @@ unsafe = ["nice-plugin/unsafe"]
 nice-plugin = { path = "../nice-plugin" }
 crossbeam = "0.8"
 plugin-buffer = { path = "../nice-tuner/crates/plugin-buffer", optional = true }
-nice-common = { path = "../nice-common", features = ["widgets"] }
+nice-common = { path = "../nice-common", features = ["widgets", "spectrum"] }
 nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "assert_process_allocs"] }
 frost = { path = ".." }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -48,10 +48,6 @@ serde = { version = "1", features = ["derive"], optional = true }
 # and the pump test drives the transport's rings the way the device callbacks
 # do, which is the other half of why it is a plain dependency.
 rtrb = "0.4"
-# The analyser's transform. Chosen over a hand-rolled FFT for the reason in
-# DECISIONS.md: rustfft's plans are built, sized and dropped by the editor
-# thread and never by the audio callback, where an allocation is a finding.
-realfft = "3.5.1"
 
 [dev-dependencies]
 allocation-counter = "=0.8.1"
