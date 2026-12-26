@@ -101,6 +101,18 @@ nice-rack-settings.ron.*
 
 /nice-dist-settings.ron
 
+# The patch banks each panel writes beside its app: the operator's own
+# presets, per machine and per hand like the settings above, and nothing a
+# checkout should carry. The files themselves stay out of the repository.
+*-presets.ron
+
+# Parallel checkouts (`git worktree add .workspace/<name> ...`), used when a
+# second feature is built beside the current one. A nested checkout is not a
+# submodule and must never be added; the ignore rule is what keeps `git add -A`
+# honest here, as the droppings scan in the pre-commit hook has learned the
+# hard way elsewhere.
+.workspace/
+
 # A list of the pictures the Space Echo has been shown, written beside the app
 # by its own load list: the operator's own collection of names, per machine like
 # the settings above, and nothing a checkout can be expected to share. Same `.*`
