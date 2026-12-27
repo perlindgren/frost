@@ -592,7 +592,7 @@ impl Canvas {
                     let meter = ui
                         .wire_meters
                         .entry(key)
-                        .or_insert_with(|| new_wire_meter(0.0, now()));
+                        .or_insert_with(|| new_wire_meter(0.0, rack.hot(slot.id.0, side), now()));
                     meter.open = !meter.open;
                     ui.acknowledge_clip(rack, MeterPos::Wire(slot.id.0, side));
                 }
@@ -604,6 +604,9 @@ impl Canvas {
                     stub_color(ui.wire_meters.get(&key), gate, color),
                     0.25,
                 );
+                if rack.hot(slot.id.0, side) && stub_is_folded(&ui.wire_meters, key) {
+                    hot_outline(ctx, x, sy, STUB_HALF, shalf);
+                }
             }
         }
     }

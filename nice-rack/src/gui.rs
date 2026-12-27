@@ -55,23 +55,34 @@ fn is_clap(path: &Path) -> bool {
         .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("clap"))
 }
 /// One wire's meter: its peak-hold, the gain trim (dB) the user sets by
-/// dragging the expanded meter as a slider, and whether the meter is
-/// expanded (`open`) or minimised to the stub box on the wire. Closing
+/// dragging the expanded meter as a slider, whether the meter is
+/// expanded (`open`) or minimised to the stub box on the wire, and — like
+/// the trim and the phase, and kept by the rack like them — which of two
+/// laws its peak-hold reads by. A plain meter holds the family's law:
+/// over full scale is a report, latched red until somebody clicks it
+/// away, because in a rack the meter that caught the clip is often not
+/// the one the operator is looking at. A hot meter, switched by a
+/// double-click on the meter face, keeps the same column and reads
+/// −48…+24 in it, folded at full scale: the bottom half carries −48…0,
+/// the top half 0…+24, so 0 dBFS stands at the column's middle, marked like
+/// any other six. The marks above full scale go red and the ones below keep
+/// the plain colour. Its bar and its peak line read on past full scale: the part
+/// of the bar above the 0 dBFS line, and the marker standing there, are drawn red
+/// where a plain meter's column stops, and that red walks back down with the
+/// drive — an overshoot inside the mode's budget ([`HOT_DB`], the trim's own
+/// ±[`crate::TRIM_DB`]) is the drive the trim beside the meter was set to ask
+/// for, so it reports nothing. The stub and the digits brighten with it the way a
+/// plain meter's do on the way up, and the ground the column stands on is the one
+/// face that keeps the colour it has at rest. What the mode moves is the *report*
+/// line: only what passes the ceiling turns bar, peak line, stub, digits and
+/// ground red together, and that stays red until a click. The mode marks a folded
+/// stub — all the meter there is — with a red frame, the corner readout whenever
+/// it is drawn at all, and an open meter's own stub edges with red at the width
+/// they already have. Closing
 /// collapses the track only — the peak-hold keeps ticking, so the stub
-/// can show activity by colour, and the dB readout stands on. The
-/// peak-hold latches: once it has read over full scale it stays red until
-/// the meter is clicked, because in a rack the meter that caught the clip
-/// is often not the one the operator is looking at. The engine keeps its
-/// own linear copy so the trim survives a closed meter and rack rebuilds.
-///
-/// TODO (meter mode for intentional clipping — the crate docs state the
-/// law): this wire should latch only when it feeds the rack's `OUT` jack,
-/// the one meter whose over-full level a converter downstream pays for.
-/// Every wire inside the rack should report over full scale as a hot,
-/// non-latching red on a scale that reads past 0 dBFS, because driving a
-/// modeled box past its knees is content the operator chose — and the
-/// wire trim living beside this meter is exactly that drive, saved with
-/// the rack.
+/// can show activity by colour, and the dB readout stands on. The engine
+/// keeps its own linear copy of the trim so it survives a closed meter
+/// and rack rebuilds; the mode travels with the meter, not the signal.
 struct WireMeter {
     /// One peak-hold per drawn lane. A stereo wire — and the engine folds
     /// any wider wire into its second lane — shows lane 0 and lane 1 side
@@ -102,6 +113,32 @@ impl WireMeter {
     fn clipping(&self) -> bool {
         self.peaks.iter().any(PeakMeter::clipping)
     }
+    /// The red the meter's own faces wear — the stub and the corner digits.
+    ///
+    /// Two things earn it, and the mode moves only one of them. A peak over
+    /// full scale is red while it lasts, exactly as a plain meter has always
+    /// worn it: the meter is in the red, and everybody can see it. And a
+    /// report the meter has latched is red until somebody answers it — that
+    /// is the part the mode moves, a plain meter reporting at full scale
+    /// itself, a hot meter waiting until the crest passes its ceiling.
+    ///
+    /// For a plain meter the two are the same line, so this says exactly
+    /// what [`Self::clipping`] says. For a hot meter it is the wider of the two:
+    /// drive past 0 dBFS reddens the stub and the digits, the way a plain meter
+    /// reddens its own on the way up, and fades with the peak when the drive
+    /// backs off — it is what the trim beside the meter was set to ask for, so it
+    /// is not a report. The part of the bar above full scale, and the peak line
+    /// standing there, follow the same live law, [`lane_red`]. The ground the
+    /// column stands on is the one face that does not: it takes its red from
+    /// [`Self::clipping`] alone, so a hot meter climbing past full scale leaves
+    /// the ground the colour it has at rest.
+    fn wears_red(&self) -> bool {
+        self.clipping()
+            || self
+                .peaks
+                .iter()
+                .any(|lane| lane.peak_db() > nice_common::meter::CLIP_DB)
+    }
     /// Acknowledging clears the latch on both lanes, so one click on the
     /// wire is enough however many channels it carries.
     fn clear_clip(&mut self) {
@@ -109,10 +146,25 @@ impl WireMeter {
             lane.clear_clip();
         }
     }
-    /// Start both lanes fresh at `time`, as a latching meter is born.
+    /// Move both lanes' latch line: the meter's mode switch, run wherever
+    /// the mode moves — the double-click, a load that finds the meter
+    /// already standing, the undo, a meter born hot. The readings stand;
+    /// only the law the next tick reads them by changes.
+    fn set_latch_ceiling(&mut self, hot: bool) {
+        for lane in self.peaks.iter_mut() {
+            lane.set_latch_over(if hot {
+                HOT_DB
+            } else {
+                nice_common::meter::CLIP_DB
+            });
+        }
+    }
+    /// Start both lanes fresh at `time`, as a latching meter is born — and
+    /// born reading the law the lanes already answer to: a hot meter that
+    /// restarts comes back hot.
     fn restart(&mut self, time: u64) {
         for lane in self.peaks.iter_mut() {
-            *lane = PeakMeter::latching(time);
+            *lane = PeakMeter::latching_over(time, lane.latch_over_db());
         }
     }
 }
@@ -264,6 +316,13 @@ pub struct RackUi {
     /// the open editor along with its meter.
     gain_edit: Option<(u64, bool)>,
     gain_click: GainClick,
+    /// The meter face's own double-click tracker, held apart from
+    /// [`Self::gain_click`] because the two handles read the same wires for
+    /// different reasons: the corner's double-click resets a trim, the
+    /// face's double-click switches the meter's reading mode. A press on
+    /// either handle's rect clears the other's memory, so a click on the
+    /// number followed by a click on the bar is never one thought.
+    meter_click: GainClick,
     /// The editor's field: frost's `TextInput` logic — buffer, caret,
     /// selection, blink — adopted from the trim's dB text when the edit
     /// opens. The rack draws it itself at the card's corner, mirroring
@@ -821,6 +880,133 @@ fn bypass_path(x: f32, y: f32, clearance: f32) -> [[f32; 2]; 4] {
     ]
 }
 const TRACK_HALF: f32 = 56.0;
+/// The ceiling a hot meter reads to, in dBFS: the whole overshoot the trim
+/// beside it can ask for — one budget, stated once, and the wah's response
+/// strip raises to the same number.
+const HOT_DB: f32 = crate::TRIM_DB;
+/// Where a reading sits on an open track, as a fraction of the column: 0
+/// at the −48 dB floor, 1 at the meter's ceiling — full scale plain, +24
+/// hot. Bars, peak lines and scale marks all map through it.
+///
+/// A plain meter spreads its 48 dB over the whole column, as it always
+/// has. A hot meter keeps the same column but folds it at full scale:
+/// −48…0 fills the bottom half and 0…+24 fills the top, so 0 dBFS stands
+/// at the column's middle — on the wire line, exactly where the stub box
+/// and the unity gain line already sit. The halves earn their pixels:
+/// the sub-full-scale half keeps a 6 dB mark every 7 px, the overshoot
+/// half every 14, and the whole difference between the modes is where
+/// the readings land, never how tall the meter is.
+fn meter_pos(db: f32, hot: bool) -> f32 {
+    let db = db.max(-48.0);
+    if hot {
+        if db <= 0.0 {
+            (db + 48.0) / 96.0
+        } else {
+            0.5 + db / (2.0 * HOT_DB)
+        }
+    } else {
+        (db + 48.0) / 48.0
+    }
+    .clamp(0.0, 1.0)
+}
+/// The red a bar and a peak marker wear: the meter's report, or the marker's own
+/// standing above full scale. Both are drawn by the mode and only one of them
+/// stays. A crest past full scale is red while it lasts, on a plain meter and on
+/// a hot one alike — the overshoot half of a hot meter's column is drawn in this
+/// red, and its peak line carries the red as far above the line as it stands.
+/// Driving a card into a modeled stage is content somebody chose, so that red
+/// walks back down the column with the drive that made it. What the mode moves is
+/// the *report*: a plain meter reports at full scale itself, a hot meter waits
+/// until the crest passes its +24 dBFS ceiling, and a report reddens the whole
+/// bar and holds it until a click. The ground the column stands on is not drawn
+/// by this law: it follows [`WireMeter::clipping`] alone, so a hot meter climbing
+/// past full scale leaves the ground the colour it has at rest.
+fn lane_red(clip: bool, db: f32) -> bool {
+    clip || db > nice_common::meter::CLIP_DB
+}
+/// Where a hot meter's bar changes colour, as a fraction of the column, and
+/// `None` for a plain meter.
+///
+/// The line is full scale itself, which the folded hot scale parks at the
+/// column's middle, on the wire line the stub hangs on: below it the bar is the
+/// level's own green, above it the bar is red, because that much of it is signal
+/// no scale was promised for. A plain meter has no such line to split on — its
+/// full scale is the column's top edge — so its bar is one colour, [`lane_red`].
+fn bar_split(hot: bool) -> Option<f32> {
+    hot.then_some(meter_pos(0.0, true))
+}
+/// The colour of one scale mark standing at `db`.
+///
+/// A hot meter reddens the marks above full scale and nothing else. Those are
+/// the overshoot the mode exists to read; at and below full scale the scale is
+/// the one the operator already reads by, and the mode has taken only their
+/// pixels — recolouring them as well would leave nothing on the track saying
+/// which part of the scale is the ordinary one. Nor does a clip brighten
+/// them: these red marks are the mode's whole telling on the scale, and a
+/// scale lit end to end on top of them says nothing new.
+///
+/// A plain meter keeps the law it has always had: a clip brightens every
+/// division of the scale it was caught on, so a meter in a report is legible
+/// from across the room, and a meter at rest draws its marks in the plain
+/// wire colour.
+fn mark_color(hot: bool, db: f32, clip: bool) -> Color {
+    if hot {
+        if db > nice_common::meter::CLIP_DB {
+            nice_common::knob::RED
+        } else {
+            style::WIRE
+        }
+    } else if clip {
+        style::TICK_CLIP
+    } else {
+        style::WIRE
+    }
+}
+/// A hot meter's 0 dBFS side markers: two red bars standing exactly where the
+/// stub box shows beside the meter column — the same offset, the same width,
+/// the same height — so the mode repaints those marks rather than adding any
+/// mark of its own. They are drawn in the open meter's pass, over the stub box,
+/// which the rack has already painted at this point.
+///
+/// Half-width and offset are derived from the stub box and the column at the
+/// call, since the marks are precisely the box's visible flanks.
+const _: () = assert!(STUB_HALF > 3.0, "the stub box must overhang the column");
+/// The half-height of one ordinary scale mark.
+const TICK_HALF_H: f32 = 0.5;
+/// The red frame a hot meter wears on the faces that are all it has: always on
+/// a folded stub box, since that box is then the whole meter, and on the corner
+/// readout whenever that box is drawn at all. Both ride their box's own
+/// extents, so the mode resizes nothing and adds no box that unity would have
+/// left off. An open meter wears no frame on its stub: it marks the mode with
+/// the red flanks on the box's own edges instead, see the hot mark in
+/// [`Gui::paint_wire_meter`] and [`stub_is_folded`].
+fn hot_outline(ctx: &mut Context, x: f32, y: f32, half_w: f32, half_h: f32) {
+    for [x0, y0, x1, y1] in [
+        [x - half_w, y - half_h, x + half_w, y - half_h],
+        [x - half_w, y + half_h, x + half_w, y + half_h],
+        [x - half_w, y - half_h, x - half_w, y + half_h],
+        [x + half_w, y - half_h, x + half_w, y + half_h],
+    ] {
+        ctx.line(x0, y0, x1, y1, nice_common::knob::RED, 1.5, 0.4);
+    }
+}
+/// Whether a press lands on the body of one wire's meter: the stub box, or
+/// the open track around it — the same column whether the meter reads plain
+/// or hot, since the mode changes a meter's scale, never its size. The two
+/// are one face: a double-click that starts on a collapsed stub and lands
+/// its second press on the track that stub just opened is still one thought
+/// about one meter, which is why the double-click detector keys on the wire
+/// and not on the pixels.
+fn meter_face_hit(
+    mouse: Option<[f32; 2]>,
+    track: [f32; 2],
+    key: (u64, bool),
+    meters: &std::collections::BTreeMap<(u64, bool), WireMeter>,
+) -> bool {
+    hit(mouse, track[0], track[1], STUB_HALF, STUB_TALL)
+        || meters.get(&key).is_some_and(|meter| meter.open)
+            && hit(mouse, track[0], track[1], 4.5, TRACK_HALF)
+}
 /// Relative drag mapping: each pixel of pointer travel turns the trim by
 /// 0.05 dB, and that rate grows exponentially with the drag's speed (px
 /// per frame), so a slow, careful drag keeps fractions-of-a-dB control
@@ -856,9 +1042,10 @@ fn engine_gain_db(linear: Option<f32>) -> f32 {
     })
 }
 /// What a card's corner reads: the trim the rack is applying on that wire,
-/// and whether the meter there is over full scale — the clip travels with
-/// the reading, so a corner turns red together with the track it belongs
-/// to, and not one element of a meter at a time.
+/// and whether the meter there is in the red — by
+/// [`WireMeter::wears_red`], the one law the stub is coloured by too, so a
+/// corner turns red together with the track it belongs to, and not one
+/// element of a meter at a time.
 ///
 /// The number comes out of the rack's own state: the wire's meter where the
 /// rack has one, the engine's slot table where it has none, and the two are
@@ -869,7 +1056,7 @@ fn engine_gain_db(linear: Option<f32>) -> f32 {
 /// the same number as an expanded one.
 fn corner_reading(wire: Option<&WireMeter>, engine_linear: Option<f32>) -> (f32, bool) {
     match wire {
-        Some(meter) => (meter.gain_db, meter.clipping()),
+        Some(meter) => (meter.gain_db, meter.wears_red()),
         None => (engine_gain_db(engine_linear), false),
     }
 }
@@ -913,33 +1100,47 @@ fn corner_label(gain_db: f32, inverted: bool, dragging: bool) -> Option<String> 
 fn remembered_trim(remembered: Option<f32>, engine_linear: Option<f32>) -> f32 {
     remembered.unwrap_or_else(|| engine_gain_db(engine_linear))
 }
-/// A meter for one wire, born collapsed at a trim already known in dB. It is
-/// built latching: a clip it catches stays on the stub until somebody clicks it
-/// away, which is the point of a meter nobody is watching.
-fn new_wire_meter(gain_db: f32, time: u64) -> WireMeter {
-    WireMeter {
+/// A meter for one wire, born collapsed at a trim already known in dB and
+/// at the reading mode the rack remembers for its terminal. It is built
+/// latching: a clip a plain meter catches stays on the stub until somebody
+/// clicks it away, which is the point of a meter nobody is watching; a hot
+/// meter is born with its latch line already at the overshoot ceiling.
+fn new_wire_meter(gain_db: f32, hot: bool, time: u64) -> WireMeter {
+    let mut meter = WireMeter {
         peaks: [PeakMeter::latching(time); 2],
         gain_db,
         open: false,
         open_circuit: false,
-    }
+    };
+    meter.set_latch_ceiling(hot);
+    meter
 }
 /// What colour a stub box is drawn in, for a wire whose meter may or may not
 /// exist yet.
 ///
-/// A clip outranks the rest: a wire that went over full scale stays red until
-/// somebody acknowledges it, whatever it is doing now, because the one thing a
-/// meter nobody is watching has to survive is the peak it was not watching for.
+/// The meter's own red outranks the rest. A peak over full scale puts the
+/// stub in the red for as long as that peak stands — the same thing the open
+/// track says with its bar, so a minimised meter says it too. How long the
+/// red stays is the one part the meter's mode decides: a plain meter latched
+/// at full scale, so its red is a report that waits for somebody to
+/// acknowledge it, whatever the wire is doing now, because the one thing a
+/// meter nobody is watching has to survive is the peak it was not watching
+/// for. A hot meter's report line has moved up to the overshoot ceiling, so
+/// its red rides the peak and goes when the drive backs off; only a crest
+/// past the ceiling is kept for a click. See [`WireMeter::wears_red`].
 ///
 /// Everything else bright is one colour, [`LEVEL`], the green the rack's meters
-/// draw their level bars in. An expanded track has always worn it: there the
-/// colour says "the meter is out" and the bar beside it says how much. A
-/// collapsed meter joins it at or above the rack's meter gate, because signal
+/// draw their level bars in, and it is earned by signal and by nothing else:
+/// a meter joins the green at or above the rack's meter gate, because signal
 /// coming through this wire right now is worth knowing on a canvas of stubs
 /// nobody has opened — and it is worth knowing *in the meter's own colour*, so
 /// that an operator who has seen a green bar on an opened track reads a green
 /// stub the same way, with nothing new to learn. Borrowing the stub a colour of
-/// its own would have made the rack say one thing two ways.
+/// its own would have made the rack say one thing two ways. An expanded track
+/// is no reason for green: an opened meter sitting over a silent wire has
+/// nothing to say, and a stub that went bright on the mere fact of its track
+/// standing open would shout about a control the operator moved themselves
+/// while the wire behind it carries nothing.
 ///
 /// Strictly below the gate, the stub keeps the plain wire colour it has always
 /// worn, so a rack at rest is as quiet as it looks. The live bar's level is the
@@ -947,7 +1148,8 @@ fn new_wire_meter(gain_db: f32, time: u64) -> WireMeter {
 /// peak the release long since walked down would keep a wire bright for a second
 /// after the sound stopped.
 ///
-/// A wire the operator left open sits between the clip and the level, in amber.
+/// A wire the operator left broken sits between the clip and the level, in
+/// amber.
 /// It is not a report about the audio — nothing is coming through, so the gate
 /// has nothing to say about it — it is a control someone moved, and amber is
 /// what this rack already wears for that: [`nice_common::knob::AMBER`] is the
@@ -955,20 +1157,30 @@ fn new_wire_meter(gain_db: f32, time: u64) -> WireMeter {
 /// define the colour by being touched, not by being loud. Reading a stub amber
 /// therefore costs the operator nothing new, and it outranks green because a
 /// silent stub that is silent *by hand* must not be mistaken for one that is
-/// silent because nothing is playing. The clip still outranks the break: a wire
+/// loud by accident. The clip still outranks the break: a wire
 /// broken after it clipped has both to report, and the peak nobody has read yet
 /// is the one that cannot be allowed to disappear under a colour the operator
 /// chose themselves.
 fn stub_color(stub: Option<&WireMeter>, gate_db: f32, wire: Color) -> Color {
-    if stub.is_some_and(|meter| meter.clipping()) {
+    if stub.is_some_and(WireMeter::wears_red) {
         nice_common::knob::RED
     } else if stub.is_some_and(|meter| meter.open_circuit) {
         nice_common::knob::AMBER
-    } else if stub.is_some_and(|meter| meter.open || meter.level_db() >= gate_db) {
+    } else if stub.is_some_and(|meter| meter.level_db() >= gate_db) {
         LEVEL
     } else {
         wire
     }
+}
+/// Whether a stub box is all its meter's face right now: the meter is folded,
+/// or has no meter entry at all. A folded stub is then the only face the mode
+/// can mark, so it always wears [`hot_outline`]'s red frame; an open meter says
+/// the mode with its red flanks on the same box instead, never both.
+fn stub_is_folded(
+    meters: &std::collections::BTreeMap<(u64, bool), WireMeter>,
+    key: (u64, bool),
+) -> bool {
+    !meters.get(&key).is_some_and(|meter| meter.open)
 }
 /// Put a meter on every wire the rack carries, keyed the way the GUI keys
 /// its slots (`wire_slot_key`) — so the same entry that shows a card's wire
@@ -987,7 +1199,8 @@ fn stub_color(stub: Option<&WireMeter>, gate_db: f32, wire: Color) -> Color {
 ///
 /// An entry that is already there is left exactly where the operator left it
 /// — the trim they set, whether the track is expanded, whether the wire is
-/// broken, and a clip they have not acknowledged — so this is called every
+/// broken, the mode they double-clicked its meter into, and a clip they
+/// have not acknowledged — so this is called every
 /// frame and changes nothing except for the wires that are new.
 fn watch_wires(
     meters: &mut std::collections::BTreeMap<(u64, bool), WireMeter>,
@@ -995,6 +1208,7 @@ fn watch_wires(
     mut remembered: impl FnMut(u64, bool) -> Option<f32>,
     mut gain_of: impl FnMut(u64) -> Option<f32>,
     mut open_of: impl FnMut(u64, bool) -> bool,
+    mut hot_of: impl FnMut(u64, bool) -> bool,
     time: u64,
 ) {
     for id in ids {
@@ -1024,7 +1238,7 @@ fn watch_wires(
                 key,
                 WireMeter {
                     open_circuit: open_of(id, side),
-                    ..new_wire_meter(gain_db, time)
+                    ..new_wire_meter(gain_db, hot_of(id, side), time)
                 },
             );
         }
@@ -2740,6 +2954,7 @@ pub(crate) fn canvas(
         gain_drag: None,
         gain_edit: None,
         gain_click: GainClick::default(),
+        meter_click: GainClick::default(),
         gain_input: frost::TextInput::default().with_kind(frost::InputKind::SignedNumber),
         surg_page: false,
         surg_aim: false,
@@ -3257,19 +3472,23 @@ impl RackUi {
     fn refresh_mirrors(&mut self, picture: &crate::RackPreferences) {
         if let Some(wire) = self.wire_meters.get_mut(&(MASTER_WIRE_KEY, false)) {
             wire.gain_db = picture.output_gain_db;
+            wire.set_latch_ceiling(picture.output_hot);
         }
         if let Some(wire) = self.wire_meters.get_mut(&(INPUT_JACK.0, true)) {
             wire.gain_db = picture.input_gain_db;
+            wire.set_latch_ceiling(picture.input_hot);
         }
         self.gain_click = GainClick::default();
+        self.meter_click = GainClick::default();
         for saved in &picture.plugins {
-            for (side, (gain, open)) in [
-                (false, (saved.gain_in, saved.open_in)),
-                (true, (saved.gain_out, saved.open_out)),
+            for (side, (gain, open, hot)) in [
+                (false, (saved.gain_in, saved.open_in, saved.hot_in)),
+                (true, (saved.gain_out, saved.open_out, saved.hot_out)),
             ] {
                 if let Some(wire) = self.wire_meters.get_mut(&(saved.id, side)) {
                     wire.gain_db = gain;
                     wire.open_circuit = open;
+                    wire.set_latch_ceiling(hot);
                     if saved.bypassed {
                         wire.open = false;
                     }
@@ -3426,6 +3645,20 @@ impl RackUi {
                 id, side, from, to, ..
             } => {
                 self.set_polarity(
+                    rack,
+                    *id,
+                    *side,
+                    match direction {
+                        Direction::Undo => *from,
+                        Direction::Redo => *to,
+                    },
+                );
+                true
+            }
+            crate::history::RackStep::MeterMode {
+                id, side, from, to, ..
+            } => {
+                self.set_meter_mode(
                     rack,
                     *id,
                     *side,
@@ -3613,6 +3846,7 @@ impl RackUi {
     fn set_pause(&mut self, rack: &mut Runtime, id: u64, paused: bool) {
         self.maybe_depart(rack);
         self.gain_click = GainClick::default();
+        self.meter_click = GainClick::default();
         let was = rack.paused(id);
         rack.set_paused(id, paused);
         if self.gain_drag.is_some_and(|(card, _, _)| card == id) {
@@ -3655,6 +3889,7 @@ impl RackUi {
     fn set_bypass(&mut self, rack: &mut Runtime, id: u64, bypassed: bool) {
         self.maybe_depart(rack);
         self.gain_click = GainClick::default();
+        self.meter_click = GainClick::default();
         let was = rack.bypassed(id);
         rack.set_bypassed(id, bypassed);
         if bypassed {
@@ -3756,6 +3991,52 @@ impl RackUi {
             format!("{what} meter passes on as written again")
         };
     }
+    /// Run one meter hot, or put it back to reading plain, and write the
+    /// change to history. The rack holds the mode; this is where the GUI's
+    /// peak-hold moves its law to match: the lanes' latch line goes to the
+    /// overshoot ceiling or back to full scale while the readings themselves
+    /// stand. Content a hot meter let pass becomes a report again under the
+    /// strict line — the next tick re-latches it, honestly — and a report a
+    /// plain meter was holding stays held until somebody clicks it away,
+    /// whatever line the meter now reads by.
+    fn set_meter_mode(&mut self, rack: &mut Runtime, id: u64, side: bool, hot: bool) {
+        self.maybe_depart(rack);
+        let from = rack.hot(id, side);
+        rack.set_hot_mode(id, side, hot);
+        if let Some(meter) = self.wire_meters.get_mut(&(id, side)) {
+            meter.set_latch_ceiling(hot);
+        }
+        let step = crate::history::RackStep::MeterMode {
+            name: self.owner_name(rack, id),
+            id,
+            side,
+            from,
+            to: hot,
+        };
+        self.record(step);
+    }
+    /// The double button on a meter face: the reading mode flips, and the
+    /// status line says which terminal it just happened to and what it now
+    /// reads past — the same voice the phase's middle button speaks in,
+    /// because a meter that changes its own law in silence is a meter an
+    /// operator cannot trust a number from.
+    fn toggle_meter_mode(&mut self, rack: &mut Runtime, id: u64, side: bool) {
+        let hot = !rack.hot(id, side);
+        self.set_meter_mode(rack, id, side, hot);
+        let owner = self.owner_name(rack, id);
+        let what = if id == MASTER_WIRE_KEY {
+            "Output wire".into()
+        } else if id == INPUT_JACK.0 {
+            "Input wire".into()
+        } else {
+            format!("{owner} {}", if side { "output" } else { "input" })
+        };
+        rack.message = if hot {
+            format!("{what} meter runs hot — reading to +{HOT_DB:.0} dB, held red only past it")
+        } else {
+            format!("{what} meter reads plain again — over full scale is held until clicked")
+        };
+    }
     /// Acknowledge a clip: the meter clicked goes back to its resting colour
     /// and so does every meter downstream of it, which is the rule for a rack
     /// rather than for a meter — a clip three stages upstream has already been
@@ -3833,6 +4114,10 @@ impl RackUi {
         down: bool,
         clicked: bool,
         gain_reset: Option<(u64, bool)>,
+        // The face whose double-click this frame answers, if any: the
+        // meter that switches reading mode instead of running its click's
+        // ordinary gesture. See the press block where it is computed.
+        mode_toggle: Option<(u64, bool)>,
         id: u64,
         side: bool,
         track: [f32; 2],
@@ -3852,11 +4137,25 @@ impl RackUi {
         let wire = self.wire_meters.get(&(id, side));
         let key = wire_slot_key(id, side);
         let (gain_db, clip) = corner_reading(wire, key.and_then(|key| rack.wires.gain_of(key)));
+        // What the meter has to report: its latch, a clip at full scale on a
+        // plain meter and a crest past its ceiling on a hot one. This is the
+        // one thing that colours the ground the track stands on. A hot meter
+        // climbing through full scale reads a drive the trim beside it was set
+        // to ask for, so the column keeps the ground it has at rest; the wider
+        // `clip` below is [`WireMeter::wears_red`], which the stub and the
+        // corner digits still brighten with on the way past.
+        let report = wire.is_some_and(WireMeter::clipping);
         // The terminal's phase, read from the rack like every other wire
         // fact: it is what makes the corner print its `Ø`, and the editor
         // below still adopts the bare number — a phase is not arithmetic
         // an operator types.
         let inverted = rack.inverted(id, side);
+        // The terminal's reading mode, from the rack like every other wire
+        // fact: it is what folds the track's scale and reddens the marks
+        // above full scale, and — like the phase — what a
+        // stub that has never had a meter behind it still says, which no
+        // per-meter copy could promise.
+        let hot = rack.hot(id, side);
         let open = wire.is_some_and(|meter| meter.open);
         // Only an open meter draws a track, and an open meter always
         // has an entry, so the defaults below are never read; −120 dB is
@@ -3909,7 +4208,11 @@ impl RackUi {
             // inside it. Only the drawn corner ever goes away: the
             // rect is still the click and double-click target at
             // unity, so the wire's gain stays reachable at exactly
-            // the pixels it always stood on.
+            // the pixels it always stood on. The mode adds no box:
+            // the frame it wears rides whatever box the number drew,
+            // so a hot meter is outlined only where a plain one would
+            // have shown a box at all — never at unity, where there is
+            // no number to frame.
             if (editing || label.is_some())
                 && let Some((by, bhalf)) = band.rect(gy, GAIN_HALF_H)
             {
@@ -3921,6 +4224,9 @@ impl RackUi {
                     style::BACKDROP,
                     if editing { 0.35 } else { 0.3 },
                 );
+                if hot {
+                    hot_outline(ctx, gx, by, GAIN_HALF_W, bhalf);
+                }
             }
             // The gain in dB to one decimal, centred in that box —
             // the clickable numeric handle, no unit suffix. Above
@@ -4051,6 +4357,7 @@ impl RackUi {
             return;
         }
         if clicked
+            && mode_toggle != Some((id, side))
             && !paused
             && self.choosing.is_none()
             && self.gain_drag.is_none()
@@ -4063,7 +4370,10 @@ impl RackUi {
             // slider: the grab records the pointer height so the
             // drag is relative from here. The stub box sits at
             // the track centre and keeps its toggle, so it is
-            // excluded from the grab.
+            // excluded from the grab. A press the frame's
+            // double-click block has claimed for the mode switch
+            // grabs nothing — the veto above gives the second
+            // click of a pair to the mode, not to the slider.
             self.gain_drag = Some((id, side, my));
             // The track is the other half of the meter body, so it
             // acknowledges a clip just as the stub does — pulling the
@@ -4075,15 +4385,20 @@ impl RackUi {
             self.acknowledge_clip(rack, MeterPos::Wire(id, side));
         }
         let hovered = dragging || hit(mouse, track[0], track[1], 4.5, TRACK_HALF);
-        // The vertical meter carries the card's full height and
-        // scales over the last 48 dB, screen y pointing up. The
-        // track brightens while grabbed or hovered, saying "this
-        // is the slider" before the first drag even starts.
+        // The vertical meter carries the card's full height, screen y
+        // pointing up. A plain meter scales over the last 48 dB; a hot
+        // one keeps the same column and folds it at full scale — −48…0 in
+        // the bottom half, 0…+24 in the top — so the new full scale stands
+        // on the centre line. The mode is
+        // all scale and mark, never geometry: the rack's heights are
+        // mode-independent to the pixel. The track brightens while
+        // grabbed or hovered, saying "this is the slider" before the
+        // first drag even starts.
         //
         // A wire wider than mono draws its lanes as parallel columns
         // close together, centred on the same line the wiring puts its
         // parallel strokes on: the background and the scale marks stay
-        // one object — the clip and the hover colour the whole meter,
+        // one object — the report and the hover colour the whole meter,
         // and the operator acknowledges the wire, not a channel of it —
         // while the level bars and the peak lines belong to a lane.
         // Mono keeps the exact column it always drew; stereo just
@@ -4094,13 +4409,13 @@ impl RackUi {
         // glass cuts it, and every mark, lane and line on it stands only
         // where it itself still fits. A meter scrolled wholly past the
         // edge is simply not there.
-        if let Some((by, bhalf)) = band.rect(track[1], 56.0) {
+        if let Some((by, bhalf)) = band.rect(track[1], TRACK_HALF) {
             ctx.rectangle(
                 track[0],
                 by,
                 bg_half,
                 bhalf,
-                if clip {
+                if report {
                     if hovered {
                         style::CLIP_TRACK_HOVER
                     } else {
@@ -4116,8 +4431,41 @@ impl RackUi {
             let lane_x = |lane: usize| track[0] + lane_offset(lane, lanes);
             for (lane, &(lane_level, _, lane_clip)) in lane_readings.iter().enumerate().take(lanes)
             {
-                let t = ((lane_level.max(-48.0) + 48.0) / 48.0).clamp(0.0, 1.0);
-                if t > 0.0
+                let t = meter_pos(lane_level, hot);
+                // The bar is the level, in both modes. A hot meter reads on past
+                // full scale, so the part of its bar above the 0 dBFS line is
+                // drawn red where a plain meter's column simply stops: that
+                // split is the mode's *reading*, as live as the level it follows,
+                // so it walks back under the line and turns green with the drive.
+                // A report is the other red, and the one that stays: the meter's
+                // own latch — at +24 dBFS in this mode — reddens the bar whole,
+                // from its bottom edge up, and holds it for a click. A plain
+                // meter has no line to split on, its full scale being the
+                // column's top edge, so it keeps the one colour and the law
+                // `lane_red` states.
+                let split = if lane_clip { None } else { bar_split(hot) };
+                if let Some(split) = split {
+                    let under = t.min(split);
+                    if under > 0.0
+                        && let Some((gy, ghalf)) =
+                            band.rect(track[1] - 56.0 + 56.0 * under, 56.0 * under)
+                    {
+                        ctx.rectangle(lane_x(lane), gy, lane_half, ghalf, LEVEL, 0.3);
+                    }
+                    if t > split
+                        && let Some((ry, rhalf)) =
+                            band.rect(track[1] - 56.0 + 56.0 * (split + t), 56.0 * (t - split))
+                    {
+                        ctx.rectangle(
+                            lane_x(lane),
+                            ry,
+                            lane_half,
+                            rhalf,
+                            nice_common::knob::RED,
+                            0.3,
+                        );
+                    }
+                } else if t > 0.0
                     && let Some((ly, lhalf)) = band.rect(track[1] - 56.0 + 56.0 * t, 56.0 * t)
                 {
                     ctx.rectangle(
@@ -4125,7 +4473,7 @@ impl RackUi {
                         ly,
                         lane_half,
                         lhalf,
-                        if lane_clip {
+                        if lane_red(lane_clip, lane_level) {
                             nice_common::knob::RED
                         } else {
                             LEVEL
@@ -4134,33 +4482,60 @@ impl RackUi {
                     );
                 }
             }
-            // Gray marks every 6 dB: the meter's own scale runs −48 to
-            // 0 over the 112 px track, so a mark lands every 14 px.
-            for step in 1..8 {
-                if let Some((my, mhalf)) = band.rect(track[1] - 56.0 + 14.0 * step as f32, 0.5) {
+            // Scale marks every 6 dB, at the plain column's own width and
+            // thickness — the mode never widens or thickens a division, not
+            // even its own — mapped through the meter's scale so a plain track
+            // lands exactly where it always did: one every 14 px, the −48
+            // floor and 0 ceiling left to their own edges. A hot track runs
+            // the sixes on past full scale to below its ceiling, 14 px apart
+            // there, the overshoot half earning plain's spacing, while the
+            // sub-full-scale half doubles up at seven px where the column's
+            // extra half lives. Only the marks above full scale are red, and
+            // `mark_color` owns that law: full scale itself is marked like any
+            // other six, in the ordinary colour, standing at the column's
+            // middle where the stub hangs.
+            for step in 1..if hot { 12 } else { 8 } {
+                let db = -48.0 + step as f32 * 6.0;
+                if let Some((my, mhalf)) =
+                    band.rect(track[1] - 56.0 + 112.0 * meter_pos(db, hot), TICK_HALF_H)
+                {
+                    ctx.rectangle(track[0], my, bg_half, mhalf, mark_color(hot, db, clip), 0.3);
+                }
+            }
+            // Full scale's own mark, on a hot meter: the stub box's own flanks
+            // in red. The box is wider than the column, so a strip of it shows
+            // on each side; these bars are exactly those strips — the same
+            // offset from the column, the same width, the same height — laid
+            // over whatever colour the box was carrying.
+            if hot && let Some((my, mhalf)) = band.rect(track[1], STUB_TALL) {
+                let flank = (STUB_HALF + bg_half) / 2.0;
+                let strip = (STUB_HALF - bg_half) / 2.0;
+                for side in [-1.0, 1.0] {
                     ctx.rectangle(
-                        track[0],
+                        track[0] + side * flank,
                         my,
-                        bg_half,
+                        strip,
                         mhalf,
-                        if clip { style::TICK_CLIP } else { style::WIRE },
-                        0.3,
+                        nice_common::knob::RED,
+                        0.4,
                     );
                 }
             }
             for (lane, &(_, lane_peak, lane_clip)) in lane_readings.iter().enumerate().take(lanes) {
-                let p = ((lane_peak.max(-48.0) + 48.0) / 48.0).clamp(0.0, 1.0);
+                let p = meter_pos(lane_peak, hot);
                 // Dimmed to slate so the white gain line stays the one
-                // bright mark on the track. A stereo meter puts one peak
-                // line on each lane; the trim rides the wire, so its white
-                // line below spans both.
+                // bright mark on the track, and red where `lane_red` says: a
+                // marker standing above full scale — on a hot meter, one out on
+                // the overshoot half — and any marker a report is holding. A
+                // stereo meter puts one peak line on each lane; the trim rides
+                // the wire, so its white line below spans both.
                 if let Some((py, phalf)) = band.rect(track[1] - 56.0 + 112.0 * p, 1.0) {
                     ctx.rectangle(
                         lane_x(lane),
                         py,
                         if lanes > 1 { 1.45 } else { 4.5 },
                         phalf,
-                        if lane_clip {
+                        if lane_red(lane_clip, lane_peak) {
                             nice_common::knob::RED
                         } else {
                             style::PEAK_HOLD
@@ -4535,6 +4910,7 @@ impl RackUi {
             |id, side| rack.trim(id, side),
             |key| rack.wires.gain_of(key),
             |id, side| rack.open_circuit(id, side),
+            |id, side| rack.hot(id, side),
             now(),
         );
         self.timing_meters.retain(|id, _| {
@@ -5552,6 +5928,76 @@ impl RackUi {
             self.gain_edit = None;
             self.gain_input.set_focus(false);
         }
+        // A double-click on the meter face switches the mode that meter
+        // reads by, the way a double-click on the corner resets its trim:
+        // one face — the stub box, and the open track around it — and its
+        // own press-memory, so a click on the number can never pair with a click on the bar. The pair's first press
+        // does its ordinary work, a stub opening or a slider grabbed; the
+        // second, landing close enough to be the same thought, is spent on
+        // the mode instead of on opening, dragging or acknowledging again,
+        // and every handler below defers to this answer.
+        let mode_toggle = if press {
+            let target = if self.overlay.is_none()
+                && self.choosing.is_none()
+                && self.gain_drag.is_none()
+                && self.gain_edit.is_none()
+            {
+                layout
+                    .slots
+                    .iter()
+                    .filter(|slot| {
+                        visible(slot, layout.top, layout.bottom, w)
+                            && !rack.paused(slot.id.0)
+                            && !rack.bypassed(slot.id.0)
+                    })
+                    .find_map(|slot| {
+                        [false, true]
+                            .into_iter()
+                            .find(|side| {
+                                meter_face_hit(
+                                    mouse,
+                                    [wire_box_x(slot.x, *side), slot.y],
+                                    (slot.id.0, *side),
+                                    &self.wire_meters,
+                                )
+                            })
+                            .map(|side| (slot.id.0, side))
+                    })
+                    // The `OUT` card's meter answers the double-click like
+                    // any other face, whenever the card is on screen.
+                    .or_else(|| {
+                        (out_visible
+                            && meter_face_hit(
+                                mouse,
+                                [out_stub, layout.flow],
+                                (MASTER_WIRE_KEY, false),
+                                &self.wire_meters,
+                            ))
+                        .then_some((MASTER_WIRE_KEY, false))
+                    })
+                    // And so does the `IN` card's — the capture's meter,
+                    // the mirror at the rack's other end.
+                    .or_else(|| {
+                        let input = layout.input;
+                        (visible(&input, layout.top, layout.bottom, w)
+                            && meter_face_hit(
+                                mouse,
+                                [wire_box_x(input.x, true), layout.flow],
+                                (INPUT_JACK.0, true),
+                                &self.wire_meters,
+                            ))
+                        .then_some((INPUT_JACK.0, true))
+                    })
+            } else {
+                None
+            };
+            self.meter_click.press(target, std::time::Instant::now())
+        } else {
+            None
+        };
+        if let Some((id, side)) = mode_toggle {
+            self.toggle_meter_mode(rack, id, side);
+        }
         // The rack's own `IN` card, standing in the first column and read
         // exactly like the `OUT` card: what the device actually delivers
         // here, rate and channel count, nothing invented. It is not a card
@@ -5658,13 +6104,16 @@ impl RackUi {
         let input_key = (INPUT_JACK.0, true);
         if in_visible
             && clicked
+            && mode_toggle != Some(input_key)
             && self.choosing.is_none()
             && self.drag.is_none()
             && hit(mouse, in_stub, layout.flow, STUB_HALF, STUB_TALL)
         {
             // `watch_wires` has run for this frame, so the entry is
             // there; the insert arm only keeps the click from being
-            // swallowed in some state where it is not.
+            // swallowed in some state where it is not. The press block
+            // owns a second click of a pair: it spent this one on the
+            // mode, so the fold and the acknowledgement stand down.
             let meter = self.wire_meters.entry(input_key).or_insert_with(|| {
                 let gain_db = remembered_trim(
                     rack.trim(INPUT_JACK.0, true),
@@ -5672,7 +6121,7 @@ impl RackUi {
                 );
                 WireMeter {
                     open_circuit: false,
-                    ..new_wire_meter(gain_db, now())
+                    ..new_wire_meter(gain_db, rack.hot(INPUT_JACK.0, true), now())
                 }
             });
             meter.open = !meter.open;
@@ -5698,6 +6147,9 @@ impl RackUi {
                     stub_color(self.wire_meters.get(&input_key), gate, wire),
                     0.25,
                 );
+                if rack.hot(INPUT_JACK.0, true) && stub_is_folded(&self.wire_meters, input_key) {
+                    hot_outline(ctx, in_stub, sy, STUB_HALF, shalf);
+                }
             }
             // The head of the render chain: nothing has arrived, and the
             // amber is the rack's own canvas pass — the cost every frame
@@ -5988,6 +6440,7 @@ impl RackUi {
                                 self.toggle_wire(rack, slot.id.0, side);
                             }
                             if clicked
+                                && mode_toggle != Some((slot.id.0, side))
                                 && !rack.bypassed(slot.id.0)
                                 && self.choosing.is_none()
                                 && hit(mouse, bx, slot.y, STUB_HALF, STUB_TALL)
@@ -5999,8 +6452,11 @@ impl RackUi {
                                 // is a fallback so a click can never be
                                 // swallowed, not the normal way in — but it asks
                                 // the same question `watch_wires` asks, so a meter
-                                // born here opens at the saved trim, and on a wire
-                                // remembered open.
+                                // born here opens at the saved trim, on a wire
+                                // remembered open, and in the mode the rack
+                                // remembers for it. A press the frame's
+                                // double-click block claimed for the mode never
+                                // reaches this fold.
                                 let meter = self.wire_meters.entry(key).or_insert_with(|| {
                                     let gain_db = remembered_trim(
                                         rack.trim(slot.id.0, side),
@@ -6009,7 +6465,7 @@ impl RackUi {
                                     );
                                     WireMeter {
                                         open_circuit: rack.open_circuit(slot.id.0, side),
-                                        ..new_wire_meter(gain_db, now())
+                                        ..new_wire_meter(gain_db, rack.hot(slot.id.0, side), now())
                                     }
                                 });
                                 meter.open = !meter.open;
@@ -6047,12 +6503,17 @@ impl RackUi {
                             // face, so it carries everything the rack knows about
                             // the wire: red for a clip nobody has acknowledged, amber
                             // for a circuit somebody has opened, the meter's own level
-                            // green for a track that is expanded or is carrying signal
-                            // over the gate, and the plain wire colour while nothing is
-                            // passing.
+                            // green for a wire carrying signal over the gate — and
+                            // nothing else brightens it — and the plain wire colour
+                            // while nothing is passing.
                             let stub_color = stub_color(self.wire_meters.get(&key), gate, wire);
                             if let Some((sy, shalf)) = layout.band.rect(slot.y, STUB_TALL) {
                                 ctx.rectangle(bx, sy, STUB_HALF, shalf, stub_color, 0.25);
+                                if rack.hot(slot.id.0, side)
+                                    && stub_is_folded(&self.wire_meters, key)
+                                {
+                                    hot_outline(ctx, bx, sy, STUB_HALF, shalf);
+                                }
                             }
                         }
                     }
@@ -6282,6 +6743,7 @@ impl RackUi {
         // what arrives while the circuit is open.
         let master_key = (MASTER_WIRE_KEY, false);
         if clicked
+            && mode_toggle != Some(master_key)
             && self.choosing.is_none()
             && hit(mouse, out_stub, layout.flow, STUB_HALF, STUB_TALL)
         {
@@ -6295,7 +6757,7 @@ impl RackUi {
                 );
                 WireMeter {
                     open_circuit: false,
-                    ..new_wire_meter(gain_db, now())
+                    ..new_wire_meter(gain_db, rack.hot(MASTER_WIRE_KEY, false), now())
                 }
             });
             meter.open = !meter.open;
@@ -6310,6 +6772,9 @@ impl RackUi {
                 stub_color(self.wire_meters.get(&master_key), gate, wire),
                 0.25,
             );
+            if rack.hot(MASTER_WIRE_KEY, false) && stub_is_folded(&self.wire_meters, master_key) {
+                hot_outline(ctx, out_stub, sy, STUB_HALF, shalf);
+            }
         }
         // A press on a corner readout belongs to that readout: it
         // stands inside its card's hover rect, so without this veto the
@@ -6820,6 +7285,7 @@ impl RackUi {
                     down,
                     clicked,
                     gain_reset,
+                    mode_toggle,
                     slot.id.0,
                     side,
                     [wire_box_x(slot.x, side), slot.y],
@@ -6842,6 +7308,7 @@ impl RackUi {
                 down,
                 clicked,
                 gain_reset,
+                mode_toggle,
                 MASTER_WIRE_KEY,
                 false,
                 [out_stub, layout.flow],
@@ -6861,6 +7328,7 @@ impl RackUi {
                 down,
                 clicked,
                 gain_reset,
+                mode_toggle,
                 INPUT_JACK.0,
                 true,
                 [in_stub, layout.flow],
@@ -8667,7 +9135,7 @@ mod tests {
         assert_eq!(engine_gain_db(Some(1.0)), 0.0);
         assert!((engine_gain_db(Some(0.5)) + 6.0206).abs() < 1e-3);
         assert_eq!(engine_gain_db(Some(100.0)), 24.0);
-        // A silent wire is `0.0` linear, whose dB is −∞; that is the floor
+        // A silent wire is `0.0` linear, whose dB is âˆ’âˆž; that is the floor
         // of the scale, not a number to print.
         assert_eq!(engine_gain_db(Some(0.0)), -24.0);
         assert_eq!(engine_gain_db(Some(0.0001)), -24.0);
@@ -9181,7 +9649,15 @@ mod tests {
         // its own; opening a track is the operator's, and the two are not
         // the same act.
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
-        watch_wires(&mut meters, [1, 3], |_, _| None, |_| None, |_, _| false, 0);
+        watch_wires(
+            &mut meters,
+            [1, 3],
+            |_, _| None,
+            |_| None,
+            |_, _| false,
+            |_, _| false,
+            0,
+        );
         let keys: Vec<(u64, bool)> = meters.keys().copied().collect();
         assert_eq!(keys, vec![(1, false), (1, true), (3, false), (3, true)]);
         for wire in meters.values() {
@@ -9217,6 +9693,7 @@ mod tests {
             |_, _| None,
             |key| (key == MASTER_WIRE_KEY).then_some(0.25),
             |_, _| false,
+            |_, _| false,
             0,
         );
         let keys: Vec<(u64, bool)> = meters.keys().copied().collect();
@@ -9242,6 +9719,7 @@ mod tests {
             |_, _| None,
             |key| (Some(key) == card_wire_key(INPUT_JACK.0, true)).then_some(0.5),
             |_, _| false,
+            |_, _| false,
             0,
         );
         let keys: Vec<(u64, bool)> = meters.keys().copied().collect();
@@ -9264,6 +9742,7 @@ mod tests {
             [4],
             |_, _| None,
             |key| (key == 9).then_some(0.5),
+            |_, _| false,
             |_, _| false,
             0,
         );
@@ -9291,6 +9770,7 @@ mod tests {
             |id, side| (id == 7 && !side).then_some(-9.0),
             |key| (key == (7 << 1 | 1) || key == (8 << 1)).then_some(0.25),
             |_, _| false,
+            |_, _| false,
             0,
         );
         assert!(
@@ -9314,13 +9794,281 @@ mod tests {
         );
     }
     #[test]
+    fn a_meter_the_rack_remembered_hot_is_born_reading_past_full_scale() {
+        use std::collections::BTreeMap;
+        // The mode is one of the wire's facts the rack keeps, so a meter
+        // built before any audio has run is born with it — the same door
+        // the trim and the break come through, and the same rule: only a
+        // new entry reads the memory, an existing one is the operator's.
+        let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
+        watch_wires(
+            &mut meters,
+            [5],
+            |_, _| None,
+            |_| None,
+            |_, _| false,
+            |id, side| id == 5 && side,
+            0,
+        );
+        let hot = meters.get(&(5, true)).unwrap();
+        assert_eq!(hot.peaks[0].latch_over_db(), HOT_DB);
+        assert_eq!(hot.peaks[1].latch_over_db(), HOT_DB);
+        let plain = meters.get(&(5, false)).unwrap();
+        assert_eq!(
+            plain.peaks[0].latch_over_db(),
+            nice_common::meter::CLIP_DB,
+            "and the plain side of the same card reads the family law"
+        );
+    }
+    #[test]
+    fn a_hot_meter_carries_a_chosen_overshoot_and_holds_only_its_ceiling() {
+        // The law the double-click buys, on the rack's own meter: a crest
+        // past full scale inside the budget is content — it stands on the
+        // track in the level's own colours and reports nothing — and only
+        // the crest past the ceiling stays on the stub for a click.
+        let mut wire = new_wire_meter(0.0, true, 0);
+        wire.peaks[0].tick(-18.0, 12.0, 16);
+        assert!(
+            !wire.clipping(),
+            "an overshoot inside the budget is content, and content is no report"
+        );
+        assert!(
+            wire.wears_red(),
+            "while it lasts it is still the red full scale has always been"
+        );
+        for t in (32..1_800).step_by(16) {
+            wire.peaks[0].tick(-60.0, -60.0, t);
+        }
+        assert!(
+            !wire.clipping(),
+            "nothing was latched, so nothing stands red after the marker"
+        );
+        assert!(
+            !wire.wears_red(),
+            "and the red the peak wore walks down with it"
+        );
+        wire.peaks[0].tick(-18.0, HOT_DB + 6.0, 2_000);
+        for t in (2_016..6_000).step_by(16) {
+            wire.peaks[0].tick(-60.0, -60.0, t);
+        }
+        assert!(wire.clipping(), "past the ceiling is still a report");
+        wire.clear_clip();
+        assert!(!wire.clipping(), "and the click answers it");
+    }
+    #[test]
+    fn a_hot_meter_reads_its_overshoot_red_and_reports_only_its_ceiling() {
+        // Two reds on the column and one law under it, and the mode keeps them
+        // apart. The part of the bar above full scale, and the peak line while it
+        // stands there, are the *reading*: red drawn live, walking back down with
+        // the drive that made it. The report is the meter's latch, which the mode
+        // moves to +24 dBFS; it reddens the bar whole and holds it for a click.
+        // The ground the column stands on is neither of these, see the paint site.
+        let mut wire = new_wire_meter(0.0, true, 0);
+        wire.peaks[0].tick(-18.0, 12.0, 16);
+        assert!(
+            lane_red(wire.clipping(), wire.peaks[0].peak_db()),
+            "the overshoot the trim asked for is drawn red, bar and marker alike"
+        );
+        assert!(
+            !wire.clipping(),
+            "and yet no report, so the ground keeps the colour it has at rest"
+        );
+        assert!(
+            wire.wears_red(),
+            "while the stub and the digits go red with it, as plain's do"
+        );
+        // Back the drive off and the reading's red walks back under the line.
+        for t in (32..1_800).step_by(16) {
+            wire.peaks[0].tick(-60.0, -60.0, t);
+        }
+        assert!(
+            wire.peaks[0].peak_db() < nice_common::meter::CLIP_DB,
+            "the marker walked back under full scale"
+        );
+        assert!(
+            !lane_red(wire.clipping(), wire.peaks[0].peak_db()),
+            "and the bar's upper part and the marker took their red with it"
+        );
+        assert!(!wire.wears_red(), "and so did the stub and the digits");
+        // The same meter past its ceiling: a report, so the bar is red whole and
+        // stays red however far the level falls back, until somebody clicks.
+        wire.peaks[0].tick(-18.0, HOT_DB + 6.0, 2_000);
+        assert!(wire.clipping(), "past the ceiling is a report");
+        assert!(
+            lane_red(wire.clipping(), -60.0),
+            "the report alone reddens the bar, wherever its level stands"
+        );
+        assert!(wire.wears_red(), "and so is the rest of the meter");
+        for t in (2_016..9_000).step_by(16) {
+            wire.peaks[0].tick(-60.0, -60.0, t);
+        }
+        assert!(
+            wire.wears_red(),
+            "the red outlives the peak and stands for a click"
+        );
+        assert!(lane_red(wire.clipping(), -60.0), "and the bar holds it");
+        wire.clear_clip();
+        assert!(!wire.wears_red(), "and the click answers it");
+        assert!(
+            !lane_red(wire.clipping(), wire.peaks[0].peak_db()),
+            "with the bar it was drawn on"
+        );
+    }
+    #[test]
+    fn switching_a_meters_mode_moves_the_law_under_the_meter() {
+        // The double-click is not a reset: the readings stand, and only
+        // the latch line moves. Here the plain law takes the hot meter's
+        // still-standing marker back into the reports it holds.
+        let mut wire = new_wire_meter(0.0, true, 0);
+        wire.peaks[0].tick(-18.0, 12.0, 16);
+        wire.set_latch_ceiling(false); // the double-click, back to plain
+        wire.peaks[0].tick(-60.0, -60.0, 32);
+        assert!(
+            wire.clipping(),
+            "a +12 dB marker under the plain line is a report"
+        );
+        for t in (48..4_000).step_by(16) {
+            wire.peaks[0].tick(-60.0, -60.0, t);
+        }
+        assert!(
+            wire.clipping(),
+            "and it is held, the plain way, until clicked"
+        );
+        wire.clear_clip();
+        assert!(!wire.clipping());
+    }
+    #[test]
+    fn a_restart_keeps_the_mode_the_meter_was_running() {
+        // Pause restarts a silent meter's lanes; the mode is the operator's
+        // reading decision, not part of what the pause silences.
+        let mut wire = new_wire_meter(0.0, true, 0);
+        wire.restart(1_000);
+        assert_eq!(wire.peaks[0].latch_over_db(), HOT_DB);
+        let mut wire = new_wire_meter(0.0, false, 0);
+        wire.restart(1_000);
+        assert_eq!(wire.peaks[0].latch_over_db(), nice_common::meter::CLIP_DB);
+    }
+    #[test]
+    fn a_hot_meter_folds_its_column_at_full_scale() {
+        // The mode is a reading decision, not a geometry one: the same
+        // 112 px column carries both scales, so the rack's height never
+        // depends on which meters run hot. What changes is where levels
+        // land in it, and the fold happens at full scale itself.
+        // Plain keeps the mapping it has always had, exactly.
+        assert_eq!(meter_pos(-60.0, false), 0.0);
+        assert_eq!(meter_pos(-24.0, false), 0.5);
+        assert_eq!(meter_pos(0.0, false), 1.0);
+        assert_eq!(meter_pos(12.0, false), 1.0, "readings pin to the top");
+        // Hot: the same floor and the same ceiling pixel, with 0 dBFS at
+        // the column's middle — on the wire line, where the stub and the
+        // unity gain line already stand — and +24 dBFS on the top edge.
+        assert_eq!(meter_pos(-60.0, true), 0.0, "the −48 dB floor unmoved");
+        assert_eq!(meter_pos(-48.0, true), 0.0, "and here");
+        assert_eq!(meter_pos(0.0, true), 0.5, "full scale is the middle");
+        assert_eq!(meter_pos(HOT_DB, true), 1.0, "the ceiling is the top edge");
+        assert_eq!(meter_pos(HOT_DB + 6.0, true), 1.0, "and readings pin there");
+        // Both halves earn their pixels: below full scale the sixes land
+        // every 7 px, where the 48 dB the plain meter spread over the
+        // whole column shares its bottom half; above it every 14 px, the
+        // plain meter's own pitch, up to the +24 ceiling on the top edge.
+        for step in (1..8).map(|step| step as f32) {
+            assert_eq!(
+                112.0 * meter_pos(-48.0 + step * 6.0, false),
+                14.0 * step,
+                "plain tick {step} stands on its old pixel"
+            );
+            assert_eq!(
+                112.0 * meter_pos(-48.0 + step * 6.0, true),
+                7.0 * step,
+                "hot tick below full scale keeps a 7 px pitch"
+            );
+        }
+        for step in (1..5).map(|step| step as f32) {
+            assert_eq!(
+                112.0 * meter_pos(step * 6.0, true),
+                56.0 + 14.0 * step,
+                "hot tick above full scale keeps the plain 14 px pitch"
+            );
+        }
+        // Full scale's own position is where a hot meter's bar changes colour,
+        // and it is the column's middle: the overshoot half of the bar is drawn
+        // red there. A plain meter has no overshoot to show and so no split to
+        // draw, its full scale being the column's top edge.
+        assert_eq!(bar_split(true), Some(meter_pos(0.0, true)));
+        assert_eq!(bar_split(true), Some(0.5), "full scale is the middle");
+        assert_eq!(bar_split(false), None, "a plain bar is one colour");
+    }
+    #[test]
+    fn a_hot_meter_reddens_only_the_marks_above_full_scale() {
+        // The mode's red belongs to the half of the scale it exists to read.
+        // At and below full scale the marks are the plain meter's own — plain
+        // colour, plain width, the 0 dBFS mark included, which the mode leaves
+        // an ordinary six — and a hot meter's own report brightens none of
+        // them.
+        for step in (1..9).map(|step| -48.0 + step as f32 * 6.0) {
+            assert_eq!(
+                mark_color(true, step, false),
+                style::WIRE,
+                "a hot mark at {step:.0} dB is the plain colour"
+            );
+        }
+        for step in (1..5).map(|step| step as f32 * 6.0) {
+            assert_eq!(
+                mark_color(true, step, false),
+                nice_common::knob::RED,
+                "the overshoot above full scale is the mode's mark"
+            );
+        }
+        // A report brightens the whole scale of the meter that latched it —
+        // the plain law, kept exactly — and leaves a hot meter's scale alone.
+        assert_eq!(mark_color(false, -12.0, true), style::TICK_CLIP);
+        assert_eq!(mark_color(true, -12.0, true), style::WIRE);
+        assert_eq!(mark_color(true, 12.0, true), nice_common::knob::RED);
+        // A plain meter at rest draws what it has always drawn.
+        assert_eq!(mark_color(false, -12.0, false), style::WIRE);
+    }
+    #[test]
+    fn a_double_press_lands_on_the_meter_face_open_or_collapsed() {
+        use std::collections::BTreeMap;
+        // The face is the stub box plus the open track — the same pixels
+        // whatever mode the meter reads by, since the mode changes a
+        // meter's scale and never its size.
+        let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
+        watch_wires(
+            &mut meters,
+            [5],
+            |_, _| None,
+            |_| None,
+            |_, _| false,
+            |_, _| false,
+            0,
+        );
+        let track = [10.0, 0.0];
+        let key = (5, true);
+        // Collapsed: the stub answers, and nothing above it does.
+        assert!(meter_face_hit(Some([10.0, 0.0]), track, key, &meters));
+        assert!(!meter_face_hit(Some([10.0, 40.0]), track, key, &meters));
+        // Open: the column answers up to its top, and no further.
+        meters.get_mut(&key).unwrap().open = true;
+        assert!(meter_face_hit(Some([10.0, 40.0]), track, key, &meters));
+        assert!(!meter_face_hit(Some([10.0, 70.0]), track, key, &meters));
+    }
+    #[test]
     fn watching_a_wire_leaves_an_expanded_meter_where_it_was() {
         use std::collections::BTreeMap;
         // Called every frame, so it may only ever fill a gap: the trim the
         // operator set, the track they left open and a clip they have not
         // acknowledged are all theirs, not this pass's to reset.
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
-        watch_wires(&mut meters, [2], |_, _| None, |_| None, |_, _| false, 0);
+        watch_wires(
+            &mut meters,
+            [2],
+            |_, _| None,
+            |_| None,
+            |_, _| false,
+            |_, _| false,
+            0,
+        );
         let wire = meters.get_mut(&(2, true)).unwrap();
         wire.open = true;
         wire.gain_db = -12.0;
@@ -9330,6 +10078,7 @@ mod tests {
             [2],
             |_, _| Some(4.0),
             |_| None,
+            |_, _| false,
             |_, _| false,
             1_000,
         );
@@ -9346,7 +10095,15 @@ mod tests {
         // start, and it is the latching kind, so the red it earns in the
         // dark is still on the stub when the operator finally looks.
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
-        watch_wires(&mut meters, [6], |_, _| None, |_| None, |_, _| false, 0);
+        watch_wires(
+            &mut meters,
+            [6],
+            |_, _| None,
+            |_| None,
+            |_, _| false,
+            |_, _| false,
+            0,
+        );
         let wire = meters.get_mut(&(6, false)).unwrap();
         wire.peaks[0].tick(-18.0, 1.4, 16);
         for t in (16..4_000).step_by(16) {
@@ -9364,7 +10121,15 @@ mod tests {
         use std::collections::BTreeMap;
         let wire = style::WIRE;
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
-        watch_wires(&mut meters, [5], |_, _| None, |_| None, |_, _| false, 0);
+        watch_wires(
+            &mut meters,
+            [5],
+            |_, _| None,
+            |_| None,
+            |_, _| false,
+            |_, _| false,
+            0,
+        );
         // Nothing has been played through the rack: a meter that never heard a
         // sample sits at digital silence, well under any gate on offer, and
         // the stub is as bare as it was before the gate existed. A wire with
@@ -9390,21 +10155,23 @@ mod tests {
         assert_eq!(stub_color(Some(loud), -12.0, wire), wire);
         // At the gate is over it. Silence against a gate of -120 dBFS is the
         // case where the two are exactly equal, and it reads as signal.
-        let idle = new_wire_meter(0.0, 0);
+        let idle = new_wire_meter(0.0, false, 0);
         assert_eq!(stub_color(Some(&idle), -120.0, wire), LEVEL);
         assert_eq!(stub_color(Some(&idle), -119.0, wire), wire);
-        // An expanded track keeps the colour it has always had. The bar beside
-        // it already says how much is coming through; the stub's job there is
-        // to say the track is open. The gate goes above the signal so that the
-        // only thing left that could brighten this stub is the open flag.
+        // An expanded track adds no colour of its own. The bar on the track
+        // already says how much is coming through, and a stub brightened by
+        // the mere fact of its track standing open would shout about a
+        // control the operator moved while the wire behind it carries
+        // nothing. The gate sits above the signal here, so the open flag is
+        // the only thing left that could brighten this stub — and it may not.
         let meter = meters.get_mut(&(5, false)).unwrap();
         meter.open = true;
         assert_eq!(
             stub_color(meters.get(&(5, false)), -12.0, wire),
-            LEVEL,
-            "green for open, under the gate"
+            wire,
+            "open over silence is no signal, and so no green"
         );
-        // A clip outranks both. It was latched while the meter was loud, and
+        // A clip outranks everything. It was latched while the meter was loud, and
         // the red has to survive the long way down through the gate and past
         // it — that fall is exactly the interval in which a plain level rule
         // would have quietly painted the stub grey again.
@@ -9423,16 +10190,55 @@ mod tests {
         burnt.clear_clip();
         assert_eq!(
             stub_color(Some(burnt), -60.0, wire),
-            LEVEL,
-            "and the track it was drawn on is still open"
+            wire,
+            "the click answers the report, and the open track keeps no colour back"
         );
-        // Close it and the red is gone, not remembered: the clip was the only
+        // Close it and nothing changes: the clip was the only
         // thing holding the stub bright and it has drained far below the gate.
         burnt.open = false;
         assert_eq!(
             stub_color(Some(burnt), -60.0, wire),
             wire,
             "red retired with the clip"
+        );
+    }
+    #[test]
+    fn a_hot_stub_goes_red_at_full_scale_and_holds_only_its_ceiling() {
+        // The red a peak over full scale puts on a stub belongs to full
+        // scale and not to the mode: a minimised meter says what its open
+        // track says, on either law. What the mode moves is the holding —
+        // plain keeps the red until somebody answers it, hot lets it go
+        // with the peak unless the crest passed the ceiling.
+        let wire = style::WIRE;
+        let mut hot = new_wire_meter(0.0, true, 0);
+        hot.peaks[0].tick(-18.0, 6.0, 16);
+        assert_eq!(
+            stub_color(Some(&hot), -60.0, wire),
+            nice_common::knob::RED,
+            "a hot meter is as quick to the red as a plain one"
+        );
+        for t in (32..4_000).step_by(16) {
+            hot.peaks[0].tick(-120.0, -120.0, t);
+        }
+        assert_eq!(
+            stub_color(Some(&hot), -60.0, wire),
+            wire,
+            "and an overshoot the trim asked for takes its red with it"
+        );
+        hot.peaks[0].tick(-18.0, HOT_DB + 6.0, 4_016);
+        for t in (4_032..12_000).step_by(16) {
+            hot.peaks[0].tick(-120.0, -120.0, t);
+        }
+        assert_eq!(
+            stub_color(Some(&hot), -60.0, wire),
+            nice_common::knob::RED,
+            "a crest past the ceiling holds its red after the sound left"
+        );
+        hot.clear_clip();
+        assert_eq!(
+            stub_color(Some(&hot), -60.0, wire),
+            wire,
+            "until somebody acknowledges it"
         );
     }
     #[test]
@@ -9450,6 +10256,7 @@ mod tests {
             |_, _| None,
             |_| None,
             |id, side| id == 5 && !side,
+            |_, _| false,
             0,
         );
         assert!(meters.get(&(5, false)).unwrap().open_circuit);
@@ -9468,6 +10275,7 @@ mod tests {
             |_, _| None,
             |_| None,
             |id, side| id == 5 && !side,
+            |_, _| false,
             16,
         );
         assert!(
@@ -9480,7 +10288,15 @@ mod tests {
         use std::collections::BTreeMap;
         let wire = style::WIRE;
         let mut meters: BTreeMap<(u64, bool), WireMeter> = BTreeMap::new();
-        watch_wires(&mut meters, [5], |_, _| None, |_| None, |_, side| !side, 0);
+        watch_wires(
+            &mut meters,
+            [5],
+            |_, _| None,
+            |_| None,
+            |_, side| !side,
+            |_, _| false,
+            0,
+        );
         // Grey is what a wire that is passing nothing has always looked like, so
         // it cannot also mean "someone opened this circuit on purpose" — the
         // operator would have no way to tell a break from a rack at rest.
@@ -9494,9 +10310,11 @@ mod tests {
             wire,
             "the wire still closed next door keeps the plain wire colour"
         );
-        // Amber outranks green: an expanded track whose wire is open must not
-        // read as merely idle, and the gate is set above anything this meter has
-        // heard so that the open flag is the only rung left to decide it.
+        // Amber outranks any level the wire might carry: an open circuit with
+        // an expanded track must not read as merely idle. The gate is set
+        // above anything this meter has heard, and the track stands open —
+        // neither changes the answer, because the break colours the stub and
+        // nothing else does.
         let meter = meters.get_mut(&(5, false)).unwrap();
         meter.open = true;
         assert_eq!(

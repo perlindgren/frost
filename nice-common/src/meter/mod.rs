@@ -15,6 +15,10 @@
 //! * a meter built by [`PeakMeter::latching`] holds that red after the marker
 //!   has fallen back, until someone acknowledges it with
 //!   [`PeakMeter::clear_clip`] — the rack's rule, not a plugin's;
+//! * a meter built by [`PeakMeter::latching_over`] moves its reporting line
+//!   to a higher ceiling: it reads past full scale, and an overshoot that
+//!   stays inside the budget is nobody's report — while only what crosses
+//!   the ceiling turns the meter red, holds for a click, or both;
 //! * silence drains both layers to -120 dBFS.
 //!
 //! Both levels are expected to be true peak in dBTP — what
@@ -56,6 +60,12 @@ pub struct PeakMeter {
     last_ms: u64,
     /// Whether a clip is remembered rather than allowed to fade away.
     latch: bool,
+    /// The meter's own red line: the level [`Self::clipping`] is measured
+    /// against, the level a held red remembers, and the level an
+    /// acknowledgement retires the marker down to. [`CLIP_DB`] for every
+    /// meter the family has ever drawn, and the overshoot ceiling for one
+    /// built by [`Self::latching_over`].
+    latch_over_db: f32,
     /// A clip seen while `latch` was on, held until [`Self::clear_clip`].
     latched_clip: bool,
 }
@@ -79,6 +89,7 @@ impl PeakMeter {
             stick_until_ms: 0,
             last_ms: now_ms,
             latch: false,
+            latch_over_db: CLIP_DB,
             latched_clip: false,
         }
     }
@@ -92,6 +103,22 @@ impl PeakMeter {
     pub fn latching(now_ms: u64) -> Self {
         let mut meter = Self::new(now_ms);
         meter.latch = true;
+        meter
+    }
+
+    /// [`Self::latching`], but with the meter's whole red line moved to
+    /// `over_db`: the meter reads past full scale, and what sits between
+    /// full scale and the ceiling passes in the level's own colour — never
+    /// red, never held. Only what crosses the ceiling [clips](Self::clipping):
+    /// red while the marker stands there, and a held report after it falls.
+    /// This is the law of a meter whose operator chose the overshoot: a rack
+    /// wire driven into a modeled box crosses full scale as content, and only
+    /// what goes past the agreed budget is news somebody owes a click.
+    /// `over_db` above [`CLIP_DB`] is what makes a meter hot; at [`CLIP_DB`]
+    /// it is exactly [`Self::latching`].
+    pub fn latching_over(now_ms: u64, over_db: f32) -> Self {
+        let mut meter = Self::latching(now_ms);
+        meter.latch_over_db = over_db.max(CLIP_DB);
         meter
     }
 
@@ -118,7 +145,9 @@ impl PeakMeter {
 
         // Latching is the only way this bit is ever set, so a meter built with
         // `new` sees it stay false forever and keeps the self-clearing rule.
-        if self.latch && self.peak_db > CLIP_DB {
+        // What crosses the latch line is a policy (`CLIP_DB`, or the ceiling
+        // of a hot meter); the red a caller draws is always full scale.
+        if self.latch && self.peak_db > self.latch_over_db {
             self.latched_clip = true;
         }
     }
@@ -127,48 +156,78 @@ impl PeakMeter {
         self.level_db
     }
 
+    /// The level the held red is measured against: [`CLIP_DB`] for a plain
+    /// meter, the overshoot ceiling for one built by [`Self::latching_over`].
+    pub fn latch_over_db(&self) -> f32 {
+        self.latch_over_db
+    }
+
+    /// Move the latch line without disturbing the meter's readings: the red
+    /// that holds, and the marker an acknowledgement retires down to, are
+    /// measured against the new line from the next [`Self::tick`]. This is
+    /// the meter's own mode switch: a marker between full scale and a new,
+    /// higher line stops being a held report and becomes hot content the
+    /// next tick reads; a marker above a lowered line is a report again. A
+    /// report already held is owed an acknowledgement whatever the line
+    /// moves to — the click answers for it, not a mode change.
+    pub fn set_latch_over(&mut self, over_db: f32) {
+        self.latch_over_db = over_db.max(CLIP_DB);
+    }
+
     pub fn peak_db(&self) -> f32 {
         self.peak_db
     }
 
-    /// Whether the meter is showing a true peak above full scale.
+    /// Whether the meter is reporting: a true peak above its line, or a
+    /// report still held from one that has fallen back.
+    ///
+    /// The line is full scale for a plain meter and the overshoot ceiling
+    /// for one built by [`Self::latching_over`] — a hot meter's red channel
+    /// *is* its report channel, so a reading between full scale and the
+    /// ceiling, which its operator asked for, reports nothing at all;
+    /// whether a reader still draws that content red is the reader's own
+    /// business, and the rack does.
     ///
     /// Read off the *shown* marker rather than the last frame's input, which
     /// is what makes the red state behave like the marker it colours instead
-    /// of like a second, faster meter: a peak over 0 dBTP lights the whole
+    /// of like a second, faster meter: a peak over the line lights the whole
     /// meter, holds for `STICK_MS`, then goes out on its own as the marker
     /// falls at `FALL_DB_PER_S` — no extra state, no reset to remember, and no
     /// way for the red to be lit while the marker it explains sits lower than
-    /// the top of the scale.
+    /// the line it crossed.
     ///
-    /// Strictly greater, so a signal that reaches exactly 0 dBTP without
-    /// passing it reads as full scale and not as clipped.
+    /// Strictly greater, so a signal that reaches the line exactly without
+    /// passing it reads as full measure and not as clipped.
     ///
     /// A meter built by [`Self::latching`] answers something narrower than
-    /// "is it over the top right now": it answers "has it gone over, and has
+    /// "is it over the line right now": it answers "has it gone over, and has
     /// nobody said so yet". Once it has been over, this stays true after the
-    /// marker has long fallen back under the top, and only
+    /// marker has long fallen back under the line, and only
     /// [`Self::clear_clip`] ends it. The colour still comes from here, so a
     /// latched meter is a red meter: the marker's own fade takes the red with
     /// it on an unlatched one and leaves it standing on a latched one.
     pub fn clipping(&self) -> bool {
-        self.latched_clip || self.peak_db > CLIP_DB
+        self.latched_clip || self.peak_db > self.latch_over_db
     }
 
     /// Forget a clip, ending the red that [`Self::latching`] would otherwise
     /// hold.
     ///
-    /// The shown marker is brought back to the top of the scale with it.
-    /// Without that, acknowledging a clip three dB over would leave the meter
-    /// red for another second while the marker fell, which reads as a click
-    /// that did nothing: the red is the channel for *beyond* full scale, so an
-    /// acknowledgement retires exactly that much of the marker. Anything the
-    /// audio is putting over the top *now* is re-read and re-latched by the
-    /// next [`Self::tick`] — an ongoing clip cannot be clicked away, only a
-    /// past one.
+    /// The shown marker is brought back to the line the red reads from with
+    /// it. Without that, acknowledging a clip three dB over would leave the
+    /// meter red for another second while the marker fell, which reads as a
+    /// click that did nothing: the red is the channel for *beyond the line*,
+    /// so an acknowledgement retires exactly that much of the marker. On a
+    /// meter built by [`Self::latching_over`] the line is its ceiling, not
+    /// full scale — a marker parked between full scale and the ceiling is
+    /// content the operator asked for and no report, so the click
+    /// answers for the held report and leaves the content standing.
+    /// Anything the audio is putting over the line *now* is re-read and
+    /// re-latched by the next [`Self::tick`] — an ongoing clip cannot be
+    /// clicked away, only a past one.
     pub fn clear_clip(&mut self) {
         self.latched_clip = false;
-        self.peak_db = self.peak_db.min(CLIP_DB);
+        self.peak_db = self.peak_db.min(self.latch_over_db);
     }
 }
 
@@ -593,6 +652,147 @@ mod tests {
         assert!(m.peak_db() <= CLIP_DB);
         m.tick(-20.0, CLIP_DB + 1.0, 32);
         assert!(m.clipping(), "still live, so still red");
+    }
+
+    // --- the ceiling, which is the rack's hot mode and nobody else's ------
+
+    /// A hot meter reads an overshoot and reports nothing at all: between
+    /// full scale and the ceiling the reading is content, carried in the
+    /// level's own colours, while a plain meter handed the same marker is
+    /// red the moment it crosses. The two share one clock and one input, so
+    /// the ceiling is the only variable.
+    #[test]
+    fn a_hot_meter_reads_past_full_scale_and_reports_nothing() {
+        let ceiling = CLIP_DB + 24.0;
+        let mut t = 0u64;
+        let mut hot = PeakMeter::latching_over(t, ceiling);
+        let mut plain = PeakMeter::latching(t);
+        // One crest at +12: past full scale, well under the ceiling.
+        for meter in [&mut hot, &mut plain] {
+            t += 16;
+            meter.tick(-18.0, 12.0, t);
+        }
+        assert!(
+            !hot.clipping(),
+            "an overshoot inside the budget is content, and content is no report"
+        );
+        assert!(
+            plain.clipping(),
+            "the plain meter reads the same crest over the top"
+        );
+        // Silence for the stick's whole second plus 700 ms: the marker falls
+        // back through full scale on both meters.
+        for meter in [&mut hot, &mut plain] {
+            hold(meter, -60.0, -60.0, 110, 16, &mut t);
+        }
+        assert!(!hot.clipping(), "nothing was latched, so nothing stays red");
+        assert!(
+            plain.clipping(),
+            "and the plain meter holds until somebody clicks"
+        );
+        plain.clear_clip();
+        assert!(!plain.clipping(), "the click is what answers for it");
+    }
+
+    /// What passes the ceiling is not content: a hot meter turns red there,
+    /// holds the report after the marker falls, and the acknowledgement
+    /// retires the marker only down to the ceiling — content the meter is
+    /// still reading stands through the click, no longer red.
+    #[test]
+    fn a_hot_meter_still_holds_what_passes_the_ceiling() {
+        let ceiling = CLIP_DB + 24.0;
+        let mut t = 0u64;
+        let mut hot = PeakMeter::latching_over(t, ceiling);
+        t += 16;
+        hot.tick(-18.0, ceiling + 6.0, t);
+        assert!(hot.clipping(), "past the budget is red at once");
+        // Well past the stick and the whole marker's fall.
+        hold(&mut hot, -60.0, -60.0, 200, 16, &mut t);
+        assert!(
+            hot.clipping(),
+            "past the budget is a report, and it stands until clicked"
+        );
+        hot.clear_clip();
+        assert!(!hot.clipping());
+        assert!(
+            hot.peak_db() < CLIP_DB,
+            "the marker had already fallen under full scale on its own: {} dB",
+            hot.peak_db()
+        );
+        // And a click that lands while the marker is still riding under the
+        // ceiling answers for the held report only: the marker keeps its
+        // height, and under this law it is not red while it does — the
+        // report was all the red there was.
+        let mut t = 0u64;
+        let mut hot = PeakMeter::latching_over(t, ceiling);
+        t += 16;
+        hot.tick(-18.0, ceiling + 6.0, t); // over the ceiling: held
+        // The stick's whole second plus 18 dB of fall: the marker parks
+        // around +12, under the ceiling and still over full scale.
+        hold(&mut hot, -60.0, -60.0, 110, 16, &mut t);
+        assert!(
+            hot.clipping(),
+            "the held report keeps it red even under the ceiling"
+        );
+        hot.clear_clip();
+        assert!(
+            hot.peak_db() > CLIP_DB && hot.peak_db() < ceiling,
+            "the click retires the report, not the marker: {} dB stands",
+            hot.peak_db()
+        );
+        assert!(
+            !hot.clipping(),
+            "content under the ceiling is not red: the report was the red"
+        );
+    }
+
+    /// A ceiling of full scale is not a hot meter: it is [`PeakMeter::latching`]
+    /// by another spelling, so the rack can hand every meter one constructor.
+    #[test]
+    fn a_ceiling_at_full_scale_is_the_plain_law() {
+        let mut t = 0u64;
+        let mut m = PeakMeter::latching_over(t, CLIP_DB);
+        t += 16;
+        m.tick(-18.0, 1.0, t);
+        hold(&mut m, -60.0, -60.0, 3, 16, &mut t);
+        assert!(m.clipping(), "+1 dB is a clip at this ceiling");
+        m.clear_clip();
+        assert_eq!(m.peak_db(), CLIP_DB, "and it retires down to full scale");
+        assert!(!m.clipping());
+    }
+
+    /// The rack's double-click: the same meter, the line moved under it.
+    /// A plain meter handed a hot marker re-latches it on the next tick —
+    /// a +12 dB reading under a strict line is a report again; and a report
+    /// the meter was already holding is owed its click whatever the line
+    /// moves to, the acknowledgement landing at the new ceiling.
+    #[test]
+    fn moving_the_line_moves_the_law_and_not_the_meter() {
+        let ceiling = CLIP_DB + 24.0;
+        let mut t = 0u64;
+        let mut m = PeakMeter::latching_over(t, ceiling);
+        t += 16;
+        m.tick(-18.0, 12.0, t);
+        m.set_latch_over(CLIP_DB); // run it plain
+        t += 16;
+        m.tick(-60.0, -60.0, t);
+        assert!(m.clipping(), "a plain meter holds a +12 dB marker");
+        m.clear_clip();
+        assert!(!m.clipping());
+        // And the other way: a report held under the strict line survives
+        // going hot — it is still a report nobody has answered for.
+        let mut t = 0u64;
+        let mut m = PeakMeter::latching(t);
+        t += 16;
+        m.tick(-18.0, 12.0, t);
+        hold(&mut m, -60.0, -60.0, 110, 16, &mut t); // marker under 0; red holds
+        assert!(m.clipping(), "the plain law holds the report");
+        m.set_latch_over(ceiling); // run it hot
+        t += 16;
+        m.tick(-60.0, -60.0, t);
+        assert!(m.clipping(), "the held report stands until the click");
+        m.clear_clip();
+        assert!(!m.clipping(), "and the click answers it at the new ceiling");
     }
 }
 

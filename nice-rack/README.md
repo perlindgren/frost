@@ -140,9 +140,11 @@ isolation or make an arbitrary third-party plugin safe.
   expanded by a click into the full track that doubles as its gain slider.
   The stub wears the wire's colour at rest, turns green once the level passes
   the meter gate (Settings), and goes red at a clip.
-- A clip is held, not sampled. A meter that reads over 0 dBFS stays red after
-  its marker falls, and keeps its stub red, until a click clears it — in a
-  rack, the meter that caught the clip is rarely the one you are watching.
+- A clip is held, not sampled — on a meter reading plain, which is every
+  meter until you switch it hot (below). A plain meter that reads over
+  0 dBFS stays red after its marker falls, and keeps its stub red, until a
+  click clears it — in a rack, the meter that caught the clip is rarely the
+  one you are watching.
 - The click is the read. A deliberate click acknowledges from wherever it
   lands, red or not, and then follows where the acknowledged clip's signal
   went: its own chain onwards, onto the trunk where its lane ends, and into
@@ -154,6 +156,29 @@ isolation or make an arbitrary third-party plugin safe.
   a trim is driving a card's modeled stages over full scale on purpose. The
   red that costs is the one leaving OUT, where a converter downstream answers
   for it.
+- **Double-click a meter's face** — the stub box, or the open track around
+  it — to run that meter **hot**. A hot meter keeps the exact column it
+  always had and folds it at full scale: −48…0 dBFS in the bottom half,
+  0…+24 dBFS (the same overshoot budget its trim can ask for) in the top.
+  The 0 dBFS line therefore stands on the centre line, where the stub box
+  hangs — marked like any other six, at the ordinary width and in the ordinary
+  colour. The mode leaves the divisions alone apart from their colour: only the
+  marks above full scale — the overshoot it exists to read — go red. Past 0 dBFS
+  the bar reads on: the part of it above the 0 dBFS line, and the peak marker
+  standing there, are drawn red where a plain meter's column stops, and that red
+  walks back down the column with the drive that made it — an overshoot your trim
+  asked for is a reading, not a report. The stub and the number brighten live
+  past 0 dBFS the way a plain meter's do on the way up, and the ground the column
+  stands on is the one face that keeps the colour it has at rest. Red that *stays*
+  means a report, and this mode reports only past +24 dB: there the bar, the peak
+  line, the stub, the number and the ground go red together and stand until you
+  click them away. A folded meter is nothing but its stub box, so that box always
+  wears a red frame; an open one marks the mode with red on the stub's own edges
+  beside the column instead, at exactly the width and height those edges already
+  have. The gain box is framed in red whenever it is drawn at all. The mode is
+  saved with
+  the rack beside the trim and the phase, and a double-click back (or Ctrl-Z)
+  returns the meter to reading plain.
 - Right-click either meter beside a card, expanded or minimized, to toggle
   **bypass**. Both meters collapse and an amber wire goes up from the input,
   across above the card, and down to the output. The short leads into the card

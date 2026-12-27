@@ -78,6 +78,17 @@ pub(crate) enum RackStep {
         from: bool,
         to: bool,
     },
+    /// One meter's reading mode: whether it runs hot, reading to the
+    /// overshoot ceiling and holding its red only above it. The third
+    /// operation a wire's two ends answer on their own, after the break and
+    /// the phase.
+    MeterMode {
+        name: String,
+        id: u64,
+        side: bool,
+        from: bool,
+        to: bool,
+    },
     /// Whether one card is crossed out and passing its dry signal through.
     Bypass {
         name: String,
@@ -155,6 +166,11 @@ impl Command for RackStep {
                 if *to { "invert" } else { "uninvert" },
                 wire_word(name, *side)
             ),
+            Self::MeterMode { name, side, to, .. } => format!(
+                "run {} {}",
+                wire_word(name, *side),
+                if *to { "hot" } else { "plain" }
+            ),
             Self::Bypass { name, to, .. } => {
                 format!("{} {}", if *to { "bypass" } else { "unbypass" }, name)
             }
@@ -191,6 +207,7 @@ impl Command for RackStep {
             Self::Trim { from, to, .. } => from == to,
             Self::Circuit { from, to, .. }
             | Self::Polarity { from, to, .. }
+            | Self::MeterMode { from, to, .. }
             | Self::Bypass { from, to, .. }
             | Self::Pause { from, to, .. } => from == to,
         }
@@ -329,5 +346,23 @@ mod tests {
             to: false,
         };
         assert_eq!(calmed.label(), "uninvert output wire");
+        // The reading mode says which way the meter was put, on a card and
+        // on the rack's own jack, in the same words either way.
+        let hot = RackStep::MeterMode {
+            name: "Amp".into(),
+            id: 4,
+            side: true,
+            from: false,
+            to: true,
+        };
+        assert_eq!(hot.label(), "run Amp output wire hot");
+        let plain = RackStep::MeterMode {
+            name: "Output".into(),
+            id: u64::MAX,
+            side: false,
+            from: true,
+            to: false,
+        };
+        assert_eq!(plain.label(), "run output wire plain");
     }
 }

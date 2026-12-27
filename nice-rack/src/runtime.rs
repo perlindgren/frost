@@ -1365,6 +1365,15 @@ pub struct Runtime {
     /// runs, so the rack remembers it, saves it, and re-states it onto
     /// every chain.
     inversions: BTreeSet<(u64, bool)>,
+    /// The wire meters the operator left running hot, keyed exactly as
+    /// [`Runtime::inversions`] is. A hot meter is a reading decision, not an
+    /// operation on the signal: the meter keeps its column, reads to the
+    /// rack's own overshoot budget and turns red only above it, because an operator driving a modeled box past its knees chose that
+    /// drive, and the trim beside the meter is where it was written down.
+    /// The rack remembers it like it remembers the trims and the switches —
+    /// a resumed rack whose meters went plain again would report deliberate
+    /// drive as errors nobody committed.
+    hot_meters: BTreeSet<(u64, bool)>,
     bypassed: BTreeSet<u64>,
     paused: BTreeSet<u64>,
     /// The level a wire's minimised meter has to reach to light up, in dBFS —
@@ -1534,6 +1543,22 @@ fn remembered_polarity(plugins: &[crate::SavedPlugin]) -> BTreeSet<(u64, bool)> 
         .map(|(key, _)| key)
         .collect()
 }
+/// The meters a saved rack left running hot, read the way
+/// [`remembered_polarity`] reads the inversions: a set of the terminals
+/// whose meter runs hot, and nothing recorded where the meter reads plain.
+fn remembered_hot(plugins: &[crate::SavedPlugin]) -> BTreeSet<(u64, bool)> {
+    plugins
+        .iter()
+        .flat_map(|saved| {
+            [
+                ((saved.id, false), saved.hot_in),
+                ((saved.id, true), saved.hot_out),
+            ]
+        })
+        .filter(|(_, hot)| *hot)
+        .map(|(key, _)| key)
+        .collect()
+}
 /// The gate a saved rack starts with, in dBFS. A file written before stubs had
 /// a gate says nothing and the rack opens with the gate it ships — the level
 /// that every stub was already resting behind. A hand-edited number is taken
@@ -1637,6 +1662,16 @@ impl Runtime {
                     flips.insert((0, true));
                 }
                 flips
+            },
+            hot_meters: {
+                let mut hot = remembered_hot(&settings.preferences.plugins);
+                if settings.preferences.output_hot {
+                    hot.insert((u64::MAX, false));
+                }
+                if settings.preferences.input_hot {
+                    hot.insert((0, true));
+                }
+                hot
             },
             bypassed: settings
                 .preferences
@@ -2875,6 +2910,29 @@ impl Runtime {
             self.wires.set_polarity(key, inverted);
         }
     }
+    /// Whether the meter on this terminal runs hot: it keeps its column and
+    /// reads −48…[`crate::TRIM_DB`] dBFS in it, holding its red report line
+    /// at that ceiling.
+    /// `false` means the plain law — over full scale is a report, held
+    /// until clicked. This is a reading decision the meter makes, not a
+    /// number the signal carries, so unlike [`Runtime::set_polarity`] it
+    /// asks nothing of the engine's slot: the wire is the same either way,
+    /// and the GUI's peak-hold is the only reader to change its law.
+    pub(crate) fn hot(&self, id: u64, side: bool) -> bool {
+        self.hot_meters.contains(&(id, side))
+    }
+    /// Take or release the hot mode of one meter, for the reason the trims
+    /// and the switches are held here rather than in the GUI: the rack is
+    /// the mode's only truth, it saves what it holds, and a meter built
+    /// later — after a rebuild, after a close, behind a stub nobody has
+    /// clicked — has to be born reading the way its operator left it.
+    pub(crate) fn set_hot_mode(&mut self, id: u64, side: bool, hot: bool) {
+        if hot {
+            self.hot_meters.insert((id, side));
+        } else {
+            self.hot_meters.remove(&(id, side));
+        }
+    }
     /// Re-state the rack's whole gain staging on the engine's wire table: every
     /// trim it holds and every cable it holds out, at the keys they are
     /// registered under.
@@ -3068,6 +3126,8 @@ impl Runtime {
                 open_out: self.open_circuit(card.id.0, true),
                 invert_in: self.inverted(card.id.0, false),
                 invert_out: self.inverted(card.id.0, true),
+                hot_in: self.hot(card.id.0, false),
+                hot_out: self.hot(card.id.0, true),
                 bypassed: self.bypassed(card.id.0),
                 paused: self.paused(card.id.0),
             })
@@ -3079,6 +3139,8 @@ impl Runtime {
             input_gain_db: self.trim(0, true).unwrap_or_default(),
             output_invert: self.inverted(u64::MAX, false),
             input_invert: self.inverted(0, true),
+            output_hot: self.hot(u64::MAX, false),
+            input_hot: self.hot(0, true),
             current_preset: self.preset_name.clone(),
             // The two ends travel with the document they were chosen for, which
             // is how a rack that asks for two channels in is still a rack that
@@ -3167,6 +3229,8 @@ impl Runtime {
         self.set_trim(0, true, picture.input_gain_db);
         self.set_polarity(MASTER_WIRE_KEY, false, picture.output_invert);
         self.set_polarity(0, true, picture.input_invert);
+        self.set_hot_mode(MASTER_WIRE_KEY, false, picture.output_hot);
+        self.set_hot_mode(0, true, picture.input_hot);
         for saved in &picture.plugins {
             self.set_trim(saved.id, false, saved.gain_in);
             self.set_trim(saved.id, true, saved.gain_out);
@@ -3174,6 +3238,8 @@ impl Runtime {
             self.set_open_circuit(saved.id, true, saved.open_out);
             self.set_polarity(saved.id, false, saved.invert_in);
             self.set_polarity(saved.id, true, saved.invert_out);
+            self.set_hot_mode(saved.id, false, saved.hot_in);
+            self.set_hot_mode(saved.id, true, saved.hot_out);
             self.set_bypassed(saved.id, saved.bypassed);
             self.set_paused(saved.id, saved.paused);
         }
@@ -5928,6 +5994,10 @@ mod tests {
             // strictly as it keys the break.
             invert_in: false,
             invert_out: true,
+            // And the reading mode, on the side opposite the phase's, so the
+            // reader is asked to key it by the cable and not by habit.
+            hot_in: true,
+            hot_out: false,
             bypassed: false,
             paused: false,
         };
@@ -5939,6 +6009,10 @@ mod tests {
         assert!(flips.contains(&(7, true)), "the side the file names");
         assert!(!flips.contains(&(7, false)), "and only that side");
         assert_eq!(flips.len(), 1, "a meter as written is no record at all");
+        let hot = remembered_hot(std::slice::from_ref(&saved));
+        assert!(hot.contains(&(7, false)), "the side the file names");
+        assert!(!hot.contains(&(7, true)), "and only that side");
+        assert_eq!(hot.len(), 1, "a meter reading plain is no record at all");
 
         // A file from before the feature names nothing, which is the empty set
         // and not a rack full of silent wires.
@@ -6530,6 +6604,8 @@ mod card_mode_tests {
             open_out: false,
             invert_in: false,
             invert_out: true,
+            hot_in: false,
+            hot_out: false,
             bypassed: true,
             paused: true,
         }

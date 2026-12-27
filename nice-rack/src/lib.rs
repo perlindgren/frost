@@ -22,23 +22,30 @@
 //! that leans on deliberate clipping comes back leaning the same way —
 //! which is what a boost sitting in the host's next slot cannot promise.
 //!
-//! What the meters do about over-full levels has not caught up with the
-//! domain they meter: every wire's peak-hold is the latching kind, so
-//! deliberate drive reads as an unacknowledged error exactly where an
-//! over-hot *output* is one. The honest law is destination-classified —
-//! over full scale is a cost only where a converter downstream pays it,
-//! at the `OUT` jack; inside, it is content.
-//!
-//! TODO: a meter mode for intentional clipping. Internal wires would show
-//! a hot level rather than a latched clip — non-latching red while the
-//! marker stands above full scale, released as it falls, the way a
-//! plugin's own meter behaves — and the metered scale would read past
-//! 0 dBFS instead of pinning at the top, so an operator driving a box can
-//! see how far over the box is being fed. The family's precedent is the
-//! wah's response strip, raised to +24 dB — one overshoot budget with the
-//! trim's own ±[`TRIM_DB`], stated once at each end of the chain.
-//! Latching stays the law of the output jack alone, the meter that faces
-//! the converter.
+//! What the meters do about over-full levels keeps pace with that domain by
+//! asking the operator, one meter at a time: double-clicking a wire's meter
+//! puts it in one of two modes. A plain meter keeps the family's law — over
+//! full scale is a report, held red until somebody clicks it away. A hot
+//! meter keeps its column and its size and reads −48…+24 dBFS in it, folded
+//! at full scale: −48…0 in the column's bottom half, 0…+24 in its top, so
+//! the old 0 dBFS line stands on the centre line, marked like any other six.
+//! Its marks above full scale go red; the ones at and below it keep the plain
+//! colour and width. Its bar reads on past that line: the part of it above full
+//! scale, and the peak marker standing there, are drawn red where a plain meter's
+//! column stops — a red drawn live, walking back down the column with the drive
+//! that made it, because drive written into a modeled box's knee is content
+//! somebody chose. The ground the column stands on is the one face that keeps its
+//! rest colour through that overshoot. What the mode moves up to its ceiling is
+//! the *report*: past +24 dB the bar, peak line, stub, number and ground go red
+//! together, and stay red until a click, because only what passes the budget is
+//! news that owes one. The mode itself is marked by those red marks on the track;
+//! a folded stub — all the meter there is — always wears a red frame, as does the
+//! corner readout whenever a hot meter draws one, while an open meter marks the
+//! mode with red on the stub's own edges beside the column. It is a meter
+//! property the rack keeps alongside the trim and the phase, so a resumed rack
+//! reads the way its operator left it.
+//! Latching plain stays the law of any meter nobody has switched — including
+//! the one at the `OUT` jack, the meter that faces the converter.
 #![deny(unsafe_code)]
 
 pub use nice_rack_engine as routing;
@@ -56,8 +63,9 @@ pub struct RackPreferences {
     /// open — leaves the colour of the wire it sits on and takes the green a
     /// level is drawn in. Below the gate the stub only says "a meter is
     /// watching this wire"; at it, the stub says "and something is coming
-    /// through loud enough to matter". A clip outranks both, so a stub that
-    /// went red stays red whatever the gate says.
+    /// through loud enough to matter". Over full scale outranks both: a stub
+    /// in the red is red whatever the gate says, and how long it stays red is
+    /// its meter's reading mode, not the gate.
     ///
     /// The field carries no `#[serde(default)]` of its own because the
     /// attribute on this struct does reach in here, unlike on [`SavedPlugin`]
@@ -89,6 +97,15 @@ pub struct RackPreferences {
     /// Whether the IN jack's meter inverts the capture before any card sees
     /// it. Stored the way the output inversion is.
     pub input_invert: bool,
+    /// Whether the OUT jack's meter runs hot — reading its +24 dB ceiling
+    /// inside the same column as the plain scale, and turning red and
+    /// holding a report only past that ceiling. A reading decision about
+    /// deliberate drive, so it rides the file for the inversion's own
+    /// reason, and a file written before meters could run hot says nothing,
+    /// which is the plain law every meter has always read by.
+    pub output_hot: bool,
+    /// Whether the IN jack's meter runs hot. Stored the way the output's is.
+    pub input_hot: bool,
     /// The preset this rack last wore, by name. `None` is a rack that is its
     /// own work — never saved, or steered by undo past anything saved.
     ///
@@ -225,6 +242,8 @@ impl Default for RackPreferences {
             input_gain_db: 0.0,
             output_invert: false,
             input_invert: false,
+            output_hot: false,
+            input_hot: false,
             current_preset: None,
             input_width: None,
             output_width: None,
@@ -320,6 +339,20 @@ pub struct SavedPlugin {
     pub invert_in: bool,
     #[serde(default)]
     pub invert_out: bool,
+    /// Whether the operator left this instance's input meter or output
+    /// meter running hot — the reading the meter gives a wire the trim
+    /// beside it is deliberately driving: the same column reading a scale
+    /// past 0 dBFS to the overshoot the ±[`TRIM_DB`] can ask for, a wider
+    /// tick at the old 0 dBFS line, and red that turns and holds only
+    /// above the ceiling. It rides the file for the inversion's own reason:
+    /// a choice about how the rack is read, and a resumed rack whose meters
+    /// went plain would report chosen drive as errors nobody committed.
+    /// Saved the way the inversions are — `#[serde(default)]`, so a file
+    /// written before meters could run hot reads as the plain law throughout.
+    #[serde(default)]
+    pub hot_in: bool,
+    #[serde(default)]
+    pub hot_out: bool,
     /// Unity dry route around this card, with its trims temporarily disabled.
     #[serde(default)]
     pub bypassed: bool,
@@ -458,6 +491,9 @@ mod tests {
                 // operation as it is about the switch beside it.
                 invert_in: false,
                 invert_out: id == 1,
+                // And the reading mode, asked of the file the same two ways.
+                hot_in: false,
+                hot_out: id == 3,
                 bypassed: id == 1,
                 paused: id == 3,
             });
@@ -518,6 +554,8 @@ mod tests {
                 open_out: true,
                 invert_in: true,
                 invert_out: false,
+                hot_in: false,
+                hot_out: true,
                 bypassed: true,
                 paused: false,
             }],
@@ -529,6 +567,8 @@ mod tests {
             // a proof about the true as much as about the false.
             output_invert: true,
             input_invert: false,
+            output_hot: true,
+            input_hot: false,
             current_preset: Some("warm".into()),
             input_width: Some(Width::Stereo),
             output_width: Some(Width::Mono),
@@ -583,6 +623,8 @@ mod tests {
                     open_out: false,
                     invert_in: false,
                     invert_out: false,
+                    hot_in: false,
+                    hot_out: false,
                     bypassed: false,
                     paused: false,
                 },
@@ -607,6 +649,8 @@ mod tests {
                     open_out: false,
                     invert_in: false,
                     invert_out: false,
+                    hot_in: false,
+                    hot_out: false,
                     bypassed: false,
                     paused: false,
                 },
@@ -616,6 +660,8 @@ mod tests {
             input_gain_db: 0.0,
             output_invert: false,
             input_invert: false,
+            output_hot: false,
+            input_hot: false,
             current_preset: Some("warm".into()),
             // Ends this document never chose — the shape of every file written
             // before the cards could ask, and of every rack that means to take
@@ -701,6 +747,17 @@ mod tests {
                 && !loaded.preferences.output_invert
                 && !loaded.preferences.input_invert,
             "a file that predates inversion opens with every meter as written"
+        );
+        // One feature later again, for the meters' reading mode: a file
+        // written before a meter could run hot is a rack whose every meter
+        // reads the plain law — the answer `#[serde(default)]` gives on the
+        // cards and on the two jacks alike.
+        assert!(
+            !loaded.preferences.plugins[0].hot_in
+                && !loaded.preferences.plugins[0].hot_out
+                && !loaded.preferences.output_hot
+                && !loaded.preferences.input_hot,
+            "a file that predates the hot meter opens with every meter plain"
         );
         assert_eq!(
             loaded.preferences.plugins[0].width, None,
