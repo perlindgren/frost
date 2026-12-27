@@ -98,7 +98,19 @@ windows = { version = "0.62", features = [
 # that made the instance. Both features are named rather than inherited from
 # `default`, so a new default in a later azo arrives by decision and not by
 # update.
-azo = { version = "0.6.1", default-features = false, features = [
+#
+# The version is exact, as it is for `ron`, `clack-host` and `nam_engine` elsewhere
+# in this workspace, and here the reason is sharper than version hygiene. Two
+# things are argued from azo's source by line number: the transport's own comments
+# (`asio_io.rs` and `devices.rs` quote `azo-0.6.1/src/driver.rs:222` and a dozen
+# other places, and `nice-tuner/README.md` records the versions those readings were
+# made at), and `nice-azo`'s hand-written ASIO vtable, whose slot order rests on
+# what `azo-sys` 0.4.1's trait declares. A caret would let `cargo update` move both
+# under those arguments and leave the citations pointing past the code they
+# describe. Checking a new azo is therefore: re-read the cited lines, then re-run
+# `cargo test -p nice-azo --test abi`, and the in-process host test, which is
+# behind `-- --ignored` and needs the DLL built.
+azo = { version = "=0.6.1", default-features = false, features = [
   "host",
 ], optional = true }
 

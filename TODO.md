@@ -440,6 +440,49 @@ thing owns the driver, and `devices.rs` no longer mapping `"asio"` onto a cpal
 `prepare_input_stream` and `prepare_output_stream`, so the durable version of this
 is a public API rather than our own FFI.
 
+## The exact azo pin means nothing will report a newer one
+
+**What is pinned.** `nice-common/Cargo.toml` asks for `azo = "=0.6.1"`, exact, as
+the workspace already does for `ron`, `clack-host` and `nam_engine`. That is not
+version hygiene: this repository argues from azo's source *by line number*.
+Twenty-six places across eleven files spell out a path into `azo-0.6.1`'s source —
+twelve of them in `nice-common/src/asio_io.rs`, five in `nice-common/src/devices.rs`,
+seven in `nice-azo`, where the ASIO vtable is declared by hand on the strength of what
+`azo-sys` 0.4.1's trait says about the slot order — and `nice-tuner/README.md` records
+the azo and azo-sys versions those readings were made at. A caret would let
+`cargo update` move all of that underneath the citations, leaving them pointing past
+the code they describe.
+
+**Why it needs a check-back.** Exactness is the right failure mode for a build and
+the wrong one for awareness. `cargo update` now refuses to move azo, so no lockfile
+diff will ever surface a newer one — and upstream is not dormant. 0.0.1 to 0.6.1 in
+under four months (2026-07-22 to 2026-11-12), 22 releases, two of them breaking
+inside a single month, and 0.6.0 published and then yanked on the same evening that
+brought 0.6.1.
+
+**What to do when one lands.** The manifest carries the short version of this, in
+the comment above the requirement.
+
+1. Re-read the citations rather than trusting a changelog: `grep -rn 'azo-0\.6\.1'`
+   over `*.rs` and `*.md` lists every place that names a file and a line, and every
+   one of them has to be opened in the new source.
+2. Bump the requirement and re-run the two legs that can see the ABI —
+   `cargo test -p nice-azo --test abi`, then `cargo build -p nice-azo` followed by
+   `cargo test -p nice-azo --test in_process -- --ignored`, which loads the built
+   DLL and walks its vtable the way a host does.
+3. Re-record the versions in `nice-tuner/README.md`, which notes beside the MIT
+   licences what was read at which version.
+4. Read what azo-sys declares while there. Its `FutureSelector` already names the
+   ASIO 2.3 system-preference selectors — `SET_IO_FORMAT`, `GET_IO_FORMAT`,
+   `CAN_DO_IO_FORMAT` — and the `IoFormat` struct, none of which `nice-azo`'s
+   `future` module declares: a host asking `canDoIoFormat` is answered by that
+   module's catch-all rather than by a named refusal. Its optional `undocumented`
+   feature carries the transport, input-gain and output-meter selectors, which is
+   what a host would use to meter the rack's output. Neither settles the open
+   question in `nice-azo/src/sys.rs` — whether ASIO 2.3 adds vtable *slots*, which
+   only a host built against 2.3 can answer — but a bump is the moment to notice if
+   `azo-sys`'s trait grows one.
+
 ## GUI themes (one palette, many skins)
 
 **The possibility.** Every colour the GUI draws comes from one named palette that
