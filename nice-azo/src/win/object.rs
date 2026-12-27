@@ -1,0 +1,791 @@
+//! The COM object a host builds inside its own process, its vtable, and the exports that
+//! let it be built.
+//!
+//! Three things about this file are worth knowing before reading it:
+//!
+//! * **The vtable order is the ABI.** [`sys`] declares 24 slots and this file fills all 24
+//!   in that order. A method in the wrong place is not a compile error — it is a host
+//!   calling `getLatencies` and getting a buffer ladder, in a machine that is now running a
+//!   stranger's audio. `tests/abi.rs` is the guard.
+//! * **Nothing here may unwind.** A panic that crosses a vtable slot lands in a host's
+//!   frame in a language it is not written in; on x86-64 Windows unwinding through a foreign
+//!   frame is undefined and in practice is a crash in the host. Every slot therefore goes
+//!   through `guarded`, which turns a panic into a refusal plus a trace. The same rule the
+//!   repository already applies to a driver callback on the host side
+//!   (`nice-common/src/audio_io.rs`, where a plugin panic stops a stream rather than an app).
+//! * **One thread.** `ThreadingModel = Apartment` says the object belongs to the thread that
+//!   created it, and ASIO's own rule is that `init` and the callbacks are on one thread. That
+//!   is what lets [`State`] be an `UnsafeCell` instead of a lock: a lock in a driver is
+//!   either a priority inversion or a wait inside a callback, and both are audible.
+
+#![allow(
+    unsafe_code,
+    reason = "this is the driver interface: raw vtables and raw buffers"
+)]
+
+use crate::bus;
+use crate::config::{DRIVER_NAME, DRIVER_VERSION};
+use crate::driver::Instance;
+use crate::sys::{
+    self, Bool, BufferInfo, Callbacks, ChannelInfo, ClockSource, DriverVtbl, Guid, HResult,
+    IID_ICLASS_FACTORY, IID_IUNKNOWN, ResultCode, Split64,
+};
+use crate::win::clock::Clock;
+use crate::win::register;
+use crate::win::section::Section;
+use std::cell::UnsafeCell;
+use std::ffi::{c_long, c_void};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Live driver objects, for `DllCanUnloadNow`. A host that asks while one is open is told
+/// `S_FALSE`: unloading a DLL a host still holds a pointer into is not something this
+/// crate gets to decide, but it can refuse to offer it.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// What one host's instance owns. Everything in here is per host: two applications that
+/// both selected this device have two of these, two clocks, and one bus between them.
+pub struct State {
+    pub instance: Instance,
+    /// The `sysRef` the host passed to `init` — its main window, for a driver that ever
+    /// wants to show a dialog. Stored rather than used: see `control_panel`.
+    pub window: usize,
+    /// The shared page, mapped once per instance. Reference counted by the kernel: the last
+    /// process to let go of it is the one that frees it, which is why no protocol here needs
+    /// to negotiate who creates it.
+    pub section: Option<Section>,
+    /// The buffer halves `createBuffers` handed the host, two per channel — ASIO's two
+    /// alternating halves — in the order the host named its channels. Owned here until
+    /// `disposeBuffers`, because ASIO says the driver allocates them and keeps them until
+    /// then, and a host that keeps reading freed halves is a host this device has to assume
+    /// exists. The pointers written into the host's `ASIOBufferInfo` are these boxes' first
+    /// elements, so freeing them is dropping the boxes: no `Box::from_raw` on a length this
+    /// file would have to remember.
+    pub halves: Vec<Box<[f32]>>,
+    /// This instance's clock, running between `start` and `stop`.
+    pub clock: Option<Clock>,
+    /// The host's callbacks. `createBuffers` gives a bare pointer with no user data, so it
+    /// is kept as it came — and only used on the clock thread, never re-entered from a
+    /// callback.
+    pub callbacks: *const Callbacks,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            instance: Instance::default(),
+            window: 0,
+            section: None,
+            halves: Vec::new(),
+            clock: None,
+            callbacks: std::ptr::null(),
+        }
+    }
+}
+
+/// The object. `vtable` first, because that is what a COM caller assumes, and because a C++
+/// `this` is a pointer to exactly this.
+#[repr(C)]
+pub struct Object {
+    vtable: *const DriverVtbl,
+    refs: AtomicU32,
+    state: UnsafeCell<State>,
+}
+
+/// The one vtable every instance shares.
+///
+/// Field-shorthand on purpose: the name on each line is then both the slot and the function,
+/// so a slot cannot be filled with the wrong method without the two names disagreeing in
+/// print. The order of the *fields* in `sys::DriverVtbl` is what fixes the ABI; `tests/abi.rs`
+/// guards its size.
+pub static VTABLE: DriverVtbl = DriverVtbl {
+    query_interface,
+    add_ref,
+    release,
+    init,
+    get_driver_name,
+    get_driver_version,
+    get_error_message,
+    start,
+    stop,
+    get_channels,
+    get_latencies,
+    get_buffer_size,
+    can_sample_rate,
+    get_sample_rate,
+    set_sample_rate,
+    get_clock_sources,
+    set_clock_source,
+    get_sample_position,
+    get_channel_info,
+    create_buffers,
+    dispose_buffers,
+    control_panel,
+    future,
+    output_ready,
+};
+
+/// Builds one object. Called by the class factory below, and by nothing else: the
+/// `CoCreateInstance` route through `DllGetClassObject` is the only way in.
+fn create() -> *mut Object {
+    let object = Box::into_raw(Box::new(Object {
+        vtable: &VTABLE,
+        refs: AtomicU32::new(1),
+        state: UnsafeCell::new(State::new()),
+    }));
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    object
+}
+
+/// Every slot's wrapper: no panic leaves here.
+fn guarded<T: Default>(this: *mut c_void, then: impl FnOnce(&mut State) -> T) -> T {
+    if this.is_null() {
+        return T::default();
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is a live `Object` for as long as the host holds a reference, and
+        // the apartment rule means one thread is inside this vtable at a time.
+        unsafe { then(&mut *(*this.cast::<Object>()).state.get()) }
+    }));
+    match outcome {
+        Ok(value) => value,
+        Err(_) => {
+            crate::win::trace("a driver method panicked; the host got a refusal instead");
+            T::default()
+        }
+    }
+}
+
+/// Copies text into a fixed ASIO char buffer, NUL-padded, and never past the end.
+fn copy_into(bytes: *mut u8, capacity: usize, text: &str) {
+    if bytes.is_null() {
+        return;
+    }
+    // SAFETY: `capacity` is the buffer's documented size (`[u8; 32]` for a name, `[u8; 124]`
+    // for an error string) and `bytes` points at it.
+    unsafe {
+        let buffer = std::slice::from_raw_parts_mut(bytes, capacity);
+        for slot in buffer.iter_mut() {
+            *slot = 0;
+        }
+        let take = text.len().min(capacity - 1);
+        buffer[..take].copy_from_slice(&text.as_bytes()[..take]);
+    }
+}
+
+unsafe extern "system" fn query_interface(
+    this: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if iid.is_null() || out.is_null() {
+        return HResult::INVALIDARG;
+    }
+    // ASIO reuses the class id as the interface id, so a host that has just created the
+    // instance asks for *its own CLSID* and expects the driver back: `azo` does
+    // (`azo-0.6.1/src/driver.rs:226`), and so does a host built on the SDK. Accepting both
+    // that and `IUnknown` is the whole of what an ASIO object has to answer.
+    let want = unsafe { *iid };
+    if want == IID_IUNKNOWN || want == sys::CLSID_NICE_AZO {
+        unsafe {
+            *out = this;
+            add_ref(this);
+        }
+        HResult::OK
+    } else {
+        HResult::NO_INTERFACE
+    }
+}
+
+unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: a live object; the count is atomic so a host that releases from another thread
+    // during teardown still gets a coherent last count.
+    unsafe { (*this.cast::<Object>()).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+}
+
+unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    let object = this.cast::<Object>();
+    // SAFETY: as in `add_ref`.
+    let left = unsafe { (*object).refs.fetch_sub(1, Ordering::AcqRel) - 1 };
+    if left == 0 {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: the last reference. Dropping the box runs `State`'s destructor, which
+        // stops and joins the clock and unmaps the section — in that order, because a
+        // callback that fires into an unmapped page is the crash this crate cannot afford.
+        drop(unsafe { Box::from_raw(object) });
+    }
+    left
+}
+
+unsafe extern "system" fn init(this: *mut c_void, sys_ref: *mut c_void) -> Bool {
+    guarded(this, |state| {
+        state.window = sys_ref as usize;
+        state.instance.phase = crate::driver::Phase::Ready;
+        Bool::TRUE
+    })
+}
+
+unsafe extern "system" fn get_driver_name(this: *mut c_void, name: *mut u8) {
+    guarded(this, |_| {
+        copy_into(name, 32, DRIVER_NAME);
+    });
+}
+
+unsafe extern "system" fn get_driver_version(_this: *mut c_void) -> c_long {
+    DRIVER_VERSION
+}
+
+unsafe extern "system" fn get_error_message(this: *mut c_void, string: *mut u8) {
+    guarded(this, |state| {
+        copy_into(string, 124, &state.instance.last_error);
+    });
+}
+
+unsafe extern "system" fn start(this: *mut c_void) -> ResultCode {
+    guarded(this, |state| {
+        let answer = state.instance.start();
+        if answer != ResultCode::OK || state.clock.is_some() {
+            return answer;
+        }
+        // The clock is what makes `bufferSwitch` happen. Until the bus is pumped and the
+        // halves are wired (milestones 2 and 3 in `README.md`), it runs and publishes
+        // nothing: a device that starts without a clock is a device whose host waits
+        // forever, and a device whose clock calls a host with no audio is the same thing
+        // with extra steps.
+        let period = std::time::Duration::from_secs_f64(
+            state.instance.frames as f64 / state.instance.rate.max(1.0),
+        );
+        match Clock::start(period, move || {}) {
+            Ok(clock) => {
+                state.clock = Some(clock);
+                ResultCode::OK
+            }
+            Err(e) => state.instance.refuse(
+                format!("the device could not start its clock: {e}"),
+                ResultCode::NO_CLOCK,
+            ),
+        }
+    })
+}
+
+unsafe extern "system" fn stop(this: *mut c_void) -> ResultCode {
+    guarded(this, |state| {
+        // The clock goes first: `Drop` joins the thread, so after this line no callback can
+        // be in flight, which is the guarantee a host needs before it starts freeing its own
+        // buffers.
+        state.clock = None;
+        state.instance.stop()
+    })
+}
+
+unsafe extern "system" fn get_channels(
+    this: *mut c_void,
+    inputs: *mut c_long,
+    outputs: *mut c_long,
+) -> ResultCode {
+    guarded(this, |state| {
+        let (in_, out) = state.instance.channels();
+        if !inputs.is_null() {
+            unsafe { *inputs = in_ };
+        }
+        if !outputs.is_null() {
+            unsafe { *outputs = out };
+        }
+        ResultCode::OK
+    })
+}
+
+unsafe extern "system" fn get_latencies(
+    this: *mut c_void,
+    in_latency: *mut c_long,
+    out_latency: *mut c_long,
+) -> ResultCode {
+    guarded(this, |state| {
+        let (in_, out) = state.instance.latencies();
+        if !in_latency.is_null() {
+            unsafe { *in_latency = in_ };
+        }
+        if !out_latency.is_null() {
+            unsafe { *out_latency = out };
+        }
+        ResultCode::OK
+    })
+}
+
+unsafe extern "system" fn get_buffer_size(
+    this: *mut c_void,
+    min: *mut c_long,
+    max: *mut c_long,
+    preferred: *mut c_long,
+    granularity: *mut c_long,
+) -> ResultCode {
+    guarded(this, |state| {
+        let (lo, hi, pref, step) = state.instance.ladder();
+        for (slot, value) in [(min, lo), (max, hi), (preferred, pref), (granularity, step)] {
+            if !slot.is_null() {
+                unsafe { *slot = value };
+            }
+        }
+        ResultCode::OK
+    })
+}
+
+unsafe extern "system" fn can_sample_rate(this: *mut c_void, sample_rate: f64) -> ResultCode {
+    guarded(this, |state| state.instance.can_sample_rate(sample_rate))
+}
+
+unsafe extern "system" fn get_sample_rate(this: *mut c_void, sample_rate: *mut f64) -> ResultCode {
+    guarded(this, |state| {
+        if sample_rate.is_null() {
+            return ResultCode::INVALID_PARAMETER;
+        }
+        unsafe { *sample_rate = state.instance.rate };
+        ResultCode::OK
+    })
+}
+
+unsafe extern "system" fn set_sample_rate(this: *mut c_void, sample_rate: f64) -> ResultCode {
+    guarded(this, |state| state.instance.set_sample_rate(sample_rate))
+}
+
+unsafe extern "system" fn get_clock_sources(
+    this: *mut c_void,
+    clocks: *mut ClockSource,
+    count: *mut c_long,
+) -> ResultCode {
+    guarded(this, |state| {
+        if count.is_null() {
+            return ResultCode::INVALID_PARAMETER;
+        }
+        let capacity = unsafe { *count };
+        unsafe { *count = capacity.min(1) };
+        if capacity < 1 || clocks.is_null() {
+            return ResultCode::OK;
+        }
+        let mut name = [0u8; 32];
+        name[..8].copy_from_slice(b"Internal");
+        unsafe {
+            *clocks = ClockSource {
+                index: 0,
+                associated_channel: -1,
+                associated_group: -1,
+                is_current: Bool::TRUE,
+                name,
+            };
+        }
+        let _ = state;
+        ResultCode::OK
+    })
+}
+
+unsafe extern "system" fn set_clock_source(this: *mut c_void, reference: c_long) -> ResultCode {
+    guarded(this, |state| {
+        if reference == 0 {
+            ResultCode::OK
+        } else {
+            state.instance.refuse(
+                "this device has one clock source, and it is internal",
+                ResultCode::INVALID_MODE,
+            )
+        }
+    })
+}
+
+unsafe extern "system" fn get_sample_position(
+    this: *mut c_void,
+    samples: *mut Split64,
+    stamp: *mut Split64,
+) -> ResultCode {
+    guarded(this, |state| {
+        if !samples.is_null() {
+            unsafe { *samples = Split64::new(state.instance.position) };
+        }
+        if !stamp.is_null() {
+            // The stamp is in nanoseconds and every ASIO host uses it only to plot drift
+            // against `samples`; a wall-clock stamp is good enough for that and is the only
+            // kind two processes could agree on anyway.
+            unsafe { *stamp = Split64::new(bus::now_ns()) };
+        }
+        ResultCode::OK
+    })
+}
+
+unsafe extern "system" fn get_channel_info(
+    this: *mut c_void,
+    info: *mut ChannelInfo,
+) -> ResultCode {
+    if info.is_null() {
+        return ResultCode::INVALID_PARAMETER;
+    }
+    // Read the host's question before taking the state, because the borrow of `State` cannot
+    // straddle a write through the same pointer the host is looking at.
+    let (channel, is_input, group) = unsafe {
+        (
+            (*info).channel,
+            (*info).is_input == Bool::TRUE,
+            (*info).channel_group,
+        )
+    };
+    guarded(this, |state| {
+        if group != 0 {
+            return ResultCode::NOT_PRESENT;
+        }
+        match state.instance.channel_info(channel, is_input) {
+            Ok((name, sample_type)) => {
+                let mut buffer = [0u8; 32];
+                let take = name.len().min(31);
+                buffer[..take].copy_from_slice(&name.as_bytes()[..take]);
+                unsafe {
+                    (*info).is_active = Bool::TRUE;
+                    (*info).sample_type = sample_type;
+                    (*info).name = buffer;
+                }
+                ResultCode::OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+/// Not yet implemented, and saying so is the point of this slot: a host that cannot cut
+/// buffers reports a device that will not open, which is a different and more useful
+/// sentence than a device that opens and stays silent forever.
+///
+/// The shape of the finished version is fixed by what the state machine already knows:
+///
+/// 1. [`crate::driver::Instance::plan`] with the channels and size the host named, which
+///    decides the [`crate::driver::Role`] and refuses a second `createBuffers`.
+/// 2. `Section::open_or_create`, then either `bus::Writer::claim` (feeding) or
+///    `consume::link` (reading) on its bytes.
+/// 3. One `Box<[f32]>` of `frames` floats per half-buffer, two per channel, written back into
+///    the `ASIOBufferInfo` the host is holding and pushed onto [`State::halves`].
+/// 4. For a reader, the queue and the [`crate::consume::Tap`] the clock will drain.
+/// 5. [`crate::driver::Instance::commit`] last, because that is the moment the instance has
+///    buffers, and every step above is a step that can still say no.
+unsafe extern "system" fn create_buffers(
+    this: *mut c_void,
+    infos: *mut BufferInfo,
+    channels: c_long,
+    buffer_size: c_long,
+    callbacks: *mut Callbacks,
+) -> ResultCode {
+    if infos.is_null() || callbacks.is_null() || channels <= 0 {
+        return ResultCode::INVALID_PARAMETER;
+    }
+    guarded(this, |state| {
+        // The part that is finished: what the host asked for, and whether this device could
+        // ever do it. Everything after the point is the unimplemented part, and the refusal
+        // text names it.
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for i in 0..channels as usize {
+            // SAFETY: `channels` is the count the host passed with this array.
+            let info = unsafe { *infos.add(i) };
+            if info.is_input == Bool::TRUE {
+                inputs.push(info.channel_num);
+            } else {
+                outputs.push(info.channel_num);
+            }
+        }
+        if let Err(code) = state.instance.plan(&inputs, &outputs, buffer_size as u32) {
+            return code;
+        }
+        state.instance.refuse(
+            format!(
+                "{DRIVER_NAME} {} is a skeleton: {} would be cut at {buffer_size} frames, and \
+                 the buffer path is not built yet",
+                crate::config::DRIVER_VERSION,
+                if outputs.is_empty() {
+                    "inputs"
+                } else {
+                    "buffers"
+                }
+            ),
+            ResultCode::NOT_PRESENT,
+        )
+    })
+}
+
+unsafe extern "system" fn dispose_buffers(this: *mut c_void) -> ResultCode {
+    guarded(this, |state| {
+        // The clock first, then the buffers: `Clock::drop` joins its thread, so after this
+        // line no callback can be in flight and the halves below cannot be read again. Dropping
+        // the boxes is the free — see `State::halves` for why no raw pointer is involved.
+        state.clock = None;
+        state.halves.clear();
+        state.section = None;
+        state.callbacks = std::ptr::null();
+        state.instance.dispose();
+        ResultCode::OK
+    })
+}
+
+/// No control panel. A dialog is a window, a window needs a message loop, and a message loop
+/// inside a host's process is a second opinion about threads in an apartment this object does
+/// not own. The state that a panel would show is in the bus, where
+/// `nice-azo-ctl watch` prints it without a window in anybody's way.
+///
+/// `NOT_PRESENT` is the answer that makes a host grey the button out; answering `OK` and
+/// showing nothing would be a lie with a click cost.
+unsafe extern "system" fn control_panel(this: *mut c_void) -> ResultCode {
+    guarded(this, |state| {
+        state.instance.refuse(
+            "nice-azo has no control panel; run `nice-azo-ctl watch` for the device's state",
+            ResultCode::NOT_PRESENT,
+        )
+    })
+}
+
+unsafe extern "system" fn future(
+    this: *mut c_void,
+    selector: c_long,
+    _opt: *mut c_void,
+) -> ResultCode {
+    guarded(this, |state| state.instance.future(selector))
+}
+
+unsafe extern "system" fn output_ready(this: *mut c_void) -> ResultCode {
+    guarded(this, |state| {
+        // "The output is already filled": for a driver with hardware DSP, an early hint.
+        // Here it changes nothing — the block is taken at `bufferSwitch` either way — but it
+        // must answer `OK`, because `nice-common`'s own host notes what a refusal costs
+        // (`asio_io.rs:77-86`) and a device that says no to a question it understands would
+        // be a device a host stops asking.
+        let _ = state;
+        ResultCode::OK
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The class factory, and the four exports that make this DLL loadable.
+// ---------------------------------------------------------------------------
+
+/// `IClassFactory`, declared the same hand-written way as the driver's own vtable: five
+/// slots, in the order COM defines.
+#[repr(C)]
+pub struct FactoryVtbl {
+    pub query_interface: unsafe extern "system" fn(
+        this: *mut c_void,
+        iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HResult,
+    pub add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    pub create_instance: unsafe extern "system" fn(
+        this: *mut c_void,
+        outer: *mut c_void,
+        iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HResult,
+    pub lock_server: unsafe extern "system" fn(this: *mut c_void, lock: Bool) -> HResult,
+}
+
+/// The factory. One per process, forever: it owns nothing and allocates nothing, so there is
+/// nothing to be wrong about its lifetime and nothing to count but politeness.
+#[repr(C)]
+pub struct Factory {
+    /// A `&'static` rather than a `*const`, for the same layout at offset zero: it lets this
+    /// type be `static` without an `unsafe impl Sync`, which is the only reason a raw pointer
+    /// would be here. The vtable is a table of function pointers, and those are `Sync`.
+    vtable: &'static FactoryVtbl,
+    refs: AtomicU32,
+}
+
+static FACTORY: Factory = Factory {
+    vtable: &FactoryVtbl {
+        query_interface: factory_query_interface,
+        add_ref: factory_add_ref,
+        release: factory_release,
+        create_instance: factory_create_instance,
+        lock_server: factory_lock_server,
+    },
+    refs: AtomicU32::new(1),
+};
+
+unsafe extern "system" fn factory_query_interface(
+    this: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if iid.is_null() || out.is_null() {
+        return HResult::INVALIDARG;
+    }
+    let want = unsafe { *iid };
+    if want == IID_IUNKNOWN || want == IID_ICLASS_FACTORY {
+        unsafe {
+            *out = this;
+            factory_add_ref(this);
+        }
+        HResult::OK
+    } else {
+        // COM's rule, and the reason a host that ignores the return value crashes on a null
+        // pointer rather than on this object's vtable: the out-parameter is only ever written
+        // with something the caller owns a reference to.
+        unsafe { *out = std::ptr::null_mut() };
+        HResult::NO_INTERFACE
+    }
+}
+
+unsafe extern "system" fn factory_add_ref(this: *mut c_void) -> u32 {
+    unsafe {
+        (*this.cast::<Factory>())
+            .refs
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
+    }
+}
+
+unsafe extern "system" fn factory_release(this: *mut c_void) -> u32 {
+    // The static factory is never freed: a host that drops its last factory reference is
+    // still holding a pointer into this image, and `DllCanUnloadNow` is the API that decides
+    // whether the image goes away.
+    unsafe {
+        (*this.cast::<Factory>())
+            .refs
+            .fetch_sub(1, Ordering::AcqRel)
+            - 1
+    }
+}
+
+unsafe extern "system" fn factory_create_instance(
+    _this: *mut c_void,
+    outer: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if !outer.is_null() {
+        // Aggregation: ASIO hosts do not aggregate, and implementing it would mean forwarding
+        // every slot through a pointer a stranger handed us.
+        return HResult::NO_INTERFACE;
+    }
+    if iid.is_null() || out.is_null() {
+        return HResult::INVALIDARG;
+    }
+    let object = create();
+    let answer = unsafe {
+        // SAFETY: `object` is the live object this frame made, and `iid`/`out` were checked
+        // above.
+        query_interface(object.cast(), iid, out)
+    };
+    unsafe {
+        // SAFETY: `create` started the count at one — the factory's own temporary, which is
+        // not a reference the factory keeps. After this, a host that was handed the object
+        // holds exactly one and a host that was refused holds none, which is when the box is
+        // freed.
+        release(object.cast());
+    }
+    answer
+}
+
+unsafe extern "system" fn factory_lock_server(_this: *mut c_void, _lock: Bool) -> HResult {
+    // The server outlives every lock: see `DllCanUnloadNow`.
+    HResult::OK
+}
+
+/// `DllGetClassObject`: the door `CoCreateInstance` walks through after reading the CLSID out
+/// of the registry.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DllGetClassObject(
+    rclsid: *const Guid,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if rclsid.is_null() || riid.is_null() || out.is_null() {
+        return HResult::INVALIDARG;
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    if unsafe { *rclsid } != sys::CLSID_NICE_AZO {
+        return HResult::CLASS_NOT_REGISTERED;
+    }
+    // The factory is a `static`, so the pointer handed to the caller is a `*mut` derived from a
+    // shared reference: legal to form, and never used to write anything but the reference count,
+    // which is an `AtomicU32` and therefore allowed through a shared reference.
+    let factory = std::ptr::from_ref(&FACTORY).cast_mut().cast::<c_void>();
+    unsafe {
+        // SAFETY: `factory` addresses the one static factory this image has, and `riid`/`out`
+        // were checked above.
+        factory_query_interface(factory, riid, out)
+    }
+}
+
+/// `DllCanUnloadNow`. `S_FALSE` while an object is alive.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllCanUnloadNow() -> HResult {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        HResult::OK
+    } else {
+        HResult::S_FALSE
+    }
+}
+
+/// `DllRegisterServer`, for `regsvr32 niceazo.dll`. The alternative is
+/// `nice-azo-ctl install`, which is what the release will ship; this exists because
+/// `regsvr32` is how every ASIO driver on this machine was probably registered, and a user
+/// reaching for the familiar command should not be surprised.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllRegisterServer() -> HResult {
+    // `E_ACCESSDENIED`: the one failure of this function that a user can do something about,
+    // and `regsvr32` reports it as "access denied" in the box that pops up.
+    register::install(&module_path())
+        .map(|_| HResult::OK)
+        .unwrap_or(HResult(0x8007_0005u32 as i32))
+}
+
+/// `DllUnregisterServer`.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllUnregisterServer() -> HResult {
+    match register::uninstall() {
+        Ok(()) => HResult::OK,
+        Err(_) => HResult(0x8007_0005u32 as i32),
+    }
+}
+
+/// The legacy entry point some hosts and every installer script of a certain age look for.
+/// It takes the `HINSTANCE` and answers "this DLL speaks ASIO", which is true and costs one
+/// store.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ASIODriverMain(_instance: *mut c_void) -> c_long {
+    1
+}
+
+/// This DLL's own path, which is **not** what `GetModuleFileNameW(None, …)` answers: with a
+/// null module the API names the *executable of the process*, so registering from inside a
+/// DAW would point the CLSID at `reaper.exe`. Asking for the module that contains this
+/// function's address is the only question with the right answer.
+pub fn module_path() -> std::path::PathBuf {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows::core::PCWSTR;
+    // Any address inside this image will do, and the most honest one to name is an export of
+    // this DLL: it cannot be optimised away, inlined into the caller, or moved to another
+    // module by link-time layout.
+    let anchor = DllCanUnloadNow as *const () as usize;
+    let mut module = HMODULE::default();
+    let ok = unsafe {
+        // SAFETY: `anchor` is an address in this image, which is what `FROM_ADDRESS` asks for,
+        // and `module` is a writable out-parameter.
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(anchor as *const u16),
+            &mut module,
+        )
+    };
+    if ok.is_err() {
+        return std::path::PathBuf::new();
+    }
+    // `MAX_PATH` × 2 in characters: long paths are the norm under a build directory on a
+    // network share, and `GetModuleFileNameW` answers `ERROR_MORE_DATA` rather than truncating,
+    // which this reports as "no path" — the conservative answer, since a truncated DLL path in
+    // the registry is worse than no registration at all.
+    let mut buffer = vec![0u16; 1024];
+    let len = unsafe {
+        // SAFETY: the buffer and its length in characters are passed together.
+        GetModuleFileNameW(Some(module), &mut buffer)
+    };
+    if len == 0 || len as usize >= buffer.len() {
+        return std::path::PathBuf::new();
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]))
+}

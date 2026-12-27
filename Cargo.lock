@@ -2000,6 +2000,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nice-azo"
+version = "0.1.0"
+dependencies = [
+ "nice-common",
+ "rtrb 0.4.1",
+ "windows",
+]
+
+[[package]]
 name = "nice-clap-host"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,83 @@
+[package]
+name = "nice-azo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "A virtual ASIO device: the rack's output as a stereo input for every other ASIO host on the machine"
+license.workspace = true
+publish = false
+
+# The driver is the DLL a host loads: `cdylib` is the artifact, `lib` is what the
+# tests and `nice-azo-ctl` read so the bus protocol and the ABI declarations are
+# testable without a DAW. `nice-gate` and the rest of the family use the same pair.
+[lib]
+name = "niceazo"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "nice-azo-ctl"
+path = "src/bin/nice-azo-ctl.rs"
+required-features = ["ctl"]
+
+[features]
+default = []
+# The control executable. Kept off the default set so a bare `cargo clippy` on the
+# library — the leg the gate runs on every push — does not build a second binary.
+ctl = []
+# Dogfood leg: asks this repository's own ASIO host (`nice-common`'s azo transport) to
+# enumerate, open and drive this driver. The host itself is declared under
+# `cfg(windows)` upstream, so enabling this off Windows adds a feature to a dependency
+# that is not there — which compiles, and tests nothing.
+self-probe = ["nice-common/asio-host"]
+
+[dependencies]
+# `resample::Monitor` is the drift answer on the reading side — the same
+# band-limited second-clock converter the rack's own second-driver copy runs on
+# (`nice-common/src/asio_io.rs:68-75`). `standalone` is the feature that carries it,
+# and `default-features = false` keeps `cpal`, `jack` and `frost` out of a DLL that
+# is loaded into somebody else's process.
+nice-common = { path = "../nice-common", default-features = false, features = ["standalone"] }
+# The per-instance ring `Monitor` reads from. In-process only: the cross-process
+# path is `bus`, which is written against plain bytes because rtrb 0.4 cannot build
+# a ring inside a foreign mapping.
+rtrb = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# Same locked release the rest of the workspace speaks, so one set of bindings for
+# the whole tree. `com` for the class factory and `IUnknown`, `memory` for the
+# shared section, `security` for the DACL that lets a non-elevated host read a
+# section an elevated producer made, `threading` for the waitable timer that is
+# this device's clock, `diagnostics_debug` for the only trace route a driver has.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The witness that a callback allocates nothing arrives with the callback: `createBuffers`
+# is what puts a `bufferSwitch` on a clock thread, and `allocation-counter` belongs to that
+# change, not to this one. Every other plugin family in this workspace carries it for exactly
+# that reason.
+
+[target.'cfg(windows)'.dev-dependencies]
+# `tests/in_process.rs` is a host, not a unit test: it loads the built DLL and calls it, so it
+# needs the same bindings the DLL is built against. Declared here rather than reused from the
+# lib's dependencies, because a test that reached into its own crate's dependencies would not be
+# a second opinion about the boundary.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+# Windows-only by nature (ASIO on Windows is a COM DLL), so the leg that runs it is
+# the Windows one, by name: `cargo test -p nice-azo --features self-probe`.
+[[test]]
+name = "self_probe"
+required-features = ["self-probe"]

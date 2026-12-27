@@ -1,0 +1,197 @@
+# nice-azo
+
+A virtual ASIO device. The rack's stereo output, presented to the machine as a device any
+ASIO host can select — OBS records it, a DAW prints it, no cable involved.
+
+This directory is a **sketch**: the ASIO interface, the state machine, the shared-memory bus,
+the clock and the registration are written and tested; the buffer path that actually moves
+audio is declared and refused in words. `createBuffers` says so when a host asks for it, which
+is a better failure than a device that opens and stays silent.
+
+```mermaid
+flowchart LR
+  subgraph rack [nice-rack process]
+    HW[ASIO driver, the real device] --- GRAPH[plugin graph] --- COP[asio_io::Copier]
+  end
+  subgraph azo [niceazo.dll, loaded into each host]
+    direction LR
+    OBJ[driver object + clock] --- BUSIF[bus handle]
+  end
+  subgraph other [OBS / DAW / any ASIO host]
+    RD[reader instance + clock]
+  end
+  COP -- "bufferSwitch, its own clock" --> OBJ
+  BUSIF == "shared section: one stereo pair" ==> RD
+  RD -- "bufferSwitch" --> APP[the host's audio]
+```
+
+## What the shape had to be
+
+An ASIO driver is an **in-process COM server**: `CoCreateInstance` builds it inside the
+application that selected it (`azo-0.6.1/src/driver.rs:222`). Three consequences decided
+everything else:
+
+* **The DLL cannot own the hardware.** In the rack's process the real device is already held by
+  the rack's first ASIO driver; ASIO loads one driver per process per device, and the second
+  slot is exactly what `Wanted::second_device` was built for. So this device owns nothing but
+  a page of shared memory.
+* **The producer is the rack and it already exists.** `nice-common`'s transport copies the
+  output block onto a second driver's channels at that driver's own clock, resampled by
+  `Monitor`, and — decisively — *never opens a second driver's inputs at all*
+  (`asio_io.rs:419-421`). So a driver instance learns its role from what its host asks for in
+  `createBuffers`: outputs only means the rack is feeding, inputs only means somebody is
+  reading. No protocol field is needed to say it, and no ASIO extension has to be invented.
+* **A virtual device has no crystal, so every instance has a clock** (`win::clock`), and every
+  clock is somebody else's neighbour. The gap is paid for by resampling — `Monitor` again, on
+  the reading side — and disclosed by `getLatencies`, which reports block plus two blocks
+  rather than a number that flatters the device.
+
+## The wire
+
+`src/bus.rs`: one `Local\`-named page-mapped section, 257 KiB, no pointers in it — indices and
+atomics only, because a mapping lands at a different address in every process. A ring of
+32 768 frames (683 ms at 48 kHz) with one monotonic write cursor; each reader keeps its own
+cursor and may fall half a ring behind before it is pulled forward and counted. The writer
+never waits: a dead observer costs itself a discontinuity, never the rack's audio. A 750 ms
+lease on the producer's slot means a rack that was killed rather than closed cannot wedge the
+device, while a rack that is merely *paused* keeps it.
+
+Eight reader slots, each publishing its pid, its frames consumed, its slips and its silent
+frames. That table is the reason `nice-azo-ctl watch` can tell you which of your applications
+stopped keeping up — and the reason there is no control panel inside the DLL: a driver showing
+a dialog needs a message loop in an apartment it does not own (`win::object::control_panel`).
+
+## The interface
+
+`src/sys.rs` declares the 24-slot vtable (`IUnknown`'s three plus ASIO's 21) by hand, in the
+order two independent sources agree on: `azo-sys` 0.4.1's trait — which is the host this
+repository already ships — and cwASIO, a clean-room MIT reimplementation whose driver skeleton
+fills the same slots in the same order. No Steinberg SDK is needed or wanted: the tree's rule
+about it (`.cargo/config.toml`, `BUGS.md`, the gate's own assertion) is the reason a driver has
+the same reason a host had.
+
+A hand-written declaration needs more than a comment beside it, so there are two tests and they
+check different things. `tests/abi.rs` pins the sizes and the slot count. `tests/in_process.rs`
+loads the built `niceazo.dll`, walks `DllGetClassObject` → `IClassFactory::CreateInstance` → the
+vtable by slot, and reads the answers back across a module boundary: a name, a channel count, a
+ladder, a latency, a `future`, and the words `createBuffers` refuses with. That one is the test
+that would notice a slot in the wrong place — a DAW calling `getLatencies` and being handed a
+buffer ladder — and it already noticed a real bug: an instance that had committed to
+`Prepared` before the buffers failed to exist, which is one `start` away from a clock with
+nowhere to put a block. Hence `Instance::plan` and `Instance::commit` being two calls.
+
+| Question | Answer | Where |
+| --- | --- | --- |
+| Channels | 2 in, 2 out, group 0, `ASIOSTFloat32LSB` (19) | `config::CHANNELS_PER_SIDE`, `sys::SAMPLE_TYPE_F32_LSB` |
+| Rates | 44 100, 48 000, 96 000; `canSampleRate` compares to within 0.01 Hz so a rate that round-tripped through an `f32` still opens | `config::RATES`, `driver::Instance::can_sample_rate` |
+| Buffer sizes | min 32, max 256, preferred 64, granularity **1** | `config`, `driver::Instance::ladder` |
+| Latency | block × 2, both directions | `config::latency_frames` |
+| `future` | `kAsioCanReportOverload` yes (it is counted), time code and input monitor no | `driver::Instance::future` |
+| Control panel | `ASE_NotPresent`, so a host greys the button out | `win::object::control_panel` |
+
+Granularity 1 is the decision worth stating: a ladder of exactly 32/48/64/96/128/192/256 is
+not expressible in ASIO, whose granularity is one number — either arithmetic or `min · 2ⁿ`.
+The device therefore admits **every** size in 32…256, which is what it genuinely does (the bus
+does not care about block size, and the copy into it is resampled anyway), and shows the seven
+in its own UI. The cost is one number: hosts that insist on 512 or larger cannot open it, and
+`config::MAX_FRAMES` is the only line that changes if that turns out to matter.
+
+Registration is the two keys every host of consequence reads —
+`HKLM\SOFTWARE\ASIO\Nice Azo` with `CLSID` and `Description`, and
+`HKLM\SOFTWARE\Classes\CLSID\{…}\InprocServer32` with the path and `ThreadingModel=Apartment`
+(`win::register`). The first pair is also what this repository's own host enumerates, so the
+device appears in the rack's "second output" dropdown without any code on the rack's side.
+
+## What is built, and what is not
+
+Written, and covered by `cargo test -p nice-azo` (29 tests, 3 more behind `--ignored`):
+
+* `sys` — the declaration. `tests/abi.rs` on the layouts, `tests/in_process.rs` on the calls.
+* `driver` — the state machine: the ladder, the rates, the latencies, the roles, the `plan`
+  and `commit` split, the refusal of a second `createBuffers`, the channel names, `future`.
+  `tests/driver.rs`.
+* `bus` — layout, lease, takeover, reader table, silence-not-repeat. `tests/bus.rs`.
+* `consume` — the reading side: bus → in-process queue → `Monitor` → block. `tests/consume.rs`
+  covers both ends of the only case a host meets first: nobody feeding it, and then something
+  feeding it, where a frame does cross from one process's clock into another's output.
+* `win::register` — `tests/register.rs` on the text `install --print` hands a user to paste into
+  an elevated prompt.
+* `win::section`, `win::clock`, `win::object`'s class factory, exports and guarded vtable: no
+  direct test, because they need a host. `tests/in_process.rs` is the closest thing to one that
+  does not need the machine to have audio in it.
+
+Not built, in the order the milestones below imply:
+
+1. `createBuffers` allocating the halves and answering the host — the five steps are listed at
+   `win::object::create_buffers`. Until then `start` runs a clock that publishes nothing, and
+   that is a deliberate shape: a device that starts without a clock leaves its host waiting
+   forever, and one whose clock calls a host with no audio is the same thing with extra steps.
+2. A `Bus` handle with interior mutability, so one process can hold a writer and a reader at
+   once. `bus::Writer::claim` currently takes the whole section exclusively, which is sound and
+   too strict.
+3. `stop`/`disposeBuffers` teardown against a running clock, with an allocation witness on the
+   callback like every other plugin in this family carries.
+4. Rate and block changes while a reader is attached (rebuild the `Monitor`, don't restart the
+   stream), and the overload report.
+5. The CI legs: a `nice-azo` suite in `tools/gate-plan.py` and the matching step in
+   `.github/workflows/gate.yml`, plus a line in `.githooks/pre-commit`. Until then the planner
+   calls this member a stranger and runs everything for any change that reaches it, which is
+   safe and wasteful rather than wrong.
+
+## Milestones to a working device
+
+| # | Step | Proof |
+| --- | --- | --- |
+| 0 | The declarations, the state machine, the bus, the clock, the registration, the CLI | `cargo test -p nice-azo`, and `tests/in_process.rs` against the built DLL |
+| 1 | `createBuffers` for the feeding side; the rack's `asio_second_device` set to `Nice Azo` | the rack's meters and the device's meters agree |
+| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | OBS records what the rack plays, at its own block size |
+| 3 | Teardown and rate/size changes under a live host; `Bus` handle refactor | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
+| 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
+
+## Verification: which legs ran, and which did not
+
+Run on this machine, Windows, x86-64, rustc 1.100.1:
+
+* `cargo fmt --all --check` — clean.
+* `cargo clippy -p nice-azo --all-targets --features ctl,self-probe` — clean. The crate carries
+  one `#![allow(linker_messages)]`, explained at its door: MSVC's LNK4104 advises making
+  `DllGetClassObject` and its three siblings PRIVATE, and a COM server that does not export them
+  by name cannot be created at all.
+* `cargo doc -p nice-azo --no-deps` — no warnings, which matters more here than elsewhere: half
+  the prose in this crate points at `nice-common`, and `nice-common` is deliberately not a
+  dependency, so those references are code spans rather than links.
+* `cargo test -p nice-azo` — 29 passed. No feature is needed for any of them.
+* `cargo build -p nice-azo` then `cargo test -p nice-azo --test in_process -- --ignored` — 3
+  passed, against the DLL that build produced. It finds the DLL by walking up from its own
+  executable, so it works whatever `--target-dir` says.
+* `cargo check -p nice-azo --target wasm32-unknown-unknown` — clean. Nothing in the portable part
+  of the crate reaches for a handle, a timer or the clock.
+* `cargo check --workspace --all-targets` — clean, with `RUSTFLAGS=-Ctarget-cpu=x86-64-v3`, which
+  the vendored `NeuralAmpModeler-rs` build script demands of anything that builds it and has
+  nothing to do with this crate.
+* `nice-azo-ctl status` and `install --print` — run by hand; the first reads `HKLM` and the
+  shared page and prints what it finds, the second only renders text.
+
+Not run:
+
+* The Linux leg of the gate. Nothing above `win` is Windows-specific, so `cargo check -p
+  nice-azo` on Linux should compile and test, but no Linux target is installed here
+  (`rustup target list --installed` answers `wasm32-unknown-unknown` and
+  `x86_64-pc-windows-msvc`) and a cross-compile to a target that cannot run tells you less than
+  it appears to.
+* `--features self-probe` (`tests/self_probe.rs`): this repository's own azo host enumerating
+  and opening the device. It needs the driver registered in `HKLM`, which needs an elevated
+  prompt, and it is the leg that proves the rack can see this device at all.
+* Anything involving sound. The buffer path is milestone 1, and a leg that cannot fail is not a
+  leg that passed.
+
+## Deliberate non-goals, for now
+
+32-bit Windows (a second build and a `WOW6432Node` registration; OBS and Reaper are 64-bit);
+macOS and Linux (ASIO on macOS is dead — there the same job is CoreAudio's aggregate device or
+JACK, and this crate is `cfg(windows)` at the boundary); mixing two producers into one bus (the
+second is refused in words, because ASIO gives a driver no way to say which host a block came
+from); time code, input monitoring, SPI; any control panel inside a host's process.
+
+ASIO is a trademark of Steinberg Media Technologies GmbH. This crate declares the interface
+instead of licensing it, the same way `azo` and cwASIO do, and ships no Steinberg material.
