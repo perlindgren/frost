@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build release-only Nice downloads and inspect their native dependencies."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -9,9 +10,6 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGES = ('nice-tuner', 'nice-nam', 'nice-dist', 'nice-phase',
-            'nice-echo', 'nice-wah', 'nice-pi-face', 'nice-eq',
-            'nice-gate', 'nice-rack')
 FLAGS = {
     'aarch64-apple-darwin': '-Ctarget-cpu=apple-m1',
     'x86_64-pc-windows-msvc': '-Ctarget-cpu=x86-64-v3 -Ctarget-feature=+crt-static',
@@ -21,6 +19,41 @@ FLAGS = {
 
 def run(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True, stderr=subprocess.STDOUT)
+
+
+def cargo_metadata():
+    # `run` merges stderr into the output, which is what a build log wants and what
+    # a JSON parse cannot survive: cargo warns about a spare manifest key and the
+    # document stops being a document. So this one call keeps the streams apart.
+    return json.loads(subprocess.check_output(
+        ['cargo', 'metadata', '--format-version', '1', '--no-deps'],
+        cwd=ROOT, text=True))
+
+
+def release_plan(metadata):
+    """The members that ship, and how many native binaries each contributes.
+
+    Read out of each member's own `[package.metadata.nice]` block rather than from
+    a list kept here, because that list was a copy of `bundler.toml`'s sections with
+    nothing checking the two agreed. A member with no block is not built for release:
+    putting a thing on somebody's machine stays a decision written in the crate that
+    ships it, and the count each one states is what the archive is checked against.
+    """
+    members = set(metadata['workspace_members'])
+    plan = {}
+    for package in metadata['packages']:
+        nice = (package.get('metadata') or {}).get('nice') or {}
+        if package['id'] not in members or not nice.get('ship'):
+            continue
+        count = nice.get('binaries')
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise RuntimeError(
+                f'{package["name"]}: [package.metadata.nice] ships without a positive '
+                '`binaries` count saying what it puts in the archive')
+        plan[package['name']] = count
+    if not plan:
+        raise RuntimeError('no workspace member declares [package.metadata.nice] ship = true')
+    return plan
 
 
 def windows_imports(output):
@@ -64,6 +97,30 @@ def check_windows_binaries(binaries):
         raise RuntimeError('Windows dependency verification failed:\n' + '\n'.join(errors))
 
 
+def check_archive(plan, paths):
+    """Refuse an archive that is not what the shipping members promised.
+
+    The count alone cannot tell a plugin that contributed two of its three files
+    from one that is absent while another contributed an extra, so every shipping
+    name is looked for as well. It is matched as a substring of a path rather than
+    as a path: plugins land under the display name `bundler.toml` gives them
+    (`Nice Wah.clap`), and the rack is built as `nice-rack-standalone`
+    (nice-tuner/xtask/src/release.rs), so no file in the archive is ever just
+    `nice-rack`. What this proves is that each member is represented, and that the
+    total is what was promised; it does not count per member, so a plugin that
+    bundled one format instead of two is caught by the total rather than by name.
+    """
+    expected = sum(plan.values())
+    if len(paths) != expected:
+        raise RuntimeError(f'Expected {expected} native binaries from {len(plan)} '
+                           f'shipping members, inspected {len(paths)}')
+    listing = '\n'.join(paths)
+    absent = sorted(name for name in plan if name not in listing)
+    if absent:
+        raise RuntimeError('Shipping members with no binary in the archive: '
+                           + ', '.join(absent))
+
+
 def main():
     os.chdir(ROOT)
     manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text())
@@ -82,15 +139,18 @@ def main():
     os.environ['CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS'] = 'false'
     print(run('rustc', '-vV'), flush=True)
     print(run('rustc', '--print', 'cfg', '--target', target, *FLAGS[target].split()), flush=True)
+    plan = release_plan(cargo_metadata())
+    print(f'Shipping {len(plan)} members, expecting {sum(plan.values())} native binaries: '
+          + ', '.join(sorted(plan)), flush=True)
     args = ['cargo', 'run', '--locked', '-p', 'xtask', '--target', target, '--', 'package-release']
-    for package in PACKAGES:
+    for package in sorted(plan):
         args.extend(('-p', package))
     subprocess.run([*args, '--release', '--target', target, '--locked'], cwd=ROOT, check=True)
     output = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'downloads'
     directory = output / f'frost-nice-{target}'
     report = []
     windows_binaries = []
-    count = 0
+    inspected = []
     for path in sorted(directory.rglob('*')):
         if not path.is_file():
             continue
@@ -120,10 +180,10 @@ def main():
             report.append(relative + ':\n' + dependencies)
         else:
             continue
-        count += 1
-    # Nine plugins in two formats, plus ten standalone executables.
-    if count != 28:
-        raise RuntimeError(f'Expected 28 native binaries, inspected {count}')
+        inspected.append(relative)
+    # Whatever the shipping members said they would contribute: nine plugins in two
+    # formats, plus ten standalone executables, as of this writing.
+    check_archive(plan, inspected)
     print('\n'.join(report), flush=True)
     check_windows_binaries(windows_binaries)
     archive = output / f'frost-nice-{target}.tar.gz'

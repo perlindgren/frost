@@ -483,6 +483,38 @@ the comment above the requirement.
    only a host built against 2.3 can answer — but a bump is the moment to notice if
    `azo-sys`'s trait grows one.
 
+## What ships is declared by its own crate, and two things that do not fit that
+
+**What changed.** `tools/release/build.py` used to keep a list of ten package names,
+which was a copy of `bundler.toml`'s sections with nothing checking the two agreed, and a
+hard-coded `count != 28` beside it. Each shipping member now says so itself, in
+`[package.metadata.nice]`: `ship = true` and `binaries = N`, nine plugins saying three (a
+CLAP, the library inside the VST3 bundle, the standalone executable) and the rack saying
+one. `build.py` reads that out of `cargo metadata`, refuses a member that ships without a
+positive count, builds what it found, and checks the archive against both the sum and each
+member's name appearing in a path. A member that says nothing is not built for release,
+which is the right default for a signed download.
+
+**Still hand-written, and it can drift.** `.github/workflows/release-licenses.yml` names
+the same ten packages again, for `cargo xtask release-notices`, in a spelling `build.py`
+never uses: `nice-rack-standalone` rather than `nice-rack`, because the alias that turns
+one into the other belongs to `nice-tuner/xtask/src/release.rs` alone. Deriving that list
+too means either repeating the alias in YAML or giving xtask a way to print the names it
+would ship under. Until then, a new shipping member gets its dependency notices into the
+archive through `package-release` without the PR-time check ever resolving them, so that
+check cannot claim the archive's notices are the ones it examined.
+
+**And `nice-azo` fits neither shape.** `package-release` requires every named package to
+have a binary target and bundles every one of them except `nice-rack-standalone` through
+`bundler.toml`, so naming `nice-azo` there makes xtask look for a `Nice Azo` bundle, and
+its `bundle_name` fails outright when that section is missing. What it ships is a bare
+`niceazo.dll` and `nice-azo-ctl.exe` with a registration step: a third kind of content, in
+xtask, before it can carry `ship = true` and a `binaries` count. Two things come free with
+that work - the archive's walk already audits every PE by magic bytes, so the DLL gets the
+`VCRUNTIME140` and `msvcp140` refusal it needs as a DLL OBS loads for a whole session - and
+one thing has to happen first: `createBuffers` has to move audio, which is milestone 1 in
+`nice-azo/README.md`.
+
 ## GUI themes (one palette, many skins)
 
 **The possibility.** Every colour the GUI draws comes from one named palette that

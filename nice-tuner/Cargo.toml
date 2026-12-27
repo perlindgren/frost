@@ -6,6 +6,15 @@ description = "A stringed-instrument tuner plugin with a frost-derived embedded 
 license.workspace = true
 publish = false
 
+[package.metadata.nice]
+# In the release archive, and what this member contributes to the native-binary
+# count that `tools/release/build.py` inspects: a CLAP, the library inside the
+# VST3 bundle, and the standalone executable. The release script asks cargo for
+# this block instead of keeping its own list, so a member with no block here is
+# not built for release at all.
+ship = true
+binaries = 3
+
 [lib]
 # `lib` beside `cdylib` for two reasons: the standalone target links it, and so
 # does `tests/rt_handoff_no_alloc.rs` — with `cdylib` alone there is no rlib to

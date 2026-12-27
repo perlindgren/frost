@@ -6,6 +6,17 @@ license.workspace = true
 publish = false
 description = "Foundation for a frost CLAP/VST3 rack host"
 
+[package.metadata.nice]
+# The rack ships as its application and nothing else. `cargo xtask
+# package-release` rewrites this package to `nice-rack-standalone` and drops it
+# from the plugin list (`nice-tuner/xtask/src/release.rs`), so the archive holds
+# one executable and no bundle - which is why this says one where every other
+# shipping member says three. `bundler.toml` still carries a `Nice Rack` entry,
+# for `cargo xtask bundle`, and having an entry there is not what puts a thing
+# in a release. See `tools/release/build.py`.
+ship = true
+binaries = 1
+
 # The same crate is the rack's own application library and a CLAP/VST3 plugin, so
 # the linker is asked for both: `lib` for the standalone binary and the tests, which
 # use the rack the way a window does, and `cdylib` for the two entry points a host

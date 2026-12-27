@@ -7,6 +7,15 @@ description = "A frost GUI demonstrator for a Neural Amp Modeler CLAP/VST3 plugi
 license.workspace = true
 publish = false
 
+[package.metadata.nice]
+# In the release archive, and what this member contributes to the native-binary
+# count that `tools/release/build.py` inspects: a CLAP, the library inside the
+# VST3 bundle, and the standalone executable. The release script asks cargo for
+# this block instead of keeping its own list, so a member with no block here is
+# not built for release at all.
+ship = true
+binaries = 3
+
 [[bin]]
 name = "nice-nam-standalone"
 path = "src/main.rs"

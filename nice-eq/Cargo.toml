@@ -7,6 +7,15 @@ description = "A graphic equaliser with a spectrum analyser, as a CLAP/VST3 plug
 license.workspace = true
 publish = false
 
+[package.metadata.nice]
+# In the release archive, and what this member contributes to the native-binary
+# count that `tools/release/build.py` inspects: a CLAP, the library inside the
+# VST3 bundle, and the standalone executable. The release script asks cargo for
+# this block instead of keeping its own list, so a member with no block here is
+# not built for release at all.
+ship = true
+binaries = 3
+
 [[bin]]
 name = "nice-eq-standalone"
 path = "src/main.rs"
