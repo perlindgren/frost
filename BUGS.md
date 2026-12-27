@@ -343,3 +343,87 @@ a stream the meter cannot read. That is the ASIO port limit
 (`docs/asio-host-review.md`) surfacing as an error rather than as silence, which
 is the smaller wrong.
 
+## nice-rack — a deliberate click did nothing, and a held red outlived the click
+
+**Symptom.** Photographed from a plain series rack (`Gate → Eq → Echo → Tuner →
+Dist → NAM`, every card an ordinary stage): a clip cleared at the Eq's output
+meter left reds standing elsewhere in the rack, and clicking around — including
+at stubs that were *not* red — changed nothing at all. No error anywhere; the
+reds simply held.
+
+**Cause.** Two laws, found the hard way, one of them innocent of this particular
+photograph. The guard that bit was this: *"a click on a meter that is not red
+acknowledges nothing"* — so an operator clicking the rack around looking for the
+red clicked nine cleared stubs nine silent no-ops, and the held reds stayed. The
+other suspect was the acknowledgement walk itself, which followed lanes; that
+law was wrong too — blind to cards dropped above or below a wire and to lane
+rejoins — but a plain series chain walks the same under both laws, so the walk
+was not what this rack had seen. Fixing the walk first and the guard after is
+why the photograph took three clicks to explain.
+
+**Evidence.** The rack's shape was known — one chain, no branches — which made
+the two walks provably identical and cleared the walk of *this* symptom; the
+guard reproduced the symptom on any chain. The walk's law is now columns, not
+lanes, pinned by `a_clip_reports_itself_and_everything_the_signal_reaches_after`
+and `a_card_dropped_onto_a_wire_is_downstream_of_everything_it_carries`, and its
+dedup by `no_meter_is_answered_for_twice`; held reds by
+`a_collapsed_meter_still_reports_the_clip_it_remembered`.
+
+**What we do.** The click is the read: a deliberate click acknowledges from
+wherever it lands, red or not, then clears where that clip's signal went — its
+chain onwards, onto the trunk where its lane ends, into every lane leaving the
+trunk (`acknowledged`, `RackUi::acknowledge_clip`). The only thing that keeps a
+meter red against a click is a clip still live, which re-latches the same beat.
+The operator-facing form is the meter law in `nice-rack/README.md`. Recorded
+2026-12-27 from the Dec-8 morning note; the photographs are gone, the triage is
+kept.
+
+## nice-rack — a near-full green bar with honest audio meters under it
+
+**Symptom.** In the timing ledger's stack row under the Eq, a bar read nearly
+full green while the audio meters beneath it — reading the same moment — said
+nothing was near full. Waiting did not fade it. Photographed.
+
+**Cause.** The paint ledger had become a museum. One editor's expensive
+first-open paint sample had frozen into its card when a poke stalled, and the
+stack walk carried that frozen value — a whole phantom frame — on every bar
+downstream of the stalled editor, forever: an average nobody was feeding and
+nobody could retire.
+
+**Evidence.** The bar's value was not a measurement of now at all: it matched
+the Gate editor's first paint, not anything the running audio was doing; and the
+silent frames of a *known* panel had been timed and entered as cost rather than
+as absence, which fed the museum on every idle beat.
+
+**What we do.** Every paint sample carries its instant, and the bars read the
+mean *aged to now* — a half-life of silence (`PAINT_REST_HALF_LIFE`, 0.5 s)
+retires whatever the feed stops feeding, pinned by
+`a_rest_from_pokes_fades_the_mean_instead_of_lying`; a known panel's silence is
+measured as silence, not as cost. Recorded 2026-12-27 from the Dec-8 morning
+note.
+
+## nice-rack — an editor window opened white and stayed white
+
+**Symptom.** The `Nice Gate — live` editor window opened onto its white
+background and never painted, for any click, wait, or repeat. Quitting the rack
+of course cured it; the window had simply died on arrival.
+
+**Cause.** The beat mark is a window property: the rack stamps the editor's
+child so its paint pump stands down and the rack's pokes do the drawing. The
+belief was one-way — stamped once at attach, trusted forever — but child
+windows churn: a plugin or a rebuild recreates the handle under the mark, and
+the rack went on pacing the dead one. The live window, never stamped, never got
+a poke: painted white forever, painting for nobody.
+
+**Evidence.** Commit `5873e05`; the law is spelled where both ends live — "the
+mark is a fact about a window, never a promise"
+(`nice-plugin/src/window.rs`, `nice-rack/src/frames.rs`), with the rack
+re-stamping its churned children inside the poke path
+(`nice-rack/src/editors.rs`, `the_beat_follows_the_plan_and_sweeps_the_strays`),
+and the panel re-reading the mark from the *current* child every draw, resuming
+its own clock the moment the mark is gone.
+
+**What we do.** Both ends self-heal: a recreation costs one missed frame, not a
+dead window. Recorded 2026-12-27 from the Dec-8 morning note; the third of its
+three photographed symptoms, and the last unique fact it carried.
+

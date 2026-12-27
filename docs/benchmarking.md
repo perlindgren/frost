@@ -2869,6 +2869,25 @@ fifty-six times the panel rate, which is the evidence that nothing is pacing the
 turns sync back on every row in the file reads 60.0, which is the most misleading
 number available here because it looks like a dead engine rather than a paced one.
 
+**The trap legislated again in December, and was repealed by the same switch.**
+Six weeks later, on this box, the rack's editor pacing carried a law bought with
+a number of exactly this breed: open editors were poked on a two-beat ration
+because the rack's header read 116–117 fps on the 60 Hz panel and the gap needed
+explaining. It did not — the NVIDIA control panel had the override engaged
+(vsync forced off, rather than *Use 3D application settings*), the same drawer
+this section's Max Frame Rate lived in. With the panel restored, the rack header
+pins **59.9 fps** with UI CPU around **21.8 %** and its `Late@60` counter frozen
+— the healthy signature, worth recording here beside the conditions for the same
+reason: a future pacing report is read against it. The rationing was deleted the
+same day; every open editor is poked every frame and the pacing holds (the rack
+side of the story is in `docs/windows-editor-frames.md`). One honest correction
+to the note that recorded it: it blamed the forced-off vsync for a *pinned* 117,
+but three reps agreeing to the first decimal is this section's clamp signature,
+not a free-running loop's — whichever checkbox answered, a clamp and a free-run
+here both being unreadable from inside the shell, the lesson is this file saying
+it twice: the driver's pacing state is a condition of every measurement that
+trusts a frame rate, and it has to be recorded like one.
+
 **The ladder, in milliseconds, with the caveat printed beside it.**
 
 | row | RTX 4090, 1080p window | M4 Max, 4112×2572 fullscreen |

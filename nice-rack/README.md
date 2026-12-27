@@ -136,6 +136,24 @@ isolation or make an arbitrary third-party plugin safe.
   and a drag on the meter's track brings them back — through unity and all
   — until it releases there. The corner's place stays the click target for
   that wire's gain either way.
+- Every wire carries a peak-hold meter: collapsed to a stub box on the cable,
+  expanded by a click into the full track that doubles as its gain slider.
+  The stub wears the wire's colour at rest, turns green once the level passes
+  the meter gate (Settings), and goes red at a clip.
+- A clip is held, not sampled. A meter that reads over 0 dBFS stays red after
+  its marker falls, and keeps its stub red, until a click clears it — in a
+  rack, the meter that caught the clip is rarely the one you are watching.
+- The click is the read. A deliberate click acknowledges from wherever it
+  lands, red or not, and then follows where the acknowledged clip's signal
+  went: its own chain onwards, onto the trunk where its lane ends, and into
+  every lane leaving that trunk. The reds the clip caused clear with it,
+  wherever they sit. The only thing that keeps a meter red against your click
+  is a clip that is still live — it re-latches the same beat.
+- Over 0 dBFS is legal between cards: the rack clamps nothing, and a hot
+  reading inside the rack is a measurement, not a fault — useful exactly when
+  a trim is driving a card's modeled stages over full scale on purpose. The
+  red that costs is the one leaving OUT, where a converter downstream answers
+  for it.
 - Right-click either meter beside a card, expanded or minimized, to toggle
   **bypass**. Both meters collapse and an amber wire goes up from the input,
   across above the card, and down to the output. The short leads into the card
