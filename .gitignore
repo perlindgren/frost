@@ -106,6 +106,11 @@ nice-rack-settings.ron.*
 # checkout should carry. The files themselves stay out of the repository.
 *-presets.ron
 
+# The operator's desk note, written beside the app and superseded within days
+# by the commits it announces, the errata, and the benchmarking doc — the
+# facts it holds land there, the note itself is not the repository's to carry.
+MORNING-NOTE.md
+
 # Parallel checkouts (`git worktree add .workspace/<name> ...`), used when a
 # second feature is built beside the current one. A nested checkout is not a
 # submodule and must never be added; the ignore rule is what keeps `git add -A`
