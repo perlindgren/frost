@@ -12,12 +12,23 @@ Three nouns, and the difference between them is not pedantry:
 | Azo, `nice-azo` | this device | "Nice Azo", `niceazo.dll`, `Local\NiceAzo.Bus.1`, `nice-azo-ctl` |
 
 So: **Azo speaks an ASIO-compatible interface and is not itself ASIO** — no SDK, no C++, no
-licence, and several driver objects in one process, which is the one thing `cpal`'s host made
-look like a rule of ASIO by keeping a single global state pointer
-(`nice-common/src/asio_io.rs:62-65`). A device documented as "not ASIO" would be a device nobody
-can open: it is in a host's dropdown precisely because it presents as an ASIO driver. Within this
-repository the words fall out without strain — the rack's second-output setting is about ASIO,
-because it accepts any registered driver, and this crate is about Azo, because it is one.
+licence. What is *not* implied by that is a different interface: a device documented as "not
+ASIO" would be a device nobody can open, and this one is in a host's dropdown precisely because
+it presents as an ASIO driver — same 24 slots, same `HKLM\SOFTWARE\ASIO` keys. "ASIO" is also not
+a thing to be free of in the rack's settings: that field accepts any registered driver, which is
+what makes this device useful.
+
+The genuinely non-ASIO part is having several driver objects in one process, and that is this
+repository's addition rather than ASIO's rule. `azo-sys` points at why the distinction exists:
+there is no IID for the original `IASIO` at all, so each driver's interface is a private
+redeclaration using the implementation's CLSID as its IID, which it calls "a horrible abuse of
+the COM system" (`azo-sys-0.4.1/src/lib.rs:15-24`). One object per CLSID is therefore all the
+COM layer ever promised; a host keeping them apart is the host's doing. `nice-common`'s transport
+does keep them apart — an array of driver states "where one pointer used to be"
+(`nice-common/src/asio_io.rs:61-62`), sized by `SLOTS = 2`, the live driver and the copy
+(`nice-common/src/asio_io.rs:112-114`), with one callback set per slot because a driver's
+callbacks carry no user data. A third device in one rack process is a bigger `SLOTS` and a third
+callback row (`nice-common/src/asio_io.rs:729-730`), not a different interface.
 
 Where this stands: the **feeding side works**. `createBuffers` cuts the half-buffers, the clock
 calls `bufferSwitch` on the instance's own thread, and what the host wrote is published on the

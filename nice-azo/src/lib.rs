@@ -8,11 +8,15 @@
 //! interface, which is what `nice-common`'s asio transport is built on: it is how the rack
 //! opens any second driver, this one included. **Azo** is this device: "Nice Azo",
 //! `niceazo.dll`, `Local\NiceAzo.Bus.1`, `nice-azo-ctl`. Azo speaks an ASIO-compatible
-//! interface and is not itself ASIO — no SDK, no C++, no licence, and several driver
-//! objects in one process. Keeping the three apart is not ceremony: the device appears in
-//! a host's dropdown because it presents as an ASIO driver, and the rack's second-output
-//! setting accepts any ASIO driver, so both words are correct in their own place and wrong
-//! in the other's.
+//! interface and is not itself ASIO — no SDK, no C++, no licence. The one thing it adds to
+//! the interface is that several driver objects live in one process, which the COM layer
+//! never promised by itself: `azo-sys` records that `IASIO` has no IID at all and that each
+//! driver's interface is a private redeclaration using the implementation's own CLSID as its
+//! IID (`azo-sys-0.4.1/src/lib.rs:15-17`), so keeping two of them apart is the host's work,
+//! which `nice-common` does with one state slot and one callback set per driver. Keeping the
+//! three words apart is not ceremony: the device appears in a host's dropdown because it
+//! presents as an ASIO driver, and the rack's second-output setting accepts any ASIO driver,
+//! so both words are correct in their own place and wrong in the other's.
 //!
 //! # What this is for
 //!
