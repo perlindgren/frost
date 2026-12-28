@@ -603,11 +603,13 @@ pub struct Bus {
 }
 
 // SAFETY: one `Bus` is one owner, moved and never copied: the handles it yields borrow
-// `&mut self` or `&self`, so a second user cannot exist while one is alive, and moving the
-// value to another thread moves the ownership with it. What is shared with other *processes*
-// is the region's own protocol — the ordering rules at the head of this module — and not
-// this value. The type is deliberately not `Sync`: two threads that both want the region
-// build two handles from the same mapping rather than sharing one.
+// `&mut self` or `&self`, so a second *exclusive* user cannot exist while one is alive, and
+// the one handle that outlives its call — [`Bus::reader_static`] — shares the page as a
+// reader, which writes atomics in its own slot and nothing else. Moving the value to another
+// thread moves the ownership with it. What is shared with other *processes* is the region's
+// own protocol — the ordering rules at the head of this module — and not this value. The type
+// is deliberately not `Sync`: two threads that both want the region build two handles from
+// the same mapping rather than sharing one.
 unsafe impl Send for Bus {}
 
 impl Bus {
@@ -637,6 +639,30 @@ impl Bus {
     pub fn reader(&self, pid: u32) -> Result<Reader<'_>, Error> {
         // SAFETY: as in `writer`, with a shared borrow: a reader writes only atomics in its
         // own slot, which is what lets it exist beside a writer in the same mapping.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.len) };
+        Reader::attach(bytes, pid)
+    }
+
+    /// Attaches a reader whose borrow outlives this handle. The one place that needs it is a
+    /// driver instance's clock thread, which owns a [`crate::consume`] pair for as long as the
+    /// clock runs and cannot carry a borrow of a `Section` that lives in `State` — the same
+    /// reason [`Bus`] exists at all.
+    ///
+    /// Sharing the page with the handle it came from is safe here for the reason
+    /// [`Bus::reader`] states: a reader writes atomics in its own slot and reads everything
+    /// else, so the two views of the mapping are both shared ones. What it is *not* safe
+    /// beside is a [`Bus::writer`] — an exclusive view of the same bytes — and a reading
+    /// instance never makes one.
+    ///
+    /// # Safety
+    ///
+    /// The mapping behind this handle must stay mapped, and its owner alive, for as long as
+    /// the returned reader is used. `win::object`'s `Drop for State` is what makes that true
+    /// of an instance: it joins the clock thread before it unmaps.
+    pub unsafe fn reader_static(&self, pid: u32) -> Result<Reader<'static>, Error> {
+        // SAFETY: the caller's promise above. `from_raw_parts` takes its lifetime from the
+        // annotation, which is the only way to name one that is not derived from `&self`;
+        // nothing here lengthens a lifetime on its own.
         let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.len) };
         Reader::attach(bytes, pid)
     }

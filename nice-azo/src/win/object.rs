@@ -34,7 +34,7 @@
 use crate::bus;
 use crate::config::{DRIVER_NAME, DRIVER_VERSION};
 use crate::driver::{Instance, Role};
-use crate::stream::{self, Producer, Shared};
+use crate::stream::{self, Shared};
 use crate::sys::{
     self, Bool, BufferInfo, Callbacks, ChannelInfo, ClockSource, DriverVtbl, Guid, HResult,
     IID_ICLASS_FACTORY, IID_IUNKNOWN, ResultCode, Split64,
@@ -46,6 +46,7 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_long, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 /// Live driver objects, for `DllCanUnloadNow`. A host that asks while one is open is told
 /// `S_FALSE`: unloading a DLL a host still holds a pointer into is not something this
@@ -303,52 +304,142 @@ unsafe extern "system" fn start(this: *mut c_void) -> ResultCode {
         // The halves travel as addresses on purpose: they stay owned by `State`, the clock
         // thread may touch them, and `disposeBuffers` cannot run before that thread has been
         // joined — see [`crate::stream`]'s module note for the whole argument.
-        let plan = stream::Plan {
-            bus: section.bus(),
-            frames: state.instance.frames,
-            rate: state.instance.rate.round() as u32,
-            callbacks: state.callbacks,
-            planes: state
-                .halves
-                .iter()
-                .map(|(channel, block)| (*channel, block.as_ptr()))
-                .collect(),
-            shared: Arc::clone(&state.shared),
-        };
-        let mut producer = match Producer::start(plan) {
-            Ok(producer) => producer,
-            Err(e) => {
-                return not_running(
-                    state,
-                    format!("{DRIVER_NAME} lost the bus before it started: {e}"),
-                    ResultCode::INVALID_MODE,
-                );
+        let rate = state.instance.rate.round() as u32;
+        let frames = state.instance.frames;
+        let audio = if state.instance.role == Some(Role::Reader) {
+            Audio::Reading(Box::new(stream::Receiver::start(stream::Listen {
+                bus: section.bus(),
+                frames,
+                rate,
+                callbacks: state.callbacks,
+                planes: state
+                    .halves
+                    .iter_mut()
+                    .map(|(channel, block)| (*channel, block.as_mut_ptr()))
+                    .collect(),
+                shared: Arc::clone(&state.shared),
+            })))
+        } else {
+            let plan = stream::Plan {
+                bus: section.bus(),
+                frames,
+                rate,
+                callbacks: state.callbacks,
+                planes: state
+                    .halves
+                    .iter()
+                    .map(|(channel, block)| (*channel, block.as_ptr()))
+                    .collect(),
+                shared: Arc::clone(&state.shared),
+            };
+            match stream::Producer::start(plan) {
+                Ok(producer) => Audio::Feeding(producer),
+                Err(e) => {
+                    return not_running(
+                        state,
+                        format!("{DRIVER_NAME} lost the bus before it started: {e}"),
+                        ResultCode::INVALID_MODE,
+                    );
+                }
             }
         };
-        let period = producer.period();
-        let (frames, rate) = (producer.frames(), producer.rate());
-        match Clock::start(period, move || {
-            // SAFETY: the host's `ASIOCallbacks` are live between `createBuffers` and
-            // `disposeBuffers` (ASIO's own rule, `azo-0.6.1/src/driver.rs:92-94`), and the half
-            // addresses belong to `State::halves`, which outlives this thread for the reason in
-            // the note above. `producer` is the only owner of both paths, and it is in this
-            // closure.
-            unsafe { producer.tick() }
-        }) {
-            Ok(clock) => {
-                state.clock = Some(clock);
-                crate::win::trace(&format!(
-                    "{DRIVER_NAME} running: {frames} frames per block, {rate} Hz"
-                ));
-                ResultCode::OK
-            }
-            Err(e) => not_running(
-                state,
-                format!("{DRIVER_NAME} could not start its clock: {e}"),
-                ResultCode::NO_CLOCK,
-            ),
-        }
+        let (period, frames, rate) = (audio.period(), audio.frames(), audio.rate());
+        // SAFETY: the host's `ASIOCallbacks` are live between `createBuffers` and
+        // `disposeBuffers` (ASIO's own rule, `azo-0.6.1/src/driver.rs:92-94`), and the half
+        // addresses belong to `State::halves`, which outlives this thread for the reason in the
+        // note above. The audio path is its only owner, and it is inside `run`.
+        unsafe { run(state, audio, period, frames, rate) }
     })
+}
+
+/// Which side of the device this instance's clock is going to run. The two paths differ in what
+/// a tick owns — a lease and a host that fills halves, or a reader slot and two halves this
+/// crate fills — and not in how they are started, stopped or joined, which is why one enum can
+/// carry both into [`run`] instead of two near-identical copies of `Clock::start`.
+enum Audio {
+    Feeding(stream::Producer),
+    /// Boxed because a [`stream::Receiver`] carries its resampler inline — 1 536 taps, which is
+    /// not a thing to put in every variant of an enum that also holds a producer.
+    Reading(Box<stream::Receiver>),
+}
+
+impl Audio {
+    fn period(&self) -> Duration {
+        match self {
+            Self::Feeding(producer) => producer.period(),
+            Self::Reading(receiver) => receiver.period(),
+        }
+    }
+
+    fn frames(&self) -> usize {
+        match self {
+            Self::Feeding(producer) => producer.frames(),
+            Self::Reading(receiver) => receiver.frames(),
+        }
+    }
+
+    fn rate(&self) -> u32 {
+        match self {
+            Self::Feeding(producer) => producer.rate(),
+            Self::Reading(receiver) => receiver.rate(),
+        }
+    }
+
+    /// One block, either way round.
+    ///
+    /// # Safety
+    ///
+    /// The host's `ASIOCallbacks` and every half-buffer address the path was built with must be
+    /// live. ASIO guarantees the first between `createBuffers` and `disposeBuffers`; the halves
+    /// are alive because `win::object` joins the clock thread before it frees them.
+    unsafe fn tick(&mut self) {
+        match self {
+            // SAFETY: the contract above, which `run`'s caller states and `State`'s
+            // `Drop` enforces.
+            Self::Feeding(producer) => unsafe { producer.tick() },
+            // SAFETY: as above.
+            Self::Reading(receiver) => unsafe { receiver.tick() },
+        }
+    }
+}
+
+/// Puts a running instance's audio path on its own clock, and the clock in [`State`].
+///
+/// The one place that knows how a start ends: a clock that will not start has to take the
+/// `Running` phase back with it, because a device claiming it with no thread behind it answers
+/// `getSamplePosition` with a frozen number forever — the failure mode a host has no way to
+/// notice by itself.
+///
+/// # Safety
+///
+/// `tick` is called once per period on the clock's thread, with whatever `audio` owns. See
+/// [`Audio::tick`] for what has to be true of the host's pointers for that to hold.
+unsafe fn run(
+    state: &mut State,
+    mut audio: Audio,
+    period: Duration,
+    frames: usize,
+    rate: u32,
+) -> ResultCode {
+    match Clock::start(period, move || {
+        // SAFETY: the contract of this function, restated at the closure that outlives the
+        // call: the host's callbacks and the halves are live until this thread is joined, and
+        // `stop`, `disposeBuffers` and `Drop` all join it before they release either.
+        unsafe { audio.tick() }
+    }) {
+        Ok(clock) => {
+            state.clock = Some(clock);
+            crate::win::trace(&format!(
+                "{DRIVER_NAME} running: {frames} frames per block, {rate} Hz"
+            ));
+            ResultCode::OK
+        }
+        Err(e) => not_running(
+            state,
+            format!("{DRIVER_NAME} could not start its clock: {e}"),
+            ResultCode::NO_CLOCK,
+        ),
+    }
 }
 
 /// A `start` that got as far as [`Instance::start`] and then found it could not run: the phase
@@ -557,15 +648,19 @@ unsafe extern "system" fn get_channel_info(
 ///
 /// 1. [`crate::driver::Instance::plan`] with the channels and size the host named, which
 ///    decides the [`crate::driver::Role`] and refuses a second `createBuffers`.
-/// 2. [`Section::open_or_create`], then a producer's lease on it. Claimed *here* and not at
-///    `start`, because "another process already feeds this device" is a fact this call can
-///    state, and a state a host can only discover by hearing nothing.
+/// 2. [`Section::open_or_create`], then — for a producer only — a lease on it. The lease is
+///    claimed *here* and not at `start`, because "another process already feeds this device" is
+///    a fact this call can state and a state a host can only discover by hearing nothing; a
+///    reader claims no lease, because a reader that took the producer's lease would stop the
+///    rack, but it does say here what will not work later about the page itself.
 /// 3. One `Box<[f32]>` of `frames` floats per half-buffer, two per channel, written back into
 ///    the `ASIOBufferInfo` the host is holding and pushed onto [`State::halves`] with the
 ///    channel number they belong to. Zeroed, because ASIO lets a host start without ever
 ///    filling a half and garbage in a half-buffer is a click in somebody's recording.
-/// 4. For a reader, the queue and the [`crate::consume::Tap`] the clock will drain — not
-///    built yet, so a host that named inputs is refused below.
+/// 4. Nothing else. For a producer, `start` will build [`crate::stream::Producer`] from these
+///    halves; for a reader, [`crate::stream::Receiver`] and the [`crate::consume`] pair behind
+///    it, which needs the producer's rate and so is built on the clock thread the first block
+///    the rack has published one.
 /// 5. [`crate::driver::Instance::commit`] last, because that is the moment the instance has
 ///    buffers, and every step above is a step that can still say no.
 ///
@@ -606,16 +701,18 @@ unsafe extern "system" fn create_buffers(
             Ok(role) => role,
             Err(code) => return code,
         };
-        if role != Role::Producer {
-            // The honest half of a not-yet: the feeding side works, so a rack can already use
-            // the device, and an observer is told to the CLI instead of to silence. Naming the
-            // version is what makes a bug report about the wrong build recognisable.
+        if role == Role::Both {
+            // Refused rather than guessed at, because the only meaning `Both` can have here is
+            // a loopback: this instance would publish its host's outputs to the bus and deliver
+            // that same bus back to its host's inputs, an echo with a gain of one and the
+            // bridge's delay in it. And in the topology the device exists for it could not even
+            // do that — the rack holds the producer's lease, so the claim below would be
+            // refused anyway. A host that names both directions is a host that has not decided
+            // which one it wants, and the sentence below is the whole of what it needs to
+            // decide it.
             return state.instance.refuse(
-                format!(
-                    "{DRIVER_NAME} {DRIVER_VERSION} feeds the bus but does not yet deliver it: \
-                     inputs are the next milestone, and `nice-azo-ctl watch` shows what the \
-                     device is publishing"
-                ),
+                "one direction per instance: name its two inputs to hear what the rack plays, \
+                 or its two outputs to feed the bus",
                 ResultCode::NOT_PRESENT,
             );
         }
@@ -629,26 +726,50 @@ unsafe extern "system" fn create_buffers(
                 );
             }
         };
-        // A handle for the claim alone, dropped here: what the clock gets at `start` is its
-        // own, derived from the same mapping, and exactly one of the two exists at a time.
-        let claimed = {
-            let mut handle = section.bus();
-            handle
-                .writer(std::process::id(), rate, frames)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        };
-        if let Err(e) = claimed {
-            // `INVALID_MODE` and not `NOT_PRESENT`, which a host reads as "this device has no
-            // such channels" and may grey out the whole driver over; and not
-            // `HW_MALFUNCTION`, which invites an error dialog about a machine that is
-            // perfectly healthy and merely has two hosts wanting one pair of speakers. The
-            // sentence names the process holding the device, which is the part a user can act
-            // on. `getErrorMessage` has 124 bytes; a pid is nowhere near the limit.
-            return state.instance.refuse(
-                format!("{DRIVER_NAME} could not take the bus: {e}"),
-                ResultCode::INVALID_MODE,
-            );
+        if role == Role::Reader {
+            // No lease: a reader that took the producer's lease would be a reader that stops
+            // the rack. It takes one of the page's reader slots instead, and that happens on
+            // the clock thread because it needs the producer's rate to build a resampler.
+            //
+            // What this call *can* say is the machine-level part: the section exists from the
+            // moment any process opens it, so a header with somebody else's magic, or one that
+            // speaks an older layout, is a fact about this machine that will still be true in a
+            // block. A page with no header in it at all — which is what `magic: 0` means, and
+            // this program may have made the section itself — is the ordinary state of a host
+            // that got here before the rack, and is not a refusal.
+            // One question, so one `if`: is the page somebody else's, or spoken in a dialect
+            // this build cannot read? A headerless page is neither, and the `&&` below is the
+            // half that says so.
+            if let Err(e) = section.bus().report()
+                && !matches!(e, bus::Error::NotOurs { magic: 0 })
+            {
+                return state.instance.refuse(
+                    format!("{DRIVER_NAME} found its bus saying: {e}"),
+                    ResultCode::HW_MALFUNCTION,
+                );
+            }
+        } else {
+            // A handle for the claim alone, dropped here: what the clock gets at `start` is its
+            // own, derived from the same mapping, and exactly one of the two exists at a time.
+            let claimed = {
+                let mut handle = section.bus();
+                handle
+                    .writer(std::process::id(), rate, frames)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = claimed {
+                // `INVALID_MODE` and not `NOT_PRESENT`, which a host reads as "this device has no
+                // such channels" and may grey out the whole driver over; and not
+                // `HW_MALFUNCTION`, which invites an error dialog about a machine that is
+                // perfectly healthy and merely has two hosts wanting one pair of speakers. The
+                // sentence names the process holding the device, which is the part a user can act
+                // on. `getErrorMessage` has 124 bytes; a pid is nowhere near the limit.
+                return state.instance.refuse(
+                    format!("{DRIVER_NAME} could not take the bus: {e}"),
+                    ResultCode::INVALID_MODE,
+                );
+            }
         }
         state.section = Some(section);
         for (index, channel, _) in named {
@@ -667,9 +788,13 @@ unsafe extern "system" fn create_buffers(
         state.callbacks = callbacks;
         state.shared = Arc::default();
         state.instance.commit(role, frames);
+        let (count, side) = if role == Role::Reader {
+            (inputs.len(), "input")
+        } else {
+            (outputs.len(), "output")
+        };
         crate::win::trace(&format!(
-            "{DRIVER_NAME} cut {} output channels at {frames} frames, {rate} Hz",
-            outputs.len()
+            "{DRIVER_NAME} cut {count} {side} channels at {frames} frames, {rate} Hz"
         ));
         ResultCode::OK
     })

@@ -73,12 +73,21 @@ fn only_three_rates_are_claimed_and_a_rate_survives_a_round_trip() {
 }
 
 #[test]
-fn latencies_are_the_block_plus_the_bridge_in_both_directions() {
+fn latencies_carry_the_bridge_both_ways_and_the_cushion_on_the_way_in() {
     let mut instance = prepared(&[0, 1], &[], 64);
     let (input, output) = instance.latencies();
-    assert_eq!((input, output), (128, 128));
+    assert_eq!(
+        (input, output),
+        (256, 128),
+        "the feeding side pays the bridge's two blocks; the reading side pays the bridge and the \
+         two blocks of cushion its resampler will not start without"
+    );
     instance.frames = 256;
-    assert_eq!(instance.latencies().0, 512);
+    assert_eq!(
+        instance.latencies(),
+        (1_024, 512),
+        "and both grow with the block, because both are counted in blocks"
+    );
 }
 
 #[test]
@@ -92,7 +101,9 @@ fn the_role_is_decided_by_what_the_host_asks_for() {
     );
     // OBS: inputs only.
     assert_eq!(ready().plan(&[0, 1], &[], 96).unwrap(), Role::Reader);
-    // A host that wants both gets a loopback, and says so in its own direction flags.
+    // A host that names both directions has not decided which one it wants. `plan` is where
+    // that becomes visible; `createBuffers` is where the host is told, and `Role::Both` says why
+    // the answer is no rather than maybe.
     let both = ready().plan(&[0], &[0], 96).unwrap();
     assert_eq!(both, Role::Both);
     assert!(both.feeds() && both.reads());

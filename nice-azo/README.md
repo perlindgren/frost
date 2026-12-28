@@ -89,12 +89,14 @@ never waits: a dead observer costs itself a discontinuity, never the rack's audi
 lease on the producer's slot means a rack that was killed rather than closed cannot wedge the
 device, while a rack that is merely *paused* keeps it.
 
-Eight reader slots, each publishing its pid, its frames consumed, its slips and its silent
-frames. That table is what will let `nice-azo-ctl watch` say which of your applications stopped
-keeping up — it prints one row per live reader — and it is empty on every machine today because
-the reading side is not wired yet, which is milestone 2. It is also the reason there is no control
-panel inside the DLL: a driver showing a dialog needs a message loop in an apartment it does not
-own (`win::object::control_panel`).
+Eight reader slots, each publishing its pid, its frames consumed, its slips and its silent frames.
+That table is what lets `nice-azo-ctl watch` say which of your applications stopped keeping up — it
+prints one row per live reader, and since milestone 2 it prints them: `tests/in_process.rs` reads
+its own row back out of the page after the DLL's clock has ticked, and `tests/receive.rs` asserts
+the cursor advances by the frames two different hosts' rates add up to. A slot is claimed by a
+*process*, so two instances in one host share a row. It is also the reason there is no control panel
+inside the DLL: a driver showing a dialog needs a message loop in an apartment it does not own
+(`win::object::control_panel`).
 
 ## The interface
 
@@ -123,7 +125,7 @@ two calls); and a clock whose wait loop could not observe its own timer, describ
 | Channels | 2 in, 2 out, group 0, `ASIOSTFloat32LSB` (19) | `config::CHANNELS_PER_SIDE`, `sys::SAMPLE_TYPE_F32_LSB` |
 | Rates | 44 100, 48 000, 96 000; `canSampleRate` compares to within 0.01 Hz so a rate that round-tripped through an `f32` still opens | `config::RATES`, `driver::Instance::can_sample_rate` |
 | Buffer sizes | min 32, max 256, preferred 64, granularity **1** | `config`, `driver::Instance::ladder` |
-| Latency | block × 2, both directions | `config::latency_frames` |
+| Latency | output: block × 2 (the half-buffer and the block in flight). input: block × 4, because a reader's resampler will not start on less than `consume::CUSHION_BLOCKS` and a DAW that was not told places its recording early by exactly that | `config::latency_frames`, `driver::Instance::latencies` |
 | `future` | `kAsioCanReportOverload` yes (it is counted), time code and input monitor no | `driver::Instance::future` |
 | Control panel | `ASE_NotPresent`, so a host greys the button out | `win::object::control_panel` |
 
@@ -164,9 +166,13 @@ against the built DLL, three that need the device registered):
   counters a host's thread is allowed to read mid-block. `tests/stream.rs` drives it with a fake
   host whose callbacks are the real `unsafe extern "system"` kind and reads the frames back
   through `bus::Reader` — that round trip is what the `Bus` handle exists to make expressible.
-* `consume` — the reading side: bus → in-process queue → `Monitor` → block. `tests/consume.rs`
-  covers both ends of the only case a host meets first: nobody feeding it, and then something
-  feeding it, where a frame does cross from one process's clock into another's output.
+* `consume` — the reading side's parts: bus → in-process queue → `Monitor` → block.
+  `tests/consume.rs` covers the two ends the tick cannot show from inside — a page with nobody
+  feeding it, and the difference between a page that is not this device's bus and a bus with no
+  producer yet — and `tests/receive.rs` is the same chain with a tone through it: a host's own
+  block size and rate, the two halves alternating, what it hears measured for pitch and level,
+  two hosts on two clocks off one bus, and a producer that appears while the host is already
+  running.
 * `win::clock` — `tests/clock.rs`: that a 2 ms period really fires about 100 times in 200 ms, and
   that dropping a clock ends the callbacks and waits for the one in flight.
 * `win::register` — `tests/register.rs` on the text `install --print` hands a user to paste into
@@ -186,16 +192,23 @@ against the built DLL, three that need the device registered):
 
 Not built, in the order the milestones below imply:
 
-1. The reading side. `consume::link` and its `Tap` exist and are tested down to a delivered block;
-   nothing wires them to `bufferSwitch`, so a host that named inputs gets
-   `ASE_NotPresent` and a sentence pointing at `nice-azo-ctl watch`.
+1. A third-party host. `tests/receive.rs` measures the reading side end to end — a producer
+   publishing 64-frame blocks at 48 000 Hz, a host that asked for 128 frames at 44 100 Hz, both
+   channels arriving at 1 000.0000 Hz against the 1 000 that went in, at 0.899995 and 0.399998
+   against the 0.9 and 0.4 they were published at, 40 blocks, `starved` at zero — and
+   `tests/in_process.rs` proves the same path exists across the DLL's own boundary. What neither
+   can do is be Reaper. No ASIO host on this machine is scriptable from here, so "OBS records what
+   the rack plays" is still a sentence in a milestone table and not a measurement.
 2. Teardown and rate/size changes under a live host, with the allocation witness on the callback
    every other plugin in this family carries. `stop` → `start` and `disposeBuffers` against a
    running clock are covered by `tests/stream.rs` and the DLL leg, which is not the same as a
-   DAW doing it a hundred times.
-3. Rate and block changes while a reader is attached (rebuild the `Monitor`, don't restart the
-   stream). The producer's side of that is exact already: `rate` and `block` are stamped into the
-   bus on every claim, and `setSampleRate` refuses once buffers are cut.
+   DAW doing it a hundred times. A reader is now part of that: `stop` joins its clock and drops
+   its reader slot, and the rate-change path that rebuilds the resampler is tested by handing a
+   receiver a page whose producer went away.
+3. A producer that starts *while* a host is already running is staged inside one process — the
+   host opens, gets silence for four blocks, a producer appears in the page, and the following
+   blocks are the tone (`tests/receive.rs`) — and what that leaves out is two processes: the
+   same sequence with the rack as a separate program that a reader cannot alias.
 4. The CI legs: a `nice-azo` suite in `tools/gate-plan.py` and the matching step in
    `.github/workflows/gate.yml`, plus a line in `.githooks/pre-commit`. Until then the planner
    calls this member a stranger and runs everything for any change that reaches it, which is
@@ -229,7 +242,7 @@ close to the latter as this machine gets.
 | --- | --- | --- |
 | 0 | The declarations, the state machine, the bus, the clock, the registration, the CLI | `cargo test -p nice-azo`, and `tests/in_process.rs` against the built DLL |
 | 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done, and run on the machine it is for**: `tests/stream.rs`, `tests/clock.rs`, the DLL leg cutting real buffers and reading the bus back, and the rack with `asio_second_device` = `Nice Azo` feeding the shared page — 48 000 Hz, 64 frames, 2 629 blocks across seven `watch` lines with the heartbeat never older than 1 ms. What that does *not* establish is in the two gaps below |
-| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | OBS records what the rack plays, at its own block size |
+| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | **built, and measured in every leg this machine can stage**: 48 000 Hz in, 44 100 Hz out, both channels at 1 000.0000 Hz and 0.899995 / 0.399998 of the published amplitudes, two hosts on two clocks off one bus, silence before a producer exists and the tone after it appears (`tests/receive.rs`, `tests/in_process.rs`). The leg that is *not* run is a third party: no ASIO host here is scriptable, so "OBS records what the rack plays" still needs a person |
 | 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
 
@@ -268,10 +281,13 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   crate carries one `#![allow(linker_messages)]`, explained at its door: MSVC's LNK4104 advises
   making `DllGetClassObject` and its three siblings PRIVATE, and a COM server that does not export
   them by name cannot be created at all.
-* `cargo doc -p nice-azo --no-deps` — no warnings, which matters more here than elsewhere: half
-  the prose in this crate points at `nice-common`, and `nice-common` is deliberately not a
-  dependency, so those references are code spans rather than links.
-* `cargo test -p nice-azo` — 38 passed. No feature is needed for any of them.
+* `cargo doc -p nice-azo --no-deps` — no warnings. It matters more here than elsewhere: half the
+  prose in this crate describes `nice-common`'s host, and `nice-common` is a dependency only for
+  `resample::Monitor` (`default-features = false`, `features = ["standalone"]`) and, under
+  `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
+  rather than links, which is also what keeps a rename in `nice-common` from being a documentation
+  failure here.
+* `cargo test -p nice-azo` — 48 passed, 3 ignored. No feature is needed for any of them.
 * `cargo build -p nice-azo` then `cargo test -p nice-azo --test in_process -- --ignored` — 3
   passed, against the DLL that build produced. It finds the DLL by walking up from its own
   executable, so it works whatever `--target-dir` says.

@@ -44,12 +44,16 @@ pub enum Phase {
 pub enum Role {
     /// Output channels only: the host has audio for the bus. The rack.
     Producer,
-    /// Input channels only: the host wants the bus. OBS, a DAW, `nice-azo-ctl watch`.
+    /// Input channels only: the host wants the bus. A DAW tracking the rack, an OBS input, a
+    /// recorder — anything that listens.
     Reader,
-    /// Both directions. Not what either of the two above does today; it is answered as a
-    /// reader that also feeds, so the host's inputs come from its own outputs delayed by
-    /// the bridge — a loopback, which is the only meaning that does not create a path
-    /// from a device back into itself.
+    /// Both directions named in one `createBuffers`, which is what a host that has not decided
+    /// which device is which tends to do. Refused by `createBuffers`, in a sentence that tells
+    /// the host what to name instead: the only meaning `Both` can have here is a loopback —
+    /// these outputs would be published to the same page these inputs read — and in the
+    /// topology the device exists for the rack already holds the producer's lease, so the
+    /// claim would be refused anyway. The variant stays because [`Instance::plan`] is where a
+    /// host's two lists become a decision, and a decision to refuse is still that decision.
     Both,
 }
 
@@ -126,13 +130,26 @@ impl Instance {
         )
     }
 
-    /// `getLatencies`, in frames, for the current block size. Both directions carry the
-    /// bridge: a block is written into a half-buffer, crosses the bus, and is read out of
-    /// another half-buffer. Understating this is how a user ends up recording a DAW with a
-    /// compensation window the wrong size, so it is computed and not guessed.
+    /// `getLatencies`, in frames, for the current block size. Both directions carry the bridge:
+    /// a block is written into a half-buffer, crosses the bus, and is read out of another
+    /// half-buffer. Understating this is how a user ends up recording a DAW with a compensation
+    /// window the wrong size, so it is computed and not guessed.
+    ///
+    /// The input side carries one thing more, and it is not a rounding: a reader's blocks wait
+    /// for [`crate::consume::CUSHION_BLOCKS`] of the host's own blocks to stand in the queue
+    /// before a frame is delivered, because that cushion is what absorbs the jitter between two
+    /// crystals. A host cannot see that delay from its own buffer size, and a DAW that was not
+    /// told about it will place a recording early by exactly that much. It is stated
+    /// unconditionally, before and after `createBuffers` alike, because `getLatencies` may be
+    /// asked at either time and the answer must not be a guess about which side the host is on:
+    /// a producer with no inputs is unaffected by a number it will never route anything through.
     pub fn latencies(&self) -> (c_long, c_long) {
-        let frames = config::latency_frames(self.frames);
-        (frames as c_long, frames as c_long)
+        let bridge = config::latency_frames(self.frames);
+        let cushion = crate::consume::CUSHION_BLOCKS as u32;
+        (
+            bridge.saturating_add(cushion.saturating_mul(self.frames)) as c_long,
+            bridge as c_long,
+        )
     }
 
     /// `canSampleRate`. Silence about a rate means no: `NO_CLOCK` is what `azo`-class

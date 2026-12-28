@@ -13,14 +13,27 @@
 //! output, and the device on the far side is a process this crate has no relationship
 //! with.
 //!
-//! Two halves, because they run on two threads:
+//! Two halves, kept apart because only one of them is allowed to prepare:
 //!
-//! * [`Feeder`] owns the bus reader and pushes frames into an in-process ring. It runs on
-//!   the instance's clock thread, where waiting and allocating are both allowed.
-//! * [`Tap`] owns the [`Monitor`] and is asked for a block by `bufferSwitch`, where
-//!   neither is.
+//! * [`Feeder`] owns the bus reader and pushes frames into an in-process ring. Touching the
+//!   page is what lets it notice a producer that restarted at another rate, and noticing that
+//!   means building a new [`Tap`] — so this half runs where allocating is allowed, which in an
+//!   instance means its clock thread.
+//! * [`Tap`] owns the [`Monitor`] and hands out the block. `Monitor::next_sample` neither
+//!   allocates nor blocks, which is the only reason a block boundary can depend on it.
+//!
+//! Both are pumped from that one thread, in that order: pull from the page, fill the half that
+//! is about to become live, then name it in `bufferSwitch`. One thread in an instance's audio
+//! path is [`crate::stream`]'s rule, and the reading side has no reason to break it.
 
-use crate::bus::{self, Delivered};
+#![allow(
+    unsafe_code,
+    reason = "one line of it: handing a page reader to a queue that will outlive the borrow of \
+              the handle it came from, which is what a clock thread needs and what \
+              `Bus::reader_static` exists for"
+)]
+
+use crate::bus::{self, Bus, Delivered};
 use nice_common::resample::{Monitor, StereoFrame};
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -35,8 +48,9 @@ pub const CUSHION_BLOCKS: usize = 2;
 /// than a lie about the delay.
 pub const QUEUE_BLOCKS: usize = 6;
 
-/// One end of the queue: the bus reader that fills it. Kept separate from [`Tap`] so the
-/// thread that may block is never the thread a host is calling.
+/// One end of the queue: the bus reader that fills it. Kept separate from [`Tap`] so that the
+/// half which touches another process's page, and which a rate change rebuilds, is never the
+/// half a block boundary is measured against.
 pub struct Feeder {
     reader: bus::Reader<'static>,
     out: Producer<StereoFrame>,
@@ -48,7 +62,7 @@ pub struct Feeder {
     pub dropped: u64,
 }
 
-/// The other end: what `bufferSwitch` asks for a block.
+/// The other end: what the tick fills with a block before `bufferSwitch` names it.
 pub struct Tap {
     monitor: Monitor<StereoFrame>,
     block: usize,
@@ -85,32 +99,33 @@ impl From<bus::Error> for Error {
 }
 
 /// Builds the two halves of one reader. `block` is the reader's own block size, `rate` the
-/// rate it chose; the bus's declared rate is read from the header.
+/// rate it chose; the bus's declared rate is read from the header, because that is the clock
+/// the frames were made on and the only rate the resampler may be built against.
 ///
-/// Allocates — the queue, and 128 × 1024 coefficients if the two rates differ — so it
-/// belongs on an instance's clock thread or its open path, never in a callback. A producer
-/// that changes rate means calling this again, which is why it is a function and not a
-/// method on `Tap`.
+/// Allocates — the queue, and 128 × 1024 coefficients if the two rates differ — so it belongs
+/// on an instance's clock thread, never in a callback. A producer that changes rate means
+/// calling this again, which is why it is a function and not a method on `Tap`.
 ///
-/// # Safety of the lifetime
+/// Two refusals, both of them a sentence rather than silence: the page is not this device's
+/// bus, and nothing has ever fed it. The second is the ordinary state of a host that selected
+/// the device before the rack was started, and its answer is to try again in a block.
 ///
-/// `bytes` must stay mapped and alive for as long as the returned pair is used: both ends
-/// borrow the mapping. An instance keeps the mapping's owner (`win::Section`) beside them,
-/// which is what makes `'static` a promise the caller can check rather than a lie.
-pub fn link(
-    bytes: &'static [u8],
-    pid: u32,
-    rate: u32,
-    block: usize,
-) -> Result<(Feeder, Tap), Error> {
+/// # Safety
+///
+/// `bus` must be a handle whose mapping stays mapped, and its owner alive, for as long as the
+/// returned pair is used: the feeder reads the page on every pump. That is
+/// [`Bus::reader_static`]'s contract, which is where the reader's `'static` borrow comes from,
+/// and `win::object`'s `Drop for State` is what honours it for a running instance.
+pub unsafe fn link(bus: &Bus, pid: u32, rate: u32, block: usize) -> Result<(Feeder, Tap), Error> {
     let producer_rate = {
-        let report = bus::report(bytes)?;
+        let report = bus.report()?;
         if report.rate == 0 {
             return Err(Error::NoProducer);
         }
         report.rate
     };
-    let reader = bus::Reader::attach(bytes, pid)?;
+    // SAFETY: the contract above, passed through from the caller.
+    let reader = unsafe { bus.reader_static(pid)? };
     let queue = block.max(1) * QUEUE_BLOCKS;
     let (out, input): (Producer<StereoFrame>, Consumer<StereoFrame>) = RingBuffer::new(queue);
     let cushion = block.max(1) * CUSHION_BLOCKS;
