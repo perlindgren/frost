@@ -18,9 +18,14 @@ pub mod section;
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::core::PCWSTR;
 
-/// The only trace a driver has. `OutputDebugStringW` costs nothing when nobody is
-/// listening, reaches WinDbg and DebugView without a config file, and — unlike a log file
-/// — does not choose where a user's data goes from inside somebody else's process.
+/// One sentence, sent down both channels a driver has.
+///
+/// [`OutputDebugStringW`] costs nothing when nobody is listening and reaches WinDbg and DebugView
+/// without a config file, which is why it is the first channel. It is not sufficient on its own:
+/// on the build this was measured on (10.0.26300), a monitor that registered the four `DBWIN_*`
+/// names caught nothing in either namespace, so a host that refuses to open the device leaves no
+/// trace at all — see [`crate::win::debug`] for the measurements. So every line also goes to
+/// [`crate::log`], a file whose path only the user may name.
 ///
 /// Deliberately not used per block: a driver that logs in a callback is a driver that is
 /// measuring its own jitter.
@@ -28,4 +33,5 @@ pub fn trace(message: &str) {
     let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated UTF-16 and lives until the call returns.
     unsafe { OutputDebugStringW(PCWSTR(wide.as_ptr())) };
+    crate::log::line(message);
 }

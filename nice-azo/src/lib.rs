@@ -86,6 +86,7 @@ pub mod bus;
 pub mod config;
 pub mod consume;
 pub mod driver;
+pub mod log;
 pub mod stream;
 pub mod sys;
 

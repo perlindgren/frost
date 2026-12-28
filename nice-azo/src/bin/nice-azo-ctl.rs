@@ -138,6 +138,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        "log" => {
+            // The second channel, and on the build where the debug route caught nothing this is the
+            // one that works: the driver appends to a file whose path the *user* named in
+            // `NICE_AZO_TRACE` (see [`niceazo::log`]), and this prints it. Both halves matter — a
+            // driver-side channel nobody can read is a secret, and a reader that silently prints
+            // nothing when the channel is off is how a person ends up believing the driver was
+            // quiet. So the off state is a sentence, not an empty window.
+            let (path, follow, limit) = match logged(&args) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    eprintln!(
+                        "{e}\n  usage: nice-azo-ctl log [<file>] [--follow] [--for <seconds>]"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let path = match path {
+                Some(path) => path,
+                None => {
+                    // Naming the variable in the message is the point: without it the reader has no
+                    // way to find out that the channel is off rather than unwritten.
+                    eprintln!(
+                        "no file to read: `{}` is not set and no path was given.\n  \
+                         to turn the driver's file trace on, name a file and restart the host:\n  \
+                         \x20   setx {} \"C:\\path\\to\\azo.log\"\n  \
+                         the variable reaches hosts started after that, so the host has to be \
+                         restarted; the driver only appends, and it never creates a file in a place \n  \
+                         this message did not name.",
+                        niceazo::log::PATH_ENV,
+                        niceazo::log::PATH_ENV
+                    );
+                    std::process::exit(1);
+                }
+            };
+            if !std::path::Path::new(&path).exists() {
+                // The variable being set is not the same claim as the file existing: nothing has
+                // written to it yet, which usually means no host has loaded the driver since.
+                println!("{path} does not exist yet.");
+                println!(
+                    "  the driver creates it the first time it traces something, which is when a \
+                     host\n  opens the device: start the host and look again."
+                );
+                return Ok(());
+            }
+            use std::io::Write as _;
+            let began = std::time::Instant::now();
+            let mut printed = 0usize;
+            loop {
+                let bytes = std::fs::read(&path)?;
+                if bytes.len() > printed {
+                    // Appended bytes only, in order, so `--follow` reads like a tail rather than a
+                    // growing dump. The lines are ASCII this crate wrote; lossy is a guard against a
+                    // half-written line at the end of a read, not an expected path.
+                    print!("{}", String::from_utf8_lossy(&bytes[printed..]));
+                    let _ = std::io::stdout().flush();
+                    printed = bytes.len();
+                }
+                if !follow {
+                    return Ok(());
+                }
+                if limit.is_some_and(|secs| began.elapsed().as_secs() >= secs) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
         _ => {
             let registered = register::status()?;
             println!(
@@ -276,6 +342,66 @@ fn listening(args: &[String]) -> Result<(Option<String>, Option<u64>), String> {
         ));
     }
     Ok((needle, limit))
+}
+
+/// What `log` was told to do: `(the file to read, whether to keep reading it, seconds to keep
+/// reading for)`.
+///
+/// A bare word is the file, which is what a person typing `log C:\tmp\azo.log` means; the
+/// environment variable [`niceazo::log::PATH_ENV`] is the fallback, because that is the name the
+/// driver reads and the two should not be able to disagree about which file is interesting. Two
+/// paths is an error: silently reading the last one would mean printing a file the caller did not
+/// ask for.
+#[cfg(windows)]
+fn logged(args: &[String]) -> Result<(Option<String>, bool, Option<u64>), String> {
+    let mut path = None;
+    let mut follow = false;
+    let mut limit = None;
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--follow" => {
+                follow = true;
+                index += 1;
+            }
+            "--for" => {
+                let raw = args
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| String::from("`--for` needs seconds"))?;
+                limit = Some(raw.parse::<u64>().map_err(|_| {
+                    format!("`--for` takes a whole number of seconds, and `{raw}` is not")
+                })?);
+                index += 2;
+            }
+            _ if flag.starts_with("--") => {
+                return Err(format!("`{flag}` is not a flag `log` has"));
+            }
+            _ => {
+                if path.is_some() {
+                    return Err(format!(
+                        "`{flag}` is a second file: `log` reads one at a time"
+                    ));
+                }
+                path = Some(flag.to_string());
+                index += 1;
+            }
+        }
+    }
+    if limit == Some(0) {
+        return Err(String::from(
+            "`--for 0` seconds is a `log` that reads nothing",
+        ));
+    }
+    if path.is_none() {
+        // Trimmed, because `setx VAR ""` leaves the variable present and blank, and a blank path is
+        // the same instruction as not setting it — which is also what the driver does with it.
+        path = std::env::var(niceazo::log::PATH_ENV)
+            .ok()
+            .filter(|p| !p.trim().is_empty());
+    }
+    Ok((path, follow, limit))
 }
 
 /// One reading of the shared page. The page is *looked at* and never made: opening it into

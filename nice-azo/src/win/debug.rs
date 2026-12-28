@@ -1,4 +1,4 @@
-//! The reader for the one log route a driver has.
+//! The reader for the debug-monitor half of the driver's trace.
 //!
 //! [`crate::win::trace`] writes with `OutputDebugStringW`, and that goes nowhere at all unless some
 //! process has registered itself as a debug monitor by making four named objects: the file mappings
@@ -37,6 +37,27 @@
 //!   first wait then fails inside its own timeout, `OutputDebugString` concludes there is no monitor,
 //!   and the line is dropped. All four names still exist and still appear in a handle listing.
 //! * the namespace matters as much as the type. See [`Listener::open`].
+//!
+//! And a third thing, which this file does not get wrong and still has to say: on the machine this
+//! was measured on (10.0.26300, one session, every writer at medium IL) the route carried nothing for
+//! any monitor, including this one. Four shapes were tried, and `tests/debug.rs` passed all the while
+//! because it *is* the writer half of the protocol rather than a claim about kernel32:
+//!
+//! | monitor | namespace | writer | line arrived |
+//! |---|---|---|---|
+//! | this binary, elevated | global | PowerShell in the same session | no |
+//! | this binary, elevated | global | a fresh process, filter off | no |
+//! | this binary, medium IL | session | a long-lived process | no |
+//! | this binary, medium IL | session | a fresh process whose first act is the write | no |
+//!
+//! Elevation turns out to hurt as well as fail: a medium-IL process could open a High-IL monitor's
+//! `Global\DBWIN_READY` and `Global\DBWIN_BUFFER2` but was refused on `Global\DBWIN_REQUEST`
+//! (`ERROR_ACCESS_DENIED`), so an un-elevated writer cannot take the token from an elevated monitor at
+//! all. Whether that is this build, this machine's security policy, or something about how these
+//! objects were created is not established by the table — what is established is that a driver whose
+//! only trace is `OutputDebugString` cannot be debugged on this machine, which is why
+//! [`crate::win::trace`] also writes to [`crate::log`] and why `nice-azo-ctl log` reads that back.
+//! Treat this route as a bonus that works on some machines, and the file as the one that is there.
 
 #![allow(unsafe_code, reason = "four named objects another process writes into")]
 

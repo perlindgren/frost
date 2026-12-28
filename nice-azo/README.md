@@ -39,8 +39,11 @@ tell silence from a guitar solo. The **reading side is built and measured, and h
 believed by a third party**: a host that names inputs is served from the page — `tests/receive.rs`
 and the DLL legs show a host at its own block size and rate hearing the tone that was published,
 pitch and level and all — but no program that was not written here has opened the device and heard
-something it wanted. That last sentence is the one milestone 2 is waiting on, and `nice-azo-ctl
-trace` is what will show why it does not work when it does not.
+something it wanted. That last sentence is the one milestone 2 is waiting on, and the driver's own
+account of a host's request is what will show why it does not work when it does not. That account goes
+out on two channels: `OutputDebugString`, which is the right one and, on the machine this was debugged
+on, carries nothing — and a file the user names, which is the one that works. See
+[the trace](#the-two-traces) below.
 
 ```mermaid
 flowchart LR
@@ -285,6 +288,59 @@ thread cannot own a borrow of a page `State` owns, so there was no way to build 
 it. `tests/bus.rs` says what that bought — the publish/read round trip it used to call
 untestable in one process is now an ordinary test.
 
+## How to see what a host asked for
+
+A driver of this shape spends its life inside somebody else's process, so the question "what did the
+host actually ask for" needs a route out. `createBuffers` writes the answer on the way in, before it
+decides — `Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1` — because the host's own
+log ends at something like "can't create i/o buffers" and `getErrorMessage` is one 124-byte sentence.
+There are two routes, and on the machine this was debugged on only one of them works.
+
+**`OutputDebugStringW`, read by `nice-azo-ctl trace`.** The right route: free when nobody is listening,
+no configuration, and it reaches DebugView and WinDbg. `win::debug::Listener` is a monitor for it — the
+four named objects, `DBWIN_REQUEST` as a *semaphore* with initial count one, `DBWIN_READY` as an event,
+registered global-first and falling back to the session, and `trace` prints which one it got before it
+waits for anything, because an empty window is only evidence once you know which window it is.
+`tests/debug.rs` writes the writer's half of that protocol by hand and passes, so the protocol is not
+what is in question. What is in question is `kernel32`'s half, and on 10.0.26300 it carried nothing for
+any monitor:
+
+| monitor | namespace | writer | line arrived |
+| --- | --- | --- | --- |
+| `trace`, elevated | global | PowerShell in the same session | no |
+| `trace`, elevated | global | a fresh process, filter off | no |
+| `trace`, medium IL | session | a long-lived process | no |
+| `trace`, medium IL | session | a fresh process whose first act is the write | no |
+
+Elevation cost as much as it bought: a medium-IL process could open a High-IL monitor's
+`Global\DBWIN_READY` and `Global\DBWIN_BUFFER2` but `OpenSemaphoreW` on `Global\DBWIN_REQUEST` answered
+`ERROR_ACCESS_DENIED`, so an un-elevated writer cannot take the token from an elevated monitor and
+concludes there is no monitor at all. Whether that is the build, this machine's policy, or how these
+objects were made is not established by the table; what is established is that a driver whose only trace
+is `OutputDebugString` cannot be debugged here, which is not a state to ship in.
+
+**A file the user names, read by `nice-azo-ctl log`.** Every line `win::trace` writes also goes to the
+path in `NICE_AZO_TRACE`, stamped with the local time and the writing pid so it lines up with a host's
+own log (`src/log.rs`). Three rules hold it in check: the path comes only from the user's environment,
+so a DLL in a stranger's process decides nothing about where that person's data goes; nothing in the
+audio path calls it — `win::trace` has five call sites, all of them in `createBuffers`, in `start`, or
+in the panic guard, and none of them is in `stream` or `consume`, which is the invariant to keep rather
+than a performance note about how fast one write is; and it is append-only, so two hosts sharing a file
+cannot truncate each other.
+
+```powershell
+setx NICE_AZO_TRACE "C:\Users\you\AppData\Local\Temp\opencode\azo.log"   # then start the host
+.\target\release\nice-azo-ctl.exe log --follow                            # and read it
+```
+
+`setx` writes the user scope and broadcasts `WM_SETTINGCHANGE`, and that broadcast reaches the running
+Explorer, which is the process that starts a host from the Start menu: measured here by setting a marker
+value and having Explorer run a batch file that dumped its own environment, which showed the value,
+while the shell that had run `setx` did not have it. A host already running when the variable is set
+does not see it, so the host has to be restarted — and `log` says so rather than printing an empty
+window: with the variable unset it prints how to turn the channel on, and with the variable set and no
+file yet it prints that the driver has not traced anything since.
+
 ## Verification: which legs ran, and which did not
 
 Run on this machine, Windows, x86-64, rustc 1.100.1:
@@ -300,20 +356,61 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
   rather than links, which is also what keeps a rename in `nice-common` from being a documentation
   failure here.
-* `cargo test -p nice-azo` — 51 passed, 7 ignored. No feature is needed for any of them.
+* `cargo test -p nice-azo` — 53 passed, 8 ignored. No feature is needed for any of them.
 * `cargo build --release -p nice-azo --features ctl` then
-  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` — 7 passed,
+  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` — 8 passed,
   against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
-  the DLL by walking up from its own executable, so it works whatever `--target-dir` says. Two of
-  them need the bus to themselves (they claim the producer's lease, and a lease is only taken from a
+  the DLL by walking up from its own executable, so it works whatever `--target-dir` says — which was
+  needed today, because OBS was still mapping `target\release\niceazo.dll` and that file cannot be
+  relinked while it is: the build and the run above were repeated with
+  `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"` and came out the same eight. Two of them
+  need the bus to themselves (they claim the producer's lease, and a lease is only taken from a
   producer that stopped beating), so the order on a machine with a rack running is: these, then the
   rack, then the reader leg. The seventh,
-  `a_host_naming_both_directions_is_asked_to_choose`, is the one written for the OBS failure below.
+  `a_host_naming_both_directions_is_asked_to_choose`, is the one written for the OBS failure below,
+  and the eighth is the file trace below it.
 * `nice-azo-ctl trace` — the flag handling was run (`--every 1s` refused, `exit=2`, with the usage
   line; `--for 0` refused; `--for 2 --all` and `--grep "Nice Azo" --for 1` listened, printed which
-  namespace they had registered in, and returned on their own). On this machine that namespace is the
-  session one, and it caught nothing, for reasons measured under *Verification* further down. **Not
-  run: a trace with a line in it.**
+  namespace they had registered in, and returned on their own). Both namespaces have now been sat in:
+  un-elevated it reports `this session's namespace only`, elevated it reports `the global namespace`,
+  and **neither caught a line**, from four writer shapes including a fresh process whose first act is
+  the write. The table is under [How to see what a host asked for](#how-to-see-what-a-host-asked-for);
+  `tests/debug.rs` covers the protocol itself and passes.
+* `nice-azo-ctl log` and `src/log.rs` — the file channel's own leg,
+  `the_file_trace_is_off_until_a_path_is_named_and_appends_when_it_is_not`, is part of the ordinary
+  suite and passes: no variable means no file, a blank variable means no file, and two lines are two
+  lines, each carrying a stamp and the writer's pid. `what_a_host_asked_for_reaches_the_trace_file` in
+  `tests/in_process.rs` is the same claim from the other side, and it is the leg that says the channel
+  works as seen by a host: it points the variable at a file, asks the built DLL for the refused
+  four-buffer shape and the accepted inputs-only one, and printed this back out of the file the DLL
+  wrote, from inside the DLL's own process:
+
+  ```text
+  2026-12-28 16:44:08.747  pid  33992  Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1
+  2026-12-28 16:44:08.747  pid  33992  Nice Azo was asked for 2 buffers at 64 frames: in0, in1
+  2026-12-28 16:44:08.747  pid  33992  Nice Azo cut 2 input channels at 64 frames, 48000 Hz
+  ```
+
+  What that does *not* buy is the OBS answer: it proves the instrument works, not what OBS asked.
+* `tests/scratch.rs` records a property of the development machine that cost an hour. Creating a file
+  under `std::env::temp_dir()` from a test binary answered `Access is denied. (os error 5)` when that
+  binary lived under the workspace's `target\`, and `Ok(())` when the same binary was built into a
+  directory the harness approves for scratch — the same account, the same binary, twice in each
+  direction. So a leg writing to the generic temp directory changes colour with where cargo was told
+  to build, which is also the explanation for `cargo test -p xtask` failing with `PermissionDenied`
+  under `temp_dir()/frost-release-notices-*`: an environment policy, not a bug in that crate. Legs of
+  this crate write to `env!("CARGO_TARGET_TMPDIR")`, which works in both cases, and the leg asserts
+  that it does.
+* `nice-azo-ctl log` — run by hand in the states it can be in, with the exit codes: neither the
+  variable nor a path, `exit=1`, and the message is the two-line instruction rather than silence;
+  `--tail 5`, `exit=2` (`--tail` is not a flag it has) with the usage line; `--for 0`, `exit=2`; two
+  paths, `exit=2`, because reading the last one quietly would mean printing a file nobody asked for;
+  the variable set and no file yet, `exit=0` and the sentence that the driver has not traced anything
+  since; and `--follow --for 8` against a file to which two lines were appended after it started, which
+  printed the pre-existing line and both appended ones and then stopped on its own. Its parsing was
+  caught out by nothing except my own probe: quoting a path with a space through `Start-Process` needs
+  the quotes inside the argument string, and when they were missing the command was right to answer
+  `… is a second file`.
 * `cargo check -p nice-azo --target wasm32-unknown-unknown` — clean. Nothing in the portable part
   of the crate reaches for a handle, a timer or the clock.
 * `cargo check --workspace --all-targets` — clean, with `RUSTFLAGS=-Ctarget-cpu=x86-64-v3`, which
@@ -412,9 +509,14 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
 
  * **OBS could not open the device, and its log said nothing about why.** OBS 33.0.3 with
    `obs-asio.dll` 3.2.1 has an *ASIO Input Capture* source set to `Nice Azo`, and the whole of its
-   report is `asio-input: Can't create i/o buffers` — three times today, at 11:59:35.070,
-   12:03:40.832 and 14:58:35.470, in the session that ran 11:59:10 to 14:58:50. Before anything is
-   concluded from that, what the log does and does not say:
+   report is `asio-input: Can't create i/o buffers` — four times today, at 11:59:35.070, 12:03:40.832,
+   14:58:35.470 and 16:26:52.717. Only the last of those four can be pinned to a driver: OBS pid
+   33196 started at 16:26:51 with `tmp\frost\target\release\niceazo.dll` in its module list, and that
+   file had not been touched since 15:15:51, so the image it mapped was the current build rather than
+   a survivor of an earlier one — and it still refused. Its scene listing, printed moments after the
+   second failure, has exactly one enabled `asio_input_capture` source (`ASIO Input Capture`, the one
+   the scene file maps to this device); `Nux` and `Jack` are both disabled. Before anything more is
+   concluded from any of them, what the log does and does not say:
 
    * **no line in any OBS log names this device.** None of the three failures carries a device name,
      and `Nice Azo` appears nowhere in the log — not in a `Starting (…)` line, not anywhere. The
@@ -438,7 +540,9 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
      then the build this change is in — and a mapped image keeps running from what it loaded,
      whatever the file says now. So "OBS was holding an old driver" can be neither confirmed nor
      ruled out for the 14:58 attempt; what follows from it is only that the retry has to be done by
-     a process started now.
+     a process started now. It has been: the 16:26 session above started after the file was last
+     written, so for that attempt the caveat does not apply, and it is the one the sentence above is
+     about.
 
    What is established about the failure itself, in that order:
 
@@ -499,11 +603,22 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
      `CreateFileMappingW` there returns error 5, while the *semaphore* of the same name is accepted,
      which is exactly the split that makes DebugView ask for an elevated prompt to capture globally.
 
-   So `trace` now registers global-first and says so, and on this machine it reports
-   `this session's namespace only` and catches nothing, which is consistent with everything above and
-   is not the same as a driver that says nothing. Whether an elevated `nice-azo-ctl trace` sees the
-   driver's line is a one-command question in a session where elevation is available, and until it is
-   answered the OBS argument rests on the DLL leg, not on this route.
+   So `trace` registers global-first and says which one it got. Both branches have now been sat in on
+   this machine. Un-elevated it reports `this session's namespace only` and catches nothing; elevated it
+   reports `the global namespace, which is every session's writers` — and caught nothing either, from a
+   same-session writer, from a fresh process whose first act was the write, and with the filter off.
+   Four shapes in all, tabulated under [How to see what a host asked for](#how-to-see-what-a-host-asked-for),
+   which also records the one way in which elevation was worse than useless: a medium-IL process was
+   refused `OpenSemaphoreW` on a High-IL monitor's `Global\DBWIN_REQUEST`, so an un-elevated writer
+   cannot take the token from an elevated monitor and concludes that no monitor exists.
+   `tests/debug.rs` continues to pass, which is what makes this a statement about `kernel32` on this
+   build rather than about the protocol: the leg writes the writer's half by hand and the line arrives.
+
+   Which is why every one of those sentences is now also appended to a file the user names, and read
+   back by `nice-azo-ctl log`. The OBS argument no longer rests on a route nobody can hear: the DLL leg
+   `what_a_host_asked_for_reaches_the_trace_file` points `NICE_AZO_TRACE` at a file, asks the built DLL
+   for the refused four-buffer shape and the accepted inputs-only one, and asserts both request lines
+   and the `cut 2 input channels` line came out of the DLL's own write.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to

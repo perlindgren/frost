@@ -47,7 +47,8 @@ rtrb = "0.4"
 # the whole tree. `com` for the class factory and `IUnknown`, `memory` for the
 # shared section, `security` for the DACL that lets a non-elevated host read a
 # section an elevated producer made, `threading` for the waitable timer that is
-# this device's clock, `diagnostics_debug` for the only trace route a driver has.
+# this device's clock, `diagnostics_debug` for the debug half of the trace route,
+# `SystemInformation` for the wall clock the file half stamps its lines with.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -57,6 +58,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

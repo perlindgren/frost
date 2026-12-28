@@ -1720,6 +1720,192 @@ fn a_host_naming_both_directions_is_asked_to_choose() {
     );
 }
 
+/// What a host asked for, read back out of a file the DLL wrote while it was refusing.
+///
+/// This leg exists because the route the request trace was written for did not work. The sentences
+/// below went out with `OutputDebugStringW` and, on the build this device was debugged on, reached no
+/// monitor in either namespace — see [`niceazo::win::debug`] for the four shapes that were tried. A
+/// driver that describes its own refusals into a void is a driver that cannot be debugged, so
+/// [`crate::win::trace`] also appends to a file the user names, and this is the leg that proves the
+/// file gets the lines from *the built DLL* rather than only from the library it was compiled from.
+///
+/// It is a host on purpose: the refused shape, then the accepted one, so a channel that recorded only
+/// successes would fail here.
+#[test]
+#[ignore = "needs `cargo build -p nice-azo` first, and a bus nobody else is feeding"]
+fn what_a_host_asked_for_reaches_the_trace_file() {
+    // Cargo's scratch directory for this package, not `temp_dir()`: see `tests/scratch.rs` for why a
+    // leg that writes to the generic temp directory changes colour with the directory it was built
+    // into. If the driver cannot write here, `log::line` drops the line silently and the read below
+    // says so — that silence is the channel's one concession, and this leg is what turns it into a
+    // failure rather than a mystery.
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("nice-azo-trace-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    unsafe {
+        // SAFETY: the environment is process-wide, and the ignored legs of this file run one at a
+        // time (`--test-threads=1`, which the legs that own the bus already require), so no other
+        // thread is reading the environment while it is changed. The DLL loaded below reads this same
+        // environment block from inside this process, which is the whole mechanism being tested.
+        std::env::set_var(niceazo::log::PATH_ENV, &path);
+    }
+
+    let host_callbacks = callbacks();
+    let (_library, object) = create();
+    let vtable = unsafe {
+        // SAFETY: live while `object` holds its reference.
+        &*object.vtable
+    };
+    unsafe {
+        // SAFETY: `this` is the object; the window handle is stored and never dereferenced.
+        (vtable.init)(object.this, 0x1234 as *mut c_void)
+    };
+
+    let mut asked = [
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::FALSE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::FALSE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+    ];
+    let refused = unsafe {
+        // SAFETY: four buffer infos with the count passed beside them, and callbacks that outlive the
+        // instance because no clock is started on a refused create.
+        (vtable.create_buffers)(
+            object.this,
+            asked.as_mut_ptr(),
+            4,
+            64,
+            std::ptr::addr_of!(host_callbacks).cast_mut(),
+        )
+    };
+    assert_eq!(
+        unsafe {
+            // SAFETY: `dispose_buffers` is allowed after a refused create, which is what JUCE does.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
+    );
+
+    let mut inputs = [
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+    ];
+    let accepted = unsafe {
+        // SAFETY: two buffer infos and the count with them; `stop` below joins the clock before the
+        // callbacks go away.
+        (vtable.create_buffers)(
+            object.this,
+            inputs.as_mut_ptr(),
+            2,
+            64,
+            std::ptr::addr_of!(host_callbacks).cast_mut(),
+        )
+    };
+    assert_eq!(
+        accepted,
+        ResultCode::OK,
+        "the second half of this leg needs a stream that was really cut"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` joins the clock thread before returning.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `dispose_buffers` takes nothing.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
+    );
+
+    let written = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{path:?} was not readable after two `createBuffers` calls with {env} set to it: {e}",
+            env = niceazo::log::PATH_ENV
+        )
+    });
+    println!("--- what the driver left in {}", path.display());
+    print!("{written}");
+
+    // The refusal, in the request's own words: this is the line that would have answered the OBS
+    // question in one screen had the debug route carried it.
+    assert!(
+        written.contains("Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1"),
+        "the refused shape has to be recorded as it arrived, before the decision that refused it"
+    );
+    // And the accepted one, so the file shows the difference between the two hosts rather than only
+    // the one that failed.
+    assert!(
+        written.contains("Nice Azo was asked for 2 buffers at 64 frames: in0, in1")
+            && written.contains("Nice Azo cut 2 input channels at 64 frames"),
+        "a trace that only records refusals cannot show what a working host asked for instead: \
+         {written}"
+    );
+    // Every line carries when and who, because the file is read beside a host's own log and two hosts
+    // may be writing to it. The stamp's exact shape is asserted here rather than in `tests/log.rs`
+    // because this is the Windows output: `YYYY-MM-DD HH:MM:SS.mmm`, which is the format an OBS log is
+    // written in and so the reason the stamp is a local date at all.
+    for line in written.lines() {
+        let stamp = line
+            .split_once("  pid ")
+            .unwrap_or_else(|| panic!("a driver line with no stamp and no pid: {line}"))
+            .0;
+        assert_eq!(
+            stamp.len(),
+            23,
+            "not a local timestamp to the millisecond: {line}"
+        );
+        let bytes = stamp.as_bytes();
+        assert!(
+            bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b' ' && bytes[19] == b'.',
+            "not `YYYY-MM-DD HH:MM:SS.mmm`, so it cannot be lined up with the host's log: {line}"
+        );
+        assert!(
+            line.contains(&format!("pid {:>6}", std::process::id())),
+            "this leg's own process should be named on every line: {line}"
+        );
+    }
+    assert_eq!(
+        refused,
+        ResultCode::NOT_PRESENT,
+        "not what this leg is about, but the file above is only interesting if the refusal happened"
+    );
+
+    let _ = std::fs::remove_file(&path);
+    unsafe {
+        // SAFETY: as above; the channel is closed again so a later leg cannot land lines in a file
+        // nobody is reading.
+        std::env::remove_var(niceazo::log::PATH_ENV);
+    }
+}
+
 /// A fixed ASIO char buffer, read back as text.
 fn text(bytes: &[u8]) -> String {
     let end = bytes
