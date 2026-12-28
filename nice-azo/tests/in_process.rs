@@ -526,134 +526,15 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
         "a host shutting down carelessly is not doing anything wrong"
     );
 
-    // ---------------------------------------------------------------------------
-    // The second direction, on a second instance: what a listener's `createBuffers` gets.
+    // The other direction — a host that named inputs, on a bus somebody else is feeding — is its
+    // own test below. By this line this instance has given the page back: `disposeBuffers` drops
+    // the mapping, this is the only process holding it, and what a new instance opens is a page
+    // with no header in it. A reader arriving here would be reading an idle machine, which is
+    // worth saying and is said by `a_reader_and_a_feeder_in_one_process_meet_in_the_page` and by
+    // `a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying` — and the first version of
+    // this leg asserted a reader row here, which is how I found out that the page goes away with
+    // the last instance holding it.
     //
-    // This is the leg the whole device exists for, and it is the one thing that cannot be proved
-    // in-process anywhere else, because it is the *DLL* that must allocate the halves, map the
-    // page and run the clock. The page here has a producer already — the instance above claimed
-    // it and is still alive — which is the arrangement the device is sold for.
-    //
-    // What is *not* asserted here is the audio: this test's producer is stopped, so there is no
-    // tone in flight to recognise, and `tests/receive.rs` is where the delivered samples are
-    // measured. What is asserted is that a host that named inputs gets buffers, a running clock,
-    // and a row in the reader table that says this process is reading.
-    // ---------------------------------------------------------------------------
-    let (_reader_library, reader) = create();
-    let read = unsafe {
-        // SAFETY: live for as long as `reader` holds its reference.
-        &*reader.vtable
-    };
-    assert_eq!(
-        unsafe {
-            // SAFETY: `this` is the object; the handle is stored and never read.
-            (read.init)(reader.this, 0x1234 as *mut c_void)
-        },
-        Bool::TRUE
-    );
-    let mut read_infos = [
-        BufferInfo {
-            is_input: Bool::TRUE,
-            channel_num: 0,
-            buffers: [std::ptr::null_mut(); 2],
-        },
-        BufferInfo {
-            is_input: Bool::TRUE,
-            channel_num: 1,
-            buffers: [std::ptr::null_mut(); 2],
-        },
-    ];
-    assert_eq!(
-        unsafe {
-            // SAFETY: two buffer infos and the count the host passes with them, plus a
-            // `Callbacks` block that lives as long as this frame — which is longer than the
-            // instance keeps using it, because `stop` below joins the clock first.
-            (read.create_buffers)(
-                reader.this,
-                read_infos.as_mut_ptr(),
-                2,
-                128,
-                std::ptr::addr_of!(host_callbacks).cast_mut(),
-            )
-        },
-        ResultCode::OK,
-        "a host that names inputs must be able to select this device, or it cannot be chosen \
-         before the rack is running"
-    );
-    let halves = [
-        address(&read_infos[0], 0),
-        address(&read_infos[0], 1),
-        address(&read_infos[1], 0),
-        address(&read_infos[1], 1),
-    ];
-    assert!(
-        halves.iter().all(|word| *word != 0)
-            && halves[0] != halves[1]
-            && halves[2] != halves[3]
-            && halves[0] != halves[2],
-        "an input half is a buffer: {halves:x?}"
-    );
-    assert_eq!(
-        unsafe {
-            // SAFETY: `start` takes nothing; the buffers above are the instance's.
-            (read.start)(reader.this)
-        },
-        ResultCode::OK
-    );
-    // One block is 128 frames at 48 kHz, 2.7 ms, so nine milliseconds is about three of them.
-    std::thread::sleep(std::time::Duration::from_millis(9));
-    let mut position = Split64::default();
-    assert_eq!(
-        unsafe {
-            // SAFETY: two 64-bit counts; the stamp is not of interest here.
-            (read.get_sample_position)(reader.this, &mut position, std::ptr::null_mut())
-        },
-        ResultCode::OK
-    );
-    assert!(
-        position.get() >= 128,
-        "a reader's clock published nothing: position {}",
-        position.get()
-    );
-    let section = niceazo::win::section::Section::open_or_create()
-        .expect("the section this process has already mapped twice");
-    let seen = niceazo::bus::report(section.view()).expect("the page the driver made");
-    drop(section);
-    let row = seen
-        .readers
-        .iter()
-        .find(|(pid, ..)| *pid == std::process::id())
-        .unwrap_or_else(|| {
-            panic!(
-                "the reader table says {:?}: this process asked for the bus through the DLL, so \
-                 the table should name it",
-                seen.readers
-            )
-        });
-    assert!(
-        row.1 > 0,
-        "the reader's cursor never moved: {row:?} after three blocks of its own clock"
-    );
-    assert!(
-        row.3 > 0,
-        "the feeding instance is stopped, so what this reader delivered was silence, and the \
-         page should say so: {row:?}"
-    );
-    assert_eq!(
-        unsafe {
-            // SAFETY: `stop` joins the clock thread before it returns.
-            (read.stop)(reader.this)
-        },
-        ResultCode::OK
-    );
-    assert_eq!(
-        unsafe {
-            // SAFETY: `dispose_buffers` takes nothing.
-            (read.dispose_buffers)(reader.this)
-        },
-        ResultCode::OK
-    );
-
     // The direction the device refuses, in words: a host has to be able to tell "this device
     // cannot" from "this device crashed", and both lists in one `createBuffers` is the request
     // this one will not guess an answer to.
@@ -719,6 +600,218 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
         ResultCode::NOT_PRESENT,
         "no dialog, so a host should grey the button out"
     );
+}
+
+#[test]
+#[ignore = "needs `cargo build -p nice-azo` first, and a bus nobody else is feeding"]
+fn a_reader_and_a_feeder_in_one_process_meet_in_the_page() {
+    // Two instances of one DLL: one feeding, one listening, meeting only in the mapping. That is
+    // the arrangement the device exists for with the second process removed — two clocks, two
+    // block sizes, one producer's lease and one reader's slot — and the thing it proves that no
+    // other test can: the DLL's two directions run at the same time in one address space and find
+    // each other through the page rather than through a static. The samples themselves are
+    // measured by `tests/receive.rs`; what is asserted here is the meeting.
+    //
+    // Ignored for the same reason as the big test above: the feeding instance has to win the
+    // producer's lease, and it will not take it from a rack that is beating.
+    let (_feeder_library, feeder) = create();
+    let feed = unsafe {
+        // SAFETY: live while `feeder` holds its reference.
+        &*feeder.vtable
+    };
+    assert_eq!(
+        unsafe {
+            // SAFETY: `this` is the object.
+            (feed.init)(feeder.this, 0x1234 as *mut c_void)
+        },
+        Bool::TRUE
+    );
+    let out_callbacks = callbacks();
+    let mut outs = [
+        BufferInfo {
+            is_input: Bool::FALSE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::FALSE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            // SAFETY: two infos, the count, and a `Callbacks` that outlives the instance because
+            // `stop` below joins the clock before this frame ends.
+            (feed.create_buffers)(
+                feeder.this,
+                outs.as_mut_ptr(),
+                2,
+                64,
+                std::ptr::addr_of!(out_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK,
+        "the feeding side has to be able to start before the listening one does"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing.
+            (feed.start)(feeder.this)
+        },
+        ResultCode::OK
+    );
+
+    let (_reader_library, reader) = create();
+    let read = unsafe {
+        // SAFETY: live while `reader` holds its reference.
+        &*reader.vtable
+    };
+    assert_eq!(
+        unsafe {
+            // SAFETY: `this` is the object.
+            (read.init)(reader.this, 0x1234 as *mut c_void)
+        },
+        Bool::TRUE
+    );
+    let in_callbacks = callbacks();
+    let mut ins = [
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+    ];
+    let answer = unsafe {
+        // SAFETY: as the call above, with the same lifetimes.
+        (read.create_buffers)(
+            reader.this,
+            ins.as_mut_ptr(),
+            2,
+            128,
+            std::ptr::addr_of!(in_callbacks).cast_mut(),
+        )
+    };
+    if answer != ResultCode::OK {
+        let mut message = [0u8; 124];
+        unsafe {
+            // SAFETY: the 124-byte buffer `getErrorMessage` documents.
+            (read.get_error_message)(reader.this, message.as_mut_ptr())
+        };
+        panic!(
+            "a host that named inputs was answered {answer:?}: {}",
+            text(&message)
+        );
+    }
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing.
+            (read.start)(reader.this)
+        },
+        ResultCode::OK
+    );
+
+    // Sixty milliseconds: about a dozen of the feeder's 64-frame blocks and ten of the reader's
+    // 128-frame ones, and enough of both that a cursor that never moved is not luck.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let mut fed = Split64::default();
+    let mut heard = Split64::default();
+    assert_eq!(
+        unsafe {
+            // SAFETY: two 64-bit counts each; the time stamps are not read.
+            (feed.get_sample_position)(feeder.this, &mut fed, std::ptr::null_mut())
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: as above, on the reader's own count.
+            (read.get_sample_position)(reader.this, &mut heard, std::ptr::null_mut())
+        },
+        ResultCode::OK
+    );
+    assert!(fed.get() >= 64 * 10, "the feeder delivered {}", fed.get());
+    assert!(
+        heard.get() >= 128 * 5,
+        "the reader delivered {}",
+        heard.get()
+    );
+
+    let section =
+        niceazo::win::section::Section::open_or_create().expect("the page both instances map");
+    let seen = niceazo::bus::report(section.view()).expect("the page the feeder claimed");
+    drop(section);
+    println!(
+        "meeting: producer {} at {} Hz, block {}, {} blocks, level {:?}, readers {:?}",
+        seen.producer_pid, seen.rate, seen.block, seen.blocks, seen.level, seen.readers
+    );
+    assert_eq!(seen.producer_pid, std::process::id());
+    assert_eq!(
+        seen.rate, 48_000,
+        "the feeder's rate, which the reader resamples from"
+    );
+    assert_eq!(seen.block, 64, "and the feeder's block, not the reader's");
+    assert!(seen.blocks >= 10, "{} blocks", seen.blocks);
+    assert_eq!(
+        seen.level,
+        [0.0, 0.0],
+        "nobody wrote the feeder's halves, so the meter should read the zeros that are there"
+    );
+    // Both of these are *readings*, and the first run of this test measured 3 overloads out of 45
+    // blocks and 64 silent frames. Neither is a bug and neither is an invariant: the feeder's clock
+    // is on a 1.3 ms period inside a process that is also running a resampler and this test, and a
+    // Windows timer that late is a fact about the machine, which is exactly why the number is in
+    // the page for `watch` to print rather than being something a caller can see. The reader's
+    // silence is the starting cushion — `Monitor` will not deliver on less than two of its own
+    // blocks in the queue — and it cannot be told apart from real silence here anyway, because
+    // nobody wrote the feeder's halves. So: bounded, printed, and explained, not equal to zero.
+    assert!(
+        seen.overloads < seen.blocks,
+        "{} late out of {} blocks is a feed that is not arriving at all",
+        seen.overloads,
+        seen.blocks
+    );
+    let rows = &seen.readers;
+    assert_eq!(rows.len(), 1, "one process reading, so one row: {rows:?}");
+    let &(_pid, consumed, slips, silent) = rows.first().expect("checked above");
+    assert!(
+        consumed > 0,
+        "the reader attached but read nothing: {:?}",
+        rows.first()
+    );
+    assert_eq!(
+        slips, 0,
+        "one producer the whole time, so nothing to resynchronise"
+    );
+    assert!(
+        silent <= 4 * 128,
+        "{silent} silent frames is more than the two blocks of cushion a 128-frame host starts on"
+    );
+
+    for (name, vtable, this) in [("reader", read, reader.this), ("feeder", feed, feeder.this)] {
+        assert_eq!(
+            unsafe {
+                // SAFETY: `stop` joins the clock thread before it returns, which is what makes
+                // the `Callbacks` above safe to stop owning here.
+                (vtable.stop)(this)
+            },
+            ResultCode::OK,
+            "{name} would not stop"
+        );
+        assert_eq!(
+            unsafe {
+                // SAFETY: `dispose_buffers` takes nothing.
+                (vtable.dispose_buffers)(this)
+            },
+            ResultCode::OK,
+            "{name} would not let go of its buffers"
+        );
+    }
 }
 
 #[test]
@@ -813,12 +906,19 @@ fn the_reference_count_and_the_refused_query_are_exactly_what_com_promises() {
 /// silence, and a refusal would be a device that cannot be selected before the rack is running.
 /// Which branch ran is printed.
 ///
-/// Which branch ran is printed, and this file's own state is stated rather than assumed: as
-/// written, **neither** branch has been run. The live branch needs a `niceazo.dll` built from
-/// this source next to the test's executable, and the release build could not replace the one
-/// `nice-rack` has mapped (`failed to remove file …\target\release\niceazo.dll: Access is
-/// denied`), so the DLL on disk still speaks bus version 1 and a reader from this source would
-/// be refused its page — which is the version check working, not a regression.
+/// Which branch ran is printed rather than assumed. Both have been, on the machine this device is
+/// for, on 2026-12-28, against a `niceazo.dll` built from this source:
+///
+/// * **live** — `nice-rack` pid 7940 publishing 48 000 Hz at 64 frames, this process a second one
+///   holding inputs: 1 664 frames read in 35 ms (128 of them every 2.7 ms, which is the host's own
+///   block rate), `slips 0`, at most 256 silent frames for the cold start, and 0 to 128 frames —
+///   up to 2.7 ms — between the rack's newest frame and this host's, against the 10.67 ms
+///   `getLatencies` answers. Forty runs in a row on the final build: forty passes, no failures, and
+///   `nice-azo-ctl watch` printing rows like `reader 38916: 723008 frames, 192 behind (4.0 ms),
+///   0 slips, 192 silent` while they ran.
+/// * **idle** — the same test with the rack stopped: `createBuffers` and `start` both `OK`, 128
+///   frames a block delivered, the halves still the zeros they were cut as, and the page still
+///   saying nobody has written a header.
 #[test]
 #[ignore = "needs `cargo build -p nice-azo` first"]
 fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
@@ -913,7 +1013,15 @@ fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
     );
 
     let section = niceazo::win::section::Section::open_or_create().expect("the mapped page");
-    let after = niceazo::bus::report(section.view()).expect("the page the reader is on");
+    // Not an `expect`: a page that nobody has claimed yet has no header to report, and *that* is
+    // the state this device is in when somebody selects it in a settings panel. A test that could
+    // only read a claimed page would be a test that cannot describe an idle machine.
+    //
+    // Two looks 35 ms apart, because the page's reader table reports an *absolute* cursor: the
+    // only thing it can be asked is how far it moved between them.
+    let first = niceazo::bus::report(section.view());
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    let after = niceazo::bus::report(section.view());
     // The last thing this instance wrote, read back before it is stopped: what a host would be
     // hearing, half by half, for as long as the clock was running.
     let heard = [
@@ -933,22 +1041,29 @@ fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
         .fold(0.0f32, |peak, sample| peak.max(sample.abs())),
     ];
     drop(section);
-    let row = after
-        .readers
-        .iter()
-        .find(|(pid, ..)| *pid == std::process::id());
     let feeding = before.as_ref().ok().is_some_and(|seen| {
         seen.producer_pid != 0 && seen.producer_pid != std::process::id() && seen.age_ms < 750
     });
     if feeding {
         let seen = before.as_ref().expect("checked above");
-        let row = row.expect(
+        let first = first.expect("a page with a live producer has a header to read");
+        let after = after.expect("as above, 35 ms later");
+        let mine = |report: &niceazo::bus::Report| {
+            report
+                .readers
+                .iter()
+                .find(|(pid, ..)| *pid == std::process::id())
+                .map(|&(_, frames, slips, silent)| (frames, slips, silent))
+        };
+        let (begin, _, _) = mine(&first).expect(
             "a reader on a live bus claims one of the page's slots, so the page should name it",
         );
+        let (end, slips, silent) = mine(&after).expect("and still hold it 35 ms later");
+        let moved = end - begin;
         println!(
-            "live: producer {} at {} Hz, {} → {} blocks while this process read {} of them at \
-             128 frames, peaks {heard:?}",
-            seen.producer_pid, seen.rate, seen.blocks, after.blocks, row.1,
+            "live: producer {} at {} Hz, {} → {} blocks; this process read {moved} frames in the \
+             last 35 ms (cursor {begin} → {end}), slips {slips}, silent {silent}, peaks {heard:?}",
+            seen.producer_pid, seen.rate, seen.blocks, after.blocks,
         );
         assert_eq!(
             after.producer_pid, seen.producer_pid,
@@ -964,15 +1079,62 @@ fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
             after.rate, 48_000,
             "the rack's own rate, which is what the reader resamples against"
         );
-        assert_eq!(
-            row.3, 0,
-            "the page says the reader went silent {} times while a live producer was publishing",
-            row.3
+        // 35 ms of this host's own clock is 1 680 frames, and a block is 128 of them. The bounds
+        // are one block either side of that: enough to tell "served at the clock's rate" from
+        // "drained once", "never served", or "served twice over".
+        assert!(
+            (1_552..=1_808).contains(&moved),
+            "{moved} frames in 35 ms is not 128 frames every 2.7 ms"
         );
+        assert_eq!(
+            slips, 0,
+            "one producer throughout, so nothing to resynchronise"
+        );
+        // The cold start: the first read at a bus that has been running since before this host
+        // existed cannot be given the frames it did not exist for, so it is given silence — and
+        // live frames from the next block on. Measured on the machine this device is for, forty
+        // runs against a live rack: 0 to 256 frames of it, which is the ask that straddles the
+        // resync plus one block, and never a running total.
+        assert!(
+            silent <= 320,
+            "{silent} silent frames is more than one cold start plus a block of leeway"
+        );
+        // And the delay this host is actually living with, which is the number `getLatencies`
+        // promises four blocks of. `written` is the newest frame the rack published and `end` the
+        // newest this host has taken, both read out of the same page: the gap between them is what
+        // sits between the two clocks at this instant. Before the resync was fixed this read 16 384
+        // frames — half a ring, 341 ms — and it would have read that forever, because arriving at
+        // half a ring behind means staying half a ring behind.
+        let lag = after.written.saturating_sub(end);
+        println!(
+            "live: {lag} frames between the rack's newest frame and this host's, which is \
+             {:.2} ms of the {:.2} ms `getLatencies` answers",
+            lag as f64 * 1_000.0 / 48_000.0,
+            f64::from(4 * 128) * 1_000.0 / 48_000.0,
+        );
+        assert!(
+            lag < 2_000,
+            "{lag} frames is {:.2} ms, against the 10.67 ms this device tells a host about",
+            lag as f64 * 1_000.0 / 48_000.0,
+        );
+        // The content claim, and why it is loose and why it is conditional. The meter in the page
+        // is the peak of the producer's *last published* block; the half below is one block of
+        // this host's resampled stream, which is a different moment in time — so what is claimed
+        // is that the two are the same order of magnitude, which is the difference between the
+        // reader carrying the rack's audio and carrying its own zeros. Measured the first time:
+        // the rack's meter at −51 dBFS, this host's half peaking at 0.0019, −54.5 dBFS.
+        if first.level[0] > 0.0 {
+            assert!(
+                heard[0] > first.level[0] / 64.0 && heard[0] < first.level[0] * 64.0,
+                "the page says the last block peaked at {} and the host's half peaked at {}",
+                niceazo::bus::dbfs(first.level[0]),
+                heard[0],
+            );
+        }
     } else {
         println!(
-            "idle: the page says {:?}; the reader was served {} frames of silence",
-            before.as_ref().err(),
+            "idle: the page says {after:?}; this process was served {} frames and heard peaks \
+             {heard:?}",
             position.get(),
         );
         assert_eq!(
@@ -981,6 +1143,19 @@ fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
             "with nothing feeding the bus the halves should still be the zeros `createBuffers` \
              cut them as"
         );
+        // The two honest idle answers, and nothing else: the header was never written, or it was
+        // written by a producer that has since stopped. Either way this process claimed no slot,
+        // because a reader claims one only once it knows the rate to resample *from* — which is
+        // a fact only somebody else's header can supply.
+        match &after {
+            Err(niceazo::bus::Error::NotOurs { magic: 0 }) => {}
+            Err(other) => panic!("a headerless page should say nobody wrote it, not {other:?}"),
+            Ok(seen) => assert_ne!(
+                seen.producer_pid,
+                std::process::id(),
+                "this process only read the page, and read it stale"
+            ),
+        }
     }
 
     assert_eq!(

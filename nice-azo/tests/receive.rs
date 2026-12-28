@@ -516,7 +516,12 @@ fn two_hosts_on_two_clocks_read_one_bus_at_the_same_time() {
     // host asked last, and both hosts would still hear *a* tone.
     let _turn = turn();
     let mut page = Page::new();
-    play(&mut page, 64, 400);
+    // Two hundred blocks, and the number means something: 12 800 frames is inside the half ring a
+    // reader is allowed to reach back into. Publish more than that and the reader arriving
+    // afterwards is asking for audio the ring stopped keeping, which is the one thing the resync
+    // now refuses it — a reader gets the newest frames and silence for the rest, not a history
+    // lesson. `a_host_that_names_inputs...` publishes the same 12 800 for the same reason.
+    play(&mut page, 64, 200);
 
     let slow_buffers = cut(64, &[0, 1]);
     let fast_buffers = cut(256, &[0, 1]);

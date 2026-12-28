@@ -89,13 +89,19 @@ never waits: a dead observer costs itself a discontinuity, never the rack's audi
 lease on the producer's slot means a rack that was killed rather than closed cannot wedge the
 device, while a rack that is merely *paused* keeps it.
 
-Eight reader slots, each publishing its pid, its frames consumed, its slips and its silent frames.
-That table is what lets `nice-azo-ctl watch` say which of your applications stopped keeping up — it
-prints one row per live reader, and since milestone 2 it prints them: `tests/in_process.rs` reads
-its own row back out of the page after the DLL's clock has ticked, and `tests/receive.rs` asserts
-the cursor advances by the frames two different hosts' rates add up to. A slot is claimed by a
-*process*, so two instances in one host share a row. It is also the reason there is no control panel
-inside the DLL: a driver showing a dialog needs a message loop in an apartment it does not own
+Eight reader slots, each publishing its pid, its frames consumed, its slips, its silent frames and —
+as the gap to the producer's newest frame, in `watch` — the delay that reader is living with. That
+table is what lets `nice-azo-ctl watch` say which of your applications stopped keeping up; since
+milestone 2 it has real rows in it, and two bugs about those rows came out of reading them from a
+second process for the first time. A reader that arrives at a bus an hour old was being counted as
+one that fell half a ring behind, and moved to *half a ring behind*, which it then stayed for the
+rest of its life: 16 384 frames, 341 ms, against the 10.67 ms `getLatencies` answers. And a slot
+handed on from a dead holder kept its counters, so `watch` charged a new application for a stranger's
+silent frames — four runs of one cold block read 128, 192, 384 and 576. Both are `Reader::attach`'s,
+both are tested in `tests/bus.rs` now, and the live leg in `tests/in_process.rs` measures the
+difference: 0 to 128 frames of lag, `slips 0`. A slot is claimed by a *process*, so two instances in
+one host share a row. It is also the reason there is no control panel inside the DLL: a driver
+showing a dialog needs a message loop in an apartment it does not own
 (`win::object::control_panel`).
 
 ## The interface
@@ -287,10 +293,14 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
   rather than links, which is also what keeps a rename in `nice-common` from being a documentation
   failure here.
-* `cargo test -p nice-azo` — 48 passed, 3 ignored. No feature is needed for any of them.
-* `cargo build -p nice-azo` then `cargo test -p nice-azo --test in_process -- --ignored` — 3
-  passed, against the DLL that build produced. It finds the DLL by walking up from its own
-  executable, so it works whatever `--target-dir` says.
+* `cargo test -p nice-azo` — 50 passed, 5 ignored. No feature is needed for any of them.
+* `cargo build --release -p nice-azo --features ctl` then
+  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` — 5 passed,
+  against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
+  the DLL by walking up from its own executable, so it works whatever `--target-dir` says. Two of
+  them need the bus to themselves (they claim the producer's lease, and a lease is only taken from
+  a producer that stopped beating), so the order on a machine with a rack running is: these four,
+  then the rack, then the reader leg below.
 * `cargo check -p nice-azo --target wasm32-unknown-unknown` — clean. Nothing in the portable part
   of the crate reaches for a handle, a timer or the clock.
 * `cargo check --workspace --all-targets` — clean, with `RUSTFLAGS=-Ctarget-cpu=x86-64-v3`, which
@@ -320,7 +330,26 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   stream. 64 frames at 48 kHz is 1.3333 ms a block, `watch` waits 500 ms, so the delta between
   two lines is 375 blocks: seven consecutive deltas were `376, 375, 376, 375, 376, 375, 376`, a
   mean of 375.6 of which the 0.6 is the cost of printing. 2 629 blocks with no heartbeat age over
-  1 ms and no takeover suffix. `reader none`, correctly: nothing can read it yet.
+  1 ms and no takeover suffix. That run was on bus version 1, which had no meter and no shared
+  overload count, so `watch` could only print the arithmetic.
+ * The same leg after the rack was restarted on the version-2 driver, which is the first time any
+  of it was visible from outside the process that made it: `producer 34996 · 48000 Hz · 64 frames ·
+  … blocks · 0-1 ms ago · -55.9 dBFS / -55.9 dBFS`, with the meters moving with what the rack is
+  actually playing — it read −48.9 dBFS at one point and −55.9 at another, and digital silence as
+  `-inf` when the rack was quiet — and `203 overloads` on a producer that had been up 4.5 seconds.
+  Those overloads are this device's own clock arriving more than a third of a block late on ~6 % of
+  ticks: 1.3333 ms is a short period to hold on Windows alongside whatever else the machine is
+  doing, and the blocks all arrive. It is the first number to look at if a listener reports wobble,
+  and it is a number now rather than a guess.
+ * **The cross-process read**, which is milestone 2's proof and the reason the two reader-table
+  bugs above exist: `cargo test -p nice-azo --release --test in_process -- --ignored --nocapture
+  a_host_reading_the_inputs`, with the rack running. That process is not the rack, cannot see the
+  rack's memory, and named inputs on the registered DLL. Forty runs in a row on the final build,
+  forty passes: each read 1 664 frames in 35 ms — the host's own 128 frames every 2.7 ms — with
+  `slips 0`, at most 256 frames of cold-start silence, and 0 to 128 frames between the rack's newest
+  published frame and the frame that host had reached, against the 10.67 ms `getLatencies` answers
+  for that direction. `watch` saw them come and go:
+  `reader 38916: 723008 frames, 192 behind (4.0 ms), 0 slips, 192 silent`.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to

@@ -710,6 +710,11 @@ pub struct Reader<'a> {
     /// This reader's own cursor, mirrored into the slot for observers. The authority
     /// lives here because nothing else moves it.
     tail: u64,
+    /// True until the first read. A reader that has never read anything cannot have fallen
+    /// behind, and a bus that has been running for an hour is *ahead* of it by whatever it has
+    /// published — a difference [`Reader::read`] has to make, because the alternative is charging
+    /// every application that was opened after the rack for a slip it never caused.
+    cold: bool,
     epoch: u32,
     claimed: bool,
 }
@@ -737,6 +742,19 @@ impl<'a> Reader<'a> {
                     || now_ns().saturating_sub(s.last_seen.load(Ordering::Relaxed)) > stale
             })
             .ok_or(Error::ReadersFull)?;
+        let held = region.slots[slot].pid.load(Ordering::Acquire);
+        if held != pid {
+            // A slot keeps its counters across a claim only for the process that put them there.
+            // Otherwise a reader inherits a stranger's history: take a slot from a reader that
+            // crashed and `watch` reports its slips and its silent frames as this application's,
+            // forever — measured on one machine as 128, 192, 384 and 576 silent frames on four
+            // runs that had each read one cold block. `tail` matters most: a cursor 19 million
+            // frames old is a reader that is *ahead* of the producer, which `read` can only
+            // resolve by throwing the frames away.
+            region.slots[slot].tail.store(0, Ordering::Relaxed);
+            region.slots[slot].slips.store(0, Ordering::Relaxed);
+            region.slots[slot].silent.store(0, Ordering::Relaxed);
+        }
         region.slots[slot].pid.store(pid, Ordering::Release);
         region.slots[slot]
             .last_seen
@@ -749,6 +767,7 @@ impl<'a> Reader<'a> {
             ring: flat(&region.ring),
             slot: &region.slots[slot],
             tail: 0,
+            cold: true,
             epoch: region.header.epoch.load(Ordering::Acquire),
             claimed: true,
         })
@@ -783,10 +802,24 @@ impl<'a> Reader<'a> {
             self.slot.silent.fetch_add(frames as u64, Ordering::Relaxed);
             return Delivered::Silent;
         }
+        // A reader more than half a ring behind cannot be caught up frame by frame: the frames
+        // between its cursor and the writer's have been overwritten. So it is moved — and it is
+        // moved to `written`, not to `written - half` as it used to be. The old target left the
+        // reader *exactly* half a ring behind, and since both cursors advance at the same rate from
+        // there, that was not a recovery but a new steady state: 16 384 frames, 341 ms at 48 kHz,
+        // of delay a host was never told about, against the four blocks `getLatencies` answers. One
+        // stall and a reader is a third of a second late forever.
+        //
+        // And the move is only counted for a reader that has read before. A reader that has not is
+        // not behind anything: it arrived at a bus that had already been running, which is the
+        // ordinary state of an application opened after the rack. Measured against a live rack, the
+        // old code charged every reader that ever attached two slips simply for arriving, which is
+        // what made `watch`'s slip column useless as the "who stopped keeping up" signal it is
+        // there to be.
         let half = (CAPACITY / 2) as u64;
         let slipped = written < self.tail || written - self.tail > half;
         if slipped {
-            self.tail = written - half.min(written);
+            self.tail = written;
         }
         // Read no further than the writer has published, and never more than the ring
         // can hold between this cursor and that one.
@@ -805,8 +838,14 @@ impl<'a> Reader<'a> {
                 .silent
                 .fetch_add((frames - want) as u64, Ordering::Relaxed);
         }
-        if slipped {
+        // The counter and the answer are different questions. The caller has to know it lost
+        // frames, cold or not; the page's reader slot only ever answers "did this reader fall
+        // behind", and a reader arriving at a bus that was already running did not.
+        if slipped && !self.cold {
             self.slot.slips.fetch_add(1, Ordering::Relaxed);
+        }
+        self.cold = false;
+        if slipped {
             Delivered::Slipped
         } else if want < frames {
             Delivered::Silent

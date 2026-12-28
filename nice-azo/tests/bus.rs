@@ -271,3 +271,99 @@ fn a_reader_that_finds_nothing_says_silence_and_counts_it() {
     drop(reader);
     assert!(bus::report(page.view()).expect("report").readers.is_empty());
 }
+
+#[test]
+fn a_slot_claimed_from_somebody_else_starts_with_nobody_elses_history() {
+    // The reader table is the only thing `watch` has, and it is a table of *slots* that outlive the
+    // processes that filled them: one is handed over when a holder goes stale, which includes the
+    // holder having crashed. So the counters have to belong to the reader that earned them. This
+    // is the same class of mistake as a cursor left at a stranger's position, and it measured four
+    // runs of one reader reporting 128, 192, 384 and 576 silent frames for a single cold block.
+    let mut page = Page::new();
+    Writer::claim(page.bytes(), 51, 48_000, 64)
+        .expect("claim")
+        .relinquish();
+    {
+        let mut first = Reader::attach(page.view(), 52).expect("first reader");
+        let mut out = [0.0f32; 128];
+        assert_eq!(first.read(64, &mut out), Delivered::Silent);
+        assert_eq!(first.counters(), (0, 64), "and it earned those itself");
+    }
+    let second = Reader::attach(page.view(), 53).expect("a slot, not a history");
+    assert_eq!(
+        second.counters(),
+        (0, 0),
+        "the frames the previous holder was owed are not this one's to report"
+    );
+    let seen = bus::report(page.view()).expect("one reader in the table");
+    assert_eq!(
+        seen.readers.len(),
+        1,
+        "and the first one let go rather than leaving a row behind"
+    );
+    assert_eq!(
+        seen.readers[0].1, 0,
+        "a cursor is the same kind of inherited state, and a worse one: 19 million frames of \
+         somebody else's progress reads as this reader being ahead of the producer"
+    );
+}
+
+#[test]
+fn a_reader_that_arrives_at_a_long_running_bus_is_moved_and_not_blamed() {
+    // More than half a ring of history before anybody is listening: 25 600 frames, against the
+    // 16 384 a reader may reach back to. Two things are owed here and they are not the same thing.
+    // The caller is owed the truth: those frames are gone, this is a slip, and a feeder that
+    // delivered silence where audio was asked for has to be able to tell. The *page* is owed
+    // something else — this reader fell behind nothing, it arrived — and a reader table that says
+    // otherwise is what would make `watch`'s slip column stop meaning "who stopped keeping up".
+    //
+    // There is no "and then it reads the next live block" leg, because a reader borrows the page
+    // and a writer needs it exclusively: that is the same shape the driver has, which is why that
+    // leg is `tests/in_process.rs`'s, where the producer is another process and the shared thing
+    // is a mapping rather than a borrow.
+    let mut page = Page::new();
+    let published = {
+        let mut writer = Writer::claim(page.bytes(), 41, 48_000, 128).expect("an empty page");
+        let mut left = [0.0f32; 128];
+        let mut right = [0.0f32; 128];
+        let mut frames = 0;
+        for block in 0..200 {
+            for (n, sample) in left.iter_mut().enumerate() {
+                *sample = ((block * 128 + n) % 97) as f32 / 97.0;
+            }
+            right.copy_from_slice(&left);
+            frames += writer.publish_planar(&left, &right).frames;
+        }
+        frames
+    };
+    assert_eq!(published, 25_600);
+    assert!(
+        published > (CAPACITY / 2) as u64,
+        "this test is about arriving further behind than half a ring"
+    );
+
+    let mut reader = Reader::attach(page.view(), 42).expect("a slot on a busy bus");
+    let mut out = [7.0f32; 128];
+    assert_eq!(
+        reader.read(64, &mut out),
+        Delivered::Slipped,
+        "the caller is still told the frames were not there"
+    );
+    assert!(
+        out.iter().all(|sample| *sample == 0.0),
+        "and what it is given is silence, not somebody's history from a third of a second ago"
+    );
+    assert_eq!(
+        reader.counters(),
+        (0, 64),
+        "arriving late at a bus is not the same as falling behind it"
+    );
+    let seen = bus::report(page.view()).expect("the page whose reader table just moved");
+    assert_eq!(
+        seen.written, seen.readers[0].1,
+        "a catch-up that lands half a ring behind *stays* half a ring behind, because both \
+         cursors advance at the same rate from there: it has to land on the newest frame, and {} \
+         is not {}",
+        seen.readers[0].1, seen.written
+    );
+}

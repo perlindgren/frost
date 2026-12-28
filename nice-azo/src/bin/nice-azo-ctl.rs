@@ -140,8 +140,22 @@ fn show_bus() -> Result<(), Box<dyn std::error::Error>> {
                 println!("        {} overloads", report.overloads);
             }
             for (pid, tail, slips, silent) in &report.readers {
+                // The gap between this reader's cursor and the newest frame the producer published:
+                // the delay that application is living with *now*. Slips and silent frames are
+                // history — they say something happened at some point since the reader attached —
+                // and a reader that once caught up and then settled half a ring behind has a flat
+                // history and a third of a second to spare on every note. This is the number that
+                // answers "how late is my OBS", which is why it is on the line.
+                let lag = report.written.saturating_sub(*tail);
+                let late = if report.rate == 0 {
+                    String::new()
+                } else {
+                    // One decimal: this line is read by eye, and a delay that needs nine digits to
+                    // state is a delay nobody can act on.
+                    format!(" ({:.1} ms)", lag as f64 * 1_000.0 / f64::from(report.rate))
+                };
                 println!(
-                    "  reader {pid}: {} frames, {slips} slips, {silent} silent",
+                    "  reader {pid}: {} frames, {lag} behind{late}, {slips} slips, {silent} silent",
                     tail
                 );
             }
