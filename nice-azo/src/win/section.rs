@@ -13,10 +13,37 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+    VirtualQuery,
 };
 use windows::core::PCWSTR;
+
+/// How many bytes a view of a section actually covers, asked of the kernel rather than assumed.
+///
+/// `MapViewOfFile` with `NumberOfBytesToMap: 0` maps the whole object whatever its size, and
+/// `VirtualQuery` on the base of that view reports the region it occupies — page-rounded, which is
+/// why every comparison that uses this is `>=` and none is `==`.
+///
+/// The alternative is what this file used to do: ask for `SECTION_BYTES` and let the call fail when
+/// the object is smaller. A page that somebody made too small is a fact about the machine — an older
+/// build of this driver still loaded in a host, or a program that borrowed the name — and
+/// `MapViewOfFile` answered it with a null pointer and no reason at all. Zero, meaning the query
+/// itself failed, is reported as a zero-byte page so the caller's `>= SECTION_BYTES` test does the
+/// refusing in words.
+fn view_bytes(view: NonNull<u8>) -> usize {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let written = unsafe {
+        // SAFETY: `view` is the base of a live mapping the caller made, `info` is writable for the
+        // duration of the call, and a query writes nothing to the page it describes.
+        VirtualQuery(
+            Some(view.as_ptr().cast()),
+            std::ptr::addr_of_mut!(info),
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 { 0 } else { info.RegionSize }
+}
 
 /// The descriptor the section is created with.
 ///
@@ -91,11 +118,32 @@ impl Section {
         }
         let handle = handle?;
         let view = unsafe {
-            // SAFETY: mapping the whole object read-write from a live handle.
-            MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, SECTION_BYTES)
+            // SAFETY: mapping the whole object read-write from a live handle. The size is asked for
+            // below rather than assumed, because `CreateFileMappingW` above hands back the object
+            // that already has the name when there is one and ignores the size it was given.
+            MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, 0)
         };
         let view = NonNull::new(view.Value.cast())
             .ok_or_else(|| String::from("MapViewOfFile returned nothing"))?;
+        let mapped = view_bytes(view);
+        if mapped < SECTION_BYTES {
+            unsafe {
+                // SAFETY: the pair came from the call directly above, and no `Self` exists to drop
+                // it, so this is the one place both halves are put back by hand.
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view.as_ptr().cast(),
+                });
+                let _ = CloseHandle(handle);
+            }
+            // The host reading this is the rack, and the only thing it can do about it is close
+            // whatever made the page, so the sentence says that. `CreateFileMappingW` cannot fail
+            // here for a name that is taken: it opens the object it found.
+            return Err(format!(
+                "{SECTION_NAME} is only {mapped} bytes, which is not this bus's {SECTION_BYTES}: \
+                 some other process made it, probably an older driver than this one, and the page \
+                 lives only as long as the last handle to it"
+            ));
+        }
         Ok(Self { handle, view })
     }
 
@@ -152,6 +200,9 @@ impl Section {
 pub struct Peek {
     handle: HANDLE,
     view: NonNull<u8>,
+    /// What the kernel says this view covers. Kept because the whole point of the type is that the
+    /// page it is looking at is somebody else's to define.
+    mapped: usize,
 }
 
 impl Peek {
@@ -174,8 +225,11 @@ impl Peek {
             Err(e) => return Err(format!("could not open the section {SECTION_NAME}: {e}")),
         };
         let view = unsafe {
-            // SAFETY: a live handle, the whole object, read only.
-            MapViewOfFile(handle, FILE_MAP_READ, 0, 0, SECTION_BYTES)
+            // SAFETY: a live handle, the whole object whatever its size, read only. The size comes
+            // from `view_bytes` rather than from `SECTION_BYTES` because this function's whole
+            // subject is a page somebody else made, and a program that came to look at a page has
+            // no business failing to describe it because the page is a different size.
+            MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0)
         };
         let view = match NonNull::new(view.Value.cast()) {
             Some(view) => view,
@@ -188,18 +242,33 @@ impl Peek {
                 return Err(String::from("MapViewOfFile returned nothing"));
             }
         };
-        Ok(Some(Self { handle, view }))
+        Ok(Some(Self {
+            handle,
+            view,
+            mapped: view_bytes(view),
+        }))
+    }
+
+    /// The bytes this view covers, page-rounded: at least [`crate::bus::SECTION_BYTES`] for a page
+    /// this device made, and less for anything else that has the name.
+    pub fn mapped(&self) -> usize {
+        self.mapped
     }
 
     /// The mapped bytes, shared: enough for [`crate::bus::report`] and nothing more.
     ///
     /// # Safety of the callers
     ///
-    /// As [`Section::view`]: the region is `SECTION_BYTES` long and 64-byte aligned because a view
-    /// of a whole section begins on a page boundary.
+    /// As [`Section::view`], except that the length is what the kernel says the view is rather than
+    /// what this build wants: a page made short hands out its short prefix, and
+    /// [`crate::bus::report`] answers [`crate::bus::Error::TooSmall`] for it, which is the sentence
+    /// the caller wanted anyway.
     pub fn view(&self) -> &[u8] {
-        // SAFETY: as in `Section::view`, and the mapping is read-only on top of that.
-        unsafe { std::slice::from_raw_parts(self.view.as_ptr().cast(), SECTION_BYTES) }
+        // SAFETY: as in `Section::view`; the region is `self.mapped` long, which `view_bytes` asked
+        // about, and the prefix of it is all that is handed out.
+        unsafe {
+            std::slice::from_raw_parts(self.view.as_ptr().cast(), self.mapped.min(SECTION_BYTES))
+        }
     }
 }
 

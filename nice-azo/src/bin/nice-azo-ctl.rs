@@ -72,6 +72,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::sleep(std::time::Duration::from_millis(every));
             }
         }
+        "trace" => {
+            // The driver's one log route is `OutputDebugString`, and this is the reader for it: the
+            // sentences written there are the only account anywhere of what a host asked for and
+            // what the device answered, which is the difference between "OBS cannot open this
+            // device" and "OBS asked for 512 frames and the ladder stops at 256". It needs no
+            // elevation and no configuration, only that this is running in the same session as the
+            // host — and it reads the whole session, which is what `--grep` is for.
+            let (needle, limit) = match listening(&args) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    eprintln!(
+                        "{e}\n  usage: nice-azo-ctl trace [--grep <text>] [--all] [--for <seconds>]"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let listener = match niceazo::win::debug::Listener::open() {
+                Ok(listener) => listener,
+                Err(e) => {
+                    eprintln!("this session's debug route could not be read: {e}");
+                    std::process::exit(1);
+                }
+            };
+            match &needle {
+                Some(text) => println!("listening for lines containing `{text}` — Ctrl-C to stop"),
+                None => println!("listening for every line in this session — Ctrl-C to stop"),
+            }
+            let began = std::time::Instant::now();
+            loop {
+                if let Some(line) = listener.next(std::time::Duration::from_millis(500)) {
+                    if needle
+                        .as_ref()
+                        .is_some_and(|needle| !line.text.contains(needle.as_str()))
+                    {
+                        continue;
+                    }
+                    println!(
+                        "t+{:>6} ms  pid {:>6}  {}",
+                        began.elapsed().as_millis(),
+                        line.pid,
+                        line.text
+                    );
+                }
+                if limit.is_some_and(|secs| began.elapsed().as_secs() >= secs) {
+                    return Ok(());
+                }
+            }
+        }
         _ => {
             let registered = register::status()?;
             println!(
@@ -162,6 +210,54 @@ fn pace(args: &[String]) -> Result<(u64, Option<u64>), String> {
         ));
     }
     Ok((every, limit))
+}
+
+/// What `trace` was told to do: `(the text a line must contain, seconds to keep listening)`.
+///
+/// The rule is [`pace`]'s: a flag this command does not have is an error rather than a shrug. The
+/// default filter is the driver's own name because the route belongs to the whole session — every
+/// DLL that says anything with `OutputDebugString` lands here, which is fine for a person reading a
+/// trace and hopeless for a person waiting for one line about one device.
+#[cfg(windows)]
+fn listening(args: &[String]) -> Result<(Option<String>, Option<u64>), String> {
+    let mut needle = Some(niceazo::config::DRIVER_NAME.to_string());
+    let mut limit = None;
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let take = |what: &str| -> Result<String, String> {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("`{flag}` needs {what}"))
+        };
+        match flag {
+            "--for" => {
+                let raw = take("seconds")?;
+                limit = Some(raw.parse::<u64>().map_err(|_| {
+                    format!("`--for` takes a whole number of seconds, and `{raw}` is not")
+                })?);
+                index += 2;
+            }
+            "--grep" => {
+                needle = Some(take("the text a line must contain")?);
+                index += 2;
+            }
+            "--all" => {
+                needle = None;
+                index += 1;
+            }
+            _ if flag.starts_with("--") => {
+                return Err(format!("`{flag}` is not a flag `trace` has"));
+            }
+            _ => index += 1,
+        }
+    }
+    if limit == Some(0) {
+        return Err(String::from(
+            "`--for 0` seconds is a `trace` that traces nothing",
+        ));
+    }
+    Ok((needle, limit))
 }
 
 /// One reading of the shared page. The page is *looked at* and never made: opening it into

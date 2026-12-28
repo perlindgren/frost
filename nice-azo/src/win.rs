@@ -10,6 +10,7 @@
 )]
 
 pub mod clock;
+pub mod debug;
 pub mod object;
 pub mod register;
 pub mod section;

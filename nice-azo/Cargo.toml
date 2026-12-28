@@ -74,6 +74,10 @@ windows = { version = "0.62", features = [
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    # `tests/debug.rs` plays the part of `OutputDebugStringW` — a mapping to write into and an
+    # event to signal — because the alternative is to depend on kernel32 cooperating with a test.
+    "Win32_System_Memory",
+    "Win32_System_Threading",
 ] }
 
 # Windows-only by nature (ASIO on Windows is a COM DLL), so the leg that runs it is

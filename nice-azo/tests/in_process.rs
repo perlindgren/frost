@@ -602,6 +602,309 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
     );
 }
 
+/// The device's whole restart surface, in the order a host asks for it, with the page as the only
+/// witness.
+///
+/// Three restarts, because a host has three things it calls restart:
+///
+/// * `stop` then `start` — the transport's own pause and play. The lease is deliberately *not*
+///   given up at `stop` (`win::object::stop`), so the second `start` is a re-claim under this same
+///   pid: no epoch bump, no reader on the machine has to resynchronise, and the frame count the
+///   host is reading with `getSamplePosition` keeps running.
+/// * `disposeBuffers` then `createBuffers` then `start` — what moving a setting past Apply does.
+///   This one *is* a new generation: the halves are new, the counters are new, and the position
+///   starts at zero, which is what the host's own delay report is rebuilt from.
+/// * a **second object** opening the device after the first one handed it back — what reopening a
+///   stream does inside one process, because a host does not reuse a COM instance, it makes a new
+///   one. `nice-rack`'s Apply path is exactly this.
+///
+/// The leg exists because a driver can pass every one-block test in this file and still be wrong
+/// in a live rack: the first `start` claims the lease and the clock runs, and everything after the
+/// first `stop` is code nothing but this file has ever reached. It was written after a live rack
+/// showed `Audio running` in its title bar and an idle bus, which is the shape of a stream that
+/// came back from a restart without its publisher.
+#[test]
+#[ignore = "needs `cargo build -p nice-azo` first, and a bus nobody else is feeding"]
+fn a_host_that_stops_and_starts_the_stream_publishes_again() {
+    fn cut() -> [BufferInfo; 2] {
+        [
+            BufferInfo {
+                is_input: Bool::FALSE,
+                channel_num: 0,
+                buffers: [std::ptr::null_mut(); 2],
+            },
+            BufferInfo {
+                is_input: Bool::FALSE,
+                channel_num: 1,
+                buffers: [std::ptr::null_mut(); 2],
+            },
+        ]
+    }
+    /// The refusal, in the words the driver chose, so a failure below says what the device said
+    /// rather than only that it disagreed.
+    fn said(vtable: *const DriverVtbl, this: *mut c_void) -> String {
+        let mut bytes = [0u8; 124];
+        unsafe {
+            // SAFETY: the 124-byte buffer `getErrorMessage` documents, and `this` outlives the call.
+            ((&*vtable).get_error_message)(this, bytes.as_mut_ptr())
+        };
+        text(&bytes)
+    }
+    /// The page as a stranger sees it: blocks, frames, epoch, heartbeat age. The mapping is open
+    /// only for the length of this call on purpose — the section goes away with its last holder,
+    /// and a test that kept one open would hide the fact that `disposeBuffers` released it.
+    fn page() -> (u64, u64, u32, u64) {
+        let bus = niceazo::win::section::Section::open_or_create().expect("the device's section");
+        let seen = niceazo::bus::report(bus.view())
+            .expect("a header the driver wrote before it started its clock");
+        (seen.blocks, seen.written, seen.epoch, seen.age_ms)
+    }
+
+    let (_library, object) = create();
+    let vtable = unsafe {
+        // SAFETY: live for as long as `object` holds its reference.
+        &*object.vtable
+    };
+    unsafe {
+        // SAFETY: `this` is the object; the window handle is stored and never dereferenced.
+        (vtable.init)(object.this, 0x1234 as *mut c_void)
+    };
+    let host_callbacks = callbacks();
+    let mut infos = cut();
+    assert_eq!(
+        unsafe {
+            // SAFETY: the two buffer infos this host named, and its callbacks, live for as long
+            // as the buffers are.
+            (vtable.create_buffers)(
+                object.this,
+                infos.as_mut_ptr(),
+                2,
+                64,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK,
+        "{}",
+        said(object.vtable, object.this)
+    );
+    let position = || {
+        let mut frames = Split64::default();
+        assert_eq!(
+            unsafe {
+                // SAFETY: one 64-bit count in two words; the stamp is not of interest.
+                (vtable.get_sample_position)(object.this, &mut frames, std::ptr::null_mut())
+            },
+            ResultCode::OK
+        );
+        frames.get()
+    };
+
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing besides `this`.
+            (vtable.start)(object.this)
+        },
+        ResultCode::OK
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let (blocks, written, epoch, _) = page();
+    let first_position = position();
+    assert!(
+        blocks >= 10 && written >= 640 && epoch == 1,
+        "the stream the first `start` began: {blocks} blocks, {written} frames, epoch {epoch}"
+    );
+
+    // Pause, and stay paused long enough for the lease to lapse on its own — 900 ms against the
+    // 750 ms a reader will wait before it calls a producer gone. This is the state a restart has to
+    // come back from, and it is also the state in which another process would be entitled to take
+    // the bus, which is why the epoch has to be the *same* number afterwards: the same pid is
+    // continuing its own stream, not dispossessing somebody else's.
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` takes nothing, and joins the clock thread before it returns.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    let (paused, _, _, age) = page();
+    assert!(
+        age > 900,
+        "the page says the producer went quiet {age} ms ago, so this pause really did outlast \
+         the lease: {paused} blocks"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` on an instance that still owns its buffers.
+            (vtable.start)(object.this)
+        },
+        ResultCode::OK,
+        "a host that pressed play again was refused: {}",
+        said(object.vtable, object.this)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let (again, again_frames, epoch_after, age) = page();
+    assert!(
+        again > paused,
+        "the clock published {paused} blocks before the pause and {again} after it, so the \
+         restart restarted nothing"
+    );
+    assert!(again_frames > written, "{written} → {again_frames} frames");
+    assert_eq!(
+        epoch, epoch_after,
+        "the same process continuing its own stream must not look like a new producer, because \
+         an epoch bump is what makes every reader on the machine throw away a block"
+    );
+    assert!(
+        age < 50,
+        "the heartbeat is {age} ms old, so readers trust it again"
+    );
+    let resumed = position();
+    assert!(
+        resumed > first_position,
+        "the host's own frame count went {first_position} → {resumed} across the pause: a count \
+         that restarted would move every host's delay compensation backwards"
+    );
+
+    // The second restart: a new generation of buffers, which is what Apply does. The counters are
+    // meant to start over here — `disposeBuffers` says so — so this is the one place the position
+    // is expected to be zero, and zero *before* `start` is the assertion that says so.
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` takes nothing and joins the clock thread before it returns.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `disposeBuffers` takes nothing.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
+    );
+    let mut again_buffers = cut();
+    assert_eq!(
+        unsafe {
+            // SAFETY: a fresh pair of buffer infos and the same callbacks, which the host owns for
+            // the life of the buffers it just cut.
+            (vtable.create_buffers)(
+                object.this,
+                again_buffers.as_mut_ptr(),
+                2,
+                64,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK,
+        "a second `createBuffers` on the same object was refused: {}",
+        said(object.vtable, object.this)
+    );
+    assert_eq!(
+        position(),
+        0,
+        "a new generation of buffers starts at frame zero, which is what the host rebuilds its \
+         delay report from"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` after the buffers were cut again.
+            (vtable.start)(object.this)
+        },
+        ResultCode::OK,
+        "the device would not start on its own regenerated buffers: {}",
+        said(object.vtable, object.this)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let (rebuilt, _, epoch_rebuilt, _) = page();
+    assert!(
+        rebuilt >= 10,
+        "after a dispose/create restart the page holds {} blocks",
+        rebuilt
+    );
+    assert_eq!(epoch_rebuilt, 1, "one producer throughout this leg");
+
+    // The third restart, and the one an Apply really is: this object hands the device back and a
+    // new one opens it, in the same process, while the first object is still referenced — the
+    // shape `Side::open` makes and `Side::drop` unpicks. A lease left in the page by an instance
+    // that has stopped beating is the thing a new instance has to be able to take back from itself.
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` then `disposeBuffers`, the order a host closing a stream uses.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `disposeBuffers` takes nothing.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
+    );
+    let (_second_library, second) = create();
+    let next = unsafe {
+        // SAFETY: live while `second` holds its reference.
+        &*second.vtable
+    };
+    unsafe {
+        // SAFETY: `this` is the object.
+        (next.init)(second.this, 0x1234 as *mut c_void)
+    };
+    let mut fresh = cut();
+    assert_eq!(
+        unsafe {
+            // SAFETY: two buffer infos the new host named and its callbacks.
+            (next.create_buffers)(
+                second.this,
+                fresh.as_mut_ptr(),
+                2,
+                64,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK,
+        "a new instance could not open the device the previous one in this process had just \
+         handed back: {}",
+        said(second.vtable, second.this)
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing.
+            (next.start)(second.this)
+        },
+        ResultCode::OK,
+        "the second instance refused to start: {}",
+        said(second.vtable, second.this)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let (by_now, by_now_frames, epoch_now, age) = page();
+    assert!(
+        by_now >= 10 && by_now_frames >= 640,
+        "the second instance published {by_now} blocks / {by_now_frames} frames"
+    );
+    assert_eq!(
+        epoch_now, epoch_rebuilt,
+        "the same process reopening the device is not a takeover, so no reader is told to start \
+         again: epoch {epoch_rebuilt} → {epoch_now}"
+    );
+    assert!(age < 50, "and the heartbeat says so: {age} ms old");
+    assert_eq!(
+        unsafe {
+            // SAFETY: closing the stream this instance opened, in ASIO's order.
+            (next.stop)(second.this)
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: as above; this is what gives the page back.
+            (next.dispose_buffers)(second.this)
+        },
+        ResultCode::OK
+    );
+}
+
 #[test]
 #[ignore = "needs `cargo build -p nice-azo` first, and a bus nobody else is feeding"]
 fn a_reader_and_a_feeder_in_one_process_meet_in_the_page() {
@@ -1171,6 +1474,249 @@ fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
             (vtable.dispose_buffers)(object.this)
         },
         ResultCode::OK
+    );
+}
+
+/// The sequence the ASIO host inside OBS uses, transcribed, because OBS is the host this device
+/// was built for and OBS could not open it.
+///
+/// `obs-asio.dll` 3.2.1 is a JUCE host: `obs-asio.pdb`, sitting next to it in
+/// `C:\Program Files\obs-studio\obs-plugins\64bit`, names `juce::ASIOAudioIODevice::refreshBufferSizes`
+/// and `…::getDefaultBufferSize`, and the one sentence OBS logged about this device,
+/// `asio-input: Can't create i/o buffers`, is verbatim `juce_ASIO_windows.cpp:603` — the `else` of
+/// `if (err == ASE_OK)` around **two** `createBuffers` attempts. So the question this device has to
+/// answer is what JUCE passes to `createBuffers`, and its source answers that twice:
+///
+/// * `createDummyBuffers` (lines 1038-1074, read on 2026-12-28) names `jmin(2, totalNumInputChans)`
+///   inputs **and** `jmin(2, totalNumOutputChans)` outputs in one call, then starts and stops the
+///   buffers it may not have got and disposes them, ignoring every answer but the geometry;
+/// * `resetBuffers` (lines 891-924) names **every** channel the host asked for, inputs first and
+///   outputs after, and `open()` disposes once more and creates with that list (lines 486-503).
+///
+/// This device answers `getChannels` with two inputs *and* two outputs — it has to, since naming
+/// the outputs is how a host feeds the bus — so a JUCE host asks for both directions in one
+/// `createBuffers`. That is the one thing this device refuses deliberately: a host naming both
+/// directions is asking to hear its own output, and with the rack holding the lease it could not
+/// feed in any case.
+///
+/// The buffer size is not what went wrong with this host, and the transcription is the reason for
+/// saying so: `readBufferSizes` (lines 848-889) substitutes the driver's preferred size whenever
+/// the size it was handed is off the ladder, so whatever OBS's panel holds ends up as 64 frames.
+/// It is the obvious guess; it is wrong.
+///
+/// So this leg asks the question OBS asks and pins the answer — `ASE_NOT_PRESENT`, twice, with the
+/// sentence that names the choice — and then asks it in the shape that works, inputs only, so the
+/// distance between "OBS cannot use this device" and "OBS can" is two calls in one file.
+#[test]
+#[ignore = "needs `cargo build -p nice-azo` first"]
+fn a_host_naming_both_directions_is_asked_to_choose() {
+    let (_library, object) = create();
+    let vtable = unsafe {
+        // SAFETY: live while `object` holds its reference.
+        &*object.vtable
+    };
+    assert_eq!(
+        unsafe {
+            // SAFETY: `this` is the object; the handle is stored and never dereferenced.
+            (vtable.init)(object.this, 0x1234 as *mut c_void)
+        },
+        Bool::TRUE
+    );
+
+    let (mut inputs, mut outputs) = (0, 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: two words the driver writes.
+            (vtable.get_channels)(object.this, &mut inputs, &mut outputs)
+        },
+        ResultCode::OK
+    );
+    assert_eq!((inputs, outputs), (2, 2), "two to hear, two to feed");
+
+    // `refreshBufferSizes`, and so the size JUCE's `open()` will use: the preferred one, which is
+    // this device's own answer rather than a number OBS chose.
+    let (mut min, mut max, mut preferred, mut granularity) = (0, 0, 0, 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: four words the driver writes.
+            (vtable.get_buffer_size)(
+                object.this,
+                &mut min,
+                &mut max,
+                &mut preferred,
+                &mut granularity,
+            )
+        },
+        ResultCode::OK,
+        "a host that cannot read the ladder cannot open the device at all"
+    );
+    println!("juce reads the ladder: {min}..{max}, preferred {preferred}, step {granularity}");
+    assert!(
+        (min..=max).contains(&preferred),
+        "the preferred size has to be on the ladder it was read from"
+    );
+
+    let host_callbacks = callbacks();
+    // `createDummyBuffers`: two inputs then two outputs, the preferred size, and `start`/`stop`
+    // around it because a comment in JUCE says Cubase does it at this point.
+    let mut both = [
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::FALSE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::FALSE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+    ];
+    let probe = unsafe {
+        // SAFETY: four buffer infos and the count passed with them, and a `Callbacks` that outlives
+        // the instance because nothing here starts a clock.
+        (vtable.create_buffers)(
+            object.this,
+            both.as_mut_ptr(),
+            4,
+            preferred,
+            std::ptr::addr_of!(host_callbacks).cast_mut(),
+        )
+    };
+    let mut message = [0u8; 124];
+    unsafe {
+        // SAFETY: the 124-byte buffer `getErrorMessage` documents.
+        (vtable.get_error_message)(object.this, message.as_mut_ptr())
+    };
+    let said = text(&message);
+    println!("juce probe: 2 in and 2 out at {preferred} frames -> {probe:?}: {said}");
+    assert_eq!(
+        probe,
+        ResultCode::NOT_PRESENT,
+        "both directions in one call is the refusal this device makes on purpose, and it is what \
+         stands between OBS and this device"
+    );
+    assert!(
+        said.contains("one direction"),
+        "a refusal that does not name the choice to make is a dead end for the host: {said}"
+    );
+
+    // JUCE calls `start` on the buffers it did not get, and throws the answer away. The device
+    // says so as well; what `stop` answers to a host that never ran is JUCE's business alone, so
+    // it is printed rather than pinned.
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing.
+            (vtable.start)(object.this)
+        },
+        ResultCode::NOT_PRESENT,
+        "the probe never got buffers, so there is nothing to start"
+    );
+    println!("juce probe: stop -> {:?}", unsafe {
+        // SAFETY: `stop` takes nothing.
+        (vtable.stop)(object.this)
+    });
+    assert_eq!(
+        unsafe {
+            // SAFETY: `dispose_buffers` takes nothing, and is allowed here although the create
+            // above was refused — JUCE disposes on the way out of the probe either way.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
+    );
+
+    // `open()`'s own two attempts: the size the host asked for, then the preferred one. Both fail
+    // the same way, and the second failure is where OBS's sentence comes from.
+    for frames in [128, preferred] {
+        let attempt = unsafe {
+            // SAFETY: as in the probe above.
+            (vtable.create_buffers)(
+                object.this,
+                both.as_mut_ptr(),
+                4,
+                frames,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        };
+        println!("juce open: 2 in and 2 out at {frames} frames -> {attempt:?}");
+        assert_eq!(
+            attempt,
+            ResultCode::NOT_PRESENT,
+            "the retry is the same call with a size this device already accepts, so it cannot \
+             reach anything JUCE would use"
+        );
+        assert_eq!(
+            unsafe {
+                // SAFETY: `dispose_buffers` takes nothing.
+                (vtable.dispose_buffers)(object.this)
+            },
+            ResultCode::OK
+        );
+    }
+
+    // The same host, naming the channels it will actually read. This is the shape a ReaRoute or a
+    // NiceRack source in OBS arrives as and the shape this device is built for: a reader, which
+    // claims no lease and so opens beside the rack rather than instead of it.
+    let mut only_inputs = [
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 0,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+        BufferInfo {
+            is_input: Bool::TRUE,
+            channel_num: 1,
+            buffers: [std::ptr::null_mut(); 2],
+        },
+    ];
+    assert_eq!(
+        unsafe {
+            // SAFETY: two buffer infos and the count passed with them; the `Callbacks` outlives the
+            // instance because `stop` below joins the clock before this frame ends.
+            (vtable.create_buffers)(
+                object.this,
+                only_inputs.as_mut_ptr(),
+                2,
+                preferred,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK,
+        "inputs only is the same device, the same size, and no refusal"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing; the halves above belong to the instance.
+            (vtable.start)(object.this)
+        },
+        ResultCode::OK
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` joins the clock thread before it returns.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `dispose_buffers` takes nothing.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
+    );
+    println!(
+        "juce shape that opens: 2 input channels at {preferred} frames, start and stop both OK"
     );
 }
 

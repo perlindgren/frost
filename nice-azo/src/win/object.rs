@@ -673,6 +673,38 @@ unsafe extern "system" fn create_buffers(
     buffer_size: c_long,
     callbacks: *mut Callbacks,
 ) -> ResultCode {
+    let frames = buffer_size.max(0) as u32;
+    // The request as it arrived, before anything in here decides. This is the only place a driver
+    // of this shape ever sees the whole of a host's demand — the host's own log line ends at
+    // something like "can't create i/o buffers", and `getErrorMessage` is one 124-byte sentence —
+    // so the directions and the size go out on the trace on the way in, not only on the way out.
+    if infos.is_null() || channels <= 0 {
+        crate::win::trace(&format!(
+            "{DRIVER_NAME} was asked for {channels} buffers at {frames} frames and there is no \
+             request to read out of that"
+        ));
+    } else {
+        let asked: Vec<String> = (0..channels as usize)
+            // SAFETY: `channels` is the count the host passed with this array, and the array is
+            // not null. Reading the two words this needs is what the call below does anyway.
+            .map(|index| unsafe {
+                let info = *infos.add(index);
+                format!(
+                    "{}{}",
+                    if info.is_input == Bool::TRUE {
+                        "in"
+                    } else {
+                        "out"
+                    },
+                    info.channel_num
+                )
+            })
+            .collect();
+        crate::win::trace(&format!(
+            "{DRIVER_NAME} was asked for {channels} buffers at {frames} frames: {}",
+            asked.join(", ")
+        ));
+    }
     if infos.is_null() || callbacks.is_null() || channels <= 0 {
         return ResultCode::INVALID_PARAMETER;
     }
@@ -699,7 +731,27 @@ unsafe extern "system" fn create_buffers(
             .collect();
         let role = match state.instance.plan(&inputs, &outputs, frames) {
             Ok(role) => role,
-            Err(code) => return code,
+            Err(code) => {
+                // `plan` puts a sentence in `last_error` for the one refusal it can name — a second
+                // `createBuffers` on an instance that still has buffers — and answers a bare code
+                // for the three that are nothing but numbers: no channel named, a channel that does
+                // not exist here, a size off the ladder. A bare code is not something a person can
+                // act on, and it is the whole of what `getErrorMessage` would otherwise hand back,
+                // so the limits go in as words for that family. `INVALID_MODE` is the named one and
+                // keeps its own sentence.
+                if code == ResultCode::INVALID_PARAMETER {
+                    return state.instance.refuse(
+                        format!(
+                            "{DRIVER_NAME} takes one direction per instance, channels 0 and 1, {} \
+                             to {} frames, one pair at a time",
+                            crate::config::MIN_FRAMES,
+                            crate::config::MAX_FRAMES
+                        ),
+                        code,
+                    );
+                }
+                return code;
+            }
         };
         if role == Role::Both {
             // Refused rather than guessed at, because the only meaning `Both` can have here is
