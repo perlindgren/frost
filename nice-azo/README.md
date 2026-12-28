@@ -35,11 +35,12 @@ running its own driver with `Nice Azo` as its second output, and a second proces
 published blocks out of the shared page at the rate they were promised. `createBuffers` cuts the
 half-buffers, the clock calls `bufferSwitch` on the instance's own thread, and what the host wrote
 is published on the bus, with a per-block peak per channel stamped beside it so a second process can
-tell silence from a guitar solo. The **reading side does not**: a host that names inputs is refused
-in words, which is a better failure than a device that opens and stays silent. What has not been
-established, and is easy to over-read from the sentence before this one, is that anyone has
-listened: no host has read the bus back, so the level says audio of that size arrived, and nothing
-yet says those samples are the ones the rack played.
+tell silence from a guitar solo. The **reading side is built and measured, and has not yet been
+believed by a third party**: a host that names inputs is served from the page — `tests/receive.rs`
+and the DLL legs show a host at its own block size and rate hearing the tone that was published,
+pitch and level and all — but no program that was not written here has opened the device and heard
+something it wanted. That last sentence is the one milestone 2 is waiting on, and `nice-azo-ctl
+trace` is what will show why it does not work when it does not.
 
 ```mermaid
 flowchart LR
@@ -157,8 +158,9 @@ the whole line rather than checking the text merely mentions the name.
 
 ## What is built, and what is not
 
-Written, and covered by `cargo test -p nice-azo` (40 tests, and 6 more behind `--ignored`: three
-against the built DLL, three that need the device registered):
+Written, and covered by `cargo test -p nice-azo` (51 tests, and 8 more behind `--ignored`: seven
+against the built DLL, and one more — `tests/self_probe.rs`, behind `--features self-probe` —
+that needs the device registered):
 
 * `sys` — the declaration. `tests/abi.rs` on the layouts, `tests/in_process.rs` on the calls.
 * `driver` — the state machine: the ladder, the rates, the latencies, the roles, the `plan`
@@ -181,6 +183,11 @@ against the built DLL, three that need the device registered):
   running.
 * `win::clock` — `tests/clock.rs`: that a 2 ms period really fires about 100 times in 200 ms, and
   that dropping a clock ends the callbacks and waits for the one in flight.
+* `win::debug` — the reader for the one log route a driver has, so that "the host could not open
+  this device" can be answered with what the driver actually said. `tests/debug.rs` plays the
+  writer's half by hand: a pid and a UTF-16 line in `DBWIN_BUFFER2`, an ANSI line in `DBWIN_BUFFER`,
+  and the demand that each arrives once, with the pid that wrote it. What it cannot test is
+  `kernel32`'s half of the protocol, which is said where it was tried.
 * `win::register` — `tests/register.rs` on the text `install --print` hands a user to paste into
   an elevated prompt, including the exact `Description` line, and inline tests on the path that
   goes into `InprocServer32`: absolute, because a host's working directory is nobody's guess, and
@@ -293,14 +300,18 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
   rather than links, which is also what keeps a rename in `nice-common` from being a documentation
   failure here.
-* `cargo test -p nice-azo` — 50 passed, 5 ignored. No feature is needed for any of them.
+* `cargo test -p nice-azo` — 51 passed, 7 ignored. No feature is needed for any of them.
 * `cargo build --release -p nice-azo --features ctl` then
-  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` — 5 passed,
+  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` — 7 passed,
   against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
   the DLL by walking up from its own executable, so it works whatever `--target-dir` says. Two of
-  them need the bus to themselves (they claim the producer's lease, and a lease is only taken from
-  a producer that stopped beating), so the order on a machine with a rack running is: these four,
-  then the rack, then the reader leg below.
+  them need the bus to themselves (they claim the producer's lease, and a lease is only taken from a
+  producer that stopped beating), so the order on a machine with a rack running is: these, then the
+  rack, then the reader leg. The seventh,
+  `a_host_naming_both_directions_is_asked_to_choose`, is the one written for the OBS failure below.
+* `nice-azo-ctl trace` — the flag handling was run (`--every 1s` refused, `exit=2`, with the usage
+  line; `--for 2 --all` listened for two seconds and returned on its own). **Not run: a trace with a
+  line in it.** See the OBS entry, two bullets down.
 * `cargo check -p nice-azo --target wasm32-unknown-unknown` — clean. Nothing in the portable part
   of the crate reaches for a handle, a timer or the clock.
 * `cargo check --workspace --all-targets` — clean, with `RUSTFLAGS=-Ctarget-cpu=x86-64-v3`, which
@@ -377,9 +388,97 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
 
   Run against the live rack: `status` (the producer line, unchanged), `watch --every 1s --for 6s`
   (refused, `exit=2`, one sentence and the usage line), `watch --every 500 --for 2` (fifteen lines,
-  stopped by itself). **Not run: the other two sentences.** `none` needs a bus nobody is holding and
-  `open, no header` needs a holder that has published nothing, so both wait for the rack to be
-  down. Until somebody has seen them print, they are intent rather than behaviour.
+  stopped by itself). And with the rack down, in the hour after, every state the split was made for
+  printed in front of somebody:
+
+  ```text
+  bus     none: no process in this session has the device open. …
+  bus     open, no header: something holds the page and nothing has published a block. …
+  bus     the section is 65536 bytes, this bus needs 262784
+  bus     producer 7940 · 48000 Hz · 128 frames · 303331 blocks · 0 ms ago · -48.2 dBFS / -48.2 dBFS
+  ```
+
+  The third of those was a bug found by going looking for the second. A page of the wrong size is
+  ordinary on this machine — an older driver still loaded in a host is the case `bus.rs`'s version
+  check exists for — and `Peek::look` had been mapping `SECTION_BYTES` of it, which fails, so
+  `status` died with `Error: "MapViewOfFile returned nothing"` and `exit=1`. Both it and
+  `Section::open_or_create` now map the whole object, ask `VirtualQuery` how large the view is, and
+  say what they found: the tool prints a size mismatch as a state, and the driver's refusal names the
+  page and both sizes rather than a null pointer. The two states that need a held page were staged by
+  hand — `CreateFileMappingW` on `Local\NiceAzo.Bus.1`, first 65 536 bytes and then 262 784 of zeros,
+  with `status` run against each — and the rack's own gap is the one nobody has caught on the wing.
+
+ * **OBS could not open the device, and its log said nothing about why.** OBS 33.0.3 with
+   `obs-asio.dll` 3.2.1 has an *ASIO Input Capture* source set to `Nice Azo`, and the whole of its
+   report is `asio-input: Can't create i/o buffers` — three times today, at 11:59:35.070,
+   12:03:40.832 and 14:58:35.470, in the session that ran 11:59:10 to 14:58:50. Before anything is
+   concluded from that, what the log does and does not say:
+
+   * **no line in any OBS log names this device.** None of the three failures carries a device name,
+     and `Nice Azo` appears nowhere in the log — not in a `Starting (…)` line, not anywhere. The
+     only ASIO device OBS reports opening in these sessions is `NiceRack ASIO (x64)`, which it has
+     opened successfully in every session since 2026-11-18, and that is a *different driver*:
+     `HKLM\SOFTWARE\ASIO\NiceRack ASIO (x64)` → `{7A4E1C93-…}` →
+     `Documents\rust\frost\target\debug\niceroute.dll`, another workspace and another crate. The
+     device names in that log are the names the drivers report, since that CLSID key carries no
+     description either.
+   * the attribution is therefore circumstantial, and this is the evidence for it: the scene
+     collection OBS had loaded (`basic\scenes\Untitled.json`, saved at 14:58:35 and again at
+     14:58:50, both saves identical) maps the enabled source *ASIO Input Capture* to
+     `{"device_id": "Nice Azo", "route 0": 0, "route 1": 1}`; at startup that same source printed
+     `Starting (NiceRack ASIO (x64))`, so the switch to `Nice Azo` was made during the session;
+     `niceazo.dll` was mapped into the OBS process when its modules were listed, which it is not
+     unless something called into it; and the registration is complete, which `status` reads back —
+     `HKLM\SOFTWARE\ASIO\Nice Azo` with `CLSID` `{7A5C1E30-…}` and `Description` `Nice Azo`, whose
+     `InprocServer32` is `tmp\frost\target\release\niceazo.dll` with `ThreadingModel` `Apartment`.
+   * which bytes that process was running is not recoverable. It lived from 11:59 to 14:58 and the
+     file it loaded has been rewritten since — the artifact on disk carried 12:30:59, then 14:59:58,
+     then the build this change is in — and a mapped image keeps running from what it loaded,
+     whatever the file says now. So "OBS was holding an old driver" can be neither confirmed nor
+     ruled out for the 14:58 attempt; what follows from it is only that the retry has to be done by
+     a process started now.
+
+   What is established about the failure itself, in that order:
+
+   * the plugin is a JUCE host. Not a guess: `obs-asio.pdb`, next to the DLL in
+     `C:\Program Files\obs-studio\obs-plugins\64bit`, names `juce::ASIOAudioIODevice::refreshBufferSizes`
+     and friends; and the sentence above is verbatim `juce_ASIO_windows.cpp:603`, the `else` of
+     `if (err == ASE_OK)` after JUCE's *second* `createBuffers` attempt (line 494, then line 502
+     with the preferred size). One other sentence from that log, `No device is connected to the
+     PC.`, which OBS printed for ReaRoute, is *not* in that file as it stands today — grepped,
+     1677 lines — so it belongs to the plugin or to an older JUCE, which is worth knowing before
+     any of the line numbers above are read as the installed plugin's own. If the failing source is
+     the one naming this device, the fatal call is `createBuffers`.
+   * the buffer size is not it, which is the obvious guess and wrong: JUCE's `readBufferSizes`
+     (848-889) substitutes the driver's preferred size whenever the requested one is off the
+     ladder, and the ladder this device answers with is `32..256, preferred 64, step 1`.
+   * JUCE's own probe, `createDummyBuffers` (1038-1074), names `jmin(2, inputs)` inputs **and**
+     `jmin(2, outputs)` outputs in one call for every device, and this device answers `getChannels`
+     with two and two because naming the outputs is how a host feeds the bus. So the probe is
+     answered with this driver's deliberate both-directions refusal. `tests/in_process.rs`'s
+     `a_host_naming_both_directions_is_asked_to_choose` transcribes the sequence against the built
+     DLL and prints it: `-1000` for 2 in + 2 out at 64 frames, `-1000` again at 128 and at 64, and
+     `OK` / `OK` / `OK` for the same call naming the two inputs only.
+
+   **What is not established is the part that matters**: that OBS's own `createBuffers` names an
+   output channel. JUCE fills that list from the channels its caller asked for, and the plugin's
+   source for version 3 is not the source published in the repository that carries its name — the
+   published one is the older BASS version. Until somebody has seen the actual call, the honest
+   sentence is "a both-directions host is refused and OBS may well be one", not "that is why OBS
+   fails". `nice-azo-ctl trace` exists to end that argument, and `createBuffers` now writes what it
+   was asked for before it decides — `Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0,
+   out1` — with the ladder in words going into `getErrorMessage` for the refusals that had only a
+   code.
+
+   **Not run: that trace, in a session where it can be seen.** `win::debug::Listener` is the reader
+   for the route — it registers `DBWIN_BUFFER2`, `DBWIN_BUFFER`, `DBWIN_REQUEST` and `DBWIN_READY`
+   the way DebugView does — and `tests/debug.rs` writes both buffer shapes by hand and reads them
+   back, so the reader half is tested. What cannot be demonstrated from this build environment is
+   `kernel32`'s half: three separate attempts to catch an `OutputDebugStringW` line here (a
+   PowerShell writer, the same writer inside the process that registered the objects, and the driver
+   DLL loaded into a leg that certainly called `createBuffers`) produced no signal at all, while the
+   objects themselves were created and shared between processes. Reading the driver's trace needs a
+   normal session, which is where the OBS question will be settled.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to
