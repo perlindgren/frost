@@ -84,6 +84,19 @@ pub struct Walk {
     /// Process ids this walk looked at. It is not simply `EnumProcesses`'s list: the three APIs
     /// disagree on this machine's reach, and the union is the widest claim any of them supports.
     pub looked: usize,
+    /// Whether this process can see itself in the lists it is about to make claims about. The
+    /// simplest completeness test there is: every one of these APIs is documented to include the
+    /// caller, so a list without it is not the machine's list at all.
+    pub self_seen: bool,
+    /// The process that started this one, and whether the walk could see it.
+    ///
+    /// This is the completeness check that needs no enumeration to agree with anything: a panel
+    /// opened by a driver's `controlPanel` has a parent that *provably* has the driver mapped - it is
+    /// executing the driver right now - and if that pid is missing from the lists, then the lists are
+    /// not the machine's, however tidily they agree with each other. Which is the exact case the
+    /// three counts cannot catch: a filtered view can be filtered consistently.
+    pub parent: Option<u32>,
+    pub parent_seen: bool,
     /// Ids that were in the lists and deliberately not looked at: the idle process, which has no
     /// module list to read. Subtracting this from the machine's count is what makes an honest
     /// sentence about absence reachable at all - without it, a panel on a machine where nobody has
@@ -97,6 +110,11 @@ pub struct Walk {
 }
 
 impl Walk {
+    /// Whether the walk knows of a process that certainly exists and was in none of its lists.
+    fn blind_parent(&self) -> bool {
+        self.parent.is_some() && !self.parent_seen
+    }
+
     /// Every line the panel should print, including the lines about what it could not see.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -114,14 +132,19 @@ impl Walk {
                 self.module.as_str()
             };
             let blind = self.refused + self.other_bitness;
+            // A parent the lists never mentioned is a hole in them that no agreement between them
+            // can fill: that process exists - it started this one - and not one of the three said
+            // so. This is the case the counts cannot catch on their own, because a filtered view can
+            // be filtered consistently.
+            let hole = !self.self_seen || self.blind_parent();
             // What the lists mentioned that this walk never reached. The idle process counts as
             // accounted for rather than unseen: it is in every list, has no module list to read, and
             // a panel that held it against its own reach would never get to say anything at all.
             let unseen = self.counts.widest().saturating_sub(self.looked + self.idle);
             out.push(
-                if self.looked > 0 && blind == 0 && unseen == 0 && self.counts.agree() {
+                if self.looked > 0 && blind == 0 && unseen == 0 && self.counts.agree() && !hole {
                     format!("nothing on this machine has {name} mapped")
-                } else if blind == 0 && unseen > 0 {
+                } else if blind == 0 && unseen > 0 && !hole {
                     // The case the panel got wrong once: nothing was refused, because the machine never
                     // told this process those other processes exist.
                     format!(
@@ -159,6 +182,21 @@ impl Walk {
                  least one of them - treat an absence above as \"not seen\", never as \"not there\""
                     .to_string(),
             );
+        }
+        if !self.self_seen {
+            out.push(format!(
+                "this process (pid {}) is not in the lists below, and every one of those APIs is \
+                 documented to include the caller - so what follows describes a subset of this \
+                 machine chosen by something else",
+                std::process::id()
+            ));
+        }
+        if let Some(pid) = self.parent.filter(|_| !self.parent_seen) {
+            out.push(format!(
+                "the process that started this panel (pid {pid}) is in none of those lists, so they \
+                 are not the machine's list - this walk is being shown a filtered set, and an \
+                 absence in it means nothing"
+            ));
         }
         for note in &self.counts.notes {
             out.push(format!("enumeration: {note}"));
@@ -290,10 +328,15 @@ mod imp {
     pub fn walk(dll_name: &str) -> Walk {
         let want = dll_name.to_ascii_lowercase();
         let (counts, pids, idle) = survey();
+        let parent = parent_pid();
+        let me = std::process::id();
         let mut out = Walk {
             counts,
             looked: pids.len(),
             idle,
+            self_seen: pids.contains(&me),
+            parent,
+            parent_seen: parent.is_some_and(|ppid| pids.contains(&ppid)),
             module: dll_name.to_string(),
             ..Walk::default()
         };
@@ -471,6 +514,46 @@ mod imp {
         Ok(out)
     }
 
+    /// The process that started this one, taken from the `th32ParentProcessID` of this process's own
+    /// entry in a snapshot. `None` when this process is not in the snapshot at all - which is itself
+    /// the finding [`Walk::self_seen`] is there to report, not a detail to hide behind a fallback.
+    fn parent_pid() -> Option<u32> {
+        let me = std::process::id();
+        let snapshot = unsafe {
+            // SAFETY: a snapshot borrows nothing; the handle is closed before every return below.
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        }
+        .ok()?;
+        let fresh = || PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut entry = fresh();
+        let mut parent = None;
+        let mut more = unsafe {
+            // SAFETY: live snapshot, `dwSize` set, the rest zeroed.
+            Process32FirstW(snapshot, &mut entry)
+        }
+        .is_ok();
+        while more {
+            if entry.th32ProcessID == me {
+                parent = Some(entry.th32ParentProcessID);
+                break;
+            }
+            entry = fresh();
+            more = unsafe {
+                // SAFETY: the same live snapshot and a fresh struct with `dwSize` set.
+                Process32NextW(snapshot, &mut entry)
+            }
+            .is_ok();
+        }
+        unsafe {
+            // SAFETY: the handle came from the snapshot call in this function.
+            let _ = CloseHandle(snapshot);
+        }
+        parent
+    }
+
     /// One process: read its module list, look for the driver, and get its name while the handle
     /// that proved the match is still open.
     fn inspect(pid: u32, want: &str) -> Outcome {
@@ -569,6 +652,9 @@ mod tests {
             module: "niceazo.dll".to_string(),
             scanned: 300,
             looked: 300,
+            self_seen: true,
+            parent: Some(1),
+            parent_seen: true,
             counts: Counts {
                 enum_processes: 300,
                 toolhelp: 300,
@@ -577,6 +663,33 @@ mod tests {
             },
             ..Walk::default()
         }
+    }
+
+    /// The check that does not need the three APIs to disagree: a panel started by a driver's
+    /// `controlPanel` has a parent that is executing the driver at that instant, so a parent missing
+    /// from the lists is proof that the lists are not the machine's - even when all three agree,
+    /// which is exactly how a filtered view looks.
+    #[test]
+    fn a_list_that_omits_the_process_that_started_this_one_is_not_the_machines_list() {
+        let mut orphan = whole_machine();
+        orphan.parent = Some(46_264);
+        orphan.parent_seen = false;
+        let text = orphan.lines().join(" | ");
+        assert!(
+            !text.contains("nothing on this machine"),
+            "the parent is proof of a hole, whatever the counts say: {text}"
+        );
+        assert!(text.contains("46264"), "the hole should be named: {text}");
+
+        // And the same for the caller's own pid, which no complete list may leave out.
+        let mut invisible = whole_machine();
+        invisible.self_seen = false;
+        let text = invisible.lines().join(" | ");
+        assert!(
+            !text.contains("nothing on this machine"),
+            "a list without its own caller is not a list of the machine: {text}"
+        );
+        assert!(text.contains("documented to include the caller"), "{text}");
     }
 
     #[test]
@@ -607,18 +720,12 @@ mod tests {
     /// enough.
     #[test]
     fn a_walk_whose_own_lists_disagree_may_not_claim_absence_even_with_nothing_refused() {
-        let filtered = Walk {
-            module: "niceazo.dll".to_string(),
-            scanned: 52,
-            looked: 53,
-            counts: Counts {
-                enum_processes: 53,
-                toolhelp: 53,
-                system_information: 327,
-                notes: Vec::new(),
-            },
-            ..Walk::default()
-        };
+        let mut filtered = whole_machine();
+        filtered.counts.enum_processes = 53;
+        filtered.counts.toolhelp = 53;
+        filtered.counts.system_information = 327;
+        filtered.looked = 53;
+        filtered.scanned = 52;
         let text = filtered.lines().join(" | ");
         assert!(
             !text.contains("nothing on this machine"),

@@ -2114,6 +2114,113 @@ fn what_a_user_chooses_is_what_the_next_host_is_offered() {
     );
 }
 
+/// The one reading the panel has that no other leg can show: a producer on the bus, still on it,
+/// while something looks.
+///
+/// Every other leg that starts a stream finishes in milliseconds, which is long enough to assert a
+/// block count and far too short for a second process to catch it mid-flight - so the panel's
+/// "Right now" panel, the one that answers "is anything actually playing and how late is it", had
+/// only ever been seen drawing its empty state. This leg holds the device open and running for
+/// `NICE_AZO_HOLD_MS` (twelve seconds unless told otherwise) so that:
+///
+/// ```text
+/// start  this, from one terminal
+/// nice-azo-panel.exe --once     from another, while this one is still holding
+/// ```
+///
+/// prints a producer line naming this process id, at the rate and block size below, with a level that
+/// is a number rather than `-inf`. That is the pair of facts the panel exists to put next to each
+/// other, and until now nothing but a DAW had ever produced them.
+#[test]
+#[ignore = "holds the device open for seconds, and claims the producer's lease while it does"]
+fn a_producer_that_keeps_going_long_enough_to_be_looked_at() {
+    let hold = std::env::var("NICE_AZO_HOLD_MS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(12_000);
+    let output = |channel: i32| BufferInfo {
+        is_input: Bool::FALSE,
+        channel_num: channel,
+        buffers: [std::ptr::null_mut(); 2],
+    };
+    let mut infos = [output(0), output(1)];
+
+    let (_library, object) = create();
+    let vtable = unsafe {
+        // SAFETY: live for as long as `object` holds its reference.
+        &*object.vtable
+    };
+    unsafe {
+        // SAFETY: `this` is the object; the window handle is stored and never dereferenced.
+        (vtable.init)(object.this, 0x1234 as *mut c_void)
+    };
+    let host_callbacks = callbacks();
+    assert_eq!(
+        unsafe {
+            // SAFETY: the two buffer infos and the callbacks live for as long as the buffers do.
+            (vtable.create_buffers)(
+                object.this,
+                infos.as_mut_ptr(),
+                2,
+                64,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing besides `this`.
+            (vtable.start)(object.this)
+        },
+        ResultCode::OK
+    );
+
+    let position = || {
+        let mut frames = Split64::default();
+        assert_eq!(
+            unsafe {
+                // SAFETY: one 64-bit count in two words; the stamp is not of interest.
+                (vtable.get_sample_position)(object.this, &mut frames, std::ptr::null_mut())
+            },
+            ResultCode::OK
+        );
+        frames.get()
+    };
+    let started = position();
+    println!(
+        "holding the device open: pid {}, 64 frames at the offered rate, for {} ms",
+        std::process::id(),
+        hold
+    );
+    std::thread::sleep(std::time::Duration::from_millis(hold));
+    let ran = position() - started;
+
+    // Read the page while the stream is still up: this is the same reading the panel makes, from a
+    // second process, at the moment the panel would be making it.
+    let bus = niceazo::win::section::Section::open_or_create().expect("the device's section");
+    let seen = niceazo::bus::report(bus.view()).expect("a header the driver wrote");
+    assert_eq!(
+        seen.producer_pid,
+        std::process::id(),
+        "the page should name this process as the producer, because it is"
+    );
+    assert!(
+        ran > 0,
+        "the clock was asked to run for {hold} ms and moved {ran} frames"
+    );
+    assert!(
+        seen.blocks > 0 && seen.age_ms < 1_000,
+        "a producer that is running is a page whose newest block is recent: {:?}",
+        (seen.blocks, seen.age_ms)
+    );
+
+    unsafe {
+        // SAFETY: `stop` takes nothing besides `this`, and the clock is the driver's to stop.
+        (vtable.stop)(object.this)
+    };
+}
+
 /// A fixed ASIO char buffer, read back as text.
 fn text(bytes: &[u8]) -> String {
     let end = bytes

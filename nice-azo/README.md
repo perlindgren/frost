@@ -415,6 +415,33 @@ outright - so the filtered view and the denied registry write follow the *binary
 That is a fact about this machine's security policy rather than about the driver, and it is why the
 legs below are recorded per build directory instead of as one number.
 
+The last loophole closed itself, in a sentence. With all three lists agreeing at 53 the walk would
+still have been able to claim absence - and a view can be filtered consistently, so agreement is not
+proof. So the walk also asks two questions that need no API to agree with anything: **is my own pid in
+the list** (every one of these APIs is documented to include the caller), and **is the process that
+started me in it** - because a panel opened by `controlPanel` has a parent that is executing the driver
+at that instant and therefore *provably* has it mapped. Measured, with a producer on the bus and the
+panel reading it from another process:
+
+```text
+bus:      producer pid 33204, 48000 Hz, block 64 frames, 3800 blocks written, 0 ms old, epoch 1,
+          takeovers 0, overloads 104, level -inf/ -inf dBFS in a 266240 byte view
+mapping:  pid  33204  in_process-0657172ff359f50b.exe   15 modules
+mapping:  looked at 52, read 51, refused 0, other bitness 0
+mapping:  process lists from this process: EnumProcesses 53, Toolhelp 53, SystemProcessInformation 53
+mapping:  the process that started this panel (pid 33648) is in none of those lists, so they are not
+          the machine's list - this walk is being shown a filtered set, and an absence in it means
+          nothing
+```
+
+Two things in one reading: the walk **found the host** - it names the process that has the DLL mapped,
+which is the whole point of it - and it refused to trust its own list, because the process that started
+it was not in there. The leg that makes that reproducible without a DAW is
+`a_producer_that_keeps_going_long_enough_to_be_looked_at`: it opens the device, starts it, and holds it
+for `NICE_AZO_HOLD_MS` (twelve seconds) so a second process - the panel, or a person with one open - can
+catch it mid-flight. Every other leg that starts a stream finishes in milliseconds, which is long enough
+to assert a block count and far too short to be looked at.
+
 ## Verification: which legs ran, and which did not
 
 Run on this machine, Windows, x86-64, rustc 1.100.1:
@@ -430,16 +457,16 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
   rather than links, which is also what keeps a rename in `nice-common` from being a documentation
   failure here.
-* `cargo test -p nice-azo` - 56 passed, 10 ignored. No feature is needed for any of them.
+* `cargo test -p nice-azo` - 56 passed, 11 ignored. No feature is needed for any of them.
 * `cargo build --release -p nice-azo --features ctl` then
-  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` - 10 passed,
+  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` - 11 passed,
   against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
   the DLL by walking up from its own executable, so it works whatever `--target-dir` says, and the two
   directories it was run from are recorded separately because they do not measure the same thing:
-  * **From `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"`: 10 passed**, against the DLL built
+  * **From `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"`: 11 passed**, against the DLL built
     there. That directory has no `nice-azo-panel.exe` beside its DLL, so this is the run that sees
     `controlPanel` answer `ASE_NotPresent`.
-  * **From the workspace's own `target\release`: 9 passed, 1 failed.** The registration points here, so
+  * **From the workspace's own `target\release`: 10 passed, 1 failed.** The registration points here, so
     this is the first time the ten legs met the DLL a host actually loads - after OBS released it, and
     `nice-azo-panel.exe` was built beside it, which is what makes `controlPanel` answer `ASE_OK` from
     this directory. The failure is `what_a_user_chooses_is_what_the_next_host_is_offered`, on
@@ -462,12 +489,14 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `NICE_AZO_PANEL` names a command instead of the panel, the leg calls `controlPanel`, and the
   evidence is the directory that command was told to make. The bus is untouched by it, which is the
   other half of the claim.
-* `cargo test -p nice-azo-panel` - 14 passed: the three published SHA-256 examples (including the
+* `cargo test -p nice-azo-panel` - 15 passed: the three published SHA-256 examples (including the
   million-byte one, which is what proves the multi-block path), the wrap's character boundaries, and
-  the four sentences the process walk is and is not allowed to print - including the one that started
+  the five sentences the process walk is and is not allowed to print - including the one that started
   as a false "nobody has it" on the screen a host opened, which is now a test with 53 ids against 327
-  in it, and its counterpart proving the honest sentence is still *reachable* once the idle process is
-  accounted for. The panel's hash was then
+  in it, its counterpart proving the honest sentence is still *reachable* once the idle process is
+  accounted for, and the two completeness checks that need no API to agree with anything (a list
+  without its own caller, and a list without the parent that started this process). The panel's hash
+  was then
   cross-checked against an implementation with nothing in common with it:
   `Get-FileHash -Algorithm SHA256` on both DLLs agreed with `nice-azo-panel --once` to the last
   character printed (`03e4e8e1fbebe093` and `8a845b116df3a55d`).
