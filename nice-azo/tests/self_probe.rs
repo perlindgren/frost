@@ -30,9 +30,19 @@ fn this_repositories_own_host_finds_the_device() {
     let names = devices::list_input_devices("asio");
     println!("ASIO drivers this host sees: {names:?}");
     assert!(
-        names.iter().any(|n| n.contains(DEVICE)),
+        names.iter().any(|n| n == DEVICE),
         "`{DEVICE}` is not among the drivers azo enumerates: install it, and check that the \
          key was written where a 64-bit host reads it (HKLM\\SOFTWARE\\ASIO)"
+    );
+    // `==` and not `contains`, because that is the comparison the rack makes when it resolves a
+    // saved `asio_second_device` (`nice-common/src/devices.rs:536`). A name that merely contains
+    // the device's — "Nice Azo (rack output bus)" did, until the registration wrote the bare
+    // name — gets the driver into the list and then matches nothing: every capability query for
+    // the name the settings file holds comes back empty.
+    assert!(
+        !names.iter().any(|n| n.starts_with(DEVICE) && n != DEVICE),
+        "a second driver whose name merely starts with `{DEVICE}` would make the assertion \
+         above pass for the wrong one"
     );
 }
 
@@ -55,8 +65,33 @@ fn the_ladder_and_the_channels_the_host_reads_are_the_ones_the_device_advertises
             "{expected} must be selectable: it is on the panel"
         );
     }
-    for format in inputs.iter().chain(outputs.iter()) {
-        assert_eq!(format.channels, 2);
+    // The device carries two channels, and this used to assert that every format the host
+    // listed had two — which the host never promised and this device never said. A host turns
+    // two channels into three choices per rate: mono from channel 1, mono from channel 2, and
+    // the stereo pair (`output_channel_options` in a `snapshot` shows all three). So the claim
+    // worth making is that the pair this device exists to carry is offered at every advertised
+    // rate, over the whole ladder `getBufferSize` described, and that nothing else is invented.
+    for (side, formats) in [("input", &inputs), ("output", &outputs)] {
+        for rate in [44_100_u32, 48_000, 96_000] {
+            let pair = formats
+                .iter()
+                .find(|f| f.channels == 2 && f.min_rate == rate && f.max_rate == rate)
+                .unwrap_or_else(|| panic!("{side} has no stereo format at {rate} Hz: {formats:?}"));
+            assert_eq!(
+                pair.buffer_range,
+                Some((32, 256)),
+                "the {side} pair at {rate} Hz must carry every block size the panel offers"
+            );
+        }
+        assert_eq!(
+            formats.iter().filter(|f| f.channels == 2).count(),
+            3,
+            "one stereo pair per advertised rate on the {side}, no more: {formats:?}"
+        );
+        assert!(
+            formats.iter().all(|f| (1..=2).contains(&f.channels)),
+            "the {side} offers channel counts this device does not have: {formats:?}"
+        );
     }
 }
 

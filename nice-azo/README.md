@@ -132,9 +132,17 @@ Registration is the two keys every host of consequence reads —
 (`win::register`). The first pair is also what this repository's own host enumerates, so the
 device appears in the rack's "second output" dropdown without any code on the rack's side.
 
+`Description` is `"Nice Azo"`, exactly, because it is an identity rather than a caption: it is
+what a host reports the driver by, what a settings file stores, and what `Wanted::second_device`
+is compared to with `==` — a miss there is reported as "not registered" rather than guessed at
+(`nice-common/src/devices.rs:523-537`). A longer value with the same prefix at its start is
+listed in the dropdown and unusable by name; that was measured, and `tests/register.rs` now pins
+the whole line rather than checking the text merely mentions the name.
+
 ## What is built, and what is not
 
-Written, and covered by `cargo test -p nice-azo` (38 tests, 3 more behind `--ignored`):
+Written, and covered by `cargo test -p nice-azo` (40 tests, and 6 more behind `--ignored`: three
+against the built DLL, three that need the device registered):
 
 * `sys` — the declaration. `tests/abi.rs` on the layouts, `tests/in_process.rs` on the calls.
 * `driver` — the state machine: the ladder, the rates, the latencies, the roles, the `plan`
@@ -154,7 +162,15 @@ Written, and covered by `cargo test -p nice-azo` (38 tests, 3 more behind `--ign
 * `win::clock` — `tests/clock.rs`: that a 2 ms period really fires about 100 times in 200 ms, and
   that dropping a clock ends the callbacks and waits for the one in flight.
 * `win::register` — `tests/register.rs` on the text `install --print` hands a user to paste into
-  an elevated prompt.
+  an elevated prompt, including the exact `Description` line, and inline tests on the path that
+  goes into `InprocServer32`: absolute, because a host's working directory is nobody's guess, and
+  without the `\\?\` prefix `canonicalize` adds, because a `.reg` file has no syntax for it and a
+  person reading the key has to be able to copy it.
+* `tests/self_probe.rs` is the dogfood leg and the only one that needs the machine configured
+  rather than just built: `nice-common`'s azo transport — the code the rack runs on — enumerating
+  the drivers in `HKLM`, resolving `Nice Azo` by name, and reading the rate list, the ladder and
+  the channel layouts out of the DLL it loaded from the registered path. It has found one bug
+  already, described under *Verification*.
 * `win::section` and `win::object`'s class factory, exports and guarded vtable: no unit test of
   their own, and `tests/in_process.rs` is now more than a walk of the slots — it cuts real buffers
   against the built DLL, starts the real clock, and asserts the blocks arrived in the shared page
@@ -236,8 +252,22 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   the vendored `NeuralAmpModeler-rs` build script demands of anything that builds it and has
   nothing to do with this crate.
 * `nice-azo-ctl status` and `install --print` — run by hand; the first reads `HKLM` and the
-  shared page and prints what it finds (`bus idle: no application has opened the device yet`, on a
-  machine where the device is not registered), the second only renders text.
+  shared page and prints what it finds, the second only renders text.
+* `install` itself, elevated, on this machine — which is the one thing a checkout cannot do for
+  you, because `HKLM` needs an elevated prompt and this repository's own host reads only
+  `LOCAL_MACHINE`. Registered at `target\release\niceazo.dll`, and `status` reads all four values
+  back.
+* `cargo test -p nice-azo --features self-probe -- --ignored` — 3 passed, after two rounds of
+  fixes below. This is `nice-common`'s azo transport, the host the rack runs on, loading the DLL
+  out of the registered path and asking it the questions a settings panel asks: rates
+  `[44100, 48000, 96000]`, ladder `[32, 48, 64, 96, 128, 192, 256]` on both sides, a preferred
+  block of 64, `driver_rate 48000`, two input channels, and a stereo pair at each of the three
+  rates. `status` afterwards still says the bus is idle, which is the point of the third test:
+  a capability query must not disturb a device a live stream is using.
+* `--release` as well as debug, because a host loads the release artifact: built with no
+  `RUSTFLAGS`, since setting that variable *replaces* the workspace's `+crt-static`
+  (`.cargo/config.toml:1-2`) rather than adding to it, and a DLL loaded into somebody else's
+  process is the last thing that should link the CRT dynamically.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to
@@ -250,6 +280,19 @@ passed, because everything above the clock only ever *asked* for a callback. The
 the first wait's return value, and `tests/clock.rs` counts real ticks in a window so the bug
 cannot come back on a tidy-up.
 
+The dogfood leg earned its keep on its first run, and with the kind of bug only a second
+implementation finds. `install` had been writing `Description` as `Nice Azo (rack output bus)` —
+a caption, on the theory that a driver list is a place where a sentence helps. It is not a
+caption: it is the name a host reports the driver by, the string a settings file stores, and
+`Wanted::second_device` is compared to it with `==`, with a deliberate refusal to guess when it
+misses (`nice-common/src/devices.rs:523-537`). So the device was listed in the dropdown *and*
+returned no rates, no buffers and no channels to every query for the name everyone uses: present
+and unusable. Two of the three self-probe tests caught it and one did not, because it asked
+`names.iter().any(|n| n.contains(DEVICE))` — satisfied by the parenthetical. Both `contains`
+checks are gone, in that test and in `tests/register.rs`, for the reason just given. The same run
+showed `InprocServer32` holding `\\?\C:\Users\…`, the verbatim prefix `canonicalize` produces,
+while `install --print` had never emitted it: one key, two writers, two strings.
+
 Not run:
 
 * The Linux leg of the gate. Nothing above `win` is Windows-specific — `stream`, `bus`, `driver`,
@@ -257,9 +300,7 @@ Not run:
   Linux target is installed here (`rustup target list --installed` answers
   `wasm32-unknown-unknown` and `x86_64-pc-windows-msvc`) and a cross-compile to a target that
   cannot run tells you less than it appears to.
-* `--features self-probe` (`tests/self_probe.rs`): this repository's own azo host enumerating and
-  opening the device. It needs the driver registered in `HKLM`, which needs an elevated prompt,
-  and it is the leg that proves the rack can see this device at all.
+* `--features self-probe` — see above: run, and it found a bug.
 * Anything involving sound. The bus carries what the host wrote and the counters say so, but
   nothing here has been heard out of a speaker: the rack's `asio_second_device` has not been set
   to `Nice Azo`, and the README's own proof — the rack's meter against `nice-azo-ctl watch` — has

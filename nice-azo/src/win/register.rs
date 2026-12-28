@@ -5,7 +5,7 @@
 //! ```text
 //! HKLM\SOFTWARE\ASIO\Nice Azo
 //!     CLSID       = {7A5C1E30-…}
-//!     Description = Nice Azo (rack output bus)
+//!     Description = Nice Azo
 //! HKLM\SOFTWARE\Classes\CLSID\{7A5C1E30-…}\InprocServer32
 //!     (default)     = C:\…\niceazo.dll
 //!     ThreadingModel = Apartment
@@ -15,6 +15,15 @@
 //! its two values, and this repository's own host reads exactly those two case-insensitively
 //! as `clsid` and `description` (`azo-0.6.1/src/driver.rs:138-150`), so the spelling that puts
 //! the device in a DAW's list is the same one that puts it in the rack's device dropdown.
+//!
+//! `Description` is an identity, not a caption. It is the string a host reports the driver by,
+//! the string a settings file stores, and this repository's host compares a saved setting to it
+//! with `==` and refuses to guess when it does not match (`nice-common/src/devices.rs:523-537`).
+//! It used to carry a parenthetical — "Nice Azo (rack output bus)" — and the measured result was
+//! the worst kind of failure: the device was listed, and every capability query for the name
+//! everyone uses came back empty. So this file writes `DRIVER_NAME` and nothing else, and what
+//! the device is for is prose in `README.md` instead of part of a key.
+//!
 //! `ThreadingModel = Apartment` is the COM requirement that makes `CoCreateInstance` work, and
 //! it is also the promise the driver object keeps: one thread, the one that called `init`.
 //!
@@ -61,6 +70,33 @@ pub struct Status {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The path to register: absolute, and without the `\\?\` prefix that `canonicalize` adds.
+///
+/// Canonicalizing is the part that matters: `--dll` may be relative, and the string is loaded
+/// much later by a host whose working directory is nobody's guess. The prefix is that call's
+/// excess — a verbatim path that no other driver on a machine carries, that a user cannot paste
+/// into Explorer, and that `print` has never emitted, so leaving it in would have `install` and
+/// `install --print` writing two different strings into one key. A `.reg` file's own path syntax
+/// has no form for it either.
+fn server_path(dll: &Path) -> Result<String, String> {
+    let full = dll
+        .canonicalize()
+        .map_err(|e| why(&dll.display().to_string(), e))?
+        .display()
+        .to_string();
+    Ok(unverbatim(&full))
+}
+
+/// The plain spelling of a path that may have arrived from `canonicalize`. `\\?\C:\…` means
+/// `C:\…`; `\\?\UNC\server\share` is the same prefix's spelling for a network share and means
+/// `\\server\share`.
+fn unverbatim(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
 }
 
 /// An API failure with the call that caused it in front of it. Every error in this file is
@@ -163,20 +199,18 @@ pub fn install(dll: &Path) -> Result<Installed, String> {
     let asio_key = format!(r"{REG_ASIO_KEY}\{DRIVER_NAME}");
     let clsid_key = format!(r"{REG_CLSID_KEY}\{clsid}");
     let server_key = format!(r"{clsid_key}\InprocServer32");
-    let dll = dll
-        .canonicalize()
-        .map_err(|e| why(&dll.display().to_string(), e))?
-        .display()
-        .to_string();
+    let dll = server_path(dll)?;
 
     let asio = create(&asio_key)?;
     let wrote = (|| {
         set_string(asio, Some("CLSID"), &clsid)?;
-        set_string(
-            asio,
-            Some("Description"),
-            &format!("{DRIVER_NAME} (rack output bus)"),
-        )
+        // Exactly `DRIVER_NAME`, and not `DRIVER_NAME` plus a phrase about what the device is:
+        // this value is the device's name as a host reports it, and this repository's host
+        // matches a saved setting against it with `==`, refusing to guess when it does not
+        // match (`nice-common/src/devices.rs:523-537`). A parenthetical here was measured: the
+        // driver stayed in the dropdown, and every capability query for `Nice Azo` came back
+        // empty — a device present and unusable. What the device is belongs in this file.
+        set_string(asio, Some("Description"), DRIVER_NAME)
     })();
     unsafe {
         // SAFETY: `asio` came from `create` and is not used after this.
@@ -264,17 +298,62 @@ pub fn status() -> Result<Status, String> {
 /// build directory is nothing but backslashes.
 pub fn print(dll: &Path) -> String {
     let clsid = CLSID_NICE_AZO.to_reg_string();
-    let dll = dll.display().to_string().replace('\\', "\\\\");
+    // The same path `install` would register, so that the text a user pastes and the key the
+    // tool writes cannot drift. `or_else` rather than `?` because `print` is also what a user
+    // runs before the DLL exists, to see what is coming.
+    let dll = server_path(dll)
+        .unwrap_or_else(|_| dll.display().to_string())
+        .replace('\\', "\\\\");
     format!(
         r#"Windows Registry Editor Version 5.00
 
 [HKEY_LOCAL_MACHINE\{REG_ASIO_KEY}\{DRIVER_NAME}]
 "CLSID"="{clsid}"
-"Description"="{DRIVER_NAME} (rack output bus)"
+"Description"="{DRIVER_NAME}"
 
 [HKEY_LOCAL_MACHINE\{REG_CLSID_KEY}\{clsid}\InprocServer32]
 @="{dll}"
 "ThreadingModel"="Apartment"
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{server_path, unverbatim};
+
+    #[test]
+    fn a_verbatim_path_is_written_the_way_a_person_would_type_it() {
+        assert_eq!(
+            unverbatim(r"\\?\C:\build\niceazo.dll"),
+            r"C:\build\niceazo.dll"
+        );
+        assert_eq!(
+            unverbatim(r"\\?\UNC\nas\audio\niceazo.dll"),
+            r"\\nas\audio\niceazo.dll"
+        );
+        // A path that never went near `canonicalize` — which is every path a user typed — comes
+        // out untouched, including one that merely contains the prefix somewhere later on.
+        assert_eq!(unverbatim(r"C:\x\?y.dll"), r"C:\x\?y.dll");
+        assert_eq!(
+            unverbatim(r"C:\build\\\?\niceazo.dll"),
+            r"C:\build\\\?\niceazo.dll"
+        );
+    }
+
+    #[test]
+    fn the_registered_path_is_absolute_and_still_names_the_same_file() {
+        // Whatever `canonicalize` does to this machine's paths — drive letter case, a user name
+        // with a space in it, a substituted `target` directory — the string that ends up in
+        // `InprocServer32` has to be one that opens. That is the only property a host cares
+        // about, and it is the one the `\\?\` form puts in doubt for the humans reading the key.
+        let exe = std::env::current_exe().expect("this test's own executable");
+        let text = server_path(&exe).expect("an existing path");
+        assert!(std::path::Path::new(&text).is_absolute(), "{text}");
+        assert!(!text.starts_with(r"\\?\"), "{text}");
+        assert!(
+            std::fs::metadata(&text).is_ok(),
+            "{text} does not name a file, so no host could load it"
+        );
+    }
 }

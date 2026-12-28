@@ -47,7 +47,20 @@ fn a_printed_registry_file_names_the_class_the_object_answers_to() {
         "{text}"
     );
     assert!(text.contains(r#""ThreadingModel"="Apartment""#), "{text}");
-    assert!(text.contains("Nice Azo"), "{text}");
+    // An exact line, deliberately, where this file used to settle for "the text mentions the
+    // name". `Description` is the string a settings file stores and the rack's host compares to
+    // it with `==`, refusing to guess when it misses (`nice-common/src/devices.rs:523-537`), so
+    // a value of `Nice Azo (rack output bus)` satisfied a `contains` check while making the
+    // device unselectable by the name everyone uses — listed in the dropdown, and returning an
+    // empty rate list, an empty buffer list and no channels to every query. `contains` could not
+    // have caught that; this can.
+    assert_eq!(
+        text.lines()
+            .find(|line| line.starts_with("\"Description\"="))
+            .expect("the value a host reports the driver by"),
+        r#""Description"="Nice Azo""#,
+        "{text}"
+    );
 }
 
 #[test]
