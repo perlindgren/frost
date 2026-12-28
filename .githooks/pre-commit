@@ -272,4 +272,28 @@ cargo clippy -p nice-rack -p nice-rack-engine -p nice-clap-host \
     exit 1
 }
 
+# The virtual device and its panel. Two packages, one line each, for the reason written
+# eight times above: `nice-azo` is in `members` and not in `default-members`, so the clippy
+# near the top of this file has never compiled the driver at all - and the driver is the one
+# crate here whose unsafe code is loaded into processes it does not own, into five of them at
+# once, which is the sort of thing a warning is worth three seconds for.
+#
+# `--features ctl,self-probe` is not a preference. `src/bin/nice-azo-ctl.rs` needs
+# `nice-common/asio-host` behind `ctl`, and `src/bin/self_probe.rs` declares
+# `required-features = ["self-probe"]`, so a bare `--all-targets` would lint the DLL and its
+# tests and quietly skip both binaries - the two files that talk to a live bus. The features
+# cost nothing to have: tried here on a warm target, 2 seconds for the driver and 0.5 for the
+# panel, and nothing to fix. `self-probe` is included for a second reason: it is the only
+# feature set under which `nice-common`'s azo transport and this crate's producer are compiled
+# together, so it is where a signature change on either side is seen.
+printf 'pre-commit: clippy -D warnings (the azo driver and its panel)...\n'
+cargo clippy -p nice-azo --all-targets --features ctl,self-probe -- -D warnings || {
+    printf 'pre-commit: clippy failed in nice-azo - commit aborted.\n' >&2
+    exit 1
+}
+cargo clippy -p nice-azo-panel --all-targets -- -D warnings || {
+    printf 'pre-commit: clippy failed in nice-azo-panel - commit aborted.\n' >&2
+    exit 1
+}
+
 exit 0

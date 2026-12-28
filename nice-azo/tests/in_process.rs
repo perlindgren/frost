@@ -1906,6 +1906,167 @@ fn what_a_host_asked_for_reaches_the_trace_file() {
     }
 }
 
+/// What a host's "Control Panel" button does on this device.
+///
+/// Both OBS ASIO hosts put that button in the source's properties and neither looks at the
+/// answer - upstream's is `asio_device_show_control_panel` calling `ASIO_ControlPanel(dev)`
+/// with the result discarded (`asio-device.c:99-105`) - and the plugin installed on this
+/// machine has the hint "Make sure your settings in the Device Control Panel for sample rate
+/// and buffer are consistent with what you have set in OBS". So the device is being asked, in
+/// words, for a panel that sets a rate and a buffer, and the answer cannot be a window in the
+/// host's process. It is a process of its own.
+///
+/// `NICE_AZO_PANEL` is what turns "it launched something" from an assumption into a reading:
+/// the leg names a command that creates a directory, and the directory is the evidence.
+#[test]
+#[ignore = "starts a process, and needs `cargo build -p nice-azo` first"]
+fn pressing_the_control_panel_button_starts_a_process() {
+    let marker = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("azo-panel-{}", std::process::id()));
+    let _ = std::fs::remove_dir(&marker);
+    unsafe {
+        // SAFETY: one thread at a time, as every ignored leg in this file requires; the DLL
+        // reads this same process's environment block from inside it.
+        std::env::set_var(
+            niceazo::win::object::PANEL_ENV,
+            format!("cmd.exe /c md \"{}\"", marker.display()),
+        );
+    }
+
+    let (_library, object) = create();
+    let vtable = unsafe {
+        // SAFETY: live while `object` holds its reference.
+        &*object.vtable
+    };
+    assert_eq!(
+        unsafe {
+            // SAFETY: `this` is the object; the handle is stored and never dereferenced.
+            (vtable.init)(object.this, 0x1234 as *mut c_void)
+        },
+        Bool::TRUE
+    );
+    let said = unsafe {
+        // SAFETY: `this` is the object, and the call takes nothing else.
+        (vtable.control_panel)(object.this)
+    };
+    let mut message = [0u8; 124];
+    unsafe {
+        // SAFETY: `this` is the object; the buffer is 124 bytes, which is what ASIO's
+        // `getErrorMessage` is allowed to fill.
+        (vtable.get_error_message)(object.this, message.as_mut_ptr());
+    }
+    assert_eq!(
+        said,
+        ResultCode::OK,
+        "controlPanel answered: {}",
+        text(&message)
+    );
+
+    // Half a second of patience, because the thing being waited for is a process start by
+    // `cmd.exe` and a leg that failed at 50 ms would only have proved that Windows is busy.
+    let appeared = (0..20).any(|_| {
+        if marker.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        false
+    });
+    assert!(
+        appeared,
+        "controlPanel said OK and nothing was launched: no {} ",
+        marker.display()
+    );
+
+    let _ = std::fs::remove_dir(&marker);
+    unsafe {
+        // SAFETY: as above, and the variable goes back so no later leg inherits a command.
+        std::env::remove_var(niceazo::win::object::PANEL_ENV);
+    }
+}
+
+/// The reason a control panel is worth having: two numbers a person chooses become the numbers
+/// the next host is offered, with nothing rebuilt and nothing restarted.
+///
+/// It writes this user's own settings key, which is the only way to test what the driver
+/// *reads*, and it restores the machine before it asserts anything - so a failure here cannot
+/// leave 96 kHz behind for `a_host_reading_the_device_gets_the_answers_this_one_advertises` to
+/// trip over.
+#[test]
+#[ignore = "writes HKCU\\Software\\Nice Azo (and restores it), needs `cargo build -p nice-azo` first"]
+fn what_a_user_chooses_is_what_the_next_host_is_offered() {
+    let before = niceazo::settings::Settings::read();
+    // A choice that is already in force would prove nothing, so the leg picks the other pair.
+    let (want_rate, want_frames) = if before.rate == 96_000 && before.frames == 192 {
+        (44_100, 32)
+    } else {
+        (96_000, 192)
+    };
+    niceazo::settings::write(want_rate, want_frames).expect("a valid choice should be accepted");
+
+    let asked = {
+        let (_library, object) = create();
+        let vtable = unsafe {
+            // SAFETY: live while `object` holds its reference.
+            &*object.vtable
+        };
+        assert_eq!(
+            unsafe {
+                // SAFETY: `this` is the object; the handle is stored and never dereferenced.
+                (vtable.init)(object.this, 0x1234 as *mut c_void)
+            },
+            Bool::TRUE
+        );
+        let (mut lo, mut hi, mut pref, mut step) = (0, 0, 0, 0);
+        let mut rate = 0.0;
+        unsafe {
+            // SAFETY: `this` is the object and the four words are writable.
+            assert_eq!(
+                (vtable.get_buffer_size)(object.this, &mut lo, &mut hi, &mut pref, &mut step),
+                ResultCode::OK
+            );
+            // SAFETY: `this` is the object and the double is writable.
+            assert_eq!(
+                (vtable.get_sample_rate)(object.this, &mut rate),
+                ResultCode::OK
+            );
+        }
+        (lo, hi, pref, step, rate)
+    };
+
+    let restored = if before.origin == niceazo::settings::Origin::Defaults {
+        // Nothing was chosen before, so "as it was" means no key at all.
+        niceazo::settings::clear()
+    } else {
+        niceazo::settings::write(before.rate, before.frames)
+    };
+    assert!(
+        restored.is_ok(),
+        "could not restore the settings: {restored:?}"
+    );
+
+    let (lo, hi, pref, step, rate) = asked;
+    assert_eq!(
+        (lo, hi, step),
+        (32, 256, 1),
+        "a choice moves the preferred size, never the ladder the device answers"
+    );
+    assert_eq!(
+        pref, want_frames as c_long,
+        "the preferred size a host is offered"
+    );
+    assert_eq!(
+        rate, want_rate as f64,
+        "the rate a host gets when it asks for none"
+    );
+
+    let back = niceazo::settings::Settings::read();
+    assert_eq!(
+        (back.rate, back.frames, back.origin),
+        (before.rate, before.frames, before.origin),
+        "the machine should be exactly as this leg found it"
+    );
+}
+
 /// A fixed ASIO char buffer, read back as text.
 fn text(bytes: &[u8]) -> String {
     let end = bytes

@@ -1,0 +1,43 @@
+[package]
+name = "nice-azo-panel"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+# The device's control panel: the thing `controlPanel()` starts, and the thing a person double-
+# clicks when they want to know which `niceazo.dll` a host is about to load. It is its own
+# package rather than a binary of `nice-azo` for one reason - the driver is a DLL that runs
+# inside somebody else's process, and its dependency graph is the first thing worth protecting
+# there. A Frost app brings `wgpu`, `winit` and a font with it, and none of those belong within
+# reach of `DllGetClassObject`.
+#
+# What it shares with the driver is the *protocol*: it reads the bus through `niceazo::bus`, the
+# settings through `niceazo::settings` and the registration through `niceazo::win::register`, so
+# the numbers on screen are produced by the same code that produces the device's behaviour.
+[[bin]]
+name = "nice-azo-panel"
+path = "src/main.rs"
+
+[dependencies]
+nice-azo = { path = "../..", features = [] }
+# The same engine every other application in this repository is built on: a window, a font, and
+# the immediate-mode `Ui` widgets (`frost::Ui`). Named explicitly because `main` calls
+# `frost::pin_gpu_backend` before anything else touches the GPU, which is the same boundary
+# `nice-rack/crates/standalone/src/main.rs:43` draws.
+frost = { path = "../../.." }
+
+[target.'cfg(windows)'.dependencies]
+# Only what the panel needs on top of what it inherits: the registry (to read the settings the
+# same way the driver does, when it wants the raw values), and the process and module walks that
+# answer "who has this DLL mapped right now" - the reading that no bus slot can give, because a
+# host that was refused never got as far as claiming one.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

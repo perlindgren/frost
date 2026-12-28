@@ -2009,6 +2009,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nice-azo-panel"
+version = "0.1.0"
+dependencies = [
+ "frost",
+ "nice-azo",
+ "windows",
+]
+
+[[package]]
 name = "nice-clap-host"
 version = "0.1.0"
 dependencies = [

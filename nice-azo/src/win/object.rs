@@ -95,8 +95,16 @@ pub struct State {
 
 impl State {
     fn new() -> Self {
+        // Read once, here, and never again for this instance. A panel that changed these
+        // numbers while a host was streaming must not find the clock ticking at one rate and
+        // `getSampleRate` answering another, which is the whole reason the settings have a
+        // load point rather than being consulted on every query.
+        let settings = crate::settings::Settings::read();
+        for line in settings.trace_lines() {
+            crate::log::line(&line);
+        }
         Self {
-            instance: Instance::default(),
+            instance: Instance::from_settings(&settings),
             window: 0,
             section: None,
             halves: Vec::new(),
@@ -878,19 +886,137 @@ unsafe extern "system" fn dispose_buffers(this: *mut c_void) -> ResultCode {
     })
 }
 
-/// No control panel. A dialog is a window, a window needs a message loop, and a message loop
-/// inside a host's process is a second opinion about threads in an apartment this object does
-/// not own. The state that a panel would show is in the bus, where
-/// `nice-azo-ctl watch` prints it without a window in anybody's way.
+/// The panel's executable name, as a sibling of this DLL. Cargo puts both in the same
+/// `target/<profile>` directory, and an installed device puts both in its one directory, so
+/// "next to me" is the rule that needs no installation step to be told where things went.
+#[cfg(windows)]
+const PANEL_EXE: &str = "nice-azo-panel.exe";
+
+/// Names a panel to launch, overriding the sibling lookup. The point is not convenience for a
+/// developer - it is that the leg which proves this call launches something can name
+/// *something else*, and see it happen, instead of trusting that a window appeared.
+#[cfg(windows)]
+pub const PANEL_ENV: &str = "NICE_AZO_PANEL";
+
+/// The command line [`control_panel`] hands `CreateProcessW`, and the DLL path it names.
 ///
-/// `NOT_PRESENT` is the answer that makes a host grey the button out; answering `OK` and
-/// showing nothing would be a lie with a click cost.
+/// The override is used verbatim, so it may carry arguments. Otherwise the sibling of this
+/// DLL is named, quoted, because a build directory under `C:\Users\Per Lindgren\` has spaces
+/// in it and an unquoted path there is a command line that runs `C:\Users\Per` .
+///
+/// The `--dll` argument is the reason this is not just `CreateProcessW(exe, "")`: a panel that
+/// went looking for the driver through the registry would report the file the *registry*
+/// points at, which on a machine with two checkouts of this repository is a different question
+/// from the one the person in front of a host's Control Panel button just asked.
+#[cfg(windows)]
+fn panel_command() -> (String, std::path::PathBuf) {
+    let dll = module_path();
+    let named = std::env::var(PANEL_ENV).unwrap_or_default();
+    let command = if !named.trim().is_empty() {
+        // Verbatim, arguments and all: a command line somebody typed is complete, and appending
+        // this function's own idea of an argument to it would change the thing they asked to
+        // run - which matters most to the leg that names something other than the panel.
+        named
+    } else {
+        let sibling = dll
+            .parent()
+            .map(|dir| dir.join(PANEL_EXE))
+            .unwrap_or_default();
+        format!("\"{}\" --dll \"{}\"", sibling.display(), dll.display())
+    };
+    (command, dll)
+}
+/// Starts the panel as its own process.
+///
+/// The panel is a separate *process* on purpose, and the reason is the same one the old
+/// refusal gave: a window needs a message loop, and a message loop inside a host's process is
+/// a second opinion about threads in an apartment this object does not own. Launching one is
+/// the version of the same idea that lets a person see the state.
+#[cfg(windows)]
+fn launch_panel() -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::PWSTR;
+
+    let (command, _) = panel_command();
+    let mut line: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let started = unsafe {
+        // SAFETY: `line` is a live, NUL-terminated buffer that `CreateProcessW` is allowed to
+        // write into (it parses a copy, and may modify the caller's), `startup.cb` is set to
+        // the struct's size as the API requires, and `info` is a writable out-parameter this
+        // function reads before anything else touches it.
+        CreateProcessW(
+            None,
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            // No flags: the panel is a window, and a host that pressed the button to see one.
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            None,
+            &startup,
+            &mut info,
+        )
+    };
+    if let Err(error) = started {
+        // The code, spelled out: "there is no panel beside the DLL" and "policy will not let
+        // it start" arrive as different sentences, and whoever reads this in a trace file is
+        // usually deciding between exactly those two.
+        return Err(format!("CreateProcessW: {error} ({command})"));
+    }
+    unsafe {
+        // SAFETY: both handles came from the successful call above and are closed here. The
+        // process is deliberately left running: it is the panel, and it outlives this call.
+        let _ = CloseHandle(info.hThread);
+        let _ = CloseHandle(info.hProcess);
+    }
+    Ok(())
+}
+
+/// The device's control panel, which is a separate program.
+///
+/// A dialog is a window, a window needs a message loop, and a message loop inside a host's
+/// process is a second opinion about threads in an apartment this object does not own - so the
+/// answer to this call is to start `nice-azo-panel.exe` and let it own its own loop. The state
+/// it shows is in the bus, in the page both the rack and every host already share, so nothing
+/// about the launch has to survive a crash: a panel that dies mid-look costs a look.
+///
+/// What `OK` claims is only that a process was started. A host that showed this button is
+/// done with the call by the time the panel has drawn, and OBS discards the answer entirely
+/// (`asio-device.c:99-105`), so the one thing that must not happen is this call blocking on
+/// the window it launched.
 unsafe extern "system" fn control_panel(this: *mut c_void) -> ResultCode {
     guarded(this, |state| {
-        state.instance.refuse(
-            "nice-azo has no control panel; run `nice-azo-ctl watch` for the device's state",
-            ResultCode::NOT_PRESENT,
-        )
+        #[cfg(windows)]
+        {
+            match launch_panel() {
+                Ok(()) => {
+                    let (command, _) = panel_command();
+                    crate::log::line(&format!("Nice Azo opened its control panel: {command}"));
+                    state.instance.clear_error();
+                    ResultCode::OK
+                }
+                Err(why) => {
+                    crate::log::line(&format!("Nice Azo could not open its control panel: {why}"));
+                    state.instance.refuse(why, ResultCode::NOT_PRESENT)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            state.instance.refuse(
+                "nice-azo has no control panel on this platform; run `nice-azo-ctl status`",
+                ResultCode::NOT_PRESENT,
+            )
+        }
     })
 }
 

@@ -104,8 +104,9 @@ handed on from a dead holder kept its counters, so `watch` charged a new applica
 silent frames — four runs of one cold block read 128, 192, 384 and 576. Both are `Reader::attach`'s,
 both are tested in `tests/bus.rs` now, and the live leg in `tests/in_process.rs` measures the
 difference: 0 to 128 frames of lag, `slips 0`. A slot is claimed by a *process*, so two instances in
-one host share a row. It is also the reason there is no control panel inside the DLL: a driver
-showing a dialog needs a message loop in an apartment it does not own
+one host share a row. It is also the reason the control panel is not in the DLL: a driver showing a
+dialog needs a message loop in an apartment it does not own, so `controlPanel` starts
+`nice-azo-panel.exe` - a Frost application of its own, in `crates/panel` - and answers `ASE_OK`
 (`win::object::control_panel`).
 
 ## The interface
@@ -137,7 +138,7 @@ two calls); and a clock whose wait loop could not observe its own timer, describ
 | Buffer sizes | min 32, max 256, preferred 64, granularity **1** | `config`, `driver::Instance::ladder` |
 | Latency | output: block × 2 (the half-buffer and the block in flight). input: block × 4, because a reader's resampler will not start on less than `consume::CUSHION_BLOCKS` and a DAW that was not told places its recording early by exactly that | `config::latency_frames`, `driver::Instance::latencies` |
 | `future` | `kAsioCanReportOverload` yes (it is counted), time code and input monitor no | `driver::Instance::future` |
-| Control panel | `ASE_NotPresent`, so a host greys the button out | `win::object::control_panel` |
+| Control panel | starts `nice-azo-panel.exe` from beside the DLL and answers `ASE_OK`; `ASE_NotPresent` with a sentence when there is no panel beside the DLL or the launch was refused. Both OBS ASIO hosts press the button and discard the answer, so the answer is the window | `win::object::control_panel`, `crates/panel` |
 
 Granularity 1 is the decision worth stating: a ladder of exactly 32/48/64/96/128/192/256 is
 not expressible in ASIO, whose granularity is one number — either arithmetic or `min · 2ⁿ`.
@@ -161,8 +162,8 @@ the whole line rather than checking the text merely mentions the name.
 
 ## What is built, and what is not
 
-Written, and covered by `cargo test -p nice-azo` (51 tests, and 8 more behind `--ignored`: seven
-against the built DLL, and one more — `tests/self_probe.rs`, behind `--features self-probe` —
+Written, and covered by `cargo test -p nice-azo` (56 tests, and 10 more behind `--ignored`: all ten
+against the built DLL, and one more - `tests/self_probe.rs`, behind `--features self-probe` -
 that needs the device registered):
 
 * `sys` — the declaration. `tests/abi.rs` on the layouts, `tests/in_process.rs` on the calls.
@@ -172,7 +173,13 @@ that needs the device registered):
 * `bus` — layout, lease, takeover, reader table, silence-not-repeat, and the `Bus` handle that
   carries a mapped address instead of borrowing it, which is what lets one instance keep the page
   in `State` and hand the region to its clock thread. `tests/bus.rs`.
-* `stream` — the feeding side's audio path: the half-buffers as two planes per channel, one tick
+* `settings` - the two numbers a person is allowed to choose, where they live
+  (`HKCU\Software\Nice Azo`, so no elevation and no dependency on who installed the driver), what
+  an unusable stored value turns into (the built-in number, plus a sentence naming the value and the
+  range, never a refusal to open), and the rule that they are read when a host opens the device and
+  never while one is running. `settings::tests`, and `what_a_user_chooses_is_what_the_next_host_is_offered`
+  against the built DLL.
+* `stream` - the feeding side's audio path: the half-buffers as two planes per channel, one tick
   (flip, `bufferSwitch`, publish, count), the deadline that defines an overload, and the two
   counters a host's thread is allowed to read mid-block. `tests/stream.rs` drives it with a fake
   host whose callbacks are the real `unsafe extern "system"` kind and reads the frames back
@@ -260,6 +267,7 @@ close to the latter as this machine gets.
 | 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done, and run on the machine it is for**: `tests/stream.rs`, `tests/clock.rs`, the DLL leg cutting real buffers and reading the bus back, and the rack with `asio_second_device` = `Nice Azo` feeding the shared page — 48 000 Hz, 64 frames, 2 629 blocks across seven `watch` lines with the heartbeat never older than 1 ms. What that does *not* establish is in the two gaps below |
 | 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | **built, and measured in every leg this machine can stage**: 48 000 Hz in, 44 100 Hz out, both channels at 1 000.0000 Hz and 0.899995 / 0.399998 of the published amplitudes, two hosts on two clocks off one bus, silence before a producer exists and the tone after it appears (`tests/receive.rs`, `tests/in_process.rs`). The leg that is *not* run is a third party: no ASIO host here is scriptable, so "OBS records what the rack plays" still needs a person |
 | 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
+| 3b | The device's own application: `crates/panel`, started by a host's Control Panel button | **built, and seen to work**: window, four readings, buttons that write the two settings. *Not* yet run by a host - see the panel section |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
 
 Two things the feeding side was proven *without*, both now in the page — written down here rather
@@ -341,6 +349,55 @@ does not see it, so the host has to be restarted — and `log` says so rather th
 window: with the variable unset it prints how to turn the channel on, and with the variable set and no
 file yet it prints that the driver has not traced anything since.
 
+## The control panel
+
+`crates/panel` is a Frost application - `nice-azo-panel.exe`, about 10 MB, with wgpu and winit behind
+it - which is why it is a separate executable and not a dialog in the DLL: a driver that opened a
+window would be a driver that owns a message loop inside somebody else's apartment, and a DLL that
+links wgpu is a DLL that five stranger processes have loaded for the sake of one screen. So
+`controlPanel` finds `nice-azo-panel.exe` beside itself, starts it with the DLL's own path as
+`--dll`, and answers `ASE_OK` (`win::object::launch_panel`). The panel needs nothing from the host
+after that: everything it shows is in the registry, in the shared page, or in a file.
+
+Four readings, chosen for the four questions this device actually generates:
+
+* **What is installed** - `HKLM\SOFTWARE\ASIO` (`win::register::status`) and, for every artifact the
+  screen can name - the DLL that started this process, the one the registration names, the one
+  beside the panel's own executable - its size, its age, and its SHA-256. The verdict line compares
+  the hash of the DLL that opened this window with the one a host would load, because *those two
+  being different is the answer to "why did my change not take effect"*, and no other number on the
+  screen can answer it.
+* **Right now** - the bus, by looking at it: `win::section::Peek::look` then `bus::report`, never
+  `Section::open`, so opening a panel cannot take the producer's lease or move a reader's tail.
+  Producer pid, rate, block size, blocks written, age, epoch, takeovers, overloads, level per
+  channel in dBFS, and one line per reader with how far behind it is and whether it has ever been
+  handed silence.
+* **Who has it open** - every process on the machine with `niceazo.dll` mapped (`crates/panel/src/
+  hosts.rs`: `EnumProcesses`, then `EnumProcessModulesEx` per process, then the name). This is the
+  reading that finds a host that refused to close, and the panel prints what the walk could not read
+  beside what it could: a walk that was denied is not a proof of nobody.
+* **What the next host gets** - the two numbers in `settings`, editable, next to the numbers a
+  running host was actually given. Both, because those two are allowed to differ and a panel that
+  showed only one of them would be lying about a live device. Writing them is the only way to change
+  them: `install` deliberately does not touch them, so the panel is what a person uses.
+
+`--once` prints exactly what the window draws and exits without touching the GPU - which is what
+makes the numbers assertable rather than merely visible - and `--module <name>` points the mapping
+walk at some other DLL. Three clocks, not one: 5 s for hashes, 0.5 s for the bus and the settings,
+2 s for the process walk, because those three readings have three costs and three timescales on
+which they actually change.
+
+What has **not** been run: the panel has never been started by a host's button, because that needs a
+rebuild into the registered path and OBS is holding that file open (`niceazo.dll` cannot be relinked
+while a process maps it). What *has* been run is the driver half of that path, with the payload
+replaced by something checkable: `pressing_the_control_panel_button_starts_a_process` names a
+`cmd.exe /c mkdir` through the same `NICE_AZO_PANEL` the driver reads, calls `controlPanel`, and
+asserts both `ASE_OK` and the directory. The window itself has been looked at - four panels, live
+readings, both buttons working - and the two defects found by looking are recorded in the panel's
+source: a plate that one row taller than the rows it measures, and a font whose advance is 0.6 em
+rather than the ratio assumed, which together decided a line-break width that had to be measured
+instead of estimated.
+
 ## Verification: which legs ran, and which did not
 
 Run on this machine, Windows, x86-64, rustc 1.100.1:
@@ -356,19 +413,36 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
   rather than links, which is also what keeps a rename in `nice-common` from being a documentation
   failure here.
-* `cargo test -p nice-azo` — 53 passed, 8 ignored. No feature is needed for any of them.
+* `cargo test -p nice-azo` - 56 passed, 10 ignored. No feature is needed for any of them.
 * `cargo build --release -p nice-azo --features ctl` then
-  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` — 8 passed,
+  `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` - 10 passed,
   against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
-  the DLL by walking up from its own executable, so it works whatever `--target-dir` says — which was
+  the DLL by walking up from its own executable, so it works whatever `--target-dir` says - which was
   needed today, because OBS was still mapping `target\release\niceazo.dll` and that file cannot be
-  relinked while it is: the build and the run above were repeated with
-  `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"` and came out the same eight. Two of them
-  need the bus to themselves (they claim the producer's lease, and a lease is only taken from a
-  producer that stopped beating), so the order on a machine with a rack running is: these, then the
-  rack, then the reader leg. The seventh,
-  `a_host_naming_both_directions_is_asked_to_choose`, is the one written for the OBS failure below,
-  and the eighth is the file trace below it.
+  relinked while it is: the build and the run above were made with
+  `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"`, so **the ten legs ran against the DLL built
+  in that directory, and the older DLL that the registration currently points at has not been through
+  them**. Two of them need the bus to themselves (they claim the producer's lease, and a lease is only
+  taken from a producer that stopped beating), so the order on a machine with a rack running is: these,
+  then the rack, then the reader leg. The one written for the OBS failure is
+  `a_host_naming_both_directions_is_asked_to_choose`, and the file-trace leg is
+  `what_a_host_asked_for_reaches_the_trace_file`.
+* The two legs written with the panel, both in that same run.
+  `what_a_user_chooses_is_what_the_next_host_is_offered` writes the two numbers, opens a *second*
+  driver object the way a host does, and reads back `getBufferSize`'s preferred size and
+  `getSampleRate`'s answer - 192 frames and 96 000 Hz where the defaults are 64 and 48 000 - while
+  asserting that min, max and granularity did not move, because a choice is not a change of what the
+  device can do; it then puts the machine back as it found it and asserts that it did.
+  `pressing_the_control_panel_button_starts_a_process` is the launch, proven rather than assumed:
+  `NICE_AZO_PANEL` names a command instead of the panel, the leg calls `controlPanel`, and the
+  evidence is the directory that command was told to make. The bus is untouched by it, which is the
+  other half of the claim.
+* `cargo test -p nice-azo-panel` - 11 passed: the three published SHA-256 examples (including the
+  million-byte one, which is what proves the multi-block path), the wrap's character boundaries, and
+  the two sentences a walk that hit a wall must not be allowed to print. The panel's hash was then
+  cross-checked against an implementation with nothing in common with it:
+  `Get-FileHash -Algorithm SHA256` on both DLLs agreed with `nice-azo-panel --once` to the last
+  character printed (`03e4e8e1fbebe093` and `8a845b116df3a55d`).
 * `nice-azo-ctl trace` — the flag handling was run (`--every 1s` refused, `exit=2`, with the usage
   line; `--for 0` refused; `--for 2 --all` and `--grep "Nice Azo" --for 1` listened, printed which
   namespace they had registered in, and returned on their own). Both namespaces have now been sat in:

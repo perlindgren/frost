@@ -86,6 +86,10 @@ pub struct Instance {
     pub rate: f64,
     /// Frames per block, per ASIO's `createBuffers` answer.
     pub frames: u32,
+    /// The size [`Instance::ladder`] names as preferred, which is what the *device* offers
+    /// rather than what this host was given: a host that asked for 32 leaves this where the
+    /// settings put it, so the next host is offered the same thing this one was.
+    pub preferred: u32,
     pub role: Option<Role>,
     /// The last refusal, in words. `getErrorMessage` has 124 bytes for it, so refusals
     /// are written to be read by whoever is troubleshooting a device list.
@@ -98,6 +102,7 @@ impl Default for Instance {
             phase: Phase::Created,
             rate: config::DEFAULT_RATE as f64,
             frames: config::PREFERRED_FRAMES,
+            preferred: config::PREFERRED_FRAMES,
             role: None,
             last_error: String::new(),
         }
@@ -105,6 +110,22 @@ impl Default for Instance {
 }
 
 impl Instance {
+    /// An instance as the machine's settings make it: the rate a host gets if it asks for
+    /// none, and the block size the ladder prefers. Everything else is the same as
+    /// [`Default::default`], including the phase - a setting is not a host, and nothing here
+    /// has been *asked* yet.
+    ///
+    /// This is the only place [`crate::settings`] reaches the state machine, and it is called
+    /// once, when a host makes an object. Reading it anywhere later would let a panel change
+    /// the numbers under a stream whose clock is already ticking at the old ones.
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        Self {
+            rate: settings.rate as f64,
+            frames: settings.frames,
+            preferred: settings.frames,
+            ..Self::default()
+        }
+    }
     /// Why the last call failed, for `getErrorMessage`.
     pub fn refuse(&mut self, message: impl Into<String>, code: ResultCode) -> ResultCode {
         self.last_error = message.into();
@@ -123,12 +144,15 @@ impl Instance {
         (sys::CHANNELS_PER_SIDE, sys::CHANNELS_PER_SIDE)
     }
 
-    /// `getBufferSize`. See [`config`] for why the granularity is 1.
+    /// `getBufferSize`. See [`config`] for why the granularity is 1, and
+    /// [`Instance::preferred`] for why the preferred size is a field rather than
+    /// [`config::PREFERRED_FRAMES`]: it is the one number on this ladder a person is allowed
+    /// to choose, through [`crate::settings`].
     pub fn ladder(&self) -> (c_long, c_long, c_long, c_long) {
         (
             config::MIN_FRAMES as c_long,
             config::MAX_FRAMES as c_long,
-            config::PREFERRED_FRAMES as c_long,
+            self.preferred as c_long,
             config::GRANULARITY,
         )
     }
