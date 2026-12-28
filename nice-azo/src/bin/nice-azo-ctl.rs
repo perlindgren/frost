@@ -49,10 +49,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(()) => println!("unregistered {}", niceazo::config::DRIVER_NAME),
             Err(e) => eprintln!("{e}"),
         },
-        "watch" => loop {
-            show_bus()?;
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        },
+        "watch" => {
+            // The two knobs, spelled out, because a `watch` that ignores the flags it was given
+            // and loops forever is a trap: `watch --every 1s --for 6s` reads as obvious, is not
+            // what this program takes, and used to run until somebody killed it.
+            let pace = match pace(&args) {
+                Ok(pace) => pace,
+                Err(e) => {
+                    eprintln!(
+                        "{e}\n  usage: nice-azo-ctl watch [--every <milliseconds>] [--for <seconds>]"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let (every, limit) = pace;
+            let began = std::time::Instant::now();
+            loop {
+                show_bus()?;
+                if limit.is_some_and(|secs| began.elapsed().as_secs() >= secs) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(every));
+            }
+        }
         _ => {
             let registered = register::status()?;
             println!(
@@ -95,15 +114,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// One reading of the shared page. Opening the mapping is how a control program sees what
-/// the driver instances see; the section exists while any process holds it, and creating it
-/// when nobody else does is harmless.
+/// What `watch` was told to do: `(milliseconds between readings, seconds to keep doing it)`.
+///
+/// Plain integers, because the failure this exists to prevent was passing `--every 1s` and being
+/// ignored. A number out of range is refused rather than clamped: `--every 0` is a request to
+/// poll a shared page as fast as a process can, which is a thing a person means to be told about.
+#[cfg(windows)]
+fn pace(args: &[String]) -> Result<(u64, Option<u64>), String> {
+    let mut every = 500;
+    let mut limit = None;
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let take = |what: &str| -> Result<u64, String> {
+            let raw = args
+                .get(index + 1)
+                .ok_or_else(|| format!("`{flag}` needs {what}"))?;
+            raw.parse::<u64>()
+                .map_err(|_| format!("`{flag}` takes a whole number of {what}, and `{raw}` is not"))
+        };
+        match flag {
+            "--every" => every = take("milliseconds")?,
+            "--for" => limit = Some(take("seconds")?),
+            // Anything else beginning with `--` is a flag this command does not have, including
+            // the ones other commands here do have: `--print` means something to `install` and
+            // nothing to `watch`, and silently doing the default is how a typo becomes a mystery.
+            _ if flag.starts_with("--") => {
+                return Err(format!("`{flag}` is not a flag `watch` has"));
+            }
+            _ => {}
+        }
+        index += if matches!(flag, "--every" | "--for") {
+            2
+        } else {
+            1
+        };
+    }
+    if !(50..=60_000).contains(&every) {
+        return Err(format!(
+            "`--every {every}` milliseconds is not a rate to poll a shared page at; between 50 \
+             and 60000"
+        ));
+    }
+    if limit == Some(0) {
+        return Err(String::from(
+            "`--for 0` seconds is a `watch` that watches nothing",
+        ));
+    }
+    Ok((every, limit))
+}
+
+/// One reading of the shared page. The page is *looked at* and never made: opening it into
+/// existence is how this program used to answer "idle" for a device that was merely between
+/// streams, which is the difference between a machine at rest and a machine the user is looking at
+/// through the wrong window. See [`niceazo::win::section::Peek`].
 #[cfg(windows)]
 fn show_bus() -> Result<(), Box<dyn std::error::Error>> {
     use niceazo::bus;
-    use niceazo::win::section::Section;
-    let mut section = Section::open_or_create()?;
-    match bus::report(section.bytes()) {
+    use niceazo::win::section::Peek;
+    let page = match Peek::look()? {
+        None => {
+            // The name is per session, so this is also the answer a rack running as another
+            // account or in another session produces, and the sentence has to say that rather
+            // than send the reader off to look for a rack that is running perfectly well.
+            println!(
+                "bus     none: no process in this session has the device open. The bus is the \
+                 per-session page {}, so a rack started by another account or in another session \
+                 is not visible from here.",
+                niceazo::config::SECTION_NAME
+            );
+            return Ok(());
+        }
+        Some(page) => page,
+    };
+    match bus::report(page.view()) {
         Ok(report) => {
             // The level is the reason this line is worth reading: a block count says a
             // producer is awake, and these two words say whether anything is coming through
@@ -164,13 +248,20 @@ fn show_bus() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            // One error is worth translating, because `status` meets it on every machine
-            // where the device has never been opened: the mapping exists — this program
-            // just made it to look at it — and nothing has written a header into it yet.
-            // "not a nice-azo bus" is true of that page and useless as an answer, and it is
-            // not the same as a page with *somebody else's* magic, which stays an error.
+            // A page that exists with no header in it is not an idle machine and not a foreign
+            // page either. It is a host that has the device open and has not published a block:
+            // a rack between streams — its reopen drops the old stream, enumerates every ASIO
+            // driver in the registry and only then opens the new one, and a `status` inside that
+            // window used to print "idle" — or an application that named inputs on a machine
+            // where nothing is feeding yet. Both are ordinary, both are worth saying precisely,
+            // and neither is the same as a page with *somebody else's* magic, which stays an error.
             if matches!(e, bus::Error::NotOurs { magic: 0 }) {
-                println!("bus     idle: no application has opened the device yet");
+                println!(
+                    "bus     open, no header: something holds the page and nothing has published \
+                     a block. That is a rack between streams — Apply and closing the stream drop \
+                     its mapping, which is the only thing keeping the page alive — or an \
+                     application that named inputs before anything was feeding. Run it again."
+                );
             } else {
                 println!("bus     {e}");
             }

@@ -317,8 +317,10 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   out of the registered path and asking it the questions a settings panel asks: rates
   `[44100, 48000, 96000]`, ladder `[32, 48, 64, 96, 128, 192, 256]` on both sides, a preferred
   block of 64, `driver_rate 48000`, two input channels, and a stereo pair at each of the three
-  rates. `status` afterwards still says the bus is idle, which is the point of the third test:
-  a capability query must not disturb a device a live stream is using.
+  rates. `status` afterwards still said the bus was idle, which is the point of the third test:
+  a capability query must not disturb a device a live stream is using. That leg was run against
+  the `status` of the time, which created the page it had come to look at; what it prints has
+  since been split three ways, below.
 * `--release` as well as debug, because a host loads the release artifact: built with no
   `RUSTFLAGS`, since setting that variable *replaces* the workspace's `+crt-static`
   (`.cargo/config.toml:1-2`) rather than adding to it, and a DLL loaded into somebody else's
@@ -350,6 +352,34 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   published frame and the frame that host had reached, against the 10.67 ms `getLatencies` answers
   for that direction. `watch` saw them come and go:
   `reader 38916: 723008 frames, 192 behind (4.0 ms), 0 slips, 192 silent`.
+ * **The time `status` said `idle` about a rack that was feeding.** The rack was up and the page
+   was alive — a run minutes later printed `producer 7940 · 48000 Hz · 128 frames · 218 194 blocks
+   · 1 ms ago · -48.6 dBFS / -48.6 dBFS` — and the same command, in the same non-elevated shell,
+   had said `bus idle: no application has opened the device yet` a few minutes before that. Same
+   session, same account, same `Local\NiceAzo.Bus.1`, so it was not two pages: that run had landed
+   **between streams**. An Apply drops the old stream, then builds a device snapshot by enumerating
+   every ASIO driver in the registry, then opens the new one (`nice-rack/src/runtime.rs:2383-2416`),
+   and the page is alive only while some process holds it, so for part of that window the bus is
+   genuinely nowhere. The header dates the replacement: 218 194 blocks × 128 frames ÷ 48 000 is 582
+   s of published audio, against a `status` read at 12:12:33, which puts this stream's first block
+   at 12:02:51 — five seconds before the settings file was written, which is the Apply. How much of
+   that gap the bus is missing for is not measured, and it would be `nice-rack`'s enumeration that
+   spends the time rather than this crate.
+
+  Two things came of it, both about the tool rather than the driver. `show_bus` had been calling
+  `Section::open_or_create`, so it *created the page it had come to look at*, and could not tell
+  "nobody has the device" from "the rack is between streams" from "this program is alone in a
+  session of its own" — all three printed one sentence. It now reads through `Peek::look`, which
+  cannot create and has no writable accessor at all, and says which of the three it found. And
+  `watch` now takes `--every <milliseconds>` and `--for <seconds>` and refuses the flags it does not
+  have: `watch --every 1s --for 6s` was accepted, ignored and run forever, which is how the
+  afternoon this note comes from began.
+
+  Run against the live rack: `status` (the producer line, unchanged), `watch --every 1s --for 6s`
+  (refused, `exit=2`, one sentence and the usage line), `watch --every 500 --for 2` (fifteen lines,
+  stopped by itself). **Not run: the other two sentences.** `none` needs a bus nobody is holding and
+  `open, no header` needs a holder that has published nothing, so both wait for the rack to be
+  down. Until somebody has seen them print, they are intent rather than behaviour.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to

@@ -6,15 +6,15 @@ use crate::bus::{Bus, SECTION_BYTES};
 use crate::config::SECTION_NAME;
 use std::ptr::NonNull;
 use windows::Win32::Foundation::{
-    CloseHandle, FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_FILE_NOT_FOUND, FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
-    UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::core::PCWSTR;
 
@@ -131,6 +131,87 @@ impl Section {
         // constructor and unmapped by this type's `Drop`; the alignment `Region` needs holds
         // for the same reason `bytes` gives.
         unsafe { Bus::new(self.view, SECTION_BYTES) }
+    }
+}
+
+/// A read-only look at the page, for a program that is not part of the audio.
+///
+/// This type exists because `nice-azo-ctl status` used [`Section::open_or_create`] and so
+/// *created the page it had come to look at*. That collapsed three states into one printed
+/// sentence — nobody has the device; the rack is between streams and the page went away with the
+/// stream that owned it; this program is alone in a session of its own — and "idle" is the wrong
+/// word for the second of them. That second state is not hypothetical: it is what a user saw on
+/// this machine when they ran `status` seconds after pressing Apply and were told `no application
+/// has opened the device yet` about a rack that was reopening its stream at that moment. The
+/// window is `nice-rack/src/runtime.rs:2383-2416`'s: the old stream is dropped, every ASIO driver
+/// in the registry is enumerated to build a snapshot, and the new stream is opened after that.
+///
+/// Making a page is therefore not something this can do: `OpenFileMappingW` with no create, and
+/// `None` when the name resolves to nothing. It has no `bytes` and no `bus` either, so a caller
+/// that meant to write cannot reach a mapping it was only allowed to read.
+pub struct Peek {
+    handle: HANDLE,
+    view: NonNull<u8>,
+}
+
+impl Peek {
+    /// The bus if somebody has it open, and `None` if they have not. Named `look` rather than
+    /// `open` because [`Section::open_or_create`] is the call that *makes* a page, and the whole
+    /// point of this type is that it cannot.
+    pub fn look() -> Result<Option<Self>, String> {
+        let named: Vec<u16> = SECTION_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            // SAFETY: `named` is NUL-terminated UTF-16 that outlives the call, and read access is
+            // what a report needs. The binding takes `bInheritHandle` as a plain `bool`.
+            OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(named.as_ptr()))
+        };
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
+            Err(e) => return Err(format!("could not open the section {SECTION_NAME}: {e}")),
+        };
+        let view = unsafe {
+            // SAFETY: a live handle, the whole object, read only.
+            MapViewOfFile(handle, FILE_MAP_READ, 0, 0, SECTION_BYTES)
+        };
+        let view = match NonNull::new(view.Value.cast()) {
+            Some(view) => view,
+            None => {
+                unsafe {
+                    // SAFETY: the handle came from the call above and this view never was made,
+                    // so only the handle is this function's to close.
+                    let _ = CloseHandle(handle);
+                }
+                return Err(String::from("MapViewOfFile returned nothing"));
+            }
+        };
+        Ok(Some(Self { handle, view }))
+    }
+
+    /// The mapped bytes, shared: enough for [`crate::bus::report`] and nothing more.
+    ///
+    /// # Safety of the callers
+    ///
+    /// As [`Section::view`]: the region is `SECTION_BYTES` long and 64-byte aligned because a view
+    /// of a whole section begins on a page boundary.
+    pub fn view(&self) -> &[u8] {
+        // SAFETY: as in `Section::view`, and the mapping is read-only on top of that.
+        unsafe { std::slice::from_raw_parts(self.view.as_ptr().cast(), SECTION_BYTES) }
+    }
+}
+
+impl Drop for Peek {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: the pair came from `MapViewOfFile` on this handle, in that order.
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view.as_ptr().cast(),
+            });
+            let _ = CloseHandle(self.handle);
+        }
     }
 }
 
