@@ -1,12 +1,13 @@
 //! The shared page: layout, lease, and what a reader sees when the producer stops.
 //!
-//! These tests hold one handle at a time, because the current `Writer::claim` takes the whole
-//! region exclusively. That is a limitation of this sketch's borrow signatures, not of the
-//! protocol — a reader writes only atomics — and it is why there is no delivery round-trip
-//! here: publishing and reading need a live producer and a live reader at the same time. The
-//! `Bus` handle with interior mutability that fixes it (milestone 2 in `README.md`) is the
-//! change that makes this file able to say "the frames come back in order"; until then that
-//! is asserted on a real machine, by the two legs at the bottom of the README.
+//! These tests hold one handle at a time, which is the rule the region's own protocol asks for
+//! rather than a limitation of the borrow signatures: `Bus` carries an address instead of a
+//! borrow, so a writer and a reader can live over one page in one process, and the round trip
+//! that used to be untestable here — publish, then read the same frames back — is now
+//! `tests/stream.rs::what_the_host_wrote_is_what_the_bus_carries`, on the feeding side's real
+//! tick rather than a hand-written publish. What stays here is everything a tick never reaches:
+//! the byte layout another build of this crate has to agree with, the lease's arithmetic, and the
+//! reader table as `nice-azo-ctl` sees it.
 
 use niceazo::bus::{self, CAPACITY, Delivered, Reader, SECTION_BYTES, Writer};
 

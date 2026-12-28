@@ -40,6 +40,7 @@
 // scattered `unsafe`.
 #![allow(unsafe_code)]
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -122,7 +123,11 @@ pub struct ReaderSlot {
 pub struct Region {
     pub header: Header,
     pub slots: [ReaderSlot; READERS],
-    /// Interleaved stereo, which is the order ASIO hands a host's half-buffer in.
+    /// Interleaved stereo. This is *our* choice, made once here and paid for by
+    /// [`Writer::publish_planar`]: a frame is one L/R pair, so a reader's cursor is one
+    /// number and one seek lands both channels together. It is not ASIO's order — a host's
+    /// half-buffer is one plane per channel, which is why the driver's publish path takes two
+    /// slices and not one.
     pub ring: [Frame; CAPACITY],
 }
 
@@ -281,9 +286,9 @@ impl Header {
     }
 }
 
-/// The producer's handle. Exactly one exists, in the one process whose host was given
-/// output buffers, and it is `Send` so an instance can keep it on whichever thread
-/// holds the clock.
+/// The producer's handle. Exactly one is alive at a time in the one process whose host was
+/// given output buffers, and its lifetime is one block: the driver keeps a [`Bus`] handle,
+/// which carries no borrow, and derives a `Writer` inside the tick that needs it.
 pub struct Writer<'a> {
     header: &'a mut Header,
     ring: &'a mut [f32],
@@ -355,8 +360,11 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// Publishes `interleaved.len() / 2` frames of `[left, right, …]` — the order
-    /// ASIO's interleaved halves of a stereo pair arrive in.
+    /// Publishes `interleaved.len() / 2` frames of `[left, right, …]` — the ring's own order,
+    /// which is what a caller that already holds interleaved audio gives. A driver's
+    /// half-buffer is *not* that shape (one plane per channel), so the feeding side of this
+    /// crate uses [`Writer::publish_planar`]; this one stays for callers with an interleaved
+    /// source and is the shape [`Reader`] hands back.
     ///
     /// Allocation-free, lock-free, and it cannot fail: being behind a reader is the
     /// reader's problem, and the block is copied whether or not anybody reads it,
@@ -390,6 +398,47 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Publishes one block held as two separate planes — the shape a driver's half-buffer
+    /// is when the host named one buffer per channel, which is what ASIO does here
+    /// (`azo-sys-0.4.1/src/lib.rs:364-368`, and how this repository's own host reads them at
+    /// `nice-common/src/asio_io.rs:450-472`).
+    ///
+    /// Same rules as [`Writer::publish`]: allocation-free, cannot fail, and a reader that is
+    /// behind is the reader's problem. The loop instead of two `copy_from_slice` calls is
+    /// deliberate — interleaving two planes cannot be a `memcpy`, and the wrap is one branch
+    /// per frame on a block of at most [`MAX_PUBLISH`] frames.
+    pub fn publish_planar(&mut self, left: &[f32], right: &[f32]) -> Published {
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "a plane pair must be the same length"
+        );
+        let pairs = left.len();
+        assert!(
+            pairs <= MAX_PUBLISH,
+            "{pairs} frames will not fit in a {CAPACITY} frame bus"
+        );
+        if pairs == 0 {
+            return Published::default();
+        }
+        let at = self.header.written.load(Ordering::Relaxed);
+        let mut index = (at as usize) & (CAPACITY - 1);
+        for frame in 0..pairs {
+            let base = index * 2;
+            self.ring[base] = left[frame];
+            self.ring[base + 1] = right[frame];
+            index = if index + 1 == CAPACITY { 0 } else { index + 1 };
+        }
+        self.header
+            .written
+            .store(at + pairs as u64, Ordering::Release);
+        self.header.blocks.fetch_add(1, Ordering::Relaxed);
+        self.header.heartbeat.store(now_ns(), Ordering::Release);
+        Published {
+            frames: pairs as u64,
+        }
+    }
+
     /// Says "I am here" without publishing: an instance that is open and stopped, so a
     /// reader can tell no news from gone.
     pub fn beat(&mut self) {
@@ -406,6 +455,82 @@ impl<'a> Writer<'a> {
     /// lapses by itself says the same thing with less hurry.
     pub fn relinquish(&mut self) {
         self.header.producer_pid.store(0, Ordering::Release);
+    }
+}
+
+/// A bus reached through the *address* its mapping was made at, rather than through a
+/// borrow of its bytes.
+///
+/// [`Writer`] and [`Reader`] borrow the region, which is right for a test and impossible for
+/// a driver: an instance has to keep the mapping alive *and* hand a writer to the clock
+/// thread, and safe Rust cannot write a struct that owns the page one of its fields borrows.
+/// So this type owns nothing and knows only where the region starts, and the methods below
+/// hand out a borrow whose lifetime is the call rather than the handle's.
+///
+/// # Safety of the callers
+///
+/// The address must be the base of a live mapping of at least [`SECTION_BYTES`] bytes that
+/// stays mapped for as long as any handle or derived writer is used, and nothing may hold a
+/// [`Writer`] derived from a `Bus` when that mapping goes away. This crate has two
+/// constructors: `win::section::Section::bus` for the real page, and [`Bus::new`] for an
+/// aligned block in a test. Both are covered by the same rule, and in the driver it holds by
+/// construction — one handle exists at a time, and a `Section` is dropped only after the
+/// thread that used its handle has been joined (`win::object`'s `Drop for State`).
+///
+/// This repository's own ASIO host already uses the shape for a driver's half-buffers:
+/// `Channel::plane` hands out `&mut [u8]` from `&self` because, as its own doc says, the bytes
+/// are not borrowed from the `Channel` — the driver owns them and the slice is a handle to them
+/// (`nice-common/src/asio_io.rs:455-467`). What is added here is only the crossing into a second
+/// thread, which is what the `Send` promise below is for.
+pub struct Bus {
+    bytes: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: one `Bus` is one owner, moved and never copied: the handles it yields borrow
+// `&mut self` or `&self`, so a second user cannot exist while one is alive, and moving the
+// value to another thread moves the ownership with it. What is shared with other *processes*
+// is the region's own protocol — the ordering rules at the head of this module — and not
+// this value. The type is deliberately not `Sync`: two threads that both want the region
+// build two handles from the same mapping rather than sharing one.
+unsafe impl Send for Bus {}
+
+impl Bus {
+    /// Wraps an address. Public because the tests over an aligned heap block need it; see
+    /// the type's note for what has to be true of `bytes`.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be the aligned base of a live mapping of `len` bytes, valid for as long
+    /// as the returned handle or anything derived from it is used.
+    pub unsafe fn new(bytes: NonNull<u8>, len: usize) -> Self {
+        Self { bytes, len }
+    }
+
+    /// Claims the producer's lease, as [`Writer::claim`] does, over this region. Idempotent
+    /// for the same `pid`: an instance that re-claims on each block refreshes its heartbeat
+    /// without touching the epoch, because the lease was never held by anybody else.
+    pub fn writer(&mut self, pid: u32, rate: u32, block: u32) -> Result<Writer<'_>, Error> {
+        // SAFETY: proven at construction. The `&mut self` is what makes this the only borrow
+        // of the region for the returned writer's lifetime, which is the whole of the
+        // discipline the type's note asks for.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(self.bytes.as_ptr(), self.len) };
+        Writer::claim(bytes, pid, rate, block)
+    }
+
+    /// Attaches a reader, as [`Reader::attach`] does.
+    pub fn reader(&self, pid: u32) -> Result<Reader<'_>, Error> {
+        // SAFETY: as in `writer`, with a shared borrow: a reader writes only atomics in its
+        // own slot, which is what lets it exist beside a writer in the same mapping.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.len) };
+        Reader::attach(bytes, pid)
+    }
+
+    /// Reads the bus for observation, as [`report`] does.
+    pub fn report(&self) -> Result<Report, Error> {
+        // SAFETY: as in `reader`.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.len) };
+        report(bytes)
     }
 }
 

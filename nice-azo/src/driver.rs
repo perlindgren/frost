@@ -64,6 +64,13 @@ impl Role {
 }
 
 /// One driver object, as a host left it.
+///
+/// Note what is *not* here: the frame position and the overload count. Both belong to the
+/// clock thread, which publishes them block by block while a host's UI thread reads them
+/// through `getSamplePosition`, so they live in [`crate::stream::Shared`] as atomics. Kept
+/// out of this struct, then, for the same reason the whole state machine is kept out of the
+/// vtable — a plain `u64` in here would be a data race with a tick, and `Instance` would stop
+/// being a value that can be built and asserted in a test with no threads at all.
 #[derive(Debug, Clone)]
 pub struct Instance {
     pub phase: Phase,
@@ -76,12 +83,6 @@ pub struct Instance {
     /// The last refusal, in words. `getErrorMessage` has 124 bytes for it, so refusals
     /// are written to be read by whoever is troubleshooting a device list.
     pub last_error: String,
-    /// Frames this instance has published, or for a reader delivered. `getSamplePosition`
-    /// answers with it, and a host that plots latency reads exactly this.
-    pub position: u64,
-    /// Blocks where a callback arrived before the previous one had finished — the
-    /// definition of an overload, and the only thing `kAsioCanReportOverload` means.
-    pub overloads: u64,
 }
 
 impl Default for Instance {
@@ -92,8 +93,6 @@ impl Default for Instance {
             frames: config::PREFERRED_FRAMES,
             role: None,
             last_error: String::new(),
-            position: 0,
-            overloads: 0,
         }
     }
 }
@@ -245,14 +244,16 @@ impl Instance {
         })
     }
 
-    /// The state change [`Instance::plan`] allowed, applied when the buffers it was asked about are
-    /// real. Separate because the two things happen at different points in `createBuffers`, and
-    /// because a driver that has committed cannot take it back without telling the host.
+    /// The state change [`Instance::plan`] allowed, applied when the buffers it was asked about
+    /// are real. Separate because the two things happen at different points in `createBuffers`,
+    /// and because a driver that has committed cannot take it back without telling the host.
+    ///
+    /// This is also the point where a fresh generation begins, so the caller resets the frame
+    /// position with it — by making a new [`crate::stream::Shared`], not by a field here, since
+    /// the count belongs to the thread that will produce it.
     pub fn commit(&mut self, role: Role, frames: u32) {
         self.frames = frames;
         self.role = Some(role);
-        self.position = 0;
-        self.overloads = 0;
         self.phase = Phase::Prepared;
         self.clear_error();
     }
@@ -262,7 +263,6 @@ impl Instance {
     pub fn dispose(&mut self) {
         self.phase = Phase::Detached;
         self.role = None;
-        self.position = 0;
     }
 
     /// `start`. Buffers first: a callback with nowhere to put a block is a crash in
@@ -305,8 +305,9 @@ impl Instance {
             f::ENABLE_TIME_CODE_READ | f::DISABLE_TIME_CODE_READ | f::SET_INPUT_MONITOR => {
                 ResultCode::INVALID_PARAMETER
             }
-            // Counted, so the device says yes: `driver::Instance::overloads` is real, and
-            // an instance that reported nothing would answer `OK` falsely.
+            // Counted, so the device says yes: `stream::Shared::overloads` is real and every
+            // tick measures its own deadline, and an instance that reported nothing would
+            // answer `OK` falsely.
             f::CAN_REPORT_OVERLOAD => ResultCode::OK,
             // The bus is not an internal buffer a host can ask the size of; the answer it
             // needs is `getLatencies`.

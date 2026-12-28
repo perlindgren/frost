@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code, reason = "a page another process maps beside this one")]
 
-use crate::bus::SECTION_BYTES;
+use crate::bus::{Bus, SECTION_BYTES};
 use crate::config::SECTION_NAME;
 use std::ptr::NonNull;
 use windows::Win32::Foundation::{
@@ -113,11 +113,24 @@ impl Section {
         unsafe { std::slice::from_raw_parts_mut(self.view.as_ptr().cast(), SECTION_BYTES) }
     }
 
-    /// The same page seen shared, which is all a reader and a report need — and the only form
-    /// that can exist while a writer does.
+    /// The same page seen shared, which is all a reader and a report need — and the form that
+    /// can exist while a writer does.
     pub fn view(&self) -> &[u8] {
         // SAFETY: as in `bytes`, with a shared borrow instead.
         unsafe { std::slice::from_raw_parts(self.view.as_ptr().cast(), SECTION_BYTES) }
+    }
+
+    /// A [`Bus`] handle for this mapping: the same page as [`Section::bytes`], but carried by
+    /// value instead of borrowed, which is the only way to give the region to the clock thread
+    /// and keep the mapping itself in `State` (`bus`'s type note says why the borrow cannot
+    /// work). The address of a view of a whole section never changes for the view's life, so
+    /// the handle stays honest as long as this `Section` outlives it — which is enforced by
+    /// `State`'s destructor joining the clock thread before it unmaps.
+    pub fn bus(&self) -> Bus {
+        // SAFETY: `view` is the base of a live mapping of `SECTION_BYTES` bytes, made by this
+        // constructor and unmapped by this type's `Drop`; the alignment `Region` needs holds
+        // for the same reason `bytes` gives.
+        unsafe { Bus::new(self.view, SECTION_BYTES) }
     }
 }
 

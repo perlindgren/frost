@@ -365,8 +365,10 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
         ResultCode::OK
     );
 
-    // The path that is not built, refused in words: a host has to be able to tell "this device
-    // cannot" from "this device crashed".
+    // The feeding side, across a real module boundary: the driver allocates, the host reads
+    // back four addresses, and they have to be four *different* live buffers — ASIO's two
+    // halves of two channels, not one block handed out four times, which is a bug a host only
+    // discovers as a mono recording.
     let mut infos = [
         BufferInfo {
             is_input: Bool::FALSE,
@@ -392,25 +394,98 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
                 std::ptr::addr_of!(host_callbacks).cast_mut(),
             )
         },
-        ResultCode::NOT_PRESENT
+        ResultCode::OK
     );
     let mut message = [0u8; 124];
     unsafe {
         // SAFETY: the 124-byte buffer `getErrorMessage` documents.
         (vtable.get_error_message)(object.this, message.as_mut_ptr())
     };
-    let said = text(&message);
     assert!(
-        said.contains("skeleton") && said.contains("64 frames"),
-        "the refusal reached the host as: {said:?}"
+        text(&message).is_empty(),
+        "a successful call leaves no sentence behind: {:?}",
+        text(&message)
     );
+    let address = |info: &BufferInfo, half: usize| info.buffers[half] as usize;
+    let given = [
+        address(&infos[0], 0),
+        address(&infos[0], 1),
+        address(&infos[1], 0),
+        address(&infos[1], 1),
+    ];
+    assert!(
+        given.iter().all(|word| *word != 0),
+        "the driver answered with {given:?}"
+    );
+    let mut distinct = given.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        4,
+        "four half-buffers, four addresses: {distinct:?}"
+    );
+
     assert_eq!(
         unsafe {
             // SAFETY: `start` takes nothing besides `this`.
             (vtable.start)(object.this)
         },
-        ResultCode::NOT_PRESENT,
-        "a device that started with no buffers would leave its host waiting for a callback"
+        ResultCode::OK
+    );
+    // One block is 64 frames at 48 kHz, 1.3 ms: waiting out 12 ms is about nine of them, which
+    // is a real clock and no measurable part of the test run. This is the first assertion here
+    // that a vtable walk cannot fake — the tick ran on the DLL's thread, called back into this
+    // process, and moved the counter this object publishes.
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    let mut running = Split64::default();
+    assert_eq!(
+        unsafe {
+            // SAFETY: two 64-bit counts, each two words; the stamp is not of interest here.
+            (vtable.get_sample_position)(object.this, &mut running, std::ptr::null_mut())
+        },
+        ResultCode::OK
+    );
+    assert!(
+        running.get() >= 64,
+        "the clock published nothing: position {}",
+        running.get()
+    );
+    // The same blocks in the page every other process on the machine maps. This is the
+    // assertion that reaches past the object at all: the driver took what this process's
+    // `bufferSwitch` was called with and put it where a stranger could read it, which is the
+    // whole of what the device is for.
+    let bus =
+        niceazo::win::section::Section::open_or_create().expect("the section the device uses");
+    let seen = niceazo::bus::report(bus.view()).expect("the driver turned the page into a bus");
+    assert_eq!(
+        seen.producer_pid,
+        std::process::id(),
+        "this process feeds the bus it was told it feeds"
+    );
+    assert_eq!(seen.rate, 48_000, "the rate readers resample against");
+    assert_eq!(seen.block, 64, "the block size the host asked for");
+    assert!(
+        seen.blocks >= 5,
+        "{} blocks in nine of them: the clock's own count",
+        seen.blocks
+    );
+    assert!(
+        seen.age_ms < 50,
+        "the heartbeat is {} ms old, so a reader would trust it",
+        seen.age_ms
+    );
+    assert_eq!(
+        seen.epoch, 1,
+        "one producer, so nobody has to resynchronise"
+    );
+    drop(bus);
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` takes nothing; it joins the clock thread before it returns.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
     );
     assert_eq!(
         unsafe {
@@ -419,6 +494,68 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
             (vtable.dispose_buffers)(object.this)
         },
         ResultCode::OK
+    );
+    assert_eq!(
+        [
+            address(&infos[0], 0),
+            address(&infos[0], 1),
+            address(&infos[1], 0),
+            address(&infos[1], 1),
+        ],
+        given,
+        "`disposeBuffers` frees the memory and leaves the host's array alone: a host looking at \
+         its own buffer list afterwards finds the addresses it was given, not a zero it has to \
+         guess about"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: a second `disposeBuffers` on an instance with no buffers.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK,
+        "a host shutting down carelessly is not doing anything wrong"
+    );
+
+    // The path that is not built, refused in words: a host has to be able to tell "this device
+    // cannot" from "this device crashed".
+    let mut inputs = [BufferInfo {
+        is_input: Bool::TRUE,
+        channel_num: 0,
+        buffers: [std::ptr::null_mut(); 2],
+    }];
+    assert_eq!(
+        unsafe {
+            // SAFETY: one buffer info, the count the host passed with it, and its callbacks.
+            (vtable.create_buffers)(
+                object.this,
+                inputs.as_mut_ptr(),
+                1,
+                64,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::NOT_PRESENT
+    );
+    unsafe {
+        // SAFETY: the 124-byte buffer `getErrorMessage` documents.
+        (vtable.get_error_message)(object.this, message.as_mut_ptr())
+    };
+    let said = text(&message);
+    assert!(
+        said.contains("inputs") && said.contains("nice-azo-ctl"),
+        "the refusal reached the host as: {said:?}"
+    );
+    assert_eq!(
+        inputs[0].buffers[0] as usize, 0,
+        "a refused `createBuffers` leaves the host's pointers as it found them"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` on an instance whose only `createBuffers` was refused.
+            (vtable.start)(object.this)
+        },
+        ResultCode::NOT_PRESENT,
+        "a device that started with no buffers would leave its host waiting for a callback"
     );
     assert_eq!(
         unsafe {

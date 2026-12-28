@@ -1,5 +1,18 @@
-//! A virtual ASIO device: whatever the rack is playing, as a stereo input for every
+//! A virtual Azo device: whatever the rack is playing, as a stereo input for every
 //! other ASIO host on the machine.
+//!
+//! # Three nouns
+//!
+//! **ASIO** is the interface — Steinberg's, declared in [`sys`] rather than licensed.
+//! **`azo`** and **`azo-sys`** are the Rust crates that implement a *host* for that
+//! interface, which is what `nice-common`'s asio transport is built on: it is how the rack
+//! opens any second driver, this one included. **Azo** is this device: "Nice Azo",
+//! `niceazo.dll`, `Local\NiceAzo.Bus.1`, `nice-azo-ctl`. Azo speaks an ASIO-compatible
+//! interface and is not itself ASIO — no SDK, no C++, no licence, and several driver
+//! objects in one process. Keeping the three apart is not ceremony: the device appears in
+//! a host's dropdown because it presents as an ASIO driver, and the rack's second-output
+//! setting accepts any ASIO driver, so both words are correct in their own place and wrong
+//! in the other's.
 //!
 //! # What this is for
 //!
@@ -34,11 +47,12 @@
 //! # Layout of the crate
 //!
 //! [`sys`] declares the interface a host walks; [`driver`] is one instance's state
-//! machine; [`bus`] is the shared-memory fan-out; [`consume`] turns a bus at one clock
-//! into blocks at another; [`win`] is the only Windows-specific code — the COM object,
-//! the class factory, the exports, the clock, the mapping, the registration. Everything
-//! above `win` compiles and is tested on any host, so the Linux leg of the gate exercises
-//! the protocol that only ever carries audio on Windows.
+//! machine; [`stream`] is the audio path a running instance owns on its own thread;
+//! [`bus`] is the shared-memory fan-out; [`consume`] turns a bus at one clock into blocks
+//! at another; [`win`] is the only Windows-specific code — the COM object, the class
+//! factory, the exports, the clock, the mapping, the registration. Everything above `win`
+//! compiles and is tested on any host, so the Linux leg of the gate exercises the protocol
+//! that only ever carries audio on Windows.
 //!
 //! The rack side is in `nice-common::asio_io`: `Wanted::second_device` names this device
 //! and `Copier` feeds it from the output block, at this device's own clock.
@@ -68,6 +82,7 @@ pub mod bus;
 pub mod config;
 pub mod consume;
 pub mod driver;
+pub mod stream;
 pub mod sys;
 
 #[cfg(windows)]

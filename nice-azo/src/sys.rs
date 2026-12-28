@@ -132,7 +132,7 @@ pub mod future {
     pub const CAN_TIME_INFO: c_long = 10;
     pub const CAN_TIME_CODE: c_long = 11;
     /// ASIO 2.2 overload reporting. Answered `ResultCode::OK` only by an instance that
-    /// really counts drop-outs; see `driver::Driver::overload_supported`.
+    /// really counts drop-outs; see `stream::Shared::overloads`.
     pub const CAN_REPORT_OVERLOAD: c_long = 0x2404_2012;
     pub const GET_INTERNAL_BUFFER_SAMPLES: c_long = 0x2504_2012;
 }

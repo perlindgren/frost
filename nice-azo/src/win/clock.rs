@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW,
     GetCurrentThread, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL,
@@ -125,21 +125,21 @@ impl Clock {
                     if armed.is_err() {
                         break;
                     }
-                    unsafe {
+                    let woke = unsafe {
                         // SAFETY: `timer` is a live handle owned by this thread.
-                        WaitForSingleObject(timer, POLL);
-                    }
+                        WaitForSingleObject(timer, POLL)
+                    };
                     if running.load(Ordering::Relaxed) {
                         break;
                     }
                     // A timed-out wait is not a tick: only a signalled timer has the right to
                     // call a host's callback, or the device would run faster than the block size
-                    // it promised.
-                    let fired = unsafe {
-                        // SAFETY: as above.
-                        WaitForSingleObject(timer, 0)
-                    };
-                    if fired != WAIT_TIMEOUT {
+                    // it promised. The answer is this wait's own return value, because a waitable
+                    // timer is reset *by the wait that returned* — asking a second time would
+                    // always be told `WAIT_TIMEOUT`, and a clock built that way starts, reports
+                    // itself running, and never calls a host. `tests/clock.rs` is what keeps that
+                    // from being re-introduced by a well-meaning tidy-up.
+                    if woke == WAIT_OBJECT_0 {
                         tick();
                         due += 1;
                     }

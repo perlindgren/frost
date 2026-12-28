@@ -1,12 +1,28 @@
 # nice-azo
 
-A virtual ASIO device. The rack's stereo output, presented to the machine as a device any
-ASIO host can select — OBS records it, a DAW prints it, no cable involved.
+A virtual Azo device: the rack's stereo output, presented to the machine as a device any ASIO
+host can select — OBS records it, a DAW prints it, no cable involved.
 
-This directory is a **sketch**: the ASIO interface, the state machine, the shared-memory bus,
-the clock and the registration are written and tested; the buffer path that actually moves
-audio is declared and refused in words. `createBuffers` says so when a host asks for it, which
-is a better failure than a device that opens and stays silent.
+Three nouns, and the difference between them is not pedantry:
+
+| Noun | What it names | Where it lives |
+| --- | --- | --- |
+| ASIO | the interface — Steinberg's, declared here rather than licensed | the 24 vtable slots, `bufferSwitch`, `createBuffers`, `HKLM\SOFTWARE\ASIO` |
+| `azo`, `azo-sys` | the Rust crates that implement a *host* for that interface, which is what `nice-common`'s asio transport is built on | `=0.6.1` and 0.4.1 in `nice-common/Cargo.toml` |
+| Azo, `nice-azo` | this device | "Nice Azo", `niceazo.dll`, `Local\NiceAzo.Bus.1`, `nice-azo-ctl` |
+
+So: **Azo speaks an ASIO-compatible interface and is not itself ASIO** — no SDK, no C++, no
+licence, and several driver objects in one process, which is the one thing `cpal`'s host made
+look like a rule of ASIO by keeping a single global state pointer
+(`nice-common/src/asio_io.rs:62-65`). A device documented as "not ASIO" would be a device nobody
+can open: it is in a host's dropdown precisely because it presents as an ASIO driver. Within this
+repository the words fall out without strain — the rack's second-output setting is about ASIO,
+because it accepts any registered driver, and this crate is about Azo, because it is one.
+
+Where this stands: the **feeding side works**. `createBuffers` cuts the half-buffers, the clock
+calls `bufferSwitch` on the instance's own thread, and what the host wrote is published on the
+bus. The **reading side does not**: a host that names inputs is refused in words, which is a
+better failure than a device that opens and stays silent.
 
 ```mermaid
 flowchart LR
@@ -74,11 +90,14 @@ A hand-written declaration needs more than a comment beside it, so there are two
 check different things. `tests/abi.rs` pins the sizes and the slot count. `tests/in_process.rs`
 loads the built `niceazo.dll`, walks `DllGetClassObject` → `IClassFactory::CreateInstance` → the
 vtable by slot, and reads the answers back across a module boundary: a name, a channel count, a
-ladder, a latency, a `future`, and the words `createBuffers` refuses with. That one is the test
-that would notice a slot in the wrong place — a DAW calling `getLatencies` and being handed a
-buffer ladder — and it already noticed a real bug: an instance that had committed to
-`Prepared` before the buffers failed to exist, which is one `start` away from a clock with
-nowhere to put a block. Hence `Instance::plan` and `Instance::commit` being two calls.
+ladder, a latency, a `future`, the four half-buffer addresses `createBuffers` writes back, the
+sample position after the DLL's own clock has been running, and the words a refused `createBuffers`
+answers with. That one is the test that would notice a slot in the wrong place — a DAW calling
+`getLatencies` and being handed a buffer ladder — and it has now noticed two real bugs: an
+instance that had committed to `Prepared` before the buffers failed to exist, which is one `start`
+away from a clock with nowhere to put a block (hence `Instance::plan` and `Instance::commit` being
+two calls); and a clock whose wait loop could not observe its own timer, described under
+*Verification* below. Both were invisible to every test above the clock.
 
 | Question | Answer | Where |
 | --- | --- | --- |
@@ -104,63 +123,99 @@ device appears in the rack's "second output" dropdown without any code on the ra
 
 ## What is built, and what is not
 
-Written, and covered by `cargo test -p nice-azo` (29 tests, 3 more behind `--ignored`):
+Written, and covered by `cargo test -p nice-azo` (38 tests, 3 more behind `--ignored`):
 
 * `sys` — the declaration. `tests/abi.rs` on the layouts, `tests/in_process.rs` on the calls.
 * `driver` — the state machine: the ladder, the rates, the latencies, the roles, the `plan`
   and `commit` split, the refusal of a second `createBuffers`, the channel names, `future`.
   `tests/driver.rs`.
-* `bus` — layout, lease, takeover, reader table, silence-not-repeat. `tests/bus.rs`.
+* `bus` — layout, lease, takeover, reader table, silence-not-repeat, and the `Bus` handle that
+  carries a mapped address instead of borrowing it, which is what lets one instance keep the page
+  in `State` and hand the region to its clock thread. `tests/bus.rs`.
+* `stream` — the feeding side's audio path: the half-buffers as two planes per channel, one tick
+  (flip, `bufferSwitch`, publish, count), the deadline that defines an overload, and the two
+  counters a host's thread is allowed to read mid-block. `tests/stream.rs` drives it with a fake
+  host whose callbacks are the real `unsafe extern "system"` kind and reads the frames back
+  through `bus::Reader` — that round trip is what the `Bus` handle exists to make expressible.
 * `consume` — the reading side: bus → in-process queue → `Monitor` → block. `tests/consume.rs`
   covers both ends of the only case a host meets first: nobody feeding it, and then something
   feeding it, where a frame does cross from one process's clock into another's output.
+* `win::clock` — `tests/clock.rs`: that a 2 ms period really fires about 100 times in 200 ms, and
+  that dropping a clock ends the callbacks and waits for the one in flight.
 * `win::register` — `tests/register.rs` on the text `install --print` hands a user to paste into
   an elevated prompt.
-* `win::section`, `win::clock`, `win::object`'s class factory, exports and guarded vtable: no
-  direct test, because they need a host. `tests/in_process.rs` is the closest thing to one that
-  does not need the machine to have audio in it.
+* `win::section` and `win::object`'s class factory, exports and guarded vtable: no unit test of
+  their own, and `tests/in_process.rs` is now more than a walk of the slots — it cuts real buffers
+  against the built DLL, starts the real clock, and asserts the blocks arrived in the shared page
+  that every other process on the machine maps.
 
 Not built, in the order the milestones below imply:
 
-1. `createBuffers` allocating the halves and answering the host — the five steps are listed at
-   `win::object::create_buffers`. Until then `start` runs a clock that publishes nothing, and
-   that is a deliberate shape: a device that starts without a clock leaves its host waiting
-   forever, and one whose clock calls a host with no audio is the same thing with extra steps.
-2. A `Bus` handle with interior mutability, so one process can hold a writer and a reader at
-   once. `bus::Writer::claim` currently takes the whole section exclusively, which is sound and
-   too strict.
-3. `stop`/`disposeBuffers` teardown against a running clock, with an allocation witness on the
-   callback like every other plugin in this family carries.
-4. Rate and block changes while a reader is attached (rebuild the `Monitor`, don't restart the
-   stream), and the overload report.
-5. The CI legs: a `nice-azo` suite in `tools/gate-plan.py` and the matching step in
+1. The reading side. `consume::link` and its `Tap` exist and are tested down to a delivered block;
+   nothing wires them to `bufferSwitch`, so a host that named inputs gets
+   `ASE_NotPresent` and a sentence pointing at `nice-azo-ctl watch`.
+2. Teardown and rate/size changes under a live host, with the allocation witness on the callback
+   every other plugin in this family carries. `stop` → `start` and `disposeBuffers` against a
+   running clock are covered by `tests/stream.rs` and the DLL leg, which is not the same as a
+   DAW doing it a hundred times.
+3. Rate and block changes while a reader is attached (rebuild the `Monitor`, don't restart the
+   stream). The producer's side of that is exact already: `rate` and `block` are stamped into the
+   bus on every claim, and `setSampleRate` refuses once buffers are cut.
+4. The CI legs: a `nice-azo` suite in `tools/gate-plan.py` and the matching step in
    `.github/workflows/gate.yml`, plus a line in `.githooks/pre-commit`. Until then the planner
    calls this member a stranger and runs everything for any change that reaches it, which is
    safe and wasteful rather than wrong.
+
+## The two threads, and what keeps them off each other
+
+`guarded` assumes one thread is inside the vtable at a time — the apartment rule — and an
+instance also has a clock thread. The answer is not a lock around `State`: it is that `start`
+*moves* the whole audio path into the clock's closure, so after that line one thread owns the
+halves, the bus handle and the host's callbacks, and the vtable's thread owns none of them. What
+survives the move is `Arc<Shared>`, two atomics, because `getSamplePosition` is called from a
+host's UI thread while a block is in flight.
+
+Three things make the move safe rather than merely convenient, and each is at a named line:
+`Clock::start` is the only construction path and requires `Send + 'static`; `Clock::drop`
+**joins** the thread instead of detaching it, so after it returns the clock thread does not exist;
+and `State`'s destructor drops the clock before the halves and the mapping it writes through,
+which matters because Rust drops fields in declaration order and a host is allowed to release its
+last reference without calling `disposeBuffers`.
+
+The one `unsafe impl Send` in the chain is `bus::Bus`'s, over a mapped address: the compiler
+audits the rest, and what it cannot see is why an address in a page another process maps is not a
+second owner. `x86_64-pc-windows-msvc` has no ThreadSanitizer, so the claim in this section is
+*reasoned and tested*, not verified by a race detector, and `tests/clock.rs`'s second test is as
+close to the latter as this machine gets.
 
 ## Milestones to a working device
 
 | # | Step | Proof |
 | --- | --- | --- |
 | 0 | The declarations, the state machine, the bus, the clock, the registration, the CLI | `cargo test -p nice-azo`, and `tests/in_process.rs` against the built DLL |
-| 1 | `createBuffers` for the feeding side; the rack's `asio_second_device` set to `Nice Azo` | the rack's meters and the device's meters agree |
+| 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done as code**: `tests/stream.rs`, `tests/clock.rs`, and the DLL leg cutting real buffers and reading the bus back. Still owed: the rack's `asio_second_device` set to `Nice Azo`, and the rack's meters agreeing with the device's |
 | 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | OBS records what the rack plays, at its own block size |
-| 3 | Teardown and rate/size changes under a live host; `Bus` handle refactor | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
+| 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
+
+The `Bus` handle moved from milestone 3 to 1 while milestone 1 was being written: the clock
+thread cannot own a borrow of a page `State` owns, so there was no way to build the tick without
+it. `tests/bus.rs` says what that bought — the publish/read round trip it used to call
+untestable in one process is now an ordinary test.
 
 ## Verification: which legs ran, and which did not
 
 Run on this machine, Windows, x86-64, rustc 1.100.1:
 
 * `cargo fmt --all --check` — clean.
-* `cargo clippy -p nice-azo --all-targets --features ctl,self-probe` — clean. The crate carries
-  one `#![allow(linker_messages)]`, explained at its door: MSVC's LNK4104 advises making
-  `DllGetClassObject` and its three siblings PRIVATE, and a COM server that does not export them
-  by name cannot be created at all.
+* `cargo clippy -p nice-azo --all-targets --features ctl,self-probe -- -D warnings` — clean. The
+  crate carries one `#![allow(linker_messages)]`, explained at its door: MSVC's LNK4104 advises
+  making `DllGetClassObject` and its three siblings PRIVATE, and a COM server that does not export
+  them by name cannot be created at all.
 * `cargo doc -p nice-azo --no-deps` — no warnings, which matters more here than elsewhere: half
   the prose in this crate points at `nice-common`, and `nice-common` is deliberately not a
   dependency, so those references are code spans rather than links.
-* `cargo test -p nice-azo` — 29 passed. No feature is needed for any of them.
+* `cargo test -p nice-azo` — 38 passed. No feature is needed for any of them.
 * `cargo build -p nice-azo` then `cargo test -p nice-azo --test in_process -- --ignored` — 3
   passed, against the DLL that build produced. It finds the DLL by walking up from its own
   executable, so it works whatever `--target-dir` says.
@@ -170,20 +225,34 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   the vendored `NeuralAmpModeler-rs` build script demands of anything that builds it and has
   nothing to do with this crate.
 * `nice-azo-ctl status` and `install --print` — run by hand; the first reads `HKLM` and the
-  shared page and prints what it finds, the second only renders text.
+  shared page and prints what it finds (`bus idle: no application has opened the device yet`, on a
+  machine where the device is not registered), the second only renders text.
+
+The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
+second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to
+call `start`: **the clock never fired**. Its wait loop called `WaitForSingleObject` on the
+timer, discarded the result, then asked a second time with a zero timeout and treated
+`WAIT_TIMEOUT` as "this wake-up is not a tick". A waitable timer is reset by the wait that
+returns, so the second question could only ever be answered `WAIT_TIMEOUT`, and `tick` was never
+called. `start` answered `OK`, `getSamplePosition` sat at zero, and every test above the clock
+passed, because everything above the clock only ever *asked* for a callback. The loop now reads
+the first wait's return value, and `tests/clock.rs` counts real ticks in a window so the bug
+cannot come back on a tidy-up.
 
 Not run:
 
-* The Linux leg of the gate. Nothing above `win` is Windows-specific, so `cargo check -p
-  nice-azo` on Linux should compile and test, but no Linux target is installed here
-  (`rustup target list --installed` answers `wasm32-unknown-unknown` and
-  `x86_64-pc-windows-msvc`) and a cross-compile to a target that cannot run tells you less than
-  it appears to.
-* `--features self-probe` (`tests/self_probe.rs`): this repository's own azo host enumerating
-  and opening the device. It needs the driver registered in `HKLM`, which needs an elevated
-  prompt, and it is the leg that proves the rack can see this device at all.
-* Anything involving sound. The buffer path is milestone 1, and a leg that cannot fail is not a
-  leg that passed.
+* The Linux leg of the gate. Nothing above `win` is Windows-specific — `stream`, `bus`, `driver`,
+  `sys` and `consume` are what they are, which is why `tests/stream.rs` runs on both legs — but no
+  Linux target is installed here (`rustup target list --installed` answers
+  `wasm32-unknown-unknown` and `x86_64-pc-windows-msvc`) and a cross-compile to a target that
+  cannot run tells you less than it appears to.
+* `--features self-probe` (`tests/self_probe.rs`): this repository's own azo host enumerating and
+  opening the device. It needs the driver registered in `HKLM`, which needs an elevated prompt,
+  and it is the leg that proves the rack can see this device at all.
+* Anything involving sound. The bus carries what the host wrote and the counters say so, but
+  nothing here has been heard out of a speaker: the rack's `asio_second_device` has not been set
+  to `Nice Azo`, and the README's own proof — the rack's meter against `nice-azo-ctl watch` — has
+  not been run. A leg that cannot fail is not a leg that passed.
 
 ## Deliberate non-goals, for now
 

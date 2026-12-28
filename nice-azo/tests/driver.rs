@@ -164,7 +164,13 @@ fn start_needs_buffers_and_stop_is_forgiving() {
     assert_eq!(instance.stop(), ResultCode::OK);
     instance.dispose();
     assert_eq!(instance.phase, Phase::Detached);
-    assert_eq!(instance.position, 0);
+    assert_eq!(instance.role, None, "a disposed instance is neither role");
+    instance.dispose();
+    assert_eq!(instance.phase, Phase::Detached, "twice is the same state");
+    // What `getSamplePosition` answers is deliberately not a field of this state machine: the
+    // clock thread owns the count (`stream::Shared`), because it is the only thing that moves it
+    // and a host's UI thread reads it mid-block. `tests/stream.rs` is where a new generation of
+    // buffers is shown to start at frame zero.
 }
 
 #[test]
