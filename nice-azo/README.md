@@ -30,10 +30,14 @@ does keep them apart — an array of driver states "where one pointer used to be
 callbacks carry no user data. A third device in one rack process is a bigger `SLOTS` and a third
 callback row (`nice-common/src/asio_io.rs:729-730`), not a different interface.
 
-Where this stands: the **feeding side works**. `createBuffers` cuts the half-buffers, the clock
-calls `bufferSwitch` on the instance's own thread, and what the host wrote is published on the
-bus. The **reading side does not**: a host that names inputs is refused in words, which is a
-better failure than a device that opens and stays silent.
+Where this stands: the **feeding side works, on the machine it was written for** — the rack
+running its own driver with `Nice Azo` as its second output, and a second process reading the
+published blocks out of the shared page at the rate they were promised. `createBuffers` cuts the
+half-buffers, the clock calls `bufferSwitch` on the instance's own thread, and what the host wrote
+is published on the bus. The **reading side does not**: a host that names inputs is refused in
+words, which is a better failure than a device that opens and stays silent. What has not been
+established, and is easy to over-read from the sentence before this one, is that anyone has
+listened: no host has read the bus back, and nothing in it reports a level.
 
 ```mermaid
 flowchart LR
@@ -84,9 +88,11 @@ lease on the producer's slot means a rack that was killed rather than closed can
 device, while a rack that is merely *paused* keeps it.
 
 Eight reader slots, each publishing its pid, its frames consumed, its slips and its silent
-frames. That table is the reason `nice-azo-ctl watch` can tell you which of your applications
-stopped keeping up — and the reason there is no control panel inside the DLL: a driver showing
-a dialog needs a message loop in an apartment it does not own (`win::object::control_panel`).
+frames. That table is what will let `nice-azo-ctl watch` say which of your applications stopped
+keeping up — it prints one row per live reader — and it is empty on every machine today because
+the reading side is not wired yet, which is milestone 2. It is also the reason there is no control
+panel inside the DLL: a driver showing a dialog needs a message loop in an apartment it does not
+own (`win::object::control_panel`).
 
 ## The interface
 
@@ -220,10 +226,23 @@ close to the latter as this machine gets.
 | # | Step | Proof |
 | --- | --- | --- |
 | 0 | The declarations, the state machine, the bus, the clock, the registration, the CLI | `cargo test -p nice-azo`, and `tests/in_process.rs` against the built DLL |
-| 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done as code**: `tests/stream.rs`, `tests/clock.rs`, and the DLL leg cutting real buffers and reading the bus back. Still owed: the rack's `asio_second_device` set to `Nice Azo`, and the rack's meters agreeing with the device's |
+| 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done, and run on the machine it is for**: `tests/stream.rs`, `tests/clock.rs`, the DLL leg cutting real buffers and reading the bus back, and the rack with `asio_second_device` = `Nice Azo` feeding the shared page — 48 000 Hz, 64 frames, 2 629 blocks across seven `watch` lines with the heartbeat never older than 1 ms. What that does *not* establish is in the two gaps below |
 | 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | OBS records what the rack plays, at its own block size |
 | 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
+
+Two measurement gaps, both named here because the feeding side was proven without them and it
+would be easy to believe it was proven *with* them:
+
+* **Nothing in the bus says what the audio is.** `watch` prints a pid, a rate, a block size, a
+  block count, an age, takeovers and readers (`bus::Report`) — no level. So a rack silently
+  copying silence would look, from `watch`, exactly like a rack copying a guitar solo. A peak per
+  block stamped by the producer is the small change that makes "the rack's meter and the device's
+  agree" a sentence that can be checked rather than asserted.
+* **The overload count is process-local.** `stream::Shared` counts it and `kAsioOverload` carries
+  it to the host, but it never reaches the page, so `watch` cannot print it and a second process
+  cannot see a producer that is dropping blocks. An earlier commit message said otherwise; it was
+  wrong, and the sentence that wanted to be true is the reason it is written down here instead.
 
 The `Bus` handle moved from milestone 3 to 1 while milestone 1 was being written: the clock
 thread cannot own a borrow of a page `State` owns, so there was no way to build the tick without
@@ -268,6 +287,14 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `RUSTFLAGS`, since setting that variable *replaces* the workspace's `+crt-static`
   (`.cargo/config.toml:1-2`) rather than adding to it, and a DLL loaded into somebody else's
   process is the last thing that should link the CRT dynamically.
+* The live leg, on this machine: the rack running on a Komplete Audio ASIO driver with
+  `asio_second_device` = `Nice Azo` and `asio_second_output` = the pair starting at channel 1, and
+  `nice-azo-ctl watch` reading the page from another process. It printed `producer 35508 ·
+  48000 Hz · 64 frames · … blocks · 0-1 ms ago`, the pid being the `nice-rack` that owns the
+  stream. 64 frames at 48 kHz is 1.3333 ms a block, `watch` waits 500 ms, so the delta between
+  two lines is 375 blocks: seven consecutive deltas were `376, 375, 376, 375, 376, 375, 376`, a
+  mean of 375.6 of which the 0.6 is the cost of printing. 2 629 blocks with no heartbeat age over
+  1 ms and no takeover suffix. `reader none`, correctly: nothing can read it yet.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to
@@ -300,11 +327,11 @@ Not run:
   Linux target is installed here (`rustup target list --installed` answers
   `wasm32-unknown-unknown` and `x86_64-pc-windows-msvc`) and a cross-compile to a target that
   cannot run tells you less than it appears to.
-* `--features self-probe` — see above: run, and it found a bug.
-* Anything involving sound. The bus carries what the host wrote and the counters say so, but
-  nothing here has been heard out of a speaker: the rack's `asio_second_device` has not been set
-  to `Nice Azo`, and the README's own proof — the rack's meter against `nice-azo-ctl watch` — has
-  not been run. A leg that cannot fail is not a leg that passed.
+* Anything that would show the samples rather than their count. The rack's blocks arrive in the
+  page, at rate, from the process that owns the stream — and that is as far as it goes: no
+  application has read the bus back through a host, nothing has compared a sample to what the rack
+  sent, and `watch` prints no level, so "the device carries the rack's audio" is currently a
+  statement about the only evidence there is. The gaps are written up where the milestones are.
 
 ## Deliberate non-goals, for now
 
