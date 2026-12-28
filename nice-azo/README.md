@@ -387,16 +387,33 @@ walk at some other DLL. Three clocks, not one: 5 s for hashes, 0.5 s for the bus
 2 s for the process walk, because those three readings have three costs and three timescales on
 which they actually change.
 
-What has **not** been run: the panel has never been started by a host's button, because that needs a
-rebuild into the registered path and OBS is holding that file open (`niceazo.dll` cannot be relinked
-while a process maps it). What *has* been run is the driver half of that path, with the payload
-replaced by something checkable: `pressing_the_control_panel_button_starts_a_process` names a
-`cmd.exe /c mkdir` through the same `NICE_AZO_PANEL` the driver reads, calls `controlPanel`, and
-asserts both `ASE_OK` and the directory. The window itself has been looked at - four panels, live
-readings, both buttons working - and the two defects found by looking are recorded in the panel's
-source: a plate that one row taller than the rows it measures, and a font whose advance is 0.6 em
-rather than the ratio assumed, which together decided a line-break width that had to be measured
-instead of estimated.
+What has **not** been run: nothing about the launch path any more. A host's Control Panel button has
+started this program on the machine the driver is registered on, and the screen it drew is the
+evidence: its first line names `--dll C:\…\target\release\niceazo.dll`, a flag only the driver passes,
+and its verdict line reads `MATCH` - the registered file and the launching file agreeing on 386 560
+bytes and `sha256 633ccc53b85e90c1`. The driver half was already proven separately, by
+`pressing_the_control_panel_button_starts_a_process`, which names a `cmd.exe /c mkdir` through the same
+`NICE_AZO_PANEL` the driver reads and asserts both `ASE_OK` and the directory it was told to make. The
+window has been looked at twice: the first capture found a plate one row shorter than the rows it
+measures, and a line-break width guessed instead of measured (Fira Code's advance is 1200/2000 em, so
+580 px holds 61 characters), and both were corrected before the second.
+
+The mapping walk found something worth more than the panel it lives in. On the run a host started, it
+printed **"nothing on this machine has niceazo.dll mapped"** with `refused 0`, on the screen as the
+line above it said a driver had opened this window - a self-contradiction, and a dangerous one, because
+that sentence is what tells a person it is safe to replace the file. The reason: this process's
+`EnumProcesses` **and** its `CreateToolhelp32Snapshot` both returned 53 process ids, while
+`NtQuerySystemInformation(SystemProcessInformation)` - what `Get-Process` is built on, asked from
+another process in the same second - returned **327**, naming the OBS that had the driver mapped. Both
+of the APIs the walk trusted document themselves as complete, and neither reports being filtered. So
+the walk now asks all three, walks the union, and prints all three counts; the sentence about absence
+is reserved for when the three agree *and* the walk looked at everything they mention, and where they
+disagree it says so and calls the finding "not seen" rather than "not there". Measured afterwards: all
+three return 52 from a process built here, `reg.exe` and `powershell.exe` write `HKCU\Software\Nice
+Azo` freely and enumerate 327, and freshly built binaries from this workspace are denied that write
+outright - so the filtered view and the denied registry write follow the *binary*, not the account.
+That is a fact about this machine's security policy rather than about the driver, and it is why the
+legs below are recorded per build directory instead of as one number.
 
 ## Verification: which legs ran, and which did not
 
@@ -417,12 +434,20 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
 * `cargo build --release -p nice-azo --features ctl` then
   `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` - 10 passed,
   against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
-  the DLL by walking up from its own executable, so it works whatever `--target-dir` says - which was
-  needed today, because OBS was still mapping `target\release\niceazo.dll` and that file cannot be
-  relinked while it is: the build and the run above were made with
-  `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"`, so **the ten legs ran against the DLL built
-  in that directory, and the older DLL that the registration currently points at has not been through
-  them**. Two of them need the bus to themselves (they claim the producer's lease, and a lease is only
+  the DLL by walking up from its own executable, so it works whatever `--target-dir` says, and the two
+  directories it was run from are recorded separately because they do not measure the same thing:
+  * **From `--target-dir "%LOCALAPPDATA%\Temp\opencode\azo-target"`: 10 passed**, against the DLL built
+    there. That directory has no `nice-azo-panel.exe` beside its DLL, so this is the run that sees
+    `controlPanel` answer `ASE_NotPresent`.
+  * **From the workspace's own `target\release`: 9 passed, 1 failed.** The registration points here, so
+    this is the first time the ten legs met the DLL a host actually loads - after OBS released it, and
+    `nice-azo-panel.exe` was built beside it, which is what makes `controlPanel` answer `ASE_OK` from
+    this directory. The failure is `what_a_user_chooses_is_what_the_next_host_is_offered`, on
+    `RegCreateKeyExW: Access is denied`, and it is this machine's policy refusing a registry write to a
+    freshly built binary: the identical leg, freshly recompiled, passes from the directory above, and
+    `reg.exe` writes the same key from a shell that cannot. The leg now says that in its own failure
+    message rather than letting a policy look like a driver bug.
+  Two of them need the bus to themselves (they claim the producer's lease, and a lease is only
   taken from a producer that stopped beating), so the order on a machine with a rack running is: these,
   then the rack, then the reader leg. The one written for the OBS failure is
   `a_host_naming_both_directions_is_asked_to_choose`, and the file-trace leg is
@@ -437,9 +462,12 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `NICE_AZO_PANEL` names a command instead of the panel, the leg calls `controlPanel`, and the
   evidence is the directory that command was told to make. The bus is untouched by it, which is the
   other half of the claim.
-* `cargo test -p nice-azo-panel` - 11 passed: the three published SHA-256 examples (including the
+* `cargo test -p nice-azo-panel` - 14 passed: the three published SHA-256 examples (including the
   million-byte one, which is what proves the multi-block path), the wrap's character boundaries, and
-  the two sentences a walk that hit a wall must not be allowed to print. The panel's hash was then
+  the four sentences the process walk is and is not allowed to print - including the one that started
+  as a false "nobody has it" on the screen a host opened, which is now a test with 53 ids against 327
+  in it, and its counterpart proving the honest sentence is still *reachable* once the idle process is
+  accounted for. The panel's hash was then
   cross-checked against an implementation with nothing in common with it:
   `Get-FileHash -Algorithm SHA256` on both DLLs agreed with `nice-azo-panel --once` to the last
   character printed (`03e4e8e1fbebe093` and `8a845b116df3a55d`).

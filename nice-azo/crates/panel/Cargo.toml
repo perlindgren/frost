@@ -31,8 +31,12 @@ frost = { path = "../../.." }
 # Only what the panel needs on top of what it inherits: the registry (to read the settings the
 # same way the driver does, when it wants the raw values), and the process and module walks that
 # answer "who has this DLL mapped right now" - the reading that no bus slot can give, because a
-# host that was refused never got as far as claiming one.
+# host that was refused never got as far as claiming one. `Wdk_System_SystemInformation` and
+# `Win32_System_WindowsProgramming` together are the kernel's own process list, which turned out to
+# be the only one of the three enumerations that could not be quietly wrong - see `hosts`' door
+# comment for the measurement that asked for it.
 windows = { version = "0.62", features = [
+    "Wdk_System_SystemInformation",
     "Win32_Foundation",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
@@ -40,4 +44,5 @@ windows = { version = "0.62", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }

@@ -592,13 +592,51 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
         },
         ResultCode::OK
     );
-    assert_eq!(
+    // `controlPanel`'s answer is not a constant any more, so the sweep asserts the rule rather than
+    // a value: the device answers `ASE_OK` when there is a control panel for a host to start, and
+    // `ASE_NotPresent` - which greys the button out - when there is none. There is one when either
+    // `nice-azo-panel.exe` sits beside the DLL or `PANEL_ENV` names a command, and the two build
+    // directories this leg runs from differ in exactly that, so each of them exercises a different
+    // branch: the release directory now has the panel beside the DLL (the OK branch), while a build
+    // directory that only ever built the driver has nothing (the refusal branch).
+    //
+    // The override is set only when it is needed - that is, only when a real panel is present - so
+    // that asserting the OK branch here cannot open a window on somebody's desktop. It is a command
+    // that does nothing. `pressing_the_control_panel_button_starts_a_process` is the leg that proves
+    // a process really is started.
+    let sibling = || {
+        let mut path = dll()?;
+        path = path.parent()?.to_path_buf();
+        path.push("nice-azo-panel.exe");
+        Some(path)
+    };
+    let panel_beside_the_dll = sibling().is_some_and(|path| path.is_file());
+    if panel_beside_the_dll {
         unsafe {
-            // SAFETY: `controlPanel` takes nothing.
-            (vtable.control_panel)(object.this)
+            // SAFETY: no other thread of this test is reading the environment, and the variable is
+            // removed again below so no later leg inherits it.
+            std::env::set_var(niceazo::win::object::PANEL_ENV, "cmd.exe /c cd");
+        }
+    }
+    let answer = unsafe {
+        // SAFETY: `controlPanel` takes nothing.
+        (vtable.control_panel)(object.this)
+    };
+    if panel_beside_the_dll {
+        unsafe {
+            // SAFETY: as above.
+            std::env::remove_var(niceazo::win::object::PANEL_ENV);
+        }
+    }
+    assert_eq!(
+        answer,
+        if panel_beside_the_dll {
+            ResultCode::OK
+        } else {
+            ResultCode::NOT_PRESENT
         },
-        ResultCode::NOT_PRESENT,
-        "no dialog, so a host should grey the button out"
+        "the answer must follow the file layout, and the layout this run was made from is {:?}",
+        sibling()
     );
 }
 
@@ -2001,7 +2039,16 @@ fn what_a_user_chooses_is_what_the_next_host_is_offered() {
     } else {
         (96_000, 192)
     };
-    niceazo::settings::write(want_rate, want_frames).expect("a valid choice should be accepted");
+    niceazo::settings::write(want_rate, want_frames).unwrap_or_else(|why| {
+        panic!(
+            "a valid choice should be accepted. A refusal here is this machine refusing the write \
+             rather than the device refusing the number: HKCU\\{} is an ordinary user key, so a \
+             shell whose security policy denies registry writes to freshly built binaries fails \
+             this leg without the driver being involved. Run it from a build directory the policy \
+             allows before believing it. {why}",
+            niceazo::settings::REG_KEY
+        )
+    });
 
     let asked = {
         let (_library, object) = create();
