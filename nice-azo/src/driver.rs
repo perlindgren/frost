@@ -47,8 +47,11 @@ pub enum Role {
     /// Input channels only: the host wants the bus. A DAW tracking the rack, an OBS input, a
     /// recorder — anything that listens.
     Reader,
-    /// Both directions named in one `createBuffers`, which is what a host that has not decided
-    /// which device is which tends to do. Refused by `createBuffers`, in a sentence that tells
+    /// Both directions named in one `createBuffers` — which a great many hosts do, and not because
+    /// they are confused: OBS named both directions on every one of its calls (`in0, in1, out0,
+    /// out1`, 2026-12-28 17:42:24), and so does OBS's own upstream ASIO host, because their device
+    /// abstraction carries both directions whether or not the source using it wants either. Refused
+    /// by `createBuffers`, in a sentence that tells
     /// the host what to name instead: the only meaning `Both` can have here is a loopback —
     /// these outputs would be published to the same page these inputs read — and in the
     /// topology the device exists for the rack already holds the producer's lease, so the

@@ -566,15 +566,42 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
      DLL and prints it: `-1000` for 2 in + 2 out at 64 frames, `-1000` again at 128 and at 64, and
      `OK` / `OK` / `OK` for the same call naming the two inputs only.
 
-   **What is not established is the part that matters**: that OBS's own `createBuffers` names an
-   output channel. JUCE fills that list from the channels its caller asked for, and the plugin's
-   source for version 3 is not the source published in the repository that carries its name — the
-   published one is the older BASS version. Until somebody has seen the actual call, the honest
-   sentence is "a both-directions host is refused and OBS may well be one", not "that is why OBS
-   fails". `nice-azo-ctl trace` exists to end that argument, and `createBuffers` now writes what it
-   was asked for before it decides — `Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0,
-   out1` — with the ladder in words going into `getErrorMessage` for the refusals that had only a
-   code.
+   **That argument is over: OBS's own `createBuffers` names both directions.** At 17:42:24.822, in a
+   session started after `NICE_AZO_TRACE` was pointed at a file, the driver wrote down what it had been
+   asked, three times, from OBS's own process:
+
+   ```text
+   2026-12-28 17:42:24.822  pid  13160  Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1
+   2026-12-28 17:42:24.903  pid  13160  Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1
+   2026-12-28 17:42:24.903  pid  13160  Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1
+   ```
+
+   pid 13160 is the OBS that wrote `2026-12-28 17-42-23.txt`, started at 17:42:23; its own
+   `Can't create i/o buffers` follows the last request 21 ms later and `No device is connected to the
+   PC.` 2 ms after that, and the scene listing 9 ms after that has one enabled `asio_input_capture`
+   source. The rack was not running, and `nice-azo-ctl status` still reads `bus none` afterwards — the
+   refusal happens above the step that maps the page, so an unmade page is what this path predicts and
+   what it produced. So: the size is not it, the ladder is not it, the registration is not it. It is
+   this device's both-directions refusal, answered to a host that names `in0, in1, out0, out1` every
+   time, and the same call naming the two inputs only is `OK` against the same DLL.
+
+   What is *not* settled is what to do about it. `Role::Both` is refused on purpose, and a refusal
+   every ASIO host in OBS's world walks into is a device no OBS can open — which is a different
+   sentence from the one this file has carried, and a change worth making deliberately rather than as
+   a fix. And it is every host, not this plugin: OBS merged its own ASIO host upstream in
+   `plugins/win-asio` (no JUCE, PR #12733), and it builds the same list —
+
+   ```c
+   long total_buffers = dev->total_num_input_chans + dev->total_num_output_chans;
+   asio_device_reset_buffers(dev);            /* every input, then every output */
+   err = ASIO_CreateBuffers(dev, dev->buffer_infos, (long)total_buffers, ...);
+   ```
+
+   — with the same retry at the preferred size, and with an ASIO *output* feature whose samples go into
+   `infos[total_num_input_chans + outchan]` on the same instance that is delivering its inputs. So a
+   host naming both directions is not confused, and answering it with "those outputs are not
+   connected" is a claim about this device rather than a correction of that host. Both the refusal and
+   its alternative have a price now, and which one to pay is an open decision, not a fix in waiting.
 
    **Not run: that trace, with a line in it.** `win::debug::Listener` is the reader for the route —
    it registers `DBWIN_BUFFER2`, `DBWIN_BUFFER`, `DBWIN_REQUEST` and `DBWIN_READY` the way DebugView

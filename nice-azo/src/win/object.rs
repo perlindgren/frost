@@ -759,9 +759,17 @@ unsafe extern "system" fn create_buffers(
             // that same bus back to its host's inputs, an echo with a gain of one and the
             // bridge's delay in it. And in the topology the device exists for it could not even
             // do that — the rack holds the producer's lease, so the claim below would be
-            // refused anyway. A host that names both directions is a host that has not decided
-            // which one it wants, and the sentence below is the whole of what it needs to
-            // decide it.
+            // refused anyway.
+            //
+            // What that refusal costs is measured now rather than assumed, and it is more than this
+            // comment used to say: OBS's own `createBuffers` named `in0, in1, out0, out1` — three
+            // calls, every one of them — so the `Can't create i/o buffers` in its log is this
+            // sentence, and the host is not "undecided". It is asking for both because its ASIO
+            // device abstraction has both, and the upstream OBS host (`plugins/win-asio`, no JUCE)
+            // does the same thing for the same reason. So this is a wall in front of a whole family
+            // of hosts, which is a different claim from the one this file carried; what to do about
+            // it is deliberately still an open decision, because choosing one of the two directions
+            // silently would trade one wrong for another.
             return state.instance.refuse(
                 "one direction per instance: name its two inputs to hear what the rack plays, \
                  or its two outputs to feed the bus",
