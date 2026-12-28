@@ -60,9 +60,16 @@ pub const READERS: usize = 8;
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Frame(pub [f32; 2]);
 
-/// A cache line's worth of counters. Field order and sizes are part of the protocol:
-/// `tests/bus.rs` asserts the exact size, and a reader from another build of this crate
-/// reads the same bytes at the same offsets.
+/// Channels on each side of the bus, and therefore the number of level meters it carries.
+/// It is `2` because the device offers a stereo pair (`crate::config`), and it is a name here
+/// because a header field that says "one per channel" has to be able to count them.
+pub const CHANNELS: usize = 2;
+
+/// A cache line's worth of counters, widened to two. Field order and sizes are part of the
+/// protocol: `tests/bus.rs` asserts the exact size, and a reader from another build of this
+/// crate reads the same bytes at the same offsets. Two cache lines because the level and the
+/// drop-out count joined the header in version 2 and neither is allowed to share a line with a
+/// reader's own cursor — which is the same reason the table's slots are 64 bytes each.
 #[repr(C, align(64))]
 pub struct Header {
     /// `NAZO`. A reader that does not find it knows the mapping is somebody else's.
@@ -84,17 +91,38 @@ pub struct Header {
     pub block: AtomicU32,
     /// The claiming producer's process id, or 0.
     pub producer_pid: AtomicU32,
+    /// Times a producer claimed the bus from a heartbeat that had gone quiet. Nonzero
+    /// after a rack was killed rather than closed, and worth showing to a user.
+    pub takeovers: AtomicU32,
+    /// The loudest sample in the last block the producer published, one per channel, stored
+    /// as `f32::to_bits` of a non-negative float because there is no `AtomicF32` and
+    /// `to_bits` of a `u32` has no invalid value. Written by the same call that moved
+    /// [`Header::written`], so the level belongs to audio that a reader is allowed to see.
+    ///
+    /// What it is *for*: without it, a rack copying silence and a rack copying a guitar are
+    /// the same page — the block count moves either way, which is why a feed was provable
+    /// and the audio was not. It is a meter reading, not a sample-accurate claim: the two
+    /// words are not stamped together with the cursor, so a reader that catches a publish
+    /// mid-way can pair the level of one block with the count of the next. For "is anything
+    /// coming through, and how hot" that is the right trade, and `age_ms` is what says
+    /// whether either of them is current.
+    pub level: [AtomicU32; CHANNELS],
+    /// Keeps the four 64-bit counters below 8-aligned after the words above.
+    pub _pad0: [u8; 4],
     /// Frames published since the epoch. The only cursor the writer owns.
     pub written: AtomicU64,
     /// Blocks published since the epoch, for `nice-azo-ctl watch`.
     pub blocks: AtomicU64,
     /// Wall-clock nanoseconds of the last publish or [`Writer::beat`]. See [`LEASE_MS`].
     pub heartbeat: AtomicU64,
-    /// Times a producer claimed the bus from a heartbeat that had gone quiet. Nonzero
-    /// after a rack was killed rather than closed, and worth showing to a user.
-    pub takeovers: AtomicU32,
-    /// Pads the header to one cache line so a reader's cursor never shares one with it.
-    pub _pad: [u8; 4],
+    /// Blocks this producer reported late — the same count that makes `kAsioCanReportOverload`
+    /// an honest answer, published so a *second* process can see a device that is dropping
+    /// audio instead of having to ask the host that owns it. Counted per epoch, like the two
+    /// above, and for the same reason.
+    pub overloads: AtomicU64,
+    /// Pads the header to a whole number of cache lines so a reader's cursor never shares
+    /// one with it.
+    pub _pad: [u8; 48],
 }
 
 /// A reader's public progress. Owned by its own process, readable by everybody — which
@@ -137,7 +165,12 @@ pub struct Region {
 pub const SECTION_BYTES: usize = size_of::<Region>();
 
 pub const MAGIC: u32 = 0x4e41_5a4f;
-pub const VERSION: u32 = 1;
+/// Bumped for version 2, which added [`Header::level`] and [`Header::overloads`] and widened
+/// the header to two cache lines. Nothing in a version 1 page means what it would mean here,
+/// which is precisely what this number is for: a machine with an old `niceazo.dll` still loaded
+/// in a host and a new `nice-azo-ctl` on the path is told "the section speaks bus version 1,
+/// this build wants 2" instead of being shown a level read out of what used to be padding.
+pub const VERSION: u32 = 2;
 
 /// How long a heartbeat is believed, in milliseconds. A producer that misses this much
 /// wall clock is treated as gone, so a rack that was killed rather than closed does not
@@ -194,7 +227,8 @@ impl std::fmt::Display for Error {
             Self::Version { found, want } => {
                 write!(
                     f,
-                    "the section speaks bus version {found}, this build wants {want}"
+                    "the section speaks bus version {found}, this build wants {want}: restart \
+                     the host holding the device so it loads this driver"
                 )
             }
             Self::Capacity { found, want } => {
@@ -215,6 +249,23 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The loudest sample of each channel of an interleaved block, as a non-negative amplitude.
+///
+/// `f32::max` is the IEEE "maximum number", so a `NaN` a host wrote is skipped rather than
+/// latched: the meter keeps showing the block's loudest real sample instead of sticking at
+/// full scale and hiding the thing the listener will already be hearing.
+fn level_of(interleaved: &[f32]) -> [f32; CHANNELS] {
+    let mut level = [0.0f32; CHANNELS];
+    // `as_chunks` rather than `chunks_exact(2)` because that is what this crate's other
+    // interleaved loop does (`consume::Feeder::pump`), and the pair is the unit here too.
+    for pair in interleaved.as_chunks::<2>().0 {
+        for (channel, sample) in level.iter_mut().zip(pair) {
+            *channel = sample.abs().max(*channel);
+        }
+    }
+    level
+}
 
 /// Wall-clock nanoseconds: the only clock two processes can both read. A step in the
 /// wall clock can therefore end a lease early or late; the harm is bounded by what a
@@ -238,11 +289,14 @@ impl Header {
             rate: AtomicU32::new(0),
             block: AtomicU32::new(0),
             producer_pid: AtomicU32::new(0),
+            takeovers: AtomicU32::new(0),
+            level: [const { AtomicU32::new(0) }; CHANNELS],
+            _pad0: [0; 4],
             written: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
             heartbeat: AtomicU64::new(0),
-            takeovers: AtomicU32::new(0),
-            _pad: [0; 4],
+            overloads: AtomicU64::new(0),
+            _pad: [0; 48],
         }
     }
 
@@ -284,6 +338,39 @@ impl Header {
         let last = self.heartbeat.load(Ordering::Acquire);
         last != 0 && now_ns().saturating_sub(last) < LEASE_MS * 1_000_000
     }
+
+    /// Records the level of the block being published. One word per channel, because a meter
+    /// that cannot say which side clipped has told half the story.
+    fn set_level(&self, level: [f32; CHANNELS]) {
+        for (slot, sample) in self.level.iter().zip(level) {
+            slot.store(sample.max(0.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// The last recorded level per channel, as a linear amplitude. Zero means either digital
+    /// silence or a bus that never published, and [`Report::blocks`] is what tells those
+    /// apart — the meter itself deliberately cannot. Named `meter`, and not `level`, so that
+    /// the field above keeps the only meaning that name has in this file.
+    fn meter(&self) -> [f32; CHANNELS] {
+        let mut level = [0.0f32; CHANNELS];
+        for (channel, slot) in level.iter_mut().zip(self.level.iter()) {
+            *channel = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        level
+    }
+}
+
+/// A block's peak sample as decibels below full scale, for anything a person reads.
+///
+/// Zero is `f32::NEG_INFINITY`, which is the honest answer and the reason this is a function
+/// rather than a `format!`: `-inf dBFS` for silence is right, and a printed `-0` or `-120`
+/// would be indistinguishable from a very quiet signal that is not silence at all.
+pub fn dbfs(level: f32) -> f32 {
+    if level <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * level.log10()
+    }
 }
 
 /// The producer's handle. Exactly one is alive at a time in the one process whose host was
@@ -299,6 +386,12 @@ pub struct Writer<'a> {
 pub struct Published {
     /// Frames taken from the caller.
     pub frames: u64,
+    /// The block's loudest sample per channel, which is the same number [`Header::level`]
+    /// now holds. Non-zero frames with a zero level is digital silence; zero frames means this
+    /// call had nothing to say, in which case the header was deliberately left alone rather
+    /// than zeroed — a meter that blanks because a host passed an empty block is reporting the
+    /// wrong thing.
+    pub level: [f32; CHANNELS],
 }
 
 impl<'a> Writer<'a> {
@@ -343,6 +436,11 @@ impl<'a> Writer<'a> {
             region.header.takeovers.fetch_add(1, Ordering::Release);
             region.header.written.store(0, Ordering::Release);
             region.header.blocks.store(0, Ordering::Release);
+            region.header.overloads.store(0, Ordering::Release);
+            // And the meter goes back to zero with them: the level in the header describes
+            // blocks the new producer never published, and a page that says "-1.0 dBFS"
+            // before the first block has been written is a page lying about a signal.
+            region.header.set_level([0.0; CHANNELS]);
         }
         region.header.rate.store(rate, Ordering::Release);
         region.header.block.store(block, Ordering::Release);
@@ -388,6 +486,13 @@ impl<'a> Writer<'a> {
         if pairs > run {
             self.ring[..(pairs - run) * 2].copy_from_slice(&interleaved[head..pairs * 2]);
         }
+        let level = level_of(&interleaved[..pairs * 2]);
+        // Before the release store below, which is what makes the level *mean* something: a
+        // reader that acquires the new `written` is then guaranteed to see this block's level
+        // too, and not the previous block's. Stamped after, the meter would drift a block
+        // behind the audio it claims to describe, which is the sort of inaccuracy that
+        // survives review and misleads a person at 2 a.m.
+        self.header.set_level(level);
         self.header
             .written
             .store(at + pairs as u64, Ordering::Release);
@@ -395,6 +500,7 @@ impl<'a> Writer<'a> {
         self.header.heartbeat.store(now_ns(), Ordering::Release);
         Published {
             frames: pairs as u64,
+            level,
         }
     }
 
@@ -423,12 +529,20 @@ impl<'a> Writer<'a> {
         }
         let at = self.header.written.load(Ordering::Relaxed);
         let mut index = (at as usize) & (CAPACITY - 1);
+        // Measured in the same pass: a second loop over the host's block to feed a meter
+        // would be the audio thread paying for the panel, and this one is two register
+        // instructions per frame next to the two stores it was already doing.
+        let mut level = [0.0f32; CHANNELS];
         for frame in 0..pairs {
             let base = index * 2;
-            self.ring[base] = left[frame];
-            self.ring[base + 1] = right[frame];
+            let (left_sample, right_sample) = (left[frame], right[frame]);
+            level[0] = left_sample.abs().max(level[0]);
+            level[1] = right_sample.abs().max(level[1]);
+            self.ring[base] = left_sample;
+            self.ring[base + 1] = right_sample;
             index = if index + 1 == CAPACITY { 0 } else { index + 1 };
         }
+        self.header.set_level(level);
         self.header
             .written
             .store(at + pairs as u64, Ordering::Release);
@@ -436,6 +550,7 @@ impl<'a> Writer<'a> {
         self.header.heartbeat.store(now_ns(), Ordering::Release);
         Published {
             frames: pairs as u64,
+            level,
         }
     }
 
@@ -524,6 +639,19 @@ impl Bus {
         // own slot, which is what lets it exist beside a writer in the same mapping.
         let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.len) };
         Reader::attach(bytes, pid)
+    }
+
+    /// Counts one late block in the page, so a producer's drop-outs are visible to every other
+    /// process and not only to the host that owns the stream. Takes `&self` because it is one
+    /// atomic increment: the same reason [`Bus::reader`] needs no exclusive borrow. A page that
+    /// fails its own checks is left alone rather than written to, which is the whole reason this
+    /// returns nothing — an overload counter is not worth corrupting somebody else's mapping.
+    pub fn overload(&self) {
+        // SAFETY: proven at construction; a shared borrow, and one atomic add.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr(), self.len) };
+        if let Ok(region) = region_ref(bytes) {
+            region.header.overloads.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Reads the bus for observation, as [`report`] does.
@@ -709,6 +837,15 @@ pub struct Report {
     pub age_ms: u64,
     pub epoch: u32,
     pub takeovers: u32,
+    /// The last published block's loudest sample, per channel, as a linear amplitude —
+    /// [`dbfs`] turns it into the number a meter shows. With no producer and nothing
+    /// published this is all zeros, and so is a bus fed nothing but zeros: `blocks` is what
+    /// tells those two readings apart.
+    pub level: [f32; CHANNELS],
+    /// Blocks the current producer called late, since the epoch. The one number that says a
+    /// feed is arriving too slowly to be heard, and the reason it is here rather than only in
+    /// the producer's process is that the person troubleshooting is not inside it.
+    pub overloads: u64,
     /// `(pid, frames consumed, slips, silent frames)` for each live reader.
     pub readers: Vec<(u32, u64, u64, u64)>,
 }
@@ -732,6 +869,8 @@ pub fn report(bytes: &[u8]) -> Result<Report, Error> {
         },
         epoch: region.header.epoch.load(Ordering::Relaxed),
         takeovers: region.header.takeovers.load(Ordering::Relaxed),
+        level: region.header.meter(),
+        overloads: region.header.overloads.load(Ordering::Relaxed),
         readers: region
             .slots
             .iter()

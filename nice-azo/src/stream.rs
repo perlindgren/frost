@@ -319,6 +319,11 @@ impl Producer {
 
     fn overload(&mut self, at: Instant) {
         self.shared.overloads.fetch_add(1, Ordering::Relaxed);
+        // And in the page, where a second process can see it. `shared.overloads` is what
+        // `kAsioCanReportOverload` is answered with and what the host's own meter reads; the
+        // bus's count is what `nice-azo-ctl watch` prints for the person troubleshooting from
+        // outside the process that is dropping blocks.
+        self.bus.overload();
         if !self.notify {
             return;
         }

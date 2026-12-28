@@ -105,8 +105,13 @@ fn show_bus() -> Result<(), Box<dyn std::error::Error>> {
     let mut section = Section::open_or_create()?;
     match bus::report(section.bytes()) {
         Ok(report) => {
+            // The level is the reason this line is worth reading: a block count says a
+            // producer is awake, and these two words say whether anything is coming through
+            // and how hot. `-inf dBFS` prints as `-inf` for digital silence, which is the
+            // honest form of it.
+            let meter = |level: f32| format!("{:.1} dBFS", niceazo::bus::dbfs(level));
             println!(
-                "bus     producer {} · {} Hz · {} frames · {} blocks · {} ms ago{}",
+                "bus     producer {} · {} Hz · {} frames · {} blocks · {} ms ago · {} / {}{}",
                 if report.present {
                     report.producer_pid.to_string()
                 } else {
@@ -120,12 +125,20 @@ fn show_bus() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     report.age_ms.to_string()
                 },
+                meter(report.level[0]),
+                meter(report.level[1]),
                 if report.takeovers > 0 {
                     format!(" · {} takeovers", report.takeovers)
                 } else {
                     String::new()
                 }
             );
+            if report.overloads > 0 {
+                // Late blocks, printed apart because it is the one number a user wants to
+                // watch *change*, and a counter buried at the end of a line nobody re-reads
+                // is a counter nobody notices.
+                println!("        {} overloads", report.overloads);
+            }
             for (pid, tail, slips, silent) in &report.readers {
                 println!(
                     "  reader {pid}: {} frames, {slips} slips, {silent} silent",

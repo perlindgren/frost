@@ -34,10 +34,12 @@ Where this stands: the **feeding side works, on the machine it was written for**
 running its own driver with `Nice Azo` as its second output, and a second process reading the
 published blocks out of the shared page at the rate they were promised. `createBuffers` cuts the
 half-buffers, the clock calls `bufferSwitch` on the instance's own thread, and what the host wrote
-is published on the bus. The **reading side does not**: a host that names inputs is refused in
-words, which is a better failure than a device that opens and stays silent. What has not been
+is published on the bus, with a per-block peak per channel stamped beside it so a second process can
+tell silence from a guitar solo. The **reading side does not**: a host that names inputs is refused
+in words, which is a better failure than a device that opens and stays silent. What has not been
 established, and is easy to over-read from the sentence before this one, is that anyone has
-listened: no host has read the bus back, and nothing in it reports a level.
+listened: no host has read the bus back, so the level says audio of that size arrived, and nothing
+yet says those samples are the ones the rack played.
 
 ```mermaid
 flowchart LR
@@ -231,18 +233,26 @@ close to the latter as this machine gets.
 | 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
 
-Two measurement gaps, both named here because the feeding side was proven without them and it
-would be easy to believe it was proven *with* them:
+Two things the feeding side was proven *without*, both now in the page — written down here rather
+than quietly fixed, because the first version of this file claimed the second one existed:
 
-* **Nothing in the bus says what the audio is.** `watch` prints a pid, a rate, a block size, a
-  block count, an age, takeovers and readers (`bus::Report`) — no level. So a rack silently
-  copying silence would look, from `watch`, exactly like a rack copying a guitar solo. A peak per
-  block stamped by the producer is the small change that makes "the rack's meter and the device's
-  agree" a sentence that can be checked rather than asserted.
-* **The overload count is process-local.** `stream::Shared` counts it and `kAsioOverload` carries
-  it to the host, but it never reaches the page, so `watch` cannot print it and a second process
-  cannot see a producer that is dropping blocks. An earlier commit message said otherwise; it was
-  wrong, and the sentence that wanted to be true is the reason it is written down here instead.
+* **Nothing in the bus used to say what the audio is.** `watch` printed a pid, a rate, a block size,
+  a block count, an age, takeovers and readers — no level, so a rack silently copying silence looked
+  from `watch` exactly like a rack copying a guitar solo. `Header::level` is now a per-channel peak,
+  stamped by the same call that moves `Header::written` and *before* it, so a reader that acquires a
+  new frame count also sees the level belonging to that block; `nice-azo-ctl watch` prints both sides
+  in dBFS, `-inf` for digital silence. It is a meter and not a hash: it says how loud the last block
+  was, not that the samples are the rack's. Only a reader can be the proof of that, which is
+  milestone 2.
+* **The overload count used to be process-local.** `stream::Shared` counted it and `kAsioOverload`
+  carried it to the host, and that was all — `watch` could not print it. `Header::overloads` is
+  incremented on the same path, so a producer dropping blocks is now visible from outside the process
+  that is doing it, and `watch` prints the line when it is non-zero.
+
+Both joined the header as version 2, which widened it to two cache lines: `tests/bus.rs` asserts the
+size, the offsets of `level` and `overloads`, and that a page whose version word says 1 is *refused*
+rather than read — the machine where a DAW still has last month's DLL loaded and `nice-azo-ctl` is
+new is exactly the machine where reading old padding as a level would produce a plausible lie.
 
 The `Bus` handle moved from milestone 3 to 1 while milestone 1 was being written: the clock
 thread cannot own a borrow of a page `State` owns, so there was no way to build the tick without
@@ -327,11 +337,12 @@ Not run:
   Linux target is installed here (`rustup target list --installed` answers
   `wasm32-unknown-unknown` and `x86_64-pc-windows-msvc`) and a cross-compile to a target that
   cannot run tells you less than it appears to.
-* Anything that would show the samples rather than their count. The rack's blocks arrive in the
-  page, at rate, from the process that owns the stream — and that is as far as it goes: no
-  application has read the bus back through a host, nothing has compared a sample to what the rack
-  sent, and `watch` prints no level, so "the device carries the rack's audio" is currently a
-  statement about the only evidence there is. The gaps are written up where the milestones are.
+* Anything that would show the samples rather than their count and their size. The rack's blocks
+  arrive in the page, at rate, from the process that owns the stream, at a level `watch` now prints —
+   and that is as far as it goes: no application has read the bus back through a host and nothing has
+  compared a sample to what the rack sent, so "the device carries the rack's audio" is a statement
+  about the level and the clock, which is all the evidence there is until milestone 2 puts a reader
+  on the other end.
 
 ## Deliberate non-goals, for now
 

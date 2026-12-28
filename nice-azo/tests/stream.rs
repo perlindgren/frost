@@ -377,6 +377,13 @@ fn a_host_that_is_late_costs_an_overload_and_one_message_a_second() {
     );
     assert_eq!(producer.published(), 3, "a late block is still a block");
     assert_eq!(observed(&page).blocks, 3);
+    assert_eq!(
+        observed(&page).overloads,
+        2,
+        "and the count is in the page, where a second process can see a feed that is arriving \
+         too late — the host's own meter is the only other place it exists, and the person \
+         troubleshooting is usually in neither"
+    );
 }
 
 #[test]
@@ -406,6 +413,12 @@ fn a_host_that_never_asked_to_be_told_is_still_counted() {
             .is_empty(),
         "a host that answered `kAsioSelectorSupported(kAsioOverload)` with no is not sent the \
          message it said it would ignore"
+    );
+    assert_eq!(
+        observed(&page).overloads,
+        1,
+        "but the page counts it anyway: whether the host wanted to be told has nothing to do \
+         with whether audio was late, and `nice-azo-ctl watch` has to be able to say so"
     );
 }
 
@@ -453,6 +466,10 @@ fn another_host_taking_the_device_is_an_overload_and_not_a_publish() {
     );
     assert_eq!(taken.takeovers, 1);
     assert_eq!(taken.written, 0, "and the count starts again");
+    assert_eq!(
+        taken.overloads, 0,
+        "and so does the drop-out count: the old stream's late blocks are not this one's"
+    );
 
     // SAFETY: as in the first test.
     unsafe { producer.tick() };
@@ -479,6 +496,11 @@ fn another_host_taking_the_device_is_an_overload_and_not_a_publish() {
         shared.overloads.load(std::sync::atomic::Ordering::Relaxed),
         1,
         "the tick found the bus somebody else's, and counted that"
+    );
+    assert_eq!(
+        after.overloads, 1,
+        "and counted it where the next process to look can see it, one — the epoch's own \
+         count, not this instance's history"
     );
 }
 
