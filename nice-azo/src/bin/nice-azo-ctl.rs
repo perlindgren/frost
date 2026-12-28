@@ -77,8 +77,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // sentences written there are the only account anywhere of what a host asked for and
             // what the device answered, which is the difference between "OBS cannot open this
             // device" and "OBS asked for 512 frames and the ladder stops at 256". It needs no
-            // elevation and no configuration, only that this is running in the same session as the
-            // host — and it reads the whole session, which is what `--grep` is for.
+            // configuration and no installation; it needs no elevation either, but elevation decides
+            // how much of the session it can see, which is why it says so on the first line. And it
+            // reads writers other than this driver's, which is what `--grep` is for.
             let (needle, limit) = match listening(&args) {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -91,13 +92,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let listener = match niceazo::win::debug::Listener::open() {
                 Ok(listener) => listener,
                 Err(e) => {
-                    eprintln!("this session's debug route could not be read: {e}");
+                    eprintln!("no debug route could be registered: {e}");
                     std::process::exit(1);
                 }
             };
-            match &needle {
-                Some(text) => println!("listening for lines containing `{text}` — Ctrl-C to stop"),
-                None => println!("listening for every line in this session — Ctrl-C to stop"),
+            // Which of the two spellings of the four names this ended up being is not a detail: a
+            // monitor in the session namespace sees this session's writers and nothing else, and on
+            // a build where kernel32 hands its lines to the global objects it sees nothing at all.
+            // An empty window is only evidence about the driver once the person looking at it knows
+            // which window it is, so the window is named before anything is waited for.
+            let filter = match &needle {
+                Some(text) => format!("lines containing `{text}`"),
+                None => String::from("every line"),
+            };
+            match listener.namespace() {
+                "global" => println!(
+                    "listening for {filter} in the global namespace, which is every session's \
+                     writers — Ctrl-C to stop"
+                ),
+                _ => println!(
+                    "listening for {filter} in this session's namespace only — Ctrl-C to stop\n  \
+                     if nothing appears, this Windows build may hand its lines to the global \n  \
+                     objects instead, which only an elevated process can register: run this from \n  \
+                     an elevated prompt, or use DebugView"
+                ),
             }
             let began = std::time::Instant::now();
             loop {

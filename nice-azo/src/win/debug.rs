@@ -1,21 +1,42 @@
 //! The reader for the one log route a driver has.
 //!
 //! [`crate::win::trace`] writes with `OutputDebugStringW`, and that goes nowhere at all unless some
-//! process in the session has registered itself as the session's debug monitor by making three
-//! named objects: the file mappings `DBWIN_BUFFER2` (UTF-16 text) and `DBWIN_BUFFER` (ANSI), and the
-//! events `DBWIN_REQUEST` and `DBWIN_READY`. DebugView makes them; so does this. The reason to carry
-//! a reader of our own is that the sentences on that route are ours — every refusal this driver
-//! makes and every buffer pair it cuts goes out through it — and a user told "OBS cannot open this
-//! device" has otherwise no way to show what the driver actually said.
+//! process has registered itself as a debug monitor by making four named objects: the file mappings
+//! `DBWIN_BUFFER2` (UTF-16 text) and `DBWIN_BUFFER` (ANSI), the semaphore `DBWIN_REQUEST` and the
+//! event `DBWIN_READY`. DebugView makes them; so does this. The reason to carry a reader of our own
+//! is that the sentences on that route are ours — every refusal this driver makes and every buffer
+//! pair it cuts goes out through it — and a user told "OBS cannot open this device" has otherwise no
+//! way to show what the driver actually said.
 //!
-//! Two limits, stated before somebody looks for them:
+//! The protocol is a token passed from writer to monitor, and the type of the object carrying it is
+//! the whole design:
 //!
-//! * it reads the whole session, not this device, because that is what the route is. `--grep` is
-//!   the filter, and it defaults to this driver's own name.
-//! * `OutputDebugString` blocks the writing thread until the monitor signals `DBWIN_READY`, so a
-//!   slow monitor slows the host it is watching. That is why the driver traces at `createBuffers`,
-//!   `start` and refusals and never inside a callback: the cost stays out of the audio path, where
-//!   a stall would be heard.
+//! ```text
+//!   writer (kernel32, on behalf of OutputDebugString)     monitor (this file)
+//!   --------------------------------------------------    ------------------------------
+//!   WaitForSingleObject(DBWIN_REQUEST)   take the token   created with initial count 1
+//!   write pid + text into both buffers
+//!   SetEvent(DBWIN_READY)                announce         WaitForSingleObject(DBWIN_READY)
+//!   return — still holding the token                      read the buffer that has text
+//!                                                         ReleaseSemaphore(DBWIN_REQUEST)
+//! ```
+//!
+//! The writer does not wait for an acknowledgement, so it does not block on *this* line: it blocks
+//! on the token, which the previous line is still holding until the monitor reads it. The hazard
+//! that leaves is real and worth knowing before `trace` is left running somewhere — a monitor that
+//! registers the names and then stops reading does not merely miss lines, it parks the second
+//! writer of every pair in the session inside `OutputDebugString`. That is the reason this reader
+//! never stops to do anything between a wait and a release, and the reason the driver traces at
+//! `createBuffers`, `start` and refusals and never inside a callback: a stall on the audio thread
+//! would be heard.
+//!
+//! Two things this file got wrong once, both of which look like a session that does not log rather
+//! than like a monitor built wrong, and both of which `tests/debug.rs` is shaped to catch:
+//!
+//! * `DBWIN_REQUEST` is a *semaphore*, and made as an event it starts unsignalled — every writer's
+//!   first wait then fails inside its own timeout, `OutputDebugString` concludes there is no monitor,
+//!   and the line is dropped. All four names still exist and still appear in a handle listing.
+//! * the namespace matters as much as the type. See [`Listener::open`].
 
 #![allow(unsafe_code, reason = "four named objects another process writes into")]
 
@@ -25,7 +46,9 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
     UnmapViewOfFile,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateSemaphoreW, ReleaseSemaphore, WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 /// Bytes each buffer is made with. `OutputDebugString` truncates its own line to the buffer it was
@@ -42,98 +65,81 @@ pub struct Line {
     pub text: String,
 }
 
-/// The session's debug monitor: the four named objects, their two views, and a `next` that waits.
+/// A debug monitor: the four named objects, their two views, and a `next` that waits.
 pub struct Listener {
+    namespace: &'static str,
     wide: HANDLE,
     ansi: HANDLE,
+    /// The token every writer must hold to write, and must be given back before it returns.
     request: HANDLE,
+    /// Signalled by a writer to say the buffers now hold a line.
     ready: HANDLE,
     wide_view: *mut u8,
     ansi_view: *mut u8,
 }
 
 impl Listener {
-    /// Makes the four objects and maps both buffers. Registering twice in one session is normal —
-    /// DebugView and this can both be running, and a mapping or an event with a name that is taken
-    /// hands back the object that already exists — so there is no "already listening" case to
-    /// report, and none to clean up after a crash: the objects live only while a handle does.
+    /// Makes the four objects and maps both buffers, in the widest namespace this process is allowed
+    /// to create them in; [`Listener::namespace`] says which one that was.
+    ///
+    /// Global first, because on the build this was measured on nothing else is listening material.
+    /// A `OutputDebugStringW` call from a plain process created none of the four names in its own
+    /// session's namespace, and a monitor that had made all four by hand saw no signal from a
+    /// same-session writer — so a session-local registration is at best a fallback. The global
+    /// attempt normally fails for an unprivileged process, because a section in `Global\` needs
+    /// `SeCreateGlobalPrivilege`: that is the reason DebugView's "Capture Global Win32" asks for an
+    /// elevated prompt, and it is why `nice-azo-ctl trace` says out loud which namespace it got,
+    /// rather than letting an empty window be read as a driver that says nothing.
+    ///
+    /// Registering twice is otherwise normal — DebugView and this can both be running, and a named
+    /// object that exists hands back the one that exists — so there is no "already listening" case
+    /// to report, and nothing to clean up after a crash: these objects live only while a handle does.
     pub fn open() -> Result<Self, String> {
-        // Every handle before either view, in one list, because the error paths below have to put
-        // back everything made above them and one place that does it is easier to trust than six.
-        let mut made: Vec<HANDLE> = Vec::with_capacity(4);
-        let refuse = |name: &str, error: windows::core::Error, made: &mut Vec<HANDLE>| -> String {
-            release(made);
-            format!("{name} was refused: {error}")
-        };
-        for name in ["DBWIN_BUFFER2", "DBWIN_BUFFER"] {
-            match mapping(name) {
-                Ok(handle) => made.push(handle),
-                Err(e) => return Err(refuse(name, e, &mut made)),
+        let mut refused = Vec::new();
+        for prefix in ["Global\\", ""] {
+            match register(prefix) {
+                Ok(listener) => return Ok(listener),
+                Err(e) => refused.push(format!("{}: {e}", where_about(prefix))),
             }
         }
-        for name in ["DBWIN_REQUEST", "DBWIN_READY"] {
-            match event(name) {
-                Ok(handle) => made.push(handle),
-                Err(e) => return Err(refuse(name, e, &mut made)),
-            }
-        }
-        let [wide, ansi, request, ready] = [made[0], made[1], made[2], made[3]];
-        let mut views: Vec<*mut u8> = Vec::with_capacity(2);
-        for (label, handle) in [("wide", wide), ("ansi", ansi)] {
-            match view(handle) {
-                Ok(pointer) => views.push(pointer),
-                Err(e) => {
-                    for pointer in views {
-                        unsafe {
-                            // SAFETY: each of these came from `MapViewOfFile` on a handle in
-                            // `made`, which is closed just below.
-                            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                                Value: pointer.cast(),
-                            });
-                        }
-                    }
-                    release(&mut made);
-                    return Err(format!(
-                        "the {label} buffer of the debug route would not map: {e}"
-                    ));
-                }
-            }
-        }
-        let [wide_view, ansi_view] = [views[0], views[1]];
-        Ok(Self {
-            wide,
-            ansi,
-            request,
-            ready,
-            wide_view,
-            ansi_view,
-        })
+        Err(refused.join(", and "))
+    }
+
+    /// `global` or `session`: whose writers this can see. The choice is made by what this process is
+    /// allowed to create, not by anything the caller asked for, which is why it is a question to ask
+    /// after `open` rather than an option to pass to it.
+    pub fn namespace(&self) -> &'static str {
+        self.namespace
     }
 
     /// The next line, waiting up to `wait` for one. `None` means nobody wrote anything in that
     /// time, which is the ordinary answer for a session with no driver being loaded in it.
+    ///
+    /// Whatever it finds, the token goes back before it returns: holding it past a read is what
+    /// parks a writer forever.
     pub fn next(&self, wait: Duration) -> Option<Line> {
         let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
         if unsafe {
-            // SAFETY: `request` is the event this type made and has not closed.
-            WaitForSingleObject(self.request, ms)
+            // SAFETY: `ready` is the event this type made and has not closed.
+            WaitForSingleObject(self.ready, ms)
         } != WAIT_OBJECT_0
         {
             return None;
         }
         let line = self.read();
         unsafe {
-            // SAFETY: `ready` is this type's event, and a writer is parked inside
-            // `OutputDebugString` until this hands it back.
-            let _ = SetEvent(self.ready);
+            // SAFETY: `request` is this type's semaphore, made with a maximum count of one and
+            // taken by exactly one writer since it was last released, so releasing one is the
+            // documented state and never exceeds that maximum.
+            let _ = ReleaseSemaphore(self.request, 1, None);
         }
         line
     }
 
     /// Both buffers, wide first: a UTF-16 writer leaves the ANSI one alone and the other way round,
-    /// so the buffer with text in it is the one that was written. Each word is cleared after it is
-    /// read, which is what stops the *same* line being reported twice and is safe to do because the
-    /// writer is held at `ready` for the whole of it.
+    /// so the buffer with text in it is the one that was written. Each line is cleared as it is
+    /// read, which is safe to do because the writer that put it there holds the token and cannot
+    /// take it again until `next` has returned.
     fn read(&self) -> Option<Line> {
         let (wide, ansi) = (
             self.take(self.wide_view, true),
@@ -173,7 +179,7 @@ impl Listener {
         }
         unsafe {
             // SAFETY: two bytes — one for the ANSI buffer — inside a `BUFFER_BYTES` view, and no
-            // writer is in it because it is waiting on `ready`.
+            // writer is in it because it is waiting for the token this function's caller holds.
             if wide {
                 std::ptr::write_unaligned(view.add(HEADER_BYTES) as *mut u16, 0);
             } else {
@@ -205,8 +211,76 @@ impl Drop for Listener {
     }
 }
 
+/// Makes one namespace's monitor: every handle before either view, in one list, because the error
+/// paths below have to put back everything made above them and one place that does it is easier to
+/// trust than six.
+fn register(prefix: &str) -> Result<Listener, String> {
+    let mut made: Vec<HANDLE> = Vec::with_capacity(4);
+    let refuse = |what: String, made: &mut Vec<HANDLE>| -> String {
+        release(made);
+        what
+    };
+    for name in ["DBWIN_BUFFER2", "DBWIN_BUFFER"] {
+        match mapping(&format!("{prefix}{name}")) {
+            Ok(handle) => made.push(handle),
+            Err(e) => return Err(refuse(format!("{name} was refused: {e}"), &mut made)),
+        }
+    }
+    // The order here is the order the names matter in: a semaphore holding the token, and an event
+    // nobody has signalled.
+    match semaphore(&format!("{prefix}DBWIN_REQUEST")) {
+        Ok(handle) => made.push(handle),
+        Err(e) => return Err(refuse(format!("DBWIN_REQUEST was refused: {e}"), &mut made)),
+    }
+    match event(&format!("{prefix}DBWIN_READY")) {
+        Ok(handle) => made.push(handle),
+        Err(e) => return Err(refuse(format!("DBWIN_READY was refused: {e}"), &mut made)),
+    }
+    let [wide, ansi, request, ready] = [made[0], made[1], made[2], made[3]];
+    let mut views: Vec<*mut u8> = Vec::with_capacity(2);
+    for (label, handle) in [("wide", wide), ("ansi", ansi)] {
+        match view(handle) {
+            Ok(pointer) => views.push(pointer),
+            Err(e) => {
+                for pointer in views {
+                    unsafe {
+                        // SAFETY: each of these came from `MapViewOfFile` on a handle in `made`,
+                        // which is closed just below.
+                        let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                            Value: pointer.cast(),
+                        });
+                    }
+                }
+                return Err(refuse(
+                    format!("the {label} buffer of the debug route would not map: {e}"),
+                    &mut made,
+                ));
+            }
+        }
+    }
+    let [wide_view, ansi_view] = [views[0], views[1]];
+    Ok(Listener {
+        namespace: where_about(prefix),
+        wide,
+        ansi,
+        request,
+        ready,
+        wide_view,
+        ansi_view,
+    })
+}
+
+/// What to call a namespace in a sentence, given the prefix its names carry.
+const fn where_about(prefix: &str) -> &'static str {
+    if prefix.is_empty() {
+        "session"
+    } else {
+        "global"
+    }
+}
+
 /// Closes and forgets the handles built so far, which is everything a half-made listener owns: the
-/// kernel drops the objects themselves when the last handle in the session goes.
+/// kernel drops the objects themselves when the last handle to them in the session goes.
 fn release(made: &mut Vec<HANDLE>) {
     unsafe {
         // SAFETY: these are handles this module made and maps nothing against any more.
@@ -216,8 +290,8 @@ fn release(made: &mut Vec<HANDLE>) {
     }
 }
 
-/// The UTF-16 name `CreateFileMappingW` and `CreateEventW` take, NUL-terminated and alive for the
-/// call. Built rather than written with `w!` because the name comes from a list, not a literal.
+/// The UTF-16 name `CreateFileMappingW` and friends take, NUL-terminated and alive for the call.
+/// Built rather than written with `w!` because the name is assembled from a prefix.
 fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -239,12 +313,25 @@ fn mapping(name: &str) -> windows::core::Result<HANDLE> {
     }
 }
 
+/// The token every writer takes before it writes. Initial count one: the first writer to arrive must
+/// find it available, and the maximum is one because one line at a time is what two 4 KB buffers can
+/// carry.
+fn semaphore(name: &str) -> windows::core::Result<HANDLE> {
+    let named = wide(name);
+    unsafe {
+        // SAFETY: `named` outlives the call; the counts are described above; no security
+        // descriptor, and the name is in the namespace `nice-azo-ctl trace` chose, which is where
+        // `OutputDebugString` looks.
+        CreateSemaphoreW(None, 1, 1, PCWSTR(named.as_ptr()))
+    }
+}
+
 fn event(name: &str) -> windows::core::Result<HANDLE> {
     let named = wide(name);
     unsafe {
         // SAFETY: `named` outlives the call. An auto-reset event with no initial state and no
-        // security descriptor, named in the session namespace, which is where `OutputDebugString`
-        // looks for the pair.
+        // security descriptor, named in the namespace this monitor registered in, which is where
+        // `OutputDebugString` makes its announcement.
         CreateEventW(None, false, false, PCWSTR(named.as_ptr()))
     }
 }

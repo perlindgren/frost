@@ -310,8 +310,10 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   rack, then the reader leg. The seventh,
   `a_host_naming_both_directions_is_asked_to_choose`, is the one written for the OBS failure below.
 * `nice-azo-ctl trace` — the flag handling was run (`--every 1s` refused, `exit=2`, with the usage
-  line; `--for 2 --all` listened for two seconds and returned on its own). **Not run: a trace with a
-  line in it.** See the OBS entry, two bullets down.
+  line; `--for 0` refused; `--for 2 --all` and `--grep "Nice Azo" --for 1` listened, printed which
+  namespace they had registered in, and returned on their own). On this machine that namespace is the
+  session one, and it caught nothing, for reasons measured under *Verification* further down. **Not
+  run: a trace with a line in it.**
 * `cargo check -p nice-azo --target wasm32-unknown-unknown` — clean. Nothing in the portable part
   of the crate reaches for a handle, a timer or the clock.
 * `cargo check --workspace --all-targets` — clean, with `RUSTFLAGS=-Ctarget-cpu=x86-64-v3`, which
@@ -470,15 +472,38 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
    out1` — with the ladder in words going into `getErrorMessage` for the refusals that had only a
    code.
 
-   **Not run: that trace, in a session where it can be seen.** `win::debug::Listener` is the reader
-   for the route — it registers `DBWIN_BUFFER2`, `DBWIN_BUFFER`, `DBWIN_REQUEST` and `DBWIN_READY`
-   the way DebugView does — and `tests/debug.rs` writes both buffer shapes by hand and reads them
-   back, so the reader half is tested. What cannot be demonstrated from this build environment is
-   `kernel32`'s half: three separate attempts to catch an `OutputDebugStringW` line here (a
-   PowerShell writer, the same writer inside the process that registered the objects, and the driver
-   DLL loaded into a leg that certainly called `createBuffers`) produced no signal at all, while the
-   objects themselves were created and shared between processes. Reading the driver's trace needs a
-   normal session, which is where the OBS question will be settled.
+   **Not run: that trace, with a line in it.** `win::debug::Listener` is the reader for the route —
+   it registers `DBWIN_BUFFER2`, `DBWIN_BUFFER`, `DBWIN_REQUEST` and `DBWIN_READY` the way DebugView
+   does, in the global namespace if this process is allowed to create one and in the session
+   namespace otherwise, and `nice-azo-ctl trace` prints which of the two it got before it waits for
+   anything. `tests/debug.rs` writes the writer's half by hand — the pid, a UTF-16 line in
+   `DBWIN_BUFFER2`, an ANSI line in `DBWIN_BUFFER`, and the claim-and-announce order a real writer
+   uses — and asserts a line arrives once, with the pid that wrote it, and that a second line can be
+   written at all, which is the assertion that the token came back.
+
+   What is still not demonstrated is `kernel32`'s half, and going after it found two bugs in this
+   reader on the way, which is what the leg is now shaped for:
+
+   * `DBWIN_REQUEST` had been made as an event. An event of that kind starts unsignalled, so every
+     writer's very first wait failed inside its own timeout, `OutputDebugString` concluded there was
+     no monitor in the session, and dropped the line — while all four names existed and appeared in a
+     handle listing, which is why three attempts to catch a line here had looked like a session that
+     does not log rather than like a monitor built wrong. It is a semaphore with initial count one,
+     released by the reader after each line.
+   * the namespace was not being chosen, only assumed. Measured on this machine, in order: none of
+     the four names existed until something made them; a `OutputDebugStringW` call from a plain
+     process created none of them; and with all four made by hand in the session namespace by a
+     same-session monitor, a write from that same session still produced no signal on `DBWIN_READY`.
+     `Global\DBWIN_BUFFER` cannot be ruled out as the reason and cannot be tested from here either,
+     because creating a section in `Global\` needs `SeCreateGlobalPrivilege` — a non-elevated
+     `CreateFileMappingW` there returns error 5, while the *semaphore* of the same name is accepted,
+     which is exactly the split that makes DebugView ask for an elevated prompt to capture globally.
+
+   So `trace` now registers global-first and says so, and on this machine it reports
+   `this session's namespace only` and catches nothing, which is consistent with everything above and
+   is not the same as a driver that says nothing. Whether an elevated `nice-azo-ctl trace` sees the
+   driver's line is a one-command question in a session where elevation is available, and until it is
+   answered the OBS argument rests on the DLL leg, not on this route.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The
 second was found the moment `createBuffers` stopped refusing and the ignored test was allowed to
