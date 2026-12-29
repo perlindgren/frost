@@ -366,35 +366,44 @@ struct Live {
     view_bytes: usize,
 }
 
+/// The live page, read where it actually lives.
+///
+/// `bus::Region` requires 64-byte alignment, and that requirement is what makes its counters safe to
+/// read while a producer is writing them. Only the mapping itself satisfies it: a `Vec<u8>` copy of
+/// the same bytes is aligned exactly as far as the allocator cares, which is not a rule but a coin
+/// toss. This line used to copy, and on a machine with a producer running the coin came down the
+/// wrong way and the panel told a person with real audio on the bus that the page `is not a bus: the
+/// section is not 64-byte aligned`.
+///
+/// Returns what the page said, the sentence to print when it said nothing usable, and how many bytes
+/// the view covers. `Peek` looks at an existing section and never makes one, so opening a panel still
+/// cannot change the thing it is reporting on.
+fn read_page() -> (Option<bus::Report>, String, usize) {
+    match Peek::look() {
+        Ok(Some(peek)) => {
+            let view = peek.mapped();
+            match bus::report(peek.view()) {
+                Ok(report) => (Some(report), String::new(), view),
+                Err(error) => (
+                    None,
+                    format!("there is a page under the device's name and it is not a bus: {error}"),
+                    view,
+                ),
+            }
+        }
+        Ok(None) => (
+            None,
+            "no page: nothing is producing. A host that opened now would be handed silence."
+                .to_string(),
+            0,
+        ),
+        Err(error) => (None, error, 0),
+    }
+}
+
 impl Live {
     fn gather() -> Self {
-        // The page is looked at, never made. `Peek::look` opens an existing section if there is one
-        // and reports nothing if there is not, which is what keeps opening a panel from changing the
-        // state it is meant to be showing.
-        let (bus, bus_note, view_bytes) = match Peek::look() {
-            Ok(Some(peek)) => {
-                let bytes = peek.view().to_vec();
-                let view = peek.mapped();
-                match bus::report(&bytes) {
-                    Ok(report) => (Some(report), String::new(), view),
-                    Err(error) => (
-                        None,
-                        format!(
-                            "there is a page under the device's name and it is not a bus: \
-                                 {error}"
-                        ),
-                        view,
-                    ),
-                }
-            }
-            Ok(None) => (
-                None,
-                "no page: nothing is producing. A host that opened now would be handed silence."
-                    .to_string(),
-                0,
-            ),
-            Err(error) => (None, error, 0),
-        };
+        let (bus, bus_note, view_bytes) = read_page();
         Live {
             settings: Settings::read(),
             bus,
@@ -977,5 +986,36 @@ mod tests {
     fn the_selected_choice_is_the_one_in_brackets() {
         assert_eq!(choice(48_000, 48_000, "48000 Hz"), "[48000 Hz]");
         assert_eq!(choice(48_000, 96_000, "96000 Hz"), "96000 Hz");
+    }
+
+    /// The page must be read at the mapping's own address. `bus::Region` requires 64-byte alignment —
+    /// that is what makes its counters safe to read while a producer writes them — and a `Vec<u8>`
+    /// copy of the same bytes satisfies that only as far as the allocator cares. Which is how a panel
+    /// came to print `the section is not 64-byte aligned` beside a producer that was publishing 3 400
+    /// blocks a minute and being read correctly by `ctl watch` in the same second. A bug like that
+    /// cannot be caught by testing the copy, so this maps the real name and reads it back.
+    #[test]
+    fn the_live_page_is_read_at_the_mapping_and_not_at_a_copy_of_it() {
+        let section = niceazo::win::section::Section::open_or_create()
+            .expect("this test may make the page: it is the same name the device uses");
+        let _ = section.bus();
+        let (report, note, view) = super::read_page();
+        assert!(
+            view > 0,
+            "`Peek` found no page although this test has it mapped"
+        );
+        assert!(
+            !note.contains("aligned"),
+            "the panel turned away a page over its alignment, which means it is reading a copy of \
+             it rather than the mapping: {note}"
+        );
+        if report.is_none() {
+            // A header nobody has claimed yet says `magic 0`, and that is an honest answer rather
+            // than a bug — but it must be the *only* kind of answer this call is allowed to give.
+            assert!(
+                note.contains("not a bus"),
+                "a page this test mapped produced neither a report nor a sentence about it: {note}"
+            );
+        }
     }
 }

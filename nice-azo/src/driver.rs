@@ -47,26 +47,44 @@ pub enum Role {
     /// Input channels only: the host wants the bus. A DAW tracking the rack, an OBS input, a
     /// recorder — anything that listens.
     Reader,
-    /// Both directions named in one `createBuffers` — which a great many hosts do, and not because
-    /// they are confused: OBS named both directions on every one of its calls (`in0, in1, out0,
-    /// out1`, 2026-12-28 17:42:24), and so does OBS's own upstream ASIO host, because their device
-    /// abstraction carries both directions whether or not the source using it wants either. Refused
-    /// by `createBuffers`, in a sentence that tells
-    /// the host what to name instead: the only meaning `Both` can have here is a loopback —
-    /// these outputs would be published to the same page these inputs read — and in the
-    /// topology the device exists for the rack already holds the producer's lease, so the
-    /// claim would be refused anyway. The variant stays because [`Instance::plan`] is where a
-    /// host's two lists become a decision, and a decision to refuse is still that decision.
-    Both,
+    /// Both directions named in one `createBuffers`, which a great many hosts do and not because
+    /// they are confused. Measured, not assumed: OBS 33.0.3 asked for `in0, in1, out0, out1` on all
+    /// three of its calls — the probe, the stream and the retry — every time its ASIO source was
+    /// pointed at this device (pid 33400, 2026-12-28 21:06:49, in `target\tmp\obs-trace.txt`), and
+    /// its upstream ASIO host builds that request from [`Instance::channels`], so it asks for both
+    /// whenever a device says it has both. Refusing that was a wall in front of a whole family of
+    /// hosts, so it is granted — as the reading side, plus a **discard sink**:
+    ///
+    /// * the inputs are served exactly as a [`Role::Reader`]'s are, because that is the audio the
+    ///   host came for and the only direction this device can actually deliver;
+    /// * the outputs are allocated, handed over zero-filled, and then never read or written again,
+    ///   because publishing them to the page these same inputs read would be an echo with a gain of
+    ///   one and the rack holds the producer's lease in any case, so the claim would be refused
+    ///   anyway.
+    ///
+    /// Nothing about that is hidden from the person using it: `createBuffers` traces the grant in
+    /// the same breath as the channel count, and `stop` traces how many blocks were thrown away.
+    /// A host that genuinely wants to *feed* the bus names only its outputs and gets
+    /// [`Role::Producer`], which is the answer that actually carries audio.
+    ReaderWithSink,
 }
 
 impl Role {
+    /// Whether this instance's clock publishes the host's blocks to the bus.
     pub fn feeds(self) -> bool {
-        matches!(self, Self::Producer | Self::Both)
+        matches!(self, Self::Producer)
     }
 
+    /// Whether this instance's clock fills the host's input halves from the bus.
     pub fn reads(self) -> bool {
-        matches!(self, Self::Reader | Self::Both)
+        matches!(self, Self::Reader | Self::ReaderWithSink)
+    }
+
+    /// Whether this instance cut output buffers that go nowhere. Their existence is a concession to
+    /// hosts that cannot ask for one direction, and the whole point of naming them here is that
+    /// every place a decision shows up — the trace, the legs, this type — should say so.
+    pub fn sinks(self) -> bool {
+        matches!(self, Self::ReaderWithSink)
     }
 }
 
@@ -140,6 +158,13 @@ impl Instance {
 
     /// `getChannels`. Two and two, always: ASIO asks this before `createBuffers`, so an
     /// answer that depended on the bus being fed would have to be wrong half the time.
+    ///
+    /// The symmetry is load-bearing in a way this note used to miss. A host builds its
+    /// `createBuffers` request out of these two numbers, so saying two-and-two is what makes
+    /// OBS-shaped hosts ask for four buffers — and they do, every call, which was measured rather
+    /// than argued about ([`Role::ReaderWithSink`]). The honest alternative, answering `2, 0`,
+    /// would make OBS work unmodified but would hide the one direction a host can *feed* the rack
+    /// through, so the symmetry stays and the four-buffer request is served instead of refused.
     pub fn channels(&self) -> (c_long, c_long) {
         (sys::CHANNELS_PER_SIDE, sys::CHANNELS_PER_SIDE)
     }
@@ -284,7 +309,10 @@ impl Instance {
         Ok(match (inputs.is_empty(), outputs.is_empty()) {
             (true, false) => Role::Producer,
             (false, true) => Role::Reader,
-            _ => Role::Both,
+            // Both lists named: the reading side wins, and the outputs become a sink. See
+            // [`Role::ReaderWithSink`] for why this is a grant rather than the refusal it used to
+            // be, and for what the host is told it got.
+            _ => Role::ReaderWithSink,
         })
     }
 

@@ -535,9 +535,12 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
     // this leg asserted a reader row here, which is how I found out that the page goes away with
     // the last instance holding it.
     //
-    // The direction the device refuses, in words: a host has to be able to tell "this device
-    // cannot" from "this device crashed", and both lists in one `createBuffers` is the request
-    // this one will not guess an answer to.
+    // The request this device used to refuse, and what it answers now: the bus on the host's inputs,
+    // its outputs as a discard sink, and `ASE_OK` rather than a sentence about choosing. What the
+    // sweep cares about is the shape of that answer — OK, real addresses, a device that then starts
+    // and stops cleanly — because whether the *audio* respects the sink is
+    // `a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink`'s job, and that leg has to
+    // hold a clock open long enough to look at one.
     let mut both = [
         BufferInfo {
             is_input: Bool::TRUE,
@@ -561,7 +564,19 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
                 std::ptr::addr_of!(host_callbacks).cast_mut(),
             )
         },
-        ResultCode::NOT_PRESENT
+        ResultCode::OK,
+        "both directions in one call is what OBS asks on every attempt it makes, so this is the \
+         answer a whole family of hosts lives or dies by"
+    );
+    assert!(
+        !both[0].buffers[0].is_null() && !both[1].buffers[0].is_null(),
+        "an OK that hands back null buffers is worse than a refusal, because the host will write \
+         into them"
+    );
+    let (first_half, sink_half) = (both[0].buffers[0], both[1].buffers[0]);
+    assert_ne!(
+        first_half, sink_half,
+        "the input half and the sink half must not be the same memory"
     );
     unsafe {
         // SAFETY: the 124-byte buffer `getErrorMessage` documents.
@@ -569,21 +584,30 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
     };
     let said = text(&message);
     assert!(
-        said.contains("inputs") && said.contains("outputs"),
-        "the refusal has to say what to name instead, and reached the host as: {said:?}"
-    );
-    assert_eq!(
-        [both[0].buffers[0] as usize, both[1].buffers[0] as usize],
-        [0, 0],
-        "a refused `createBuffers` leaves the host's pointers as it found them"
+        said.is_empty(),
+        "a device that answered OK should not leave a refusal for the host to find next: {said:?}"
     );
     assert_eq!(
         unsafe {
-            // SAFETY: `start` on an instance whose only `createBuffers` was refused.
+            // SAFETY: `start` takes nothing besides `this`, and the buffers above are its.
             (vtable.start)(object.this)
         },
-        ResultCode::NOT_PRESENT,
-        "a device that started with no buffers would leave its host waiting for a callback"
+        ResultCode::OK,
+        "the host that was given buffers for both directions has to be allowed to run them"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `stop` joins the clock thread, then `dispose_buffers` frees the halves.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: as above; this is the ordinary way out of a stream.
+            (vtable.dispose_buffers)(object.this)
+        },
+        ResultCode::OK
     );
     assert_eq!(
         unsafe {
@@ -993,7 +1017,13 @@ fn a_reader_and_a_feeder_in_one_process_meet_in_the_page() {
             )
         },
         ResultCode::OK,
-        "the feeding side has to be able to start before the listening one does"
+        "the feeding side has to be able to start before the listening one does, and it could not: \
+         on this machine at this moment, {}. This leg stages a bus of its own, so it needs the \
+         producer's lease: run it with no rack playing and no other host holding the device. The \
+         refusal itself - `INVALID_MODE`, with the holder's pid in `getErrorMessage` - is what the \
+         device is supposed to answer here, and `the_role_is_decided_by_what_the_host_asks_for` and \
+         `a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink` cover it",
+        who_is_on_the_bus()
     );
     assert_eq!(
         unsafe {
@@ -1118,7 +1148,14 @@ fn a_reader_and_a_feeder_in_one_process_meet_in_the_page() {
         seen.blocks
     );
     let rows = &seen.readers;
-    assert_eq!(rows.len(), 1, "one process reading, so one row: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        1,
+        "one process reading, so one row: {rows:?}. This leg and the driver instance it made are \
+         the only readers it stages, so anything else in that list belongs to somebody else on the \
+         machine: right now {} ",
+        who_is_on_the_bus()
+    );
     let &(_pid, consumed, slips, silent) = rows.first().expect("checked above");
     assert!(
         consumed > 0,
@@ -1531,23 +1568,39 @@ fn a_host_reading_the_inputs_follows_whatever_the_bus_is_carrying() {
 /// * `resetBuffers` (lines 891-924) names **every** channel the host asked for, inputs first and
 ///   outputs after, and `open()` disposes once more and creates with that list (lines 486-503).
 ///
-/// This device answers `getChannels` with two inputs *and* two outputs — it has to, since naming
-/// the outputs is how a host feeds the bus — so a JUCE host asks for both directions in one
-/// `createBuffers`. That is the one thing this device refuses deliberately: a host naming both
-/// directions is asking to hear its own output, and with the rack holding the lease it could not
-/// feed in any case.
+/// This device answers `getChannels` with two inputs *and* two outputs — naming the outputs is how a
+/// host feeds the bus — so a host built this way asks for both directions in one `createBuffers`.
+/// It does not ask occasionally: pointed at this device, OBS 33.0.3 asked for `in0, in1, out0, out1`
+/// on the probe, the stream and the retry, every run (`pid 33400`, 2026-12-28 21:06:49, in
+/// `target\tmp\obs-trace.txt`). That request is granted now — the inputs carry the bus, the outputs
+/// are a discard sink — because publishing those outputs to the page these inputs read would be an
+/// echo, and the rack holds the lease that any other use of them would need. See
+/// [`niceazo::driver::Role::ReaderWithSink`].
 ///
 /// The buffer size is not what went wrong with this host, and the transcription is the reason for
 /// saying so: `readBufferSizes` (lines 848-889) substitutes the driver's preferred size whenever
 /// the size it was handed is off the ladder, so whatever OBS's panel holds ends up as 64 frames.
 /// It is the obvious guess; it is wrong.
 ///
-/// So this leg asks the question OBS asks and pins the answer — `ASE_NOT_PRESENT`, twice, with the
-/// sentence that names the choice — and then asks it in the shape that works, inputs only, so the
-/// distance between "OBS cannot use this device" and "OBS can" is two calls in one file.
+/// So this leg asks the question OBS asks and pins what the device actually gives: `ASE_OK`, four
+/// pairs of addresses, and output halves that a running clock leaves exactly as it found them —
+/// which is the one measurement that tells a sink apart from a loopback — plus the trace sentence
+/// that says so. Then it asks again with inputs only, so both shapes a host arrives with are in one
+/// file.
 #[test]
 #[ignore = "needs `cargo build -p nice-azo` first"]
-fn a_host_naming_both_directions_is_asked_to_choose() {
+fn a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink() {
+    // The grant is only half a promise; the trace is the part a person debugging OBS can read, so
+    // this leg is written against the file the built DLL appends to. Same mechanism, and the same
+    // reason for touching the environment, as `what_a_host_asked_for_reaches_the_trace_file`.
+    let trace = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("nice-azo-sink-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&trace);
+    unsafe {
+        // SAFETY: the environment is process-wide and the ignored legs of this file run one at a
+        // time; the DLL loaded below reads this same block from inside this process.
+        std::env::set_var(niceazo::log::PATH_ENV, &trace);
+    }
     let (_library, object) = create();
     let vtable = unsafe {
         // SAFETY: live while `object` holds its reference.
@@ -1636,44 +1689,121 @@ fn a_host_naming_both_directions_is_asked_to_choose() {
         (vtable.get_error_message)(object.this, message.as_mut_ptr())
     };
     let said = text(&message);
-    println!("juce probe: 2 in and 2 out at {preferred} frames -> {probe:?}: {said}");
+    println!("obs probe: 2 in and 2 out at {preferred} frames -> {probe:?}");
     assert_eq!(
         probe,
-        ResultCode::NOT_PRESENT,
-        "both directions in one call is the refusal this device makes on purpose, and it is what \
-         stands between OBS and this device"
+        ResultCode::OK,
+        "this is the call OBS makes, in the shape it makes it; the refusal that used to answer it \
+         is the sentence OBS logs as `Can't create i/o buffers`"
     );
     assert!(
-        said.contains("one direction"),
-        "a refusal that does not name the choice to make is a dead end for the host: {said}"
+        said.is_empty(),
+        "a device that just said OK has no business leaving a refusal in `getErrorMessage`: {said}"
     );
 
-    // JUCE calls `start` on the buffers it did not get, and throws the answer away. The device
-    // says so as well; what `stop` answers to a host that never ran is JUCE's business alone, so
-    // it is printed rather than pinned.
+    // What the host was actually handed: ASIO wants two halves per channel, and the four pairs
+    // below are the difference between "OK" as a word and "OK" as buffers a host can write.
+    let pairs: Vec<*mut c_void> = both.iter().flat_map(|info| info.buffers).collect();
+    assert_eq!(pairs.len(), 8, "two in and two out, two halves each");
+    assert!(
+        pairs.iter().all(|p| !p.is_null()),
+        "{} of the eight buffers came back null after an OK",
+        pairs.iter().filter(|p| p.is_null()).count()
+    );
+    let mut distinct = pairs.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        pairs.len(),
+        "every half-buffer must be its own memory, or two channels share a buffer and one host's \
+         audio lands in another's"
+    );
+
+    // The measurement that says what the grant really is. Fill the output halves the host was given
+    // with a pattern, let the clock run, and look again: a loopback would have written bus audio
+    // over it (silence here, since nothing is feeding the bus), and a sink leaves every frame alone.
+    // Nothing else in this file can tell those two apart, and only one of them is honest.
     assert_eq!(
         unsafe {
-            // SAFETY: `start` takes nothing.
+            // SAFETY: `start` takes nothing but `this`, and the buffers exist because the call
+            // above said OK and wrote them.
             (vtable.start)(object.this)
         },
-        ResultCode::NOT_PRESENT,
-        "the probe never got buffers, so there is nothing to start"
+        ResultCode::OK,
+        "a host that was given buffers for both directions must be allowed to start them"
     );
-    println!("juce probe: stop -> {:?}", unsafe {
-        // SAFETY: `stop` takes nothing.
-        (vtable.stop)(object.this)
+    let sink: Vec<*mut f32> = both[2..]
+        .iter()
+        .flat_map(|info| info.buffers)
+        .map(|half| half.cast::<f32>())
+        .collect();
+    assert_eq!(sink.len(), 4, "two output channels, two halves each");
+    let mark = |number: usize, frame: usize| number as f32 + 0.5 + frame as f32 / 1_000.0;
+    for (number, half) in sink.iter().enumerate() {
+        unsafe {
+            // SAFETY: these are the halves `createBuffers` returned for this instance's output
+            // channels, `preferred` frames long; the clock runs on the reading side, and the point
+            // of writing them is to find out whether it cares.
+            std::slice::from_raw_parts_mut(*half, preferred as usize)
+                .iter_mut()
+                .enumerate()
+                .for_each(|(frame, cell)| *cell = mark(number, frame));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let untouched = sink.iter().enumerate().all(|(number, half)| {
+        unsafe {
+            // SAFETY: the same four halves, the same length, and the clock has not been joined
+            // yet — this is deliberately read while it is running.
+            std::slice::from_raw_parts(*half, preferred as usize)
+                .iter()
+                .enumerate()
+                .all(|(frame, cell)| *cell == mark(number, frame))
+        }
     });
+    assert!(
+        untouched,
+        "the clock wrote into the output halves of a host that named both directions: this device \
+         promised a discard sink and delivered a loopback"
+    );
+    println!(
+        "obs grant: the clock ran for 150 ms and left all {} frames of the sink's buffers as the \
+         host wrote them",
+        sink.len() * preferred as usize
+    );
     assert_eq!(
         unsafe {
-            // SAFETY: `dispose_buffers` takes nothing, and is allowed here although the create
-            // above was refused — JUCE disposes on the way out of the probe either way.
+            // SAFETY: `stop` joins the clock thread before it returns.
+            (vtable.stop)(object.this)
+        },
+        ResultCode::OK
+    );
+
+    // Both halves of the promise, in the file a person debugging a host actually opens: the grant
+    // with the buffers, and the count of what was thrown away.
+    let written = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(
+        written.contains("GO NOWHERE"),
+        "the grant is only honest if it is recorded, and the trace is where a host's owner looks: \
+         {written}"
+    );
+    assert!(
+        written.contains("the 2 output channels this host was given discarded"),
+        "`stop` should say how many channels and how many frames the sink swallowed, in the unit a \
+         person counting what they routed would use: {written}"
+    );
+    println!("obs grant: the trace says\n{written}");
+    assert_eq!(
+        unsafe {
+            // SAFETY: `dispose_buffers` takes nothing.
             (vtable.dispose_buffers)(object.this)
         },
         ResultCode::OK
     );
 
-    // `open()`'s own two attempts: the size the host asked for, then the preferred one. Both fail
-    // the same way, and the second failure is where OBS's sentence comes from.
+    // `open()`'s own two attempts: the size the host asked for, then the preferred one. Both used to
+    // fail identically, and the second failure is where OBS's sentence came from.
     for frames in [128, preferred] {
         let attempt = unsafe {
             // SAFETY: as in the probe above.
@@ -1685,12 +1815,12 @@ fn a_host_naming_both_directions_is_asked_to_choose() {
                 std::ptr::addr_of!(host_callbacks).cast_mut(),
             )
         };
-        println!("juce open: 2 in and 2 out at {frames} frames -> {attempt:?}");
+        println!("obs open: 2 in and 2 out at {frames} frames -> {attempt:?}");
         assert_eq!(
             attempt,
-            ResultCode::NOT_PRESENT,
-            "the retry is the same call with a size this device already accepts, so it cannot \
-             reach anything JUCE would use"
+            ResultCode::OK,
+            "the retry is the same call with a size this device accepts, so an answer other than \
+             OK here means the grant moved somewhere the retry does not reach"
         );
         assert_eq!(
             unsafe {
@@ -1821,9 +1951,9 @@ fn what_a_host_asked_for_reaches_the_trace_file() {
             buffers: [std::ptr::null_mut(); 2],
         },
     ];
-    let refused = unsafe {
+    let both_directions = unsafe {
         // SAFETY: four buffer infos with the count passed beside them, and callbacks that outlive the
-        // instance because no clock is started on a refused create.
+        // instance because no clock is started before the dispose below.
         (vtable.create_buffers)(
             object.this,
             asked.as_mut_ptr(),
@@ -1834,7 +1964,8 @@ fn what_a_host_asked_for_reaches_the_trace_file() {
     };
     assert_eq!(
         unsafe {
-            // SAFETY: `dispose_buffers` is allowed after a refused create, which is what JUCE does.
+            // SAFETY: `dispose_buffers` is allowed on buffers that were cut and never started, which
+            // is what JUCE does on the way out of its probe.
             (vtable.dispose_buffers)(object.this)
         },
         ResultCode::OK
@@ -1892,19 +2023,22 @@ fn what_a_host_asked_for_reaches_the_trace_file() {
     println!("--- what the driver left in {}", path.display());
     print!("{written}");
 
-    // The refusal, in the request's own words: this is the line that would have answered the OBS
-    // question in one screen had the debug route carried it.
+    // The four-channel request, in its own words: this is the line that would have answered the OBS
+    // question in one screen had the debug route carried it. What the device then *answered* changed
+    // (it is granted, see `a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink`), and this
+    // assertion is deliberately about the request rather than the answer — a host's demand should be
+    // recorded whether or not it was met.
     assert!(
         written.contains("Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1"),
-        "the refused shape has to be recorded as it arrived, before the decision that refused it"
+        "what a host asked for has to be in the file exactly as it arrived, before anything here \
+         decided what to do about it"
     );
-    // And the accepted one, so the file shows the difference between the two hosts rather than only
-    // the one that failed.
+    // And the two-inputs-only host beside it, so the file shows both shapes a host can arrive with
+    // rather than only the one that needs the sink.
     assert!(
         written.contains("Nice Azo was asked for 2 buffers at 64 frames: in0, in1")
             && written.contains("Nice Azo cut 2 input channels at 64 frames"),
-        "a trace that only records refusals cannot show what a working host asked for instead: \
-         {written}"
+        "a trace that only records one shape of host cannot show what the other asked for: {written}"
     );
     // Every line carries when and who, because the file is read beside a host's own log and two hosts
     // may be writing to it. The stamp's exact shape is asserted here rather than in `tests/log.rs`
@@ -1931,9 +2065,10 @@ fn what_a_host_asked_for_reaches_the_trace_file() {
         );
     }
     assert_eq!(
-        refused,
-        ResultCode::NOT_PRESENT,
-        "not what this leg is about, but the file above is only interesting if the refusal happened"
+        both_directions,
+        ResultCode::OK,
+        "not what this leg is about, but the lines above are only worth reading if the host that \
+         produced them was served rather than refused"
     );
 
     let _ = std::fs::remove_file(&path);
@@ -2219,6 +2354,149 @@ fn a_producer_that_keeps_going_long_enough_to_be_looked_at() {
         // SAFETY: `stop` takes nothing besides `this`, and the clock is the driver's to stop.
         (vtable.stop)(object.this)
     };
+}
+
+/// The same idea as [`a_producer_that_keeps_going_long_enough_to_be_looked_at`], for the other side
+/// of the bridge: a reader that holds the device open for seconds so the page can be asked who is
+/// reading it while somebody is.
+///
+/// This one is deliberately not the producer, and that is most of its value. A reader takes a slot,
+/// not the lease, so it is the only long-lived shape that can be opened *beside* a rack that is
+/// already feeding — which is the arrangement the device exists for, and the one every other leg in
+/// this file stages inside a single process. Run it while the rack plays and `nice-azo-ctl watch`
+/// shows both rows the page is meant to keep:
+///
+/// ```text
+/// bus     producer  7528 · 48000 Hz · 64 frames · …
+///   reader  pid  1234 …
+/// ```
+#[test]
+#[ignore = "holds the device open for seconds as a reader, beside whatever is feeding it"]
+fn a_reader_that_keeps_going_long_enough_to_be_looked_at() {
+    let hold = std::env::var("NICE_AZO_HOLD_MS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(10_000);
+    let input = |channel: i32| BufferInfo {
+        is_input: Bool::TRUE,
+        channel_num: channel,
+        buffers: [std::ptr::null_mut(); 2],
+    };
+    let mut infos = [input(0), input(1)];
+    let (_library, object) = create();
+    let vtable = unsafe {
+        // SAFETY: live for as long as `object` holds its reference.
+        &*object.vtable
+    };
+    unsafe {
+        // SAFETY: `this` is the object; the window handle is stored, never dereferenced.
+        (vtable.init)(object.this, 0x1234 as *mut c_void)
+    };
+    let host_callbacks = callbacks();
+    assert_eq!(
+        unsafe {
+            // SAFETY: the two infos and the callbacks outlive the buffers.
+            (vtable.create_buffers)(
+                object.this,
+                infos.as_mut_ptr(),
+                2,
+                64,
+                std::ptr::addr_of!(host_callbacks).cast_mut(),
+            )
+        },
+        ResultCode::OK,
+        "a reader names inputs only, which is the shape that must always open — with a rack feeding, \
+         with one about to, and with none"
+    );
+    assert_eq!(
+        unsafe {
+            // SAFETY: `start` takes nothing besides `this`.
+            (vtable.start)(object.this)
+        },
+        ResultCode::OK
+    );
+    println!(
+        "reading the device: pid {}, 64 frames, for {} ms — watch it from another terminal",
+        std::process::id(),
+        hold
+    );
+    std::thread::sleep(std::time::Duration::from_millis(hold));
+
+    // The page's own account, while this instance is still reading it.
+    let section = niceazo::win::section::Section::open_or_create().expect("the device's section");
+    let seen = niceazo::bus::report(section.view()).expect("a header somebody wrote");
+    drop(section);
+    let me = std::process::id();
+    let rows: Vec<String> = seen
+        .readers
+        .iter()
+        .map(|(pid, tail, slips, silent)| {
+            format!("pid {pid} tail {tail} slips {slips} silent {silent}")
+        })
+        .collect();
+    assert!(
+        seen.readers.iter().any(|(pid, ..)| *pid == me),
+        "a reader that is running has a slot with its pid in it, and the page names {rows:?} \
+         while this process ({me}) is reading it"
+    );
+    let (_, tail, _, _) = seen
+        .readers
+        .iter()
+        .find(|(pid, ..)| *pid == me)
+        .copied()
+        .expect("checked above");
+    assert!(
+        tail > 0,
+        "the slot was claimed and then never advanced: the reader attached but read nothing"
+    );
+    println!(
+        "read {} frames as reader {me}, beside a producer at {} Hz reporting {} blocks",
+        tail, seen.rate, seen.blocks
+    );
+
+    unsafe {
+        // SAFETY: `stop` takes nothing besides `this`.
+        (vtable.stop)(object.this)
+    };
+}
+
+/// Who else, if anybody, is on the bus at this instant, in words a failing leg can print.
+///
+/// Several legs in this file stage a bus of their own: one claims the producer's lease, one asserts
+/// that exactly one process is reading. Both hold on an idle machine and both stop holding the moment
+/// somebody's rack is playing or a third-party host has the device open — and then the driver refuses,
+/// correctly, and the leg fails over a state of the machine rather than over the device. This reads the
+/// answer off the page the driver refused over, so the failure names the tenant instead of leaving a
+/// `left == right` diff for a person to explain. `Peek` looks at the mapping without making one: a leg
+/// that failed because the bus was busy is not a leg that should be adding pages to it.
+fn who_is_on_the_bus() -> String {
+    let me = std::process::id();
+    match niceazo::win::section::Peek::look() {
+        Ok(Some(peek)) => match niceazo::bus::report(peek.view()) {
+            Ok(seen) => {
+                let mut tenants = Vec::new();
+                if seen.producer_pid != 0 && seen.producer_pid != me {
+                    tenants.push(format!(
+                        "a producer, pid {}, {} Hz, its last block {} ms ago",
+                        seen.producer_pid, seen.rate, seen.age_ms
+                    ));
+                }
+                for (pid, ..) in &seen.readers {
+                    if *pid != 0 && *pid != me {
+                        tenants.push(format!("a reader, pid {pid}"));
+                    }
+                }
+                if tenants.is_empty() {
+                    "the page is empty apart from this process".to_string()
+                } else {
+                    tenants.join(" and ")
+                }
+            }
+            Err(error) => format!("there is a page and it is not a bus: {error}"),
+        },
+        Ok(None) => "there is no page, so nothing is producing".to_string(),
+        Err(error) => error,
+    }
 }
 
 /// A fixed ASIO char buffer, read back as text.

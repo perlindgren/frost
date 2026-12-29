@@ -162,8 +162,8 @@ the whole line rather than checking the text merely mentions the name.
 
 ## What is built, and what is not
 
-Written, and covered by `cargo test -p nice-azo` (56 tests, and 10 more behind `--ignored`: all ten
-against the built DLL, and one more - `tests/self_probe.rs`, behind `--features self-probe` -
+Written, and covered by `cargo test -p nice-azo` (56 tests, and 12 more behind `--ignored`: all
+twelve against the built DLL, and one more - `tests/self_probe.rs`, behind `--features self-probe` -
 that needs the device registered):
 
 * `sys` — the declaration. `tests/abi.rs` on the layouts, `tests/in_process.rs` on the calls.
@@ -265,9 +265,9 @@ close to the latter as this machine gets.
 | --- | --- | --- |
 | 0 | The declarations, the state machine, the bus, the clock, the registration, the CLI | `cargo test -p nice-azo`, and `tests/in_process.rs` against the built DLL |
 | 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done, and run on the machine it is for**: `tests/stream.rs`, `tests/clock.rs`, the DLL leg cutting real buffers and reading the bus back, and the rack with `asio_second_device` = `Nice Azo` feeding the shared page — 48 000 Hz, 64 frames, 2 629 blocks across seven `watch` lines with the heartbeat never older than 1 ms. What that does *not* establish is in the two gaps below |
-| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | **built, and measured in every leg this machine can stage**: 48 000 Hz in, 44 100 Hz out, both channels at 1 000.0000 Hz and 0.899995 / 0.399998 of the published amplitudes, two hosts on two clocks off one bus, silence before a producer exists and the tone after it appears (`tests/receive.rs`, `tests/in_process.rs`). The leg that is *not* run is a third party: no ASIO host here is scriptable, so "OBS records what the rack plays" still needs a person |
+| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | **done, including the third party.** Everything this machine could stage was staged first: 48 000 Hz in, 44 100 Hz out, both channels at 1 000.0000 Hz and 0.899995 / 0.399998 of the published amplitudes, two hosts on two clocks off one bus, silence before a producer exists and the tone after it appears (`tests/receive.rs`, `tests/in_process.rs`). Then OBS 33.0.3 was asked, and it took a reader slot on a page a real rack was feeding: `producer 7528 · 48000 Hz · 64 frames · 580710 blocks · -23.4 dBFS`, `reader 48064: 37165376 frames, 64 behind (1.3 ms), 0 slips, 64 silent`, both lines from `nice-azo-ctl watch` in the same breath. One block behind, no slips across 37 million frames, the header's level moving from -48 to -22 dBFS as the rack played. What is *not* established is the last inch: whether OBS's own meters moved. Every instrument on this side of the bridge has now agreed, and none of them is a loudspeaker |
 | 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
-| 3b | The device's own application: `crates/panel`, started by a host's Control Panel button | **built, and seen to work**: window, four readings, buttons that write the two settings. *Not* yet run by a host - see the panel section |
+| 3b | The device's own application: `crates/panel`, started by a host's Control Panel button | **built, and run by a host**: OBS's ASIO dialog started `nice-azo-panel.exe` with the `--dll` flag only the driver passes, and the window's own verdict line read `MATCH` - registered file and launching file agreeing on the same bytes and hash. What is left is this machine's policy rather than the panel's: the two settings have been written and read back by a leg (`what_a_user_chooses_is_what_the_next_host_is_offered`) and refused to a freshly built binary from a shell here |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
 
 Two things the feeding side was proven *without*, both now in the page — written down here rather
@@ -457,7 +457,7 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `self-probe`, its azo transport — never for its ABI types. So those references stay code spans
   rather than links, which is also what keeps a rename in `nice-common` from being a documentation
   failure here.
-* `cargo test -p nice-azo` - 56 passed, 11 ignored. No feature is needed for any of them.
+* `cargo test -p nice-azo` - 56 passed, 12 ignored. No feature is needed for any of them.
 * `cargo build --release -p nice-azo --features ctl` then
   `cargo test -p nice-azo --release --test in_process -- --ignored --test-threads=1` - 11 passed,
   against the release DLL, one at a time because a process gets one set of ASIO callbacks. It finds
@@ -476,8 +476,18 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
     message rather than letting a policy look like a driver bug.
   Two of them need the bus to themselves (they claim the producer's lease, and a lease is only
   taken from a producer that stopped beating), so the order on a machine with a rack running is: these,
-  then the rack, then the reader leg. The one written for the OBS failure is
-  `a_host_naming_both_directions_is_asked_to_choose`, and the file-trace leg is
+  then the rack, then the reader leg. That ordering was measured rather than reasoned about. With the
+  rack producing, the feeding leg fails at its own `createBuffers` with `INVALID_MODE` - the device
+  refusing to take a lease that `pid 7528` already holds, which is the behaviour being correct - and
+  with a second host reading, the leg that asserts one reader row finds two. Neither failure said so
+  in words until today: both now read the other tenant off the page and print it (`who_is_on_the_bus`
+  in `tests/in_process.rs`), so a machine that is not idle reports that instead of leaving a
+  `left == right` diff for a person to explain. The twelfth leg,
+  `a_reader_that_keeps_going_long_enough_to_be_looked_at`, is the one written to coexist rather than
+  to own the bus: it takes a reader slot, not the lease, and it was run beside a live rack and a live
+  OBS, printing `read 37884800 frames as reader 35532, beside a producer at 48000 Hz reporting 591950
+  blocks` out of the page while both of them were up. The one written for the OBS failure is
+  `a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink`, and the file-trace leg is
   `what_a_host_asked_for_reaches_the_trace_file`.
 * The two legs written with the panel, both in that same run.
   `what_a_user_chooses_is_what_the_next_host_is_offered` writes the two numbers, opens a *second*
@@ -489,7 +499,7 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   `NICE_AZO_PANEL` names a command instead of the panel, the leg calls `controlPanel`, and the
   evidence is the directory that command was told to make. The bus is untouched by it, which is the
   other half of the claim.
-* `cargo test -p nice-azo-panel` - 15 passed: the three published SHA-256 examples (including the
+* `cargo test -p nice-azo-panel` - 16 passed: the three published SHA-256 examples (including the
   million-byte one, which is what proves the multi-block path), the wrap's character boundaries, and
   the five sentences the process walk is and is not allowed to print - including the one that started
   as a false "nobody has it" on the screen a host opened, which is now a test with 53 ids against 327
@@ -500,6 +510,35 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   cross-checked against an implementation with nothing in common with it:
   `Get-FileHash -Algorithm SHA256` on both DLLs agreed with `nice-azo-panel --once` to the last
   character printed (`03e4e8e1fbebe093` and `8a845b116df3a55d`).
+* **The panel was reading a copy of the page, and said so in a sentence that blamed the page.** Its
+  first run beside a real producer - `nice-rack.exe`, pid 7528, 92 026 blocks published, -53.6 dBFS on
+  both sides, `nice-azo-ctl watch` printing all of it correctly in the same second - printed: "there is
+  a page under the device's name and it is not a bus: **the section is not 64-byte aligned**". The page
+  was aligned. `bus::Region` requires 64-byte alignment, because that requirement is what makes its
+  counters safe to read while a producer is writing them, and the panel had been copying the mapping
+  into a `Vec<u8>` before reporting it. A `Vec` is aligned as far as the allocator cares, which is not
+  a rule but a coin toss, and the coin had been coming down right for every leg until a machine with a
+  producer on the bus turned up. Fixed by reporting `Peek::view()` where it is mapped
+  (`crates/panel/src/main.rs`, `read_page`), and pinned by a leg that cannot pass the old way:
+  `the_live_page_is_read_at_the_mapping_and_not_at_a_copy_of_it` maps the real name, calls the panel's
+  own reader, and refuses any sentence that mentions alignment - the only two candidates being a
+  mapping and a copy of one, which is what makes the assertion specific rather than rhetorical.
+* **The whole bridge, run by hand because no leg can be the loudspeaker.** With the rack playing
+  through its `Second output` = `Nice Azo` and OBS holding an `ASIO Input Capture` source:
+
+  ```text
+  bus     producer 7528 · 48000 Hz · 64 frames · 580710 blocks · 0 ms ago · -23.4 dBFS / -23.4 dBFS
+          reader 48064: 37165376 frames, 64 behind (1.3 ms), 0 slips, 64 silent
+  ```
+
+  `7528` is `nice-rack.exe` holding the producer's lease, `48064` is OBS in a reader slot, one block
+  behind and no slips across 37 million frames. The header's level moved from -48 to -22 dBFS as the
+  programme moved, and OBS's own `ASIO Input Capture` bar stood at roughly -26 dBFS in the one reading
+  taken while the rack played - agreement with a page reporting -20 to -28 dBFS in those minutes, not a
+  trace of it. The levels had never been anything but
+  `-inf` before this: every test host this repository can write publishes silence, so `Header::level`
+  had only ever been proven to report silence honestly, which is a different claim and is now also the
+  one about audio.
 * `nice-azo-ctl trace` — the flag handling was run (`--every 1s` refused, `exit=2`, with the usage
   line; `--for 0` refused; `--for 2 --all` and `--grep "Nice Azo" --for 1` listened, printed which
   namespace they had registered in, and returned on their own). Both namespaces have now been sat in:
@@ -512,8 +551,8 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   suite and passes: no variable means no file, a blank variable means no file, and two lines are two
   lines, each carrying a stamp and the writer's pid. `what_a_host_asked_for_reaches_the_trace_file` in
   `tests/in_process.rs` is the same claim from the other side, and it is the leg that says the channel
-  works as seen by a host: it points the variable at a file, asks the built DLL for the refused
-  four-buffer shape and the accepted inputs-only one, and printed this back out of the file the DLL
+  works as seen by a host: it points the variable at a file, asks the built DLL for the four-buffer
+  shape and the inputs-only one, and printed this back out of the file the DLL
   wrote, from inside the DLL's own process:
 
   ```text
@@ -691,11 +730,13 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
      ladder, and the ladder this device answers with is `32..256, preferred 64, step 1`.
    * JUCE's own probe, `createDummyBuffers` (1038-1074), names `jmin(2, inputs)` inputs **and**
      `jmin(2, outputs)` outputs in one call for every device, and this device answers `getChannels`
-     with two and two because naming the outputs is how a host feeds the bus. So the probe is
-     answered with this driver's deliberate both-directions refusal. `tests/in_process.rs`'s
-     `a_host_naming_both_directions_is_asked_to_choose` transcribes the sequence against the built
-     DLL and prints it: `-1000` for 2 in + 2 out at 64 frames, `-1000` again at 128 and at 64, and
-     `OK` / `OK` / `OK` for the same call naming the two inputs only.
+     with two and two because naming the outputs is how a host feeds the bus. So the probe names both
+    directions,
+     which is the shape this driver used to refuse and now grants as a reader plus a labelled sink.
+    `tests/in_process.rs`'s
+     `a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink` is that call transcribed against
+     the built DLL: `OK`, the two inputs carrying whatever the rack publishes, and output halves that
+     swallow whatever the host writes into them, which is the whole of the difference from a loopback.
 
    **That argument is over: OBS's own `createBuffers` names both directions.** At 17:42:24.822, in a
    session started after `NICE_AZO_TRACE` was pointed at a file, the driver wrote down what it had been
@@ -733,6 +774,86 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
    host naming both directions is not confused, and answering it with "those outputs are not
    connected" is a claim about this device rather than a correction of that host. Both the refusal and
    its alternative have a price now, and which one to pay is an open decision, not a fix in waiting.
+
+   **The decision, made the next evening: grant it, and say so in every place a person might look.**
+   Refusing four buffers was the right first answer — a device that hands out a port and quietly loops
+   it back has a cable inside it that nobody can see — but a refusal that every JUCE-shaped host walks
+   into is a device no host can open, and the file had been carrying "which one to pay" for a day
+   while OBS kept logging `Can't create i/o buffers`. So `Instance::plan` answers a host naming both
+   directions with `Role::ReaderWithSink` (`driver.rs:69`, decided at `:313-315`, and the reasoning is
+   in `driver.rs:160-170`): the inputs are served by an ordinary `Reader`, taking a reader slot and
+   not the producer's lease, while the output halves are allocated, written back to the host, and kept
+   in `State::sink` (`win/object.rs:82-89`) where the clock never looks at them.
+
+   What makes this a grant rather than a lie is that the outputs stay *discoverable* and the discard
+   stays *visible*:
+
+   * `getChannels` still answers two and two. `Role::feeds()` is Producer only, `reads()` is
+     Reader | ReaderWithSink, and `sinks()` names the third thing (`driver.rs:69-88`). Answering
+     `2, 0` instead would have made OBS work and hidden the one direction a host can feed the rack,
+     and the row `driver.rs:165-166` says that is why the four-buffer shape is the one that was kept.
+   * `createBuffers` traces what it was asked and what it made of it, in words that survive a
+     screenshot: *"also cut 2 output channels that GO NOWHERE: this host named both directions, so it
+     hears the rack on its inputs and anything it writes to those outputs is discarded, not looped
+     back"*.
+   * `stop` reports what was thrown away: *"the 2 output channels this host was given discarded 3776
+     frames of what it wrote there"*. The count is per channel-half and was itself a bug for one
+     build: the first version counted half-buffers and printed "4 output channels". It is in the
+     trace above and was fixed before this line was written.
+
+   The proof is the one measurement that tells a sink apart from a loopback, because every other
+   observation looks the same from outside: the leg writes a pattern into the four output halves,
+   runs the clock for 150 ms, and fails if any of those frames moved. Silence in `out0` is what
+   `Role::ReaderWithSink` promises, and `OK` plus silence is not something a `memcpy` could produce.
+
+   **Run against the host it was built for.** OBS 33.0.3, the registered DLL at
+   `target\release\niceazo.dll`, with `NICE_AZO_TRACE` pointed at a file:
+
+   ```text
+   2026-12-28 21:24:35.084  pid  48064  Nice Azo was asked for 4 buffers at 64 frames: in0, in1, out0, out1
+   2026-12-28 21:24:35.084  pid  48064  Nice Azo cut 2 input channels at 64 frames, 48000 Hz
+   2026-12-28 21:24:35.084  pid  48064  Nice Azo also cut 2 output channels that GO NOWHERE: this host named
+     both directions, so it hears the rack on its inputs and anything it writes to those outputs is
+     discarded, not looped back
+   2026-12-28 21:24:35.084  pid  48064  Nice Azo running: 64 frames per block, 48000 Hz
+   ```
+
+   and in OBS's own log, where `Can't create i/o buffers` had been the only answer all day:
+
+   ```text
+   21:24:35.096: asio-input: Starting (Nice Azo)
+   ```
+
+   Minutes later the same OBS was still holding a reader slot on a page `nice-rack.exe` was feeding —
+   `reader 48064: 37165376 frames, 64 behind (1.3 ms), 0 slips` — with OBS's own `ASIO Input Capture` bar
+   standing at about -26 dBFS while the rack played. That is agreement with a page reporting -20 to
+   -28 dBFS in the same minutes, not a trace of it - and it needed a person with eyes, which is the
+   shape of every one of milestone 2's remaining inches.
+
+   ### Why the rack's meter and OBS's meter disagree
+
+   They measure different quantities, and the difference is not the bridge's. The rack reports
+   **true peak**, the crest of the reconstructed waveform (`nice-common/src/true_peak.rs`, whose own
+   documented example at `:285-295` is a full-scale sine whose samples peak at 0.707: "a sample peak
+   would report −3.01 dBFS, while the waveform it describes is at full scale"). This device reports
+   the **peak sample of one block** — 64 frames, 1.33 ms, stamped immediately before the release store
+   that publishes `written` so it always belongs to the newest block (`bus.rs:363`, `:490-492`). OBS's
+   bar is its own mixer meter, drawn after its own pipeline with its own ballistics: a decaying bar
+   with a falling peak-hold mark, which sits below the peak it saw a tenth of a second ago.
+
+   What the bridge itself costs is a measured number rather than an argument:
+   `tests/receive.rs:315` publishes 0.9 left and 0.4 right and asserts the reader's peak is within
+   `0.95..=1.05` of what was published (`:372`, `:381`), with the reader at 44 100 against a 48 000 Hz
+   bus — i.e. through the resampler. The same bound appears at `:505` and `:566`. That is 0.45 dB,
+   against a meter disagreement of several. And on the live bus, this crate's own reader heard peaks of
+   `0.03936261` (-28.1 dBFS) while the page's header was printing -27.1 and -28.2 dBFS a moment apart:
+   two sample-peak views of the same frames, agreeing to about 1 dB.
+
+   *One gap this exposes, left open on purpose:* the live-producer leg compares what a host heard with
+   the header's level within a factor of 64 (`tests/in_process.rs:1503-1507`), which is a sanity bound
+   written when no real producer existed. The ±5% bound exists only against a staged tone. Tightening
+   the live one to match is worth doing now that real audio goes through it, and until then "what a
+   host hears is what was published" is proven against a sine, not against a guitar.
 
    **Not run: that trace, with a line in it.** `win::debug::Listener` is the reader for the route —
    it registers `DBWIN_BUFFER2`, `DBWIN_BUFFER`, `DBWIN_REQUEST` and `DBWIN_READY` the way DebugView
@@ -775,7 +896,7 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
    Which is why every one of those sentences is now also appended to a file the user names, and read
    back by `nice-azo-ctl log`. The OBS argument no longer rests on a route nobody can hear: the DLL leg
    `what_a_host_asked_for_reaches_the_trace_file` points `NICE_AZO_TRACE` at a file, asks the built DLL
-   for the refused four-buffer shape and the accepted inputs-only one, and asserts both request lines
+   for the four-buffer shape and the inputs-only one, and asserts both request lines
    and the `cut 2 input channels` line came out of the DLL's own write.
 
 The DLL leg earned its keep twice. The first time was the `Prepared`-too-early bug above. The

@@ -79,6 +79,15 @@ pub struct State {
     /// `ASIOBufferInfo` are these boxes' first elements, so freeing them is dropping the
     /// boxes: no `Box::from_raw` on a length this file would have to remember.
     pub halves: Vec<(c_long, Box<[f32]>)>,
+    /// The output halves of a host that named both directions, kept apart from
+    /// [`State::halves`] because the clock must never see them. They are allocated and handed over
+    /// like any other half — the host owns addresses that must stay valid until `disposeBuffers` —
+    /// and then nothing whatsoever is done with them, which is the difference between a discard
+    /// sink and a loopback. Declared where it is so they are freed after the clock has been joined
+    /// and before the page they were cut beside goes away.
+    ///
+    /// See [`Role::ReaderWithSink`] for the hosts this exists for.
+    pub sink: Vec<(c_long, Box<[f32]>)>,
     /// This instance's clock, running between `start` and `stop`.
     pub clock: Option<Clock>,
     /// The host's callbacks. `createBuffers` gives a bare pointer with no user data, so it
@@ -108,6 +117,7 @@ impl State {
             window: 0,
             section: None,
             halves: Vec::new(),
+            sink: Vec::new(),
             clock: None,
             callbacks: std::ptr::null(),
             shared: Arc::default(),
@@ -314,7 +324,7 @@ unsafe extern "system" fn start(this: *mut c_void) -> ResultCode {
         // joined — see [`crate::stream`]'s module note for the whole argument.
         let rate = state.instance.rate.round() as u32;
         let frames = state.instance.frames;
-        let audio = if state.instance.role == Some(Role::Reader) {
+        let audio = if state.instance.role.is_some_and(Role::reads) {
             Audio::Reading(Box::new(stream::Receiver::start(stream::Listen {
                 bus: section.bus(),
                 frames,
@@ -473,6 +483,24 @@ unsafe extern "system" fn stop(this: *mut c_void) -> ResultCode {
         // machine resynchronise. A lease nobody renews lapses by itself within
         // [`bus::LEASE_MS`], which is what keeps a killed rack from holding the device.
         state.clock = None;
+        // The other half of granting a discard sink loudly. `position` counts the blocks this
+        // instance was switched for, which is exactly how many blocks of the host's own audio it
+        // was handed buffers for and threw away — so a person who routed something here by mistake
+        // and is wondering whether anything arrived has a number to look at, rather than a device
+        // that said OK and then nothing further.
+        if state.instance.role.is_some_and(Role::sinks) && !state.sink.is_empty() {
+            let frames = state
+                .shared
+                .position
+                .load(std::sync::atomic::Ordering::Relaxed);
+            crate::win::trace(&format!(
+                "{DRIVER_NAME} stopped: the {} output channels this host was given discarded \
+                 {frames} frames of what it wrote there",
+                // Two halves per channel, the way `createBuffers` pushed them: this counts
+                // channels, because that is the unit a person counting what they routed would use.
+                state.sink.chunks(2).count()
+            ));
+        }
         state.instance.stop()
     })
 }
@@ -750,8 +778,8 @@ unsafe extern "system" fn create_buffers(
                 if code == ResultCode::INVALID_PARAMETER {
                     return state.instance.refuse(
                         format!(
-                            "{DRIVER_NAME} takes one direction per instance, channels 0 and 1, {} \
-                             to {} frames, one pair at a time",
+                            "{DRIVER_NAME} wants at least one channel, numbered 0 or 1 either side, \
+                             and {} to {} frames per block",
                             crate::config::MIN_FRAMES,
                             crate::config::MAX_FRAMES
                         ),
@@ -761,29 +789,13 @@ unsafe extern "system" fn create_buffers(
                 return code;
             }
         };
-        if role == Role::Both {
-            // Refused rather than guessed at, because the only meaning `Both` can have here is
-            // a loopback: this instance would publish its host's outputs to the bus and deliver
-            // that same bus back to its host's inputs, an echo with a gain of one and the
-            // bridge's delay in it. And in the topology the device exists for it could not even
-            // do that — the rack holds the producer's lease, so the claim below would be
-            // refused anyway.
-            //
-            // What that refusal costs is measured now rather than assumed, and it is more than this
-            // comment used to say: OBS's own `createBuffers` named `in0, in1, out0, out1` — three
-            // calls, every one of them — so the `Can't create i/o buffers` in its log is this
-            // sentence, and the host is not "undecided". It is asking for both because its ASIO
-            // device abstraction has both, and the upstream OBS host (`plugins/win-asio`, no JUCE)
-            // does the same thing for the same reason. So this is a wall in front of a whole family
-            // of hosts, which is a different claim from the one this file carried; what to do about
-            // it is deliberately still an open decision, because choosing one of the two directions
-            // silently would trade one wrong for another.
-            return state.instance.refuse(
-                "one direction per instance: name its two inputs to hear what the rack plays, \
-                 or its two outputs to feed the bus",
-                ResultCode::NOT_PRESENT,
-            );
-        }
+        // No refusal for a host that named both directions. [`Instance::plan`] answers that with
+        // [`Role::ReaderWithSink`] — the bus on the inputs, and the outputs as a discard sink —
+        // because the measurement that used to justify the refusal (`in0, in1, out0, out1`, on every
+        // call a host could make it, from OBS 33.0.3 through to its upstream ASIO host) turned out to
+        // describe a whole family of hosts rather than one confused one. What the host is *given* is
+        // spelled out on the trace below, in the same sentence as the channel count, so the grant
+        // cannot be mistaken for a loopback that works.
         let rate = state.instance.rate.round() as u32;
         let section = match Section::open_or_create() {
             Ok(section) => section,
@@ -794,7 +806,7 @@ unsafe extern "system" fn create_buffers(
                 );
             }
         };
-        if role == Role::Reader {
+        if role.reads() {
             // No lease: a reader that took the producer's lease would be a reader that stops
             // the rack. It takes one of the page's reader slots instead, and that happens on
             // the clock thread because it needs the producer's rate to build a resampler.
@@ -840,14 +852,23 @@ unsafe extern "system" fn create_buffers(
             }
         }
         state.section = Some(section);
-        for (index, channel, _) in named {
+        for (index, channel, input) in named {
             let mut buffers = [std::ptr::null_mut(); 2];
             for slot in buffers.iter_mut() {
                 let mut block = vec![0.0f32; frames as usize].into_boxed_slice();
                 *slot = block.as_mut_ptr().cast();
                 // `push` moves the `Box` and not the block, so the address written below stays
                 // the address of the allocation for as long as this `Vec` holds it.
-                state.halves.push((channel, block));
+                //
+                // The split is the whole of the discard sink. `start` hands `halves` to whichever
+                // side of the device runs, so a host that named both directions must not find its
+                // output halves in there — that would be the loopback this device refuses to be —
+                // while still being owed addresses that stay valid until `disposeBuffers`.
+                if role.sinks() && !input {
+                    state.sink.push((channel, block));
+                } else {
+                    state.halves.push((channel, block));
+                }
             }
             // SAFETY: `index` is below the count the host passed with this array, and a driver
             // owns the answer half of an `ASIOBufferInfo`.
@@ -856,7 +877,7 @@ unsafe extern "system" fn create_buffers(
         state.callbacks = callbacks;
         state.shared = Arc::default();
         state.instance.commit(role, frames);
-        let (count, side) = if role == Role::Reader {
+        let (count, side) = if role.reads() {
             (inputs.len(), "input")
         } else {
             (outputs.len(), "output")
@@ -864,6 +885,19 @@ unsafe extern "system" fn create_buffers(
         crate::win::trace(&format!(
             "{DRIVER_NAME} cut {count} {side} channels at {frames} frames, {rate} Hz"
         ));
+        if role.sinks() {
+            // Loud, because what this host got is not what it asked for: it asked to send audio
+            // somewhere as well as hear it, and it can only learn at the other end of a silent
+            // recording that nothing goes anywhere. The sentence is on the trace, next to the one
+            // above, for the person who goes looking — and see `stop`, which counts what was thrown
+            // away.
+            crate::win::trace(&format!(
+                "{DRIVER_NAME} also cut {} output channels that GO NOWHERE: this host named both \
+                 directions, so it hears the rack on its inputs and anything it writes to those \
+                 outputs is discarded, not looped back",
+                outputs.len()
+            ));
+        }
         ResultCode::OK
     })
 }
@@ -875,6 +909,7 @@ unsafe extern "system" fn dispose_buffers(this: *mut c_void) -> ResultCode {
         // the boxes is the free — see `State::halves` for why no raw pointer is involved.
         state.clock = None;
         state.halves.clear();
+        state.sink.clear();
         state.section = None;
         state.callbacks = std::ptr::null();
         // A new generation of buffers starts at frame zero, and the way to say that without

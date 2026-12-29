@@ -99,14 +99,20 @@ fn the_role_is_decided_by_what_the_host_asks_for() {
         Role::Producer,
         "a host that names only outputs is feeding this device"
     );
-    // OBS: inputs only.
+    // A reader: inputs only. A DAW tracking the rack on two tracks, a recorder.
     assert_eq!(ready().plan(&[0, 1], &[], 96).unwrap(), Role::Reader);
-    // A host that names both directions has not decided which one it wants. `plan` is where
-    // that becomes visible; `createBuffers` is where the host is told, and `Role::Both` says why
-    // the answer is no rather than maybe.
+    // OBS, measured rather than imagined: `in0, in1, out0, out1` on every one of its calls, from a
+    // device abstraction that carries both directions whether or not the source wants either. It is
+    // granted, as the reading side plus a discard sink, and `feeds()` is the assertion that carries
+    // the weight — an instance that both read the page and published to it would be an echo.
     let both = ready().plan(&[0], &[0], 96).unwrap();
-    assert_eq!(both, Role::Both);
-    assert!(both.feeds() && both.reads());
+    assert_eq!(both, Role::ReaderWithSink);
+    assert!(both.reads() && both.sinks());
+    assert!(
+        !both.feeds(),
+        "a host that named both directions must never end up publishing its own output onto the \
+         page its inputs read"
+    );
 }
 
 #[test]
