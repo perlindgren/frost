@@ -479,8 +479,8 @@ fn show_bus() -> Result<(), Box<dyn std::error::Error>> {
                     format!(" ({:.1} ms)", lag as f64 * 1_000.0 / f64::from(report.rate))
                 };
                 println!(
-                    "  reader {pid}: {} frames, {lag} behind{late}, {slips} slips, {silent} silent",
-                    tail
+                    "  reader {pid}: at frame {tail}, {lag} behind{late}, {slips} slips, \
+                     {silent} silent"
                 );
             }
             if report.readers.is_empty() {

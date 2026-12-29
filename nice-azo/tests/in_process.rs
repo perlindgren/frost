@@ -404,7 +404,11 @@ fn a_host_reading_the_device_gets_the_answers_this_one_advertises() {
                 std::ptr::addr_of!(host_callbacks).cast_mut(),
             )
         },
-        ResultCode::OK
+        ResultCode::OK,
+        "this leg reads the answers the device advertises through a real buffer set, and a host that \
+         names the outputs is asking to feed the bus - which needs the producer's lease. On this \
+         machine at this moment, {}. Run it with no rack playing.",
+        who_is_on_the_bus()
     );
     let mut message = [0u8; 124];
     unsafe {
@@ -1293,7 +1297,10 @@ fn the_reference_count_and_the_refused_query_are_exactly_what_com_promises() {
 ///   up to 2.7 ms — between the rack's newest frame and this host's, against the 10.67 ms
 ///   `getLatencies` answers. Forty runs in a row on the final build: forty passes, no failures, and
 ///   `nice-azo-ctl watch` printing rows like `reader 38916: 723008 frames, 192 behind (4.0 ms),
-///   0 slips, 192 silent` while they ran.
+///   0 slips, 192 silent` while they ran. That line was reworded the next day to `reader 38916: at
+///   frame 723008, …`, because the old form read as a quantity consumed when it is the slot's cursor
+///   in the bus's own frame space, and a cursor of 723 008 next to a producer at 723 072 means one
+///   block of lag rather than 723 008 frames of anything.
 /// * **idle** — the same test with the rack stopped: `createBuffers` and `start` both `OK`, 128
 ///   frames a block delivered, the halves still the zeros they were cut as, and the page still
 ///   saying nobody has written a header.
@@ -2301,7 +2308,12 @@ fn a_producer_that_keeps_going_long_enough_to_be_looked_at() {
                 std::ptr::addr_of!(host_callbacks).cast_mut(),
             )
         },
-        ResultCode::OK
+        ResultCode::OK,
+        "this leg exists to be looked at *while* it produces, and producing means holding the \
+         producer's lease for the whole of NICE_AZO_HOLD_MS. On this machine at this moment, {}. \
+         Stop whatever is feeding the device first, or read the bus while `a_reader_that_keeps_going_\
+         long_enough_to_be_looked_at` is the one holding it open.",
+        who_is_on_the_bus()
     );
     assert_eq!(
         unsafe {
@@ -2415,8 +2427,33 @@ fn a_reader_that_keeps_going_long_enough_to_be_looked_at() {
         },
         ResultCode::OK
     );
+    // The slot appears on the reader's own first clock tick, so the baseline is taken by waiting for
+    // it rather than by assuming `start` returned with the thread already fed.
+    let cursor = || -> Option<u64> {
+        let section = niceazo::win::section::Section::open_or_create().ok()?;
+        let seen = niceazo::bus::report(section.view()).ok()?;
+        let me = std::process::id();
+        seen.readers
+            .iter()
+            .find(|(pid, ..)| *pid == me)
+            .map(|(_, tail, ..)| *tail)
+    };
+    let mut began = None;
+    for _ in 0..50 {
+        if let Some(at) = cursor() {
+            began = Some(at);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let began = began.expect(
+        "a running reader claims a slot on its first block; one second of clock ticks found none, \
+         so either the clock never started or the slot it claimed belongs to no pid this process \
+         can find in its own page",
+    );
     println!(
-        "reading the device: pid {}, 64 frames, for {} ms — watch it from another terminal",
+        "reading the device: pid {}, 64 frames, for {} ms from frame {began} — watch it from \
+         another terminal",
         std::process::id(),
         hold
     );
@@ -2431,7 +2468,7 @@ fn a_reader_that_keeps_going_long_enough_to_be_looked_at() {
         .readers
         .iter()
         .map(|(pid, tail, slips, silent)| {
-            format!("pid {pid} tail {tail} slips {slips} silent {silent}")
+            format!("pid {pid} at frame {tail} slips {slips} silent {silent}")
         })
         .collect();
     assert!(
@@ -2439,19 +2476,32 @@ fn a_reader_that_keeps_going_long_enough_to_be_looked_at() {
         "a reader that is running has a slot with its pid in it, and the page names {rows:?} \
          while this process ({me}) is reading it"
     );
-    let (_, tail, _, _) = seen
+    let &(_, tail, slips, silent) = seen
         .readers
         .iter()
         .find(|(pid, ..)| *pid == me)
-        .copied()
         .expect("checked above");
     assert!(
-        tail > 0,
-        "the slot was claimed and then never advanced: the reader attached but read nothing"
+        tail > began,
+        "the slot was claimed and then never advanced: the cursor sat at frame {began} while the bus \
+         published to frame {} — the reader attached and read nothing",
+        seen.blocks as u64 * seen.block as u64
     );
+    // `tail` is a position in the bus's own frame space, not a quantity this instance moved: a host
+    // that attached at frame 36 million and kept up for three seconds reports 36 144 000, which is
+    // not a thing anyone read. So the number printed is the difference, and the position is printed
+    // beside it for `watch` to be compared against.
     println!(
-        "read {} frames as reader {me}, beside a producer at {} Hz reporting {} blocks",
-        tail, seen.rate, seen.blocks
+        "advanced {} frames in {} ms as reader {me} — the slot's cursor now sits at frame {tail} \
+         against the bus's {} ({} Hz, {} blocks published), {} behind, {} slips, {} silent frames",
+        tail - began,
+        hold,
+        seen.blocks as u64 * seen.block as u64,
+        seen.rate,
+        seen.blocks,
+        seen.blocks as u64 * seen.block as u64 - tail,
+        slips,
+        silent
     );
 
     unsafe {

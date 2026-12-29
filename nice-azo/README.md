@@ -265,7 +265,7 @@ close to the latter as this machine gets.
 | --- | --- | --- |
 | 0 | The declarations, the state machine, the bus, the clock, the registration, the CLI | `cargo test -p nice-azo`, and `tests/in_process.rs` against the built DLL |
 | 1 | `createBuffers` for the feeding side, the `Bus` handle, the clock owning the audio path | **done, and run on the machine it is for**: `tests/stream.rs`, `tests/clock.rs`, the DLL leg cutting real buffers and reading the bus back, and the rack with `asio_second_device` = `Nice Azo` feeding the shared page — 48 000 Hz, 64 frames, 2 629 blocks across seven `watch` lines with the heartbeat never older than 1 ms. What that does *not* establish is in the two gaps below |
-| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | **done, including the third party.** Everything this machine could stage was staged first: 48 000 Hz in, 44 100 Hz out, both channels at 1 000.0000 Hz and 0.899995 / 0.399998 of the published amplitudes, two hosts on two clocks off one bus, silence before a producer exists and the tone after it appears (`tests/receive.rs`, `tests/in_process.rs`). Then OBS 33.0.3 was asked, and it took a reader slot on a page a real rack was feeding: `producer 7528 · 48000 Hz · 64 frames · 580710 blocks · -23.4 dBFS`, `reader 48064: 37165376 frames, 64 behind (1.3 ms), 0 slips, 64 silent`, both lines from `nice-azo-ctl watch` in the same breath. One block behind, no slips across 37 million frames, the header's level moving from -48 to -22 dBFS as the rack played. What is *not* established is the last inch: whether OBS's own meters moved. Every instrument on this side of the bridge has now agreed, and none of them is a loudspeaker |
+| 2 | The reader side: `consume::link` wired to `bufferSwitch`; OBS selects `Nice Azo` | **done, including the third party.** Everything this machine could stage was staged first: 48 000 Hz in, 44 100 Hz out, both channels at 1 000.0000 Hz and 0.899995 / 0.399998 of the published amplitudes, two hosts on two clocks off one bus, silence before a producer exists and the tone after it appears (`tests/receive.rs`, `tests/in_process.rs`). Then OBS 33.0.3 was asked, and it took a reader slot on a page a real rack was feeding: `producer 7528 · 48000 Hz · 64 frames · 580710 blocks · -23.4 dBFS`, `reader 48064: 37165376 frames, 64 behind (1.3 ms), 0 slips, 64 silent`, both lines from `nice-azo-ctl watch` in the same breath. One block behind, no slips. (That line's `37165376 frames` is the slot's cursor - a position, 37 165 376 against a bus that had published 37 165 440 - and not a quantity; the quantity is the leg's measured **144 000 frames in 3 000 ms**, 48 000 a second exactly.) The header's level moved from -48 to -22 dBFS as the rack played, and OBS's own meter stood at about -26 dBFS while it played. Every instrument on this side of the bridge has now agreed, and none of them is a loudspeaker |
 | 3 | Teardown and rate/size changes under a live host | Reaper and OBS open and close it 100×, no leaks, no `STATUS_…` |
 | 3b | The device's own application: `crates/panel`, started by a host's Control Panel button | **built, and run by a host**: OBS's ASIO dialog started `nice-azo-panel.exe` with the `--dll` flag only the driver passes, and the window's own verdict line read `MATCH` - registered file and launching file agreeing on the same bytes and hash. What is left is this machine's policy rather than the panel's: the two settings have been written and read back by a leg (`what_a_user_chooses_is_what_the_next_host_is_offered`) and refused to a freshly built binary from a shell here |
 | 4 | Ship: `install` in the release layout, an uninstaller, the delay number in a panel | a user can answer "how late is my OBS" without a spreadsheet |
@@ -484,9 +484,10 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   in `tests/in_process.rs`), so a machine that is not idle reports that instead of leaving a
   `left == right` diff for a person to explain. The twelfth leg,
   `a_reader_that_keeps_going_long_enough_to_be_looked_at`, is the one written to coexist rather than
-  to own the bus: it takes a reader slot, not the lease, and it was run beside a live rack and a live
-  OBS, printing `read 37884800 frames as reader 35532, beside a producer at 48000 Hz reporting 591950
-  blocks` out of the page while both of them were up. The one written for the OBS failure is
+  to own the bus: it takes a reader slot, not the lease, and it was run beside a live rack, printing
+  `advanced 144000 frames in 3000 ms as reader 45632 - the slot's cursor now sits at frame 4534687424
+  against the bus's 4534687424 (48000 Hz, 70854491 blocks published), 0 behind, 0 slips, 64 silent
+  frames`. The one written for the OBS failure is
   `a_host_naming_both_directions_gets_the_bus_and_a_labelled_sink`, and the file-trace leg is
   `what_a_host_asked_for_reaches_the_trace_file`.
 * The two legs written with the panel, both in that same run.
@@ -532,7 +533,14 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
   ```
 
   `7528` is `nice-rack.exe` holding the producer's lease, `48064` is OBS in a reader slot, one block
-  behind and no slips across 37 million frames. The header's level moved from -48 to -22 dBFS as the
+  behind and no slips. The quantity, as distinct from the position, was measured by the leg written for
+  it: **144 000 frames in 3 000 ms**, which is 48 000 a second exactly, ending `0 behind, 0 slips`.
+  The transcript above printed `37165376 frames` for that slot, and this file repeated the mistake for
+  one commit: that number is the slot's *cursor*, a position in the bus's own frame space - the bus had
+  published 580 710 blocks of 64, which is 37 165 440, so OBS was sitting exactly one block off the
+  newest frame. It is not 37 million frames through a cable, and `watch` no longer invites that
+  reading: the line now says `reader 48064: at frame 37165376, 64 behind (1.3 ms), …`. The header's
+  level moved from -48 to -22 dBFS as the
   programme moved, and OBS's own `ASIO Input Capture` bar stood at roughly -26 dBFS in the one reading
   taken while the rack played - agreement with a page reporting -20 to -28 dBFS in those minutes, not a
   trace of it. The levels had never been anything but
