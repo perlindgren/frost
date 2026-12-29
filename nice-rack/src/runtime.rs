@@ -2103,15 +2103,33 @@ impl Runtime {
                 let mut saw_midi = false;
                 for cc in midi.drain() {
                     saw_midi = true;
+                    crate::midi::trace(&format!("poll drained {cc:?}"));
                     session.send_midi_cc(cc.channel, cc.cc, cc.value);
                 }
                 if saw_midi {
                     self.last_midi_ms
                         .store(nice_common::timing::now_ms(), Ordering::Relaxed);
                 }
+                static LIVE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LIVE.swap(true, Ordering::Relaxed) {
+                    crate::midi::trace("poll sees a live session, MIDI door open");
+                }
+            } else {
+                static NO_DOORS: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !NO_DOORS.swap(true, Ordering::Relaxed) {
+                    crate::midi::trace("poll runs but no MIDI input is open");
+                }
             }
             if let Err(error) = session.service() {
                 native_error = Some(error);
+            }
+        } else {
+            static NO_SESSION: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !NO_SESSION.swap(true, Ordering::Relaxed) {
+                crate::midi::trace("poll sees no live session — nowhere for MIDI to go");
             }
         }
         if self

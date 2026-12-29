@@ -7,11 +7,22 @@
 //!
 //! On Linux, when JACK / PipeWire-JACK is available, a `"nice-rack-midi"`
 //! client with a `"midi_in"` port is also opened so red PipeWire/JACK MIDI
-//! ports can connect directly in `qpwgraph`. Whenever the JACK MIDI port is
-//! connected, JACK takes precedence over ALSA sequencer.
+//! ports can connect directly in `qpwgraph`. Neither door is trusted to be
+//! the only one: a poll drains the JACK queue first and the ALSA queue after,
+//! because PipeWire's JACK emulation reports connections it does not honour.
 
 use crossbeam::channel::{Receiver, Sender, bounded};
 use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection};
+
+/// Follow a gesture's footprints down the pipe — the ALSA door, the JACK
+/// door, and the rack's poll. Set `NICE_EDITOR_TRACE` to get these.
+pub(crate) fn trace(text: &str) {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("NICE_EDITOR_TRACE").is_some()) {
+        eprintln!("[midi] {text}");
+    }
+}
 
 /// A single MIDI Control Change message (channel 0..=15, cc 0..=127, value 0..=127).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,8 +134,16 @@ struct JackMidiProcess {
 impl jack::ProcessHandler for JackMidiProcess {
     fn process(&mut self, _: &jack::Client, ps: &jack::ProcessScope) -> jack::Control {
         for raw in self.port.iter(ps) {
-            if let Some(cc) = MidiCc::parse(raw.bytes) {
-                let _ = self.tx.try_send(cc);
+            match MidiCc::parse(raw.bytes) {
+                Some(cc) => {
+                    trace(&format!("jack door heard {cc:?}"));
+                    let _ = self.tx.try_send(cc);
+                }
+                None => trace(&format!(
+                    "jack door saw non-CC {} bytes {:02X?}",
+                    raw.bytes.len(),
+                    raw.bytes
+                )),
             }
         }
         jack::Control::Continue
@@ -181,6 +200,7 @@ impl MidiInput {
                 port_name,
                 |_stamp, bytes, tx| {
                     if let Some(cc) = MidiCc::parse(bytes) {
+                        trace(&format!("alsa door heard {cc:?}"));
                         // Drop on overflow rather than blocking the MIDI thread.
                         let _ = tx.try_send(cc);
                     }
