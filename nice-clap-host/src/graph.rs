@@ -197,6 +197,10 @@ impl Processor for ClapProcessor {
             // The wire brought something through this card's door: light the
             // stub the same way an emission does, so a card that consumes
             // MIDI (a wah learning its treadle) still shows it is heard.
+            static TRACING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACING.get_or_init(|| std::env::var_os("NICE_EDITOR_TRACE").is_some()) {
+                eprintln!("[midi] card door took {take} event(s)");
+            }
             let ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);

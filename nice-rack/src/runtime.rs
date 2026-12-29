@@ -2046,7 +2046,9 @@ impl Runtime {
     /// passed through them, so a stub lights when a message rides the wires
     /// into or out of that card.
     pub fn node_midi_ms(&self, id: u64) -> u64 {
-        if id == 0 {
+        // The two jacks have no plugin to stamp: they report the rack's own
+        // MIDI ingress, kept fresh by the poll that feeds it.
+        if id == 0 || id == u64::MAX {
             return self.last_midi_ms.load(Ordering::Relaxed);
         }
         self.session

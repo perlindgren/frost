@@ -4157,14 +4157,22 @@ impl RackUi {
         // per-meter copy could promise.
         let hot = rack.hot(id, side);
         let open = wire.is_some_and(|meter| meter.open);
-        let midi_ms = if side {
-            rack.last_midi_ms.load(std::sync::atomic::Ordering::Relaxed)
-        } else {
-            rack.node_midi_ms(id)
-        };
-        if open
-            && nice_common::timing::now_ms().saturating_sub(midi_ms) <= 200
-            && let Some((my, mhalf)) = band.rect(track[1], TRACK_HALF)
+        // MIDI lights a stub wherever its bytes actually passed: the engine
+        // stamps each card on arrival and on emission, and the two jacks
+        // report the rack's own ingress. An open stub draws the bar too —
+        // the byte rode the terminal even if the cable behind it is cut —
+        // and no reading mode excuses a terminal from telling the truth.
+        let midi_ms = rack.node_midi_ms(id);
+        // The bar stands just above whatever the terminal actually shows:
+        // the full track's crown when the meter is open, the stub box's
+        // when folded. One bar per terminal, never a second copy.
+        let midi_recent = nice_common::timing::now_ms().saturating_sub(midi_ms) <= 200;
+        if midi_recent
+            && let Some((my, mhalf)) = if open {
+                band.rect(track[1], TRACK_HALF)
+            } else {
+                band.rect(track[1], STUB_TALL)
+            }
         {
             ctx.rectangle(
                 track[0],
