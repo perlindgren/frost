@@ -10,7 +10,7 @@
 //! ports can connect directly in `qpwgraph`. Whenever the JACK MIDI port is
 //! connected, JACK takes precedence over ALSA sequencer.
 
-use crossbeam::channel::{Receiver, Sender, TryRecvError, bounded};
+use crossbeam::channel::{Receiver, Sender, bounded};
 use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection};
 #[cfg(target_os = "linux")]
 use std::sync::{
@@ -230,16 +230,10 @@ impl MidiInput {
         if let Some(jack) = &self.jack
             && jack.connected.load(Ordering::Relaxed)
         {
-            while let Ok(_) = self.rx.try_recv() {}
-            return match jack.rx.try_recv() {
-                Ok(cc) => Some(cc),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-            };
+            while self.rx.try_recv().is_ok() {}
+            return jack.rx.try_recv().ok();
         }
-        match self.rx.try_recv() {
-            Ok(cc) => Some(cc),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-        }
+        self.rx.try_recv().ok()
     }
 
     /// Drain all currently queued CC messages.

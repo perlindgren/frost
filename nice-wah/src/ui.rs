@@ -1550,8 +1550,7 @@ impl WahUi {
         h: f32,
         fit: f32,
         pressed: bool,
-        mx: f32,
-        my: f32,
+        [mx, my]: [f32; 2],
     ) {
         let Some(mut modal) = self.midi_learn else {
             return;
@@ -2497,8 +2496,10 @@ impl Process for WahUi {
         }
         self.was_down = down;
         if self.midi_learn.is_some() {
-            let [mx, my] = mouse.unwrap_or([f32::NEG_INFINITY, f32::NEG_INFINITY]);
-            self.draw_midi_learn_modal(ctx, w, h, fit, pressed, mx, my);
+            // With no pointer inside the panel, the modal is drawn but no
+            // button answers — the infinity is a cursor parked off-world.
+            let pointer = mouse.unwrap_or([f32::NEG_INFINITY; 2]);
+            self.draw_midi_learn_modal(ctx, w, h, fit, pressed, pointer);
         }
 
         // ---- drawing, back to front ----

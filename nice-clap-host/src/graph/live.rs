@@ -24,6 +24,9 @@ pub struct LiveSession {
     graph: RackGraph,
     owners: BTreeMap<NodeId, Owner>,
     returned: rtrb::Consumer<Box<PreparedRack>>,
+    /// The main thread's side of the rack's MIDI door: events land at the
+    /// jack, and the plan routes them on from there.
+    rack_midi: rtrb::Producer<nice_rack_engine::audio::MidiMsg>,
     stop: Arc<AtomicBool>,
     stopped: bool,
     latency: usize,
@@ -36,6 +39,8 @@ pub struct LiveSession {
 pub struct LiveAudio {
     rack: Option<Box<PreparedRack>>,
     returned: rtrb::Producer<Box<PreparedRack>>,
+    /// The audio thread's side of the rack's MIDI door.
+    rack_midi: rtrb::Consumer<nice_rack_engine::audio::MidiMsg>,
     stop: Arc<AtomicBool>,
 }
 impl Drop for LiveAudio {
@@ -75,7 +80,13 @@ impl LiveAudio {
             }
             return Ok(LiveStatus::Stopped);
         }
-        let result = self.rack.as_mut().unwrap().process(input, outputs, frames);
+        // MIDI arrives between blocks: whatever the main thread offered since
+        // the last call stages at the jack, which spreads it along the wires.
+        let rack = self.rack.as_mut().unwrap();
+        while let Ok(event) = self.rack_midi.pop() {
+            rack.offer_midi(event);
+        }
+        let result = rack.process(input, outputs, frames);
         if matches!(result, Err(ProcessError::NodeFailed(_))) {
             self.stop.store(true, Ordering::Release);
         }
@@ -343,12 +354,14 @@ impl LiveSession {
         let latency = rack.latency_samples();
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = rtrb::RingBuffer::new(1);
+        let (rack_midi, rack_midi_in) = rtrb::RingBuffer::new(256);
         Ok((
             LiveSession {
                 bindings: bindings.clone(),
                 graph: graph.clone(),
                 owners,
                 returned: receiver,
+                rack_midi,
                 stop: stop.clone(),
                 stopped: false,
                 latency,
@@ -356,6 +369,7 @@ impl LiveSession {
             LiveAudio {
                 rack: Some(rack),
                 returned: sender,
+                rack_midi: rack_midi_in,
                 stop,
             },
         ))
@@ -426,9 +440,11 @@ mod tests {
         let rack = Box::new(PreparedRack::prepare(&graph, slots, 16).unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let (returned, mut receive) = rtrb::RingBuffer::new(1);
+        let (_rack_midi, rack_midi_in) = rtrb::RingBuffer::new(8);
         let mut audio = LiveAudio {
             rack: Some(rack),
             returned,
+            rack_midi: rack_midi_in,
             stop: stop.clone(),
         };
         let mut output = [0.0; 16];

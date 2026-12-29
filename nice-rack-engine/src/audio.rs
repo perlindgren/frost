@@ -6,7 +6,7 @@ pub use timing::{ProcessingTime, ProcessingTimes};
 
 use crate::{Channels, GraphError, NodeId, NodeKind, RackGraph};
 use nice_common::true_peak::TruePeak;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -50,6 +50,12 @@ pub struct MidiMsg {
     pub bytes: [u8; 3],
 }
 
+/// The most MIDI messages one node may receive over its incoming wires, or
+/// hand to each outgoing one, in a single block. Preparation reserves this
+/// much on every node so routing never allocates on the audio thread; a
+/// busier stream than this is truncated rather than delayed.
+const MIDI_WIRE_CAP: usize = 64;
+
 /// An already prepared processor. Implementations must not allocate, block or
 /// perform file/lifecycle work in process/reset. Layout and latency are fixed
 /// until a new plan is prepared. Native plugin activation is a separate step.
@@ -57,9 +63,17 @@ pub trait Processor: Send {
     fn latency_samples(&self) -> usize {
         0
     }
-    /// Supply MIDI events arriving at this node for the upcoming `process` call.
+    /// Supply the MIDI events arriving at this node for the upcoming `process`
+    /// call. The plan calls it on every block with what the incoming wires
+    /// carried: what the rack's input jack was offered, or what an upstream
+    /// processor handed to [`Self::take_midi_out`] — never a copy sprayed at
+    /// every card. Events keep their block-relative sample offsets, so a
+    /// plugin that honours them stays sample-accurate down the chain.
     fn set_midi_in(&mut self, _events: &[MidiMsg]) {}
     /// MIDI events emitted by this node during the most recent `process` call.
+    /// The plan reads them right after `process` and carries them over every
+    /// outgoing wire; a node with no outgoing wire loses them, and a bypassed
+    /// card forwards its arrivals instead of this answer.
     fn take_midi_out(&self) -> &[MidiMsg] {
         &[]
     }
@@ -699,6 +713,11 @@ struct Node {
     kind: NodeKind,
     input: AudioBuffer,
     output: AudioBuffer,
+    /// MIDI gathered from the incoming wires for this block, and the MIDI this
+    /// node produced during this block for the outgoing ones. Both reserve
+    /// [`MIDI_WIRE_CAP`] at preparation so routing never reallocates.
+    midi_in: Vec<MidiMsg>,
+    midi_out: Vec<MidiMsg>,
     edges: Vec<Edge>,
     processor: Option<ProcessorSlot>,
     bypass: Delay,
@@ -742,6 +761,10 @@ pub struct PreparedRack {
     /// The measurement lens, if a control thread attached one. Asked once
     /// per Plugin node per block; the answer no costs an atomic read.
     audition: Option<Arc<dyn Audition>>,
+    /// Rack-level MIDI waiting for the input jack, staged by
+    /// [`Self::offer_midi`] on the audio thread. The next `process` hands it
+    /// to the jack and from there down whatever wires leave it.
+    incoming_midi: VecDeque<MidiMsg>,
 }
 impl PreparedRack {
     pub fn prepare(
@@ -837,6 +860,8 @@ impl PreparedRack {
                 kind,
                 input: AudioBuffer::new(in_count, max_frames),
                 output: AudioBuffer::new(out_count, max_frames),
+                midi_in: Vec::with_capacity(MIDI_WIRE_CAP),
+                midi_out: Vec::with_capacity(MIDI_WIRE_CAP),
                 edges,
                 processor,
                 bypass,
@@ -874,7 +899,19 @@ impl PreparedRack {
             wires: Arc::new(WireLevels::default()),
             timings: None,
             audition: None,
+            incoming_midi: VecDeque::with_capacity(4 * MIDI_WIRE_CAP),
         })
+    }
+    /// Stage one rack-level MIDI event for the input jack, to be carried over
+    /// the jack's outgoing wires on the next `process`. Call on the audio
+    /// thread between blocks; the capacity reserved at preparation means this
+    /// never allocates. A queue already full drops the event: MIDI arriving
+    /// faster than the rack can carry it is a fire hose, and silence on the
+    /// wire beats a delay line behind one.
+    pub fn offer_midi(&mut self, event: MidiMsg) {
+        if self.incoming_midi.len() < self.incoming_midi.capacity() {
+            self.incoming_midi.push_back(event);
+        }
     }
     /// The output buses of this plan in external buffer-group order: each
     /// bus's `Output` node id and channel count, ascending by id.
@@ -1039,11 +1076,27 @@ impl PreparedRack {
                 edge.delay
                     .add(&before[edge.source].output, &mut node.input, frames);
             }
+            // MIDI rides the same wires as audio, one block at a time: the
+            // node receives what each incoming wire's source emitted, and its
+            // own answer below reaches every wire leaving it. Nothing here
+            // reaches a node the routing does not name.
+            node.midi_in.clear();
+            node.midi_out.clear();
+            for edge in &node.edges {
+                let room = MIDI_WIRE_CAP.saturating_sub(node.midi_in.len());
+                node.midi_in
+                    .extend(before[edge.source].midi_out.iter().take(room).copied());
+            }
             match node.kind {
                 NodeKind::Input(_) => {
                     for (source, destination) in input.iter().zip(&mut node.output.0) {
                         destination[..frames].copy_from_slice(&source[..frames]);
                     }
+                    // Rack-level MIDI waits at the jack: what the port
+                    // offered since the last block leaves with this one, and
+                    // only down the wires the jack actually feeds.
+                    let room = MIDI_WIRE_CAP.min(self.incoming_midi.len());
+                    node.midi_out.extend(self.incoming_midi.drain(..room));
                     // The capture jack's trim sits on the wire leaving the
                     // node, so every card downstream shares the level the
                     // meter shows — the same shape as the master output
@@ -1058,6 +1111,7 @@ impl PreparedRack {
                         // switch cuts the feed to every downstream branch.
                         if wires.open_at(slot) {
                             node.output.clear(frames);
+                            node.midi_out.clear();
                         }
                     }
                 }
@@ -1110,6 +1164,7 @@ impl PreparedRack {
                         .then(|| audition.filter(|a| a.watching(node.id)))
                         .flatten();
                     if !paused {
+                        processor.processor.set_midi_in(&node.midi_in);
                         if let Some(lens) = lens {
                             lens.feed(&mut node.input, frames);
                         }
@@ -1125,6 +1180,25 @@ impl PreparedRack {
                         // Overwrite every wet sample with latency-matched dry
                         // audio, including when Pause is independently enabled.
                         node.bypass.dry(&node.input, &mut node.output, frames);
+                    }
+                    // MIDI keeps the same law: a bypassed card forwards its
+                    // arrivals untouched, a sounding card forwards what it
+                    // emitted, and a paused card forwards neither — silence
+                    // holds on every arm of the switch.
+                    if bypassed {
+                        node.midi_out.extend(node.midi_in.iter().copied());
+                    } else if !paused {
+                        let room = MIDI_WIRE_CAP.saturating_sub(node.midi_out.len());
+                        node.midi_out.extend(
+                            node.processor
+                                .as_ref()
+                                .unwrap()
+                                .processor
+                                .take_midi_out()
+                                .iter()
+                                .take(room)
+                                .copied(),
+                        );
                     }
                     if let Some(trim) = wire_out.filter(|_| !paused) {
                         apply_gain(&mut node.output, frames, wires.gain(trim));
@@ -1143,9 +1217,11 @@ impl PreparedRack {
                     // reads, so breaking there is what makes the whole rest of
                     // the chain go quiet and not just the card next door -
                     // bypassed or not, because the break is the wire's and the
-                    // bypass only ever routes around the processor.
+                    // bypass only ever routes around the processor. MIDI is
+                    // part of what the wire carries, so it stops here too.
                     if wire_out.is_some_and(|slot| wires.open_at(slot)) {
                         node.output.clear(frames);
+                        node.midi_out.clear();
                     }
                     // Meter both stubs of this card from the settled buffers,
                     // after the trims, so the meter and the white gain line
@@ -1178,14 +1254,19 @@ impl PreparedRack {
                     for (source, destination) in node.input.0.iter().zip(&mut node.output.0) {
                         destination[..frames].copy_from_slice(&source[..frames]);
                     }
+                    // MIDI that reaches the jack arrives at the rack's door:
+                    // it waits here for whatever listens outside.
+                    node.midi_out.extend(node.midi_in.iter().copied());
                     if let Some(slot) = wire_in {
                         let level = wire_level(&node.output, frames, &mut node.tp_out);
                         wires.publish(slot, level);
                         // Publish first, then break: the meter describes
                         // the signal reaching the jack, the cleared
-                        // buffer keeps it out of the audio device.
+                        // buffer keeps it out of the audio device. The break
+                        // holds MIDI at the door along with the samples.
                         if wires.open_at(slot) {
                             node.output.clear(frames);
+                            node.midi_out.clear();
                         }
                     }
                 }
@@ -1209,11 +1290,17 @@ impl PreparedRack {
                             lane[frame] = value;
                         }
                     }
+                    // A fold or a split carries no opinion about MIDI: it
+                    // walks through with the channels it renames.
+                    node.midi_out.extend(node.midi_in.iter().copied());
                 }
                 _ => {
                     for (source, destination) in node.input.0.iter().zip(&mut node.output.0) {
                         destination[..frames].copy_from_slice(&source[..frames]);
                     }
+                    // An equal-width map is a bend in the wire, and a bend
+                    // carries MIDI the way it carries samples.
+                    node.midi_out.extend(node.midi_in.iter().copied());
                 }
             }
             if let (Some((times, _)), Some(started), Some(node_started), Some(slot)) =
@@ -1259,9 +1346,12 @@ impl PreparedRack {
     /// carry the level from before the reset into the block after it.
     pub fn reset(&mut self) {
         self.reset_metering();
+        self.incoming_midi.clear();
         for node in &mut self.nodes {
             node.input.clear(self.max_frames);
             node.output.clear(self.max_frames);
+            node.midi_in.clear();
+            node.midi_out.clear();
             for edge in &mut node.edges {
                 edge.delay.reset();
             }

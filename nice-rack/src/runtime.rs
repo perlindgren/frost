@@ -2042,8 +2042,9 @@ impl Runtime {
         self.park();
     }
     /// Epoch-ms timestamp of the last MIDI event observed on node `id`.
-    /// Input jack reports incoming rack MIDI; plugin nodes report MIDI
-    /// emitted by that plugin so downstream meters reflect MIDI filters.
+    /// Input jack reports incoming rack MIDI; plugin nodes report MIDI that
+    /// passed through them, so a stub lights when a message rides the wires
+    /// into or out of that card.
     pub fn node_midi_ms(&self, id: u64) -> u64 {
         if id == 0 {
             return self.last_midi_ms.load(Ordering::Relaxed);
