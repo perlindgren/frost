@@ -133,6 +133,16 @@ struct JackMidiProcess {
 #[cfg(target_os = "linux")]
 impl jack::ProcessHandler for JackMidiProcess {
     fn process(&mut self, _: &jack::Client, ps: &jack::ProcessScope) -> jack::Control {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static CYCLED: AtomicBool = AtomicBool::new(false);
+        static CYCLES: AtomicU64 = AtomicU64::new(0);
+        if !CYCLED.swap(true, Ordering::Relaxed) {
+            trace("jack cycle ran at least once");
+        }
+        let cycle = CYCLES.fetch_add(1, Ordering::Relaxed);
+        if cycle.is_multiple_of(512) {
+            trace(&format!("jack cycle heartbeat #{cycle}"));
+        }
         for raw in self.port.iter(ps) {
             match MidiCc::parse(raw.bytes) {
                 Some(cc) => {
@@ -160,10 +170,27 @@ fn open_jack_midi() -> Option<JackMidiState> {
     let (tx, rx) = bounded(1024);
     let process = JackMidiProcess { port, tx };
     let active = client.activate_async(JackMidiNotify, process).ok()?;
+    {
+        let client = active.as_client();
+        trace(&format!("jack client live as '{}'", client.name()));
+        if let Some(p) = client.port_by_name("nice-rack-midi:midi_in") {
+            trace(&format!(
+                "jack port '{}' registered, {} connection(s)",
+                p.name().unwrap_or_default(),
+                p.connected_count().unwrap_or(usize::MAX)
+            ));
+        } else {
+            trace("jack port_by_name('nice-rack-midi:midi_in') found nothing");
+        }
+    }
     if let Some(source) = load_jack_midi_source() {
-        let _ = active
+        let ok = active
             .as_client()
-            .connect_ports_by_name(&source, "nice-rack-midi:midi_in");
+            .connect_ports_by_name(&source, "nice-rack-midi:midi_in")
+            .is_ok();
+        trace(&format!(
+            "jack remembered source '{source}' reconnected: {ok}"
+        ));
     }
     Some(JackMidiState {
         _active: active,

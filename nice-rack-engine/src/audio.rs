@@ -1181,13 +1181,18 @@ impl PreparedRack {
                         // audio, including when Pause is independently enabled.
                         node.bypass.dry(&node.input, &mut node.output, frames);
                     }
-                    // MIDI keeps the same law: a bypassed card forwards its
-                    // arrivals untouched, a sounding card forwards what it
-                    // emitted, and a paused card forwards neither — silence
-                    // holds on every arm of the switch.
+                    // MIDI keeps the same law as a hardware card: a bypassed
+                    // card forwards its arrivals untouched, a sounding card
+                    // hands on every arrival *and* whatever it emitted — its
+                    // THRU and its voice merged, as a real rack's OUT socket
+                    // carries both — and a paused card forwards neither,
+                    // silence holding on every arm of the switch.
                     if bypassed {
                         node.midi_out.extend(node.midi_in.iter().copied());
                     } else if !paused {
+                        let room = MIDI_WIRE_CAP.saturating_sub(node.midi_out.len());
+                        node.midi_out
+                            .extend(node.midi_in.iter().copied().take(room));
                         let room = MIDI_WIRE_CAP.saturating_sub(node.midi_out.len());
                         node.midi_out.extend(
                             node.processor

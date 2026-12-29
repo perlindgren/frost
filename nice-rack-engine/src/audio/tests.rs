@@ -282,15 +282,17 @@ fn midi_walks_the_wires_and_never_the_air() {
     prepared.offer_midi(cc(7, 100));
     tick(&mut prepared);
     // The jack's own wires carry the arrival: the first card and the sibling
-    // branch both heard it. The second card hangs off the first, which said
-    // nothing, so for it the rack's MIDI never existed.
+    // branch both heard it. The second card hangs off the first, which as a
+    // hardware card THRUes its arrivals downstream, so it hears the same CC —
+    // while a card on no wire the jack feeds still never hears it.
     assert_eq!(*first_saw.lock().unwrap(), vec![cc(7, 100)]);
     assert_eq!(*branch_saw.lock().unwrap(), vec![cc(7, 100)]);
-    assert!(second_saw.lock().unwrap().is_empty());
+    assert_eq!(*second_saw.lock().unwrap(), vec![cc(7, 100)]);
     // And an empty block carries nothing further along either wire.
     tick(&mut prepared);
     assert_eq!(first_saw.lock().unwrap().len(), 1);
     assert_eq!(branch_saw.lock().unwrap().len(), 1);
+    assert_eq!(second_saw.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -316,12 +318,13 @@ fn a_card_hands_its_emissions_downstream_not_the_neighbourhood() {
     );
     prepared.offer_midi(cc(7, 100));
     tick(&mut prepared);
-    // The first card heard the jack's CC; the second heard only the first's
-    // emission — and kept the offset the emitting card gave it, so a plugin
-    // that places events inside the block still reaches the next one
-    // sample-accurate.
+    // The second card hears the first's THRU (the arrival, handed on as a
+    // hardware card would) followed by the first's own emission — and the
+    // emission kept the offset the emitting card gave it, so a plugin that
+    // places events inside the block still reaches the next one
+    // sample-accurate. A card off the wire hears neither.
     assert_eq!(*first_saw.lock().unwrap(), vec![cc(7, 100)]);
-    assert_eq!(*second_saw.lock().unwrap(), vec![note]);
+    assert_eq!(*second_saw.lock().unwrap(), vec![cc(7, 100), note]);
 }
 
 #[test]
