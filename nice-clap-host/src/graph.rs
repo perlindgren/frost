@@ -30,6 +30,7 @@ struct Owner {
     editor: Option<live::Editor>,
     parameters: Option<Vec<live::ParameterMetadata>>,
     changes: rtrb::Producer<clack_host::events::event_types::ParamValueEvent>,
+    midi_tx: rtrb::Producer<clack_host::events::event_types::MidiEvent>,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -91,6 +92,8 @@ impl Owner {
     ) -> Result<ClapProcessor, String> {
         let (returned, receiver) = sync_channel(1);
         let (changes, incoming_changes) = rtrb::RingBuffer::new(256);
+        let (midi_tx, midi_rx) = rtrb::RingBuffer::new(256);
+        self.midi_tx = midi_tx;
         let input = vec![vec![0.0; frames]; inputs];
         let input_ports = AudioPorts::with_capacity(inputs, 1);
         let output_ports = AudioPorts::with_capacity(outputs, 1);
@@ -133,6 +136,10 @@ impl Owner {
             steady_time: 0,
             changes: incoming_changes,
             events: Vec::with_capacity(64),
+            midi_rx,
+            midi_events: clack_host::events::io::EventBuffer::with_capacity(128),
+            midi_in_chain: Vec::with_capacity(64),
+            midi_out: Vec::with_capacity(64),
             restart: self.signals.clone(),
         })
     }
@@ -177,11 +184,23 @@ struct ClapProcessor {
     steady_time: u64,
     changes: rtrb::Consumer<clack_host::events::event_types::ParamValueEvent>,
     events: Vec<clack_host::events::event_types::ParamValueEvent>,
+    midi_rx: rtrb::Consumer<clack_host::events::event_types::MidiEvent>,
+    midi_events: clack_host::events::io::EventBuffer,
+    midi_in_chain: Vec<nice_rack_engine::audio::MidiMsg>,
+    midi_out: Vec<nice_rack_engine::audio::MidiMsg>,
     restart: Callbacks,
 }
 impl Processor for ClapProcessor {
     fn latency_samples(&self) -> usize {
         self.latency
+    }
+    fn set_midi_in(&mut self, events: &[nice_rack_engine::audio::MidiMsg]) {
+        self.midi_in_chain.clear();
+        let take = events.len().min(self.midi_in_chain.capacity());
+        self.midi_in_chain.extend_from_slice(&events[..take]);
+    }
+    fn take_midi_out(&self) -> &[nice_rack_engine::audio::MidiMsg] {
+        &self.midi_out
     }
     fn process(
         &mut self,
@@ -217,17 +236,38 @@ impl Processor for ClapProcessor {
             channels: AudioPortBufferType::f32_output_only(output.channel_slices_mut(frames)),
         }]);
         self.events.clear();
+        self.midi_events.clear();
         while self.events.len() < 64 {
             let Ok(event) = self.changes.pop() else {
                 break;
             };
+            self.midi_events.push(&event);
             self.events.push(event);
         }
+        let mut midi_count = 0usize;
+        for msg in &self.midi_in_chain {
+            let event =
+                clack_host::events::event_types::MidiEvent::new(msg.sample_offset, 0, msg.bytes);
+            self.midi_events.push(&event);
+            midi_count += 1;
+        }
+        while midi_count < 64 {
+            let Ok(event) = self.midi_rx.pop() else {
+                break;
+            };
+            self.midi_events.push(&event);
+            midi_count += 1;
+        }
+        self.midi_out.clear();
         if let Err(error) = processor.as_started_mut().unwrap().process(
             &inputs,
             &mut outputs,
-            &InputEvents::from_buffer(&self.events),
-            &mut OutputEvents::from(&mut OutputChanges::new(&self.restart.0.changed)),
+            &InputEvents::from_buffer(&self.midi_events),
+            &mut OutputEvents::from(&mut OutputChanges::with_midi(
+                &self.restart.0.changed,
+                &self.restart.0.last_midi_ms,
+                &mut self.midi_out,
+            )),
             Some(self.steady_time),
             None,
         ) {
@@ -513,6 +553,7 @@ impl Entry {
         let _ = save_state(&mut instance)?;
         let (returned, receiver) = sync_channel(1);
         let (changes, incoming_changes) = rtrb::RingBuffer::new(256);
+        let (midi_tx, midi_rx) = rtrb::RingBuffer::new(256);
         let input = vec![vec![0.0; frames]; inputs];
         let input_ports = AudioPorts::with_capacity(inputs, 1);
         let output_ports = AudioPorts::with_capacity(outputs, 1);
@@ -546,6 +587,7 @@ impl Entry {
                 editor: None,
                 parameters: None,
                 changes,
+                midi_tx,
             },
             ClapProcessor {
                 processor: Some(stopped.into()),
@@ -558,6 +600,10 @@ impl Entry {
                 steady_time: 0,
                 changes: incoming_changes,
                 events: Vec::with_capacity(64),
+                midi_rx,
+                midi_events: clack_host::events::io::EventBuffer::with_capacity(128),
+                midi_in_chain: Vec::with_capacity(64),
+                midi_out: Vec::with_capacity(64),
                 restart: signals,
             },
         ))

@@ -9,6 +9,7 @@
 //! drift from the first.
 use serde::{Deserialize, Serialize};
 
+pub use crate::MidiCcMapping;
 pub use nice_common::settings::{OUR_INPUT_LATENCY_DEFAULT, OutputChannels, WindowGeom};
 
 pub type Settings = nice_common::Settings<WahPreferences>;
@@ -43,6 +44,8 @@ pub struct WahPreferences {
     /// player left, not a second copy of the plugin: `None` means the
     /// picture on the glass belongs to no slot, and the file says so.
     pub current_preset: Option<String>,
+    /// Global MIDI CC mapping (channel, cc, heel, toe) for the treadle.
+    pub midi_mapping: Option<MidiCcMapping>,
 }
 
 impl nice_common::Preferences for WahPreferences {
@@ -65,6 +68,7 @@ impl nice_common::Preferences for WahPreferences {
             && self.oversampling.is_none()
             && self.voice.is_none()
             && self.current_preset.is_none()
+            && self.midi_mapping.is_none()
     }
 }
 

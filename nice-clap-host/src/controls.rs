@@ -450,6 +450,24 @@ impl LiveSession {
             .map(|info| info.id)?;
         params.get_value(&handle, id)
     }
+    /// Epoch-ms timestamp of the most recent MIDI event emitted by node `id`.
+    pub fn node_midi_ms(&self, id: NodeId) -> u64 {
+        self.owners.get(&id).map_or(0, |owner| {
+            owner.signals.0.last_midi_ms.load(Ordering::Relaxed)
+        })
+    }
+    /// Forward a raw MIDI Control Change message to every active node in the
+    /// live graph through each node's lock-free ring buffer.
+    pub fn send_midi_cc(&mut self, channel: u8, cc: u8, value: u8) {
+        let event = clack_host::events::event_types::MidiEvent::new(
+            0,
+            0,
+            [0xB0 | (channel & 0x0F), cc & 0x7F, value & 0x7F],
+        );
+        for owner in self.owners.values_mut() {
+            let _ = owner.midi_tx.push(event);
+        }
+    }
     pub fn set_parameter(&mut self, id: NodeId, param: u32, value: f64) -> Result<(), String> {
         if !value.is_finite() {
             return Err("Invalid parameter value".into());

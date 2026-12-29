@@ -1323,6 +1323,12 @@ pub struct Runtime {
     /// rebuilt from their own state — which is also what their editor windows are
     /// attached to.
     retired: Option<LiveSession>,
+    /// Optional virtual MIDI input port (`"Nice Rack:MIDI In"`) whose CC
+    /// messages are drained into the active `LiveSession` each tick.
+    midi: Option<crate::midi::MidiInput>,
+    /// Epoch-ms timestamp of the last incoming MIDI event, used by the rack GUI
+    /// to light the 0.2 s green MIDI activity bar beneath meters.
+    pub last_midi_ms: Arc<AtomicU64>,
     pub(crate) editor_geometry: BTreeMap<NodeId, crate::EditorGeometry>,
     persistence: crate::persistence::Persistence,
     pub(crate) persistence_path: Option<PathBuf>,
@@ -1615,6 +1621,8 @@ impl Runtime {
             live_rate: 0.0,
             session: None,
             retired: None,
+            midi: crate::midi::MidiInput::open_virtual("MIDI In").ok(),
+            last_midi_ms: Arc::new(AtomicU64::new(0)),
             editor_geometry: settings
                 .preferences
                 .plugins
@@ -2033,6 +2041,17 @@ impl Runtime {
         // a statement that the rack is finished with the plugins it holds.
         self.park();
     }
+    /// Epoch-ms timestamp of the last MIDI event observed on node `id`.
+    /// Input jack reports incoming rack MIDI; plugin nodes report MIDI
+    /// emitted by that plugin so downstream meters reflect MIDI filters.
+    pub fn node_midi_ms(&self, id: u64) -> u64 {
+        if id == 0 {
+            return self.last_midi_ms.load(Ordering::Relaxed);
+        }
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.node_midi_ms(NodeId(id)))
+    }
     pub fn stopped(&self) -> bool {
         self.worker.is_none()
             && self.stopping.is_none()
@@ -2078,10 +2097,21 @@ impl Runtime {
                 self.message = error;
             }
         }
-        if let Some(session) = &mut self.session
-            && let Err(error) = session.service()
-        {
-            native_error = Some(error);
+        if let Some(session) = &mut self.session {
+            if let Some(midi) = &self.midi {
+                let mut saw_midi = false;
+                for cc in midi.drain() {
+                    saw_midi = true;
+                    session.send_midi_cc(cc.channel, cc.cc, cc.value);
+                }
+                if saw_midi {
+                    self.last_midi_ms
+                        .store(nice_common::timing::now_ms(), Ordering::Relaxed);
+                }
+            }
+            if let Err(error) = session.service() {
+                native_error = Some(error);
+            }
         }
         if self
             .worker

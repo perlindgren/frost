@@ -28,6 +28,7 @@ struct Signals {
     callback: AtomicBool,
     restart: AtomicBool,
     process: AtomicBool,
+    last_midi_ms: AtomicU64,
     changed: AtomicBool,
     latency_changed: AtomicBool,
     gui_resize: AtomicU64,
@@ -97,13 +98,32 @@ impl HostStateImpl for Callbacks {
 // MIDI/note output routing is still outside this adapter's scope.
 struct OutputChanges<'a> {
     dirty: &'a AtomicBool,
+    last_midi_ms: Option<&'a AtomicU64>,
+    midi_out: Option<&'a mut Vec<nice_rack_engine::audio::MidiMsg>>,
     observed: bool,
+    saw_midi: bool,
 }
 impl<'a> OutputChanges<'a> {
     fn new(dirty: &'a AtomicBool) -> Self {
         Self {
             dirty,
+            last_midi_ms: None,
+            midi_out: None,
             observed: false,
+            saw_midi: false,
+        }
+    }
+    fn with_midi(
+        dirty: &'a AtomicBool,
+        last_midi_ms: &'a AtomicU64,
+        midi_out: &'a mut Vec<nice_rack_engine::audio::MidiMsg>,
+    ) -> Self {
+        Self {
+            dirty,
+            last_midi_ms: Some(last_midi_ms),
+            midi_out: Some(midi_out),
+            observed: false,
+            saw_midi: false,
         }
     }
 }
@@ -115,6 +135,17 @@ impl clack_host::events::io::OutputEventBuffer for OutputChanges<'_> {
         self.observed |= event
             .as_event::<clack_host::events::event_types::ParamValueEvent>()
             .is_some();
+        if let Some(midi) = event.as_event::<clack_host::events::event_types::MidiEvent>() {
+            self.saw_midi = true;
+            if let Some(out) = &mut self.midi_out
+                && out.len() < out.capacity()
+            {
+                out.push(nice_rack_engine::audio::MidiMsg {
+                    sample_offset: midi.time(),
+                    bytes: midi.data(),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -122,6 +153,14 @@ impl Drop for OutputChanges<'_> {
     fn drop(&mut self) {
         if self.observed {
             self.dirty.store(true, Ordering::Release);
+        }
+        if self.saw_midi
+            && let Some(cell) = self.last_midi_ms
+        {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            cell.store(ms, Ordering::Relaxed);
         }
     }
 }

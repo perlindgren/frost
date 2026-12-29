@@ -129,6 +129,78 @@ const OVER_LABELS: Labels = &["1×", "2×", "4×", "8×"];
 /// crossing. Every field is an atomic cell of a single value — the audio
 /// thread must never block behind the UI, and a torn meter reading is not
 /// worth a lock.
+/// Global MIDI CC mapping for the wah treadle, stored separately from patches
+/// so a physical expression pedal only needs to be calibrated once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "standalone", derive(serde::Serialize, serde::Deserialize))]
+pub struct MidiCcMapping {
+    pub channel: u8,
+    pub cc: u8,
+    pub heel: u8,
+    pub toe: u8,
+}
+
+impl MidiCcMapping {
+    /// Map a 7-bit CC value (`0..=127`) onto the normalized treadle position
+    /// `0.0..=1.0`, clamping outside `heel..=toe` and supporting inverted
+    /// pedals where `heel > toe`.
+    pub fn normalize(self, value: u8) -> f32 {
+        let heel = f32::from(self.heel);
+        let toe = f32::from(self.toe);
+        let span = toe - heel;
+        if span.abs() < f32::EPSILON {
+            return 0.0;
+        }
+        ((f32::from(value) - heel) / span).clamp(0.0, 1.0)
+    }
+
+    fn config_path() -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from)?;
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })?;
+        Some(base.join("nice-wah").join("midi-mapping.txt"))
+    }
+
+    /// Load the global MIDI CC mapping shared across standalone and plugin builds.
+    pub fn load_global() -> Option<Self> {
+        let path = Self::config_path()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut parts = text.split_whitespace();
+        Some(Self {
+            channel: parts.next()?.parse().ok()?,
+            cc: parts.next()?.parse().ok()?,
+            heel: parts.next()?.parse().ok()?,
+            toe: parts.next()?.parse().ok()?,
+        })
+    }
+
+    /// Save (or clear) the global MIDI CC mapping shared across standalone and plugin builds.
+    pub fn save_global(mapping: Option<Self>) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        match mapping {
+            Some(m) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(
+                    path,
+                    format!("{} {} {} {}\n", m.channel, m.cc, m.heel, m.toe),
+                );
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 pub struct WahSharedState {
     /// The four meter readings and the stamp of the last publish, on the
     /// crossing every plugin panel shares (`nice_common::meter::feed`).
@@ -177,6 +249,11 @@ pub struct WahSharedState {
     /// move it, the audio thread never reads it — the panel's choice,
     /// crossing here so the settings seed and the editor share one cell.
     pub voice: AtomicCell<i32>,
+    /// Global MIDI CC mapping (`channel`, `cc`, `heel`, `toe`) for the treadle.
+    pub midi_mapping: AtomicCell<Option<MidiCcMapping>>,
+    /// Most recent MIDI CC message `(channel, cc, value)` seen by `process()`,
+    /// used by the treadle learn panel to capture heel and toe endpoints.
+    pub last_midi_cc: AtomicCell<Option<(u8, u8, u8)>>,
     /// The rate `activate()` reported. The analyser lives on the UI thread
     /// and bin numbers are only hertz relative to this, so it has to cross.
     pub sample_rate: AtomicCell<f32>,
@@ -527,6 +604,11 @@ pub struct WahPlugin {
     /// [`WahSharedState::take_feed`].
     ring_in: Producer<f32>,
     ring_out: Producer<f32>,
+    /// Last MIDI-driven treadle position (`0.0..=1.0`), kept across audio
+    /// blocks so `self.shared.publish(&controls)` in hosted mode does not snap
+    /// the treadle back to the host's static parameter value.
+    midi_position: Option<f32>,
+    last_host_position: f32,
 }
 
 /// Seed the shared cells from the saved standalone preferences. A `None`
@@ -563,6 +645,7 @@ pub(crate) fn seed_standalone_params(
     seed(&shared.toe_hz, &params.toe_hz, prefs.toe_hz);
     seed(&shared.resonance, &params.resonance, prefs.resonance);
     seed(&shared.taper, &params.taper, prefs.taper);
+    shared.midi_mapping.store(prefs.midi_mapping);
     seed(&shared.out_db, &params.out_db, prefs.out_db);
     seed_stepped(&shared.scope, &params.scope, prefs.scope);
     seed_stepped(&shared.source, &params.source, prefs.source);
@@ -611,6 +694,8 @@ impl Default for WahPlugin {
             circuit: AtomicCell::new(params.circuit.value()),
             oversampling: AtomicCell::new(params.oversampling.value()),
             voice: AtomicCell::new(dsp::DEFAULT_VOICE as i32),
+            midi_mapping: AtomicCell::new(MidiCcMapping::load_global()),
+            last_midi_cc: AtomicCell::new(None),
             sample_rate: AtomicCell::new(0.0),
             feed_samples: AtomicU64::new(0),
             dropped_samples: AtomicU64::new(0),
@@ -650,6 +735,7 @@ impl Default for WahPlugin {
         // The rate arrives with `activate`; until then the filter idles at a
         // rate any record could have been made at, and it is re-tuned there.
         let filter = dsp::Wah::new(44_100.0, &shared.controls());
+        let last_host_position = params.position.value();
         Self {
             params,
             shared,
@@ -658,6 +744,8 @@ impl Default for WahPlugin {
             tp_out: [TruePeak::new(); 2],
             ring_in,
             ring_out,
+            midi_position: None,
+            last_host_position,
         }
     }
 }
@@ -679,6 +767,9 @@ impl Plugin for WahPlugin {
         main_output_channels: NonZeroU32::new(1),
         ..AudioIOLayout::const_default()
     }];
+
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
 
     type Editor = WahEditor;
     type SysExMessage = ();
@@ -725,16 +816,50 @@ impl Plugin for WahPlugin {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         // A host owns the parameters, so publish them before anything reads
         // the cells. In standalone the view owns them, and mirroring here
         // would overwrite what the settings panel just wrote.
         if !STANDALONE_MODE.load(Ordering::Relaxed) {
             let controls = self.params.controls();
+            if (controls.position - self.last_host_position).abs() > 1e-6 {
+                // Host automation or user drag moved the parameter: yield back to it.
+                self.last_host_position = controls.position;
+                self.midi_position = None;
+            }
             self.shared.publish(&controls);
             let view = self.params.view();
             self.shared.publish_view(&view);
+        }
+        // Drain incoming MIDI events: capture the latest CC for the learn panel,
+        // apply any active global CC mapping to the treadle position, and pass
+        // every event through to downstream plugins.
+        let active_mapping = self.shared.midi_mapping.load();
+        if active_mapping.is_none() {
+            self.midi_position = None;
+        }
+        while let Some(event) = context.next_event() {
+            if let NoteEvent::MidiCC {
+                channel, cc, value, ..
+            } = event
+            {
+                let value_u8 = (value.clamp(0.0, 1.0) * 127.0).round() as u8;
+                self.shared
+                    .last_midi_cc
+                    .store(Some((channel, cc, value_u8)));
+                if let Some(mapping) = active_mapping
+                    && mapping.channel == channel
+                    && mapping.cc == cc
+                {
+                    let pos = mapping.normalize(value_u8);
+                    self.midi_position = Some(pos);
+                }
+            }
+            let _ = context.try_send_event(event);
+        }
+        if let Some(pos) = self.midi_position {
+            self.shared.position.store(pos);
         }
         let view = self.shared.view();
         let channels = buffer.channels();
@@ -973,6 +1098,7 @@ mod tests {
                 oversampling: Some(2),
                 voice: Some(4),
                 current_preset: None,
+                midi_mapping: None,
             },
         );
         let seeded = plugin.shared.controls();

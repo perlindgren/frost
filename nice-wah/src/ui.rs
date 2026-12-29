@@ -686,6 +686,10 @@ pub struct WahUi {
     /// it on the glass; every build offers it to the window caption, which
     /// is how a hosted panel says it too.
     message: String,
+    /// State of the right-click treadle MIDI learn modal while open.
+    midi_learn: Option<MidiLearnModal>,
+    /// Right mouse button edge memory for opening the treadle learn modal.
+    was_right_down: bool,
     /// The settings page keeps its own button edge: the page is drawn (and
     /// the main view's bookkeeping skipped) before `was_down` is next read.
     #[cfg(feature = "standalone")]
@@ -741,6 +745,8 @@ impl WahUi {
             replaying: false,
             #[cfg(feature = "standalone")]
             settings_page: false,
+            midi_learn: None,
+            was_right_down: false,
             message: String::new(),
             #[cfg(feature = "standalone")]
             pressed: false,
@@ -903,6 +909,9 @@ impl WahUi {
     }
 
     fn position_value(&self, params: &WahParams) -> f32 {
+        if self.shared.midi_mapping.load().is_some() {
+            return self.shared.position.load();
+        }
         controls::value(
             &params.position,
             crate::STANDALONE_MODE.load(Ordering::Relaxed),
@@ -1518,7 +1527,324 @@ impl WahUi {
             self.message.clear();
         }
         self.panel = Some(panel);
+        let (w, h) = ctx.size();
+        let midi_label = match self.shared.midi_mapping.load() {
+            Some(m) => format!(
+                "MIDI Wah: Ch {} CC {}  (Heel {} -> Toe {})",
+                m.channel + 1,
+                m.cc,
+                m.heel,
+                m.toe
+            ),
+            None => "MIDI Wah: Unassigned (right-click treadle to learn)".to_owned(),
+        };
+        let label_size = (12.0 * (w / 860.0).clamp(0.45, 1.0)).max(10.0);
+        self.text(ctx, 0.0, h * 0.5 - 24.0, midi_label, label_size, MUTED);
     }
+
+    /// Draw and service the right-click MIDI learn modal for the wah treadle.
+    fn draw_midi_learn_modal(
+        &mut self,
+        ctx: &mut Context,
+        w: f32,
+        h: f32,
+        fit: f32,
+        pressed: bool,
+        mx: f32,
+        my: f32,
+    ) {
+        let Some(mut modal) = self.midi_learn else {
+            return;
+        };
+        if let (Some(target), Some((ch, cc, val))) =
+            (modal.listening, self.shared.last_midi_cc.load())
+        {
+            match target {
+                MidiLearnTarget::Heel => {
+                    modal.heel_ch = Some(ch);
+                    modal.heel_cc = Some(cc);
+                    modal.heel_val = Some(val);
+                }
+                MidiLearnTarget::Toe => {
+                    modal.toe_ch = Some(ch);
+                    modal.toe_cc = Some(cc);
+                    modal.toe_val = Some(val);
+                }
+            }
+        }
+
+        let panel_w = 340.0 * fit;
+        let panel_h = 190.0 * fit;
+        let half_w = panel_w * 0.5;
+        let half_h = panel_h * 0.5;
+        // Dim backdrop behind the modal (larger z sits in front).
+        ctx.rectangle(
+            0.0,
+            0.0,
+            w * 0.5,
+            h * 0.5,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            },
+            0.70,
+        );
+        // Card surface.
+        ctx.rectangle(0.0, 0.0, half_w, half_h, PANEL, 0.75);
+        ctx.text(
+            0.0,
+            half_h - 22.0 * fit,
+            &self.font,
+            "MIDI LEARN: WAH POSITION".to_owned(),
+            13.0 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            0.85,
+        );
+
+        let btn_hit =
+            |cx: f32, cy: f32, bw: f32, bh: f32| (mx - cx).abs() <= bw && (my - cy).abs() <= bh;
+        let draw_btn = |this: &Self,
+                        ctx: &mut Context,
+                        cx: f32,
+                        cy: f32,
+                        bw: f32,
+                        bh: f32,
+                        label: &str,
+                        active: bool,
+                        enabled: bool| {
+            let over = enabled && btn_hit(cx, cy, bw, bh);
+            let bg = if active {
+                Color {
+                    r: 0.34,
+                    g: 0.45,
+                    b: 0.34,
+                    a: 1.0,
+                }
+            } else if !enabled {
+                Color {
+                    r: 0.14,
+                    g: 0.14,
+                    b: 0.16,
+                    a: 0.7,
+                }
+            } else if over {
+                Color {
+                    r: 0.28,
+                    g: 0.28,
+                    b: 0.32,
+                    a: 1.0,
+                }
+            } else {
+                Color {
+                    r: 0.19,
+                    g: 0.19,
+                    b: 0.22,
+                    a: 1.0,
+                }
+            };
+            ctx.rectangle(cx, cy, bw, bh, bg, 0.80);
+            ctx.text(
+                cx,
+                cy,
+                &this.font,
+                label.to_owned(),
+                11.0 * fit,
+                TEXT_WEIGHT,
+                if enabled { TEXT } else { MUTED },
+                0.85,
+            );
+        };
+
+        // Table columns: Button | CC | Val
+        let btn_x = -80.0 * fit;
+        let cc_x = 28.0 * fit;
+        let val_x = 104.0 * fit;
+        let header_y = half_h - 52.0 * fit;
+        let heel_y = half_h - 84.0 * fit;
+        let toe_y = half_h - 122.0 * fit;
+        let bw = 54.0 * fit;
+        let bh = 14.0 * fit;
+
+        ctx.text(
+            cc_x,
+            header_y,
+            &self.font,
+            "CC".to_owned(),
+            11.0 * fit,
+            TEXT_WEIGHT,
+            MUTED,
+            0.85,
+        );
+        ctx.text(
+            val_x,
+            header_y,
+            &self.font,
+            "Val".to_owned(),
+            11.0 * fit,
+            TEXT_WEIGHT,
+            MUTED,
+            0.85,
+        );
+
+        let heel_active = modal.listening == Some(MidiLearnTarget::Heel);
+        let toe_active = modal.listening == Some(MidiLearnTarget::Toe);
+        draw_btn(self, ctx, btn_x, heel_y, bw, bh, "HEEL", heel_active, true);
+        ctx.text(
+            cc_x,
+            heel_y,
+            &self.font,
+            modal
+                .heel_cc
+                .map_or_else(|| "--".to_owned(), |v| v.to_string()),
+            11.5 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            0.85,
+        );
+        ctx.text(
+            val_x,
+            heel_y,
+            &self.font,
+            modal
+                .heel_val
+                .map_or_else(|| "--".to_owned(), |v| v.to_string()),
+            11.5 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            0.85,
+        );
+
+        draw_btn(self, ctx, btn_x, toe_y, bw, bh, "TOE", toe_active, true);
+        ctx.text(
+            cc_x,
+            toe_y,
+            &self.font,
+            modal
+                .toe_cc
+                .map_or_else(|| "--".to_owned(), |v| v.to_string()),
+            11.5 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            0.85,
+        );
+        ctx.text(
+            val_x,
+            toe_y,
+            &self.font,
+            modal
+                .toe_val
+                .map_or_else(|| "--".to_owned(), |v| v.to_string()),
+            11.5 * fit,
+            TEXT_WEIGHT,
+            TEXT,
+            0.85,
+        );
+
+        // OK is enabled only when both rows are filled and match on (channel, cc).
+        let can_ok = matches!(
+            (
+                modal.heel_ch,
+                modal.heel_cc,
+                modal.heel_val,
+                modal.toe_ch,
+                modal.toe_cc,
+                modal.toe_val
+            ),
+            (Some(hc), Some(hcc), Some(_), Some(tc), Some(tcc), Some(_)) if hc == tc && hcc == tcc
+        );
+
+        let act_y = -half_h + 26.0 * fit;
+        let act_bw = 44.0 * fit;
+        let clear_x = -96.0 * fit;
+        let cancel_x = 0.0;
+        let ok_x = 96.0 * fit;
+        draw_btn(self, ctx, clear_x, act_y, act_bw, bh, "Clear", false, true);
+        draw_btn(
+            self, ctx, cancel_x, act_y, act_bw, bh, "Cancel", false, true,
+        );
+        draw_btn(self, ctx, ok_x, act_y, act_bw, bh, "OK", false, can_ok);
+
+        let mut next = Some(modal);
+        if pressed {
+            if btn_hit(btn_x, heel_y, bw, bh) {
+                modal.listening = if heel_active {
+                    None
+                } else {
+                    Some(MidiLearnTarget::Heel)
+                };
+                next = Some(modal);
+            } else if btn_hit(btn_x, toe_y, bw, bh) {
+                modal.listening = if toe_active {
+                    None
+                } else {
+                    Some(MidiLearnTarget::Toe)
+                };
+                next = Some(modal);
+            } else if btn_hit(clear_x, act_y, act_bw, bh) {
+                self.shared.midi_mapping.store(None);
+                crate::MidiCcMapping::save_global(None);
+                #[cfg(feature = "standalone")]
+                {
+                    let mut saved = Settings::load().0;
+                    saved.preferences.midi_mapping = None;
+                    let _ = saved.save();
+                }
+                self.message = "Cleared MIDI wah mapping".to_owned();
+                next = None;
+            } else if btn_hit(cancel_x, act_y, act_bw, bh) {
+                next = None;
+            } else if can_ok
+                && btn_hit(ok_x, act_y, act_bw, bh)
+                && let (Some(channel), Some(cc), Some(heel), Some(toe)) =
+                    (modal.heel_ch, modal.heel_cc, modal.heel_val, modal.toe_val)
+            {
+                let mapping = crate::MidiCcMapping {
+                    channel,
+                    cc,
+                    heel,
+                    toe,
+                };
+                self.shared.midi_mapping.store(Some(mapping));
+                crate::MidiCcMapping::save_global(Some(mapping));
+                #[cfg(feature = "standalone")]
+                {
+                    let mut saved = Settings::load().0;
+                    saved.preferences.midi_mapping = Some(mapping);
+                    let _ = saved.save();
+                }
+                self.message = format!(
+                    "MIDI Wah: Ch {} CC {} ({} -> {})",
+                    channel + 1,
+                    cc,
+                    heel,
+                    toe
+                );
+                next = None;
+            }
+        }
+        self.midi_learn = next;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MidiLearnTarget {
+    Heel,
+    Toe,
+}
+
+/// Editable draft state for the right-click treadle MIDI learn modal.
+#[derive(Clone, Copy, Debug, Default)]
+struct MidiLearnModal {
+    listening: Option<MidiLearnTarget>,
+    heel_ch: Option<u8>,
+    heel_cc: Option<u8>,
+    heel_val: Option<u8>,
+    toe_ch: Option<u8>,
+    toe_cc: Option<u8>,
+    toe_val: Option<u8>,
 }
 
 /// The scene behind the view: the same flat wash every nice plugin opens
@@ -1831,6 +2157,9 @@ impl Process for WahUi {
             .down(ctx.mouse_button_down(frost::MouseButton::Left));
         let pressed = down && !self.was_down;
         let released = !down && self.was_down;
+        let right_down = ctx.mouse_button_down(frost::MouseButton::Right);
+        let right_pressed = right_down && !self.was_right_down;
+        self.was_right_down = right_down;
         if pressed {
             self.history.break_gesture();
         }
@@ -1908,6 +2237,20 @@ impl Process for WahUi {
                     }
                 }
                 if hover.is_none() && pedal.contains(mx, my) {
+                    if right_pressed {
+                        self.midi_learn = Some(match self.shared.midi_mapping.load() {
+                            Some(m) => MidiLearnModal {
+                                listening: None,
+                                heel_ch: Some(m.channel),
+                                heel_cc: Some(m.cc),
+                                heel_val: Some(m.heel),
+                                toe_ch: Some(m.channel),
+                                toe_cc: Some(m.cc),
+                                toe_val: Some(m.toe),
+                            },
+                            None => MidiLearnModal::default(),
+                        });
+                    }
                     hover = Some(Hover::Pedal);
                 }
                 if hover.is_none() {
@@ -2153,6 +2496,10 @@ impl Process for WahUi {
             }
         }
         self.was_down = down;
+        if self.midi_learn.is_some() {
+            let [mx, my] = mouse.unwrap_or([f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            self.draw_midi_learn_modal(ctx, w, h, fit, pressed, mx, my);
+        }
 
         // ---- drawing, back to front ----
         let title_size = 21.0 * fit;

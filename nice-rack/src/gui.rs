@@ -4157,6 +4157,24 @@ impl RackUi {
         // per-meter copy could promise.
         let hot = rack.hot(id, side);
         let open = wire.is_some_and(|meter| meter.open);
+        let midi_ms = if side {
+            rack.last_midi_ms.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            rack.node_midi_ms(id)
+        };
+        if open
+            && nice_common::timing::now_ms().saturating_sub(midi_ms) <= 200
+            && let Some((my, mhalf)) = band.rect(track[1], TRACK_HALF)
+        {
+            ctx.rectangle(
+                track[0],
+                my - mhalf - 4.0,
+                STUB_HALF,
+                1.5,
+                nice_common::style::GREEN,
+                0.40,
+            );
+        }
         // Only an open meter draws a track, and an open meter always
         // has an entry, so the defaults below are never read; −120 dB is
         // what `db` calls silence anyway. The track draws its lanes
@@ -6150,6 +6168,20 @@ impl RackUi {
                 if rack.hot(INPUT_JACK.0, true) && stub_is_folded(&self.wire_meters, input_key) {
                     hot_outline(ctx, in_stub, sy, STUB_HALF, shalf);
                 }
+                if stub_is_folded(&self.wire_meters, input_key)
+                    && nice_common::timing::now_ms().saturating_sub(
+                        rack.last_midi_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    ) <= 200
+                {
+                    ctx.rectangle(
+                        in_stub,
+                        sy - shalf - 3.0,
+                        STUB_HALF,
+                        1.5,
+                        nice_common::style::GREEN,
+                        0.40,
+                    );
+                }
             }
             // The head of the render chain: nothing has arrived, and the
             // amber is the rack's own canvas pass — the cost every frame
@@ -6514,6 +6546,23 @@ impl RackUi {
                                 {
                                     hot_outline(ctx, bx, sy, STUB_HALF, shalf);
                                 }
+                                let midi_ms = if side {
+                                    rack.last_midi_ms.load(std::sync::atomic::Ordering::Relaxed)
+                                } else {
+                                    rack.node_midi_ms(slot.id.0)
+                                };
+                                if stub_is_folded(&self.wire_meters, key)
+                                    && nice_common::timing::now_ms().saturating_sub(midi_ms) <= 200
+                                {
+                                    ctx.rectangle(
+                                        bx,
+                                        sy - shalf - 3.0,
+                                        STUB_HALF,
+                                        1.5,
+                                        nice_common::style::GREEN,
+                                        0.40,
+                                    );
+                                }
                             }
                         }
                     }
@@ -6774,6 +6823,20 @@ impl RackUi {
             );
             if rack.hot(MASTER_WIRE_KEY, false) && stub_is_folded(&self.wire_meters, master_key) {
                 hot_outline(ctx, out_stub, sy, STUB_HALF, shalf);
+            }
+            if stub_is_folded(&self.wire_meters, master_key)
+                && nice_common::timing::now_ms()
+                    .saturating_sub(rack.last_midi_ms.load(std::sync::atomic::Ordering::Relaxed))
+                    <= 200
+            {
+                ctx.rectangle(
+                    out_stub,
+                    sy - shalf - 3.0,
+                    STUB_HALF,
+                    1.5,
+                    nice_common::style::GREEN,
+                    0.40,
+                );
             }
         }
         // A press on a corner readout belongs to that readout: it

@@ -54,12 +54,14 @@ nice-plug = { version = "0.4.2", default-features = false, features = [
 nice-plugin = { path = "../nice-plugin" }
 frost = { path = ".." }
 crossbeam = "0.8"
+midir = "0.11.1"
 
 # The X11 editor shim speaks Xlib directly (see `src/editors/x11.rs`);
 # winit already resolves this exact crate into the Linux binary, so this
 # only names the dependency the shim actually uses.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11-dl = "2.21.0"
+jack = "0.13.5"
 
 # The editor frames clamp their border drags to the plugin's aspect ratio
 # with this crate's `WM_SIZING` lock (see `src/editors.rs`); the `unsafe`

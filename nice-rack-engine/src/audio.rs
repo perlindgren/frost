@@ -42,12 +42,26 @@ impl AudioBuffer {
     }
 }
 
+/// A single 3-byte MIDI message carried along the DSP chain with its block-relative
+/// sample offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiMsg {
+    pub sample_offset: u32,
+    pub bytes: [u8; 3],
+}
+
 /// An already prepared processor. Implementations must not allocate, block or
 /// perform file/lifecycle work in process/reset. Layout and latency are fixed
 /// until a new plan is prepared. Native plugin activation is a separate step.
 pub trait Processor: Send {
     fn latency_samples(&self) -> usize {
         0
+    }
+    /// Supply MIDI events arriving at this node for the upcoming `process` call.
+    fn set_midi_in(&mut self, _events: &[MidiMsg]) {}
+    /// MIDI events emitted by this node during the most recent `process` call.
+    fn take_midi_out(&self) -> &[MidiMsg] {
+        &[]
     }
     fn process(
         &mut self,

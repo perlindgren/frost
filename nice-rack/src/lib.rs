@@ -432,6 +432,7 @@ mod editors;
 mod frames;
 mod gui;
 mod history;
+pub mod midi;
 mod persistence;
 pub mod runtime;
 /// The ward: surg mode's lens, its plan, and its result table. Public
