@@ -12,11 +12,6 @@
 
 use crossbeam::channel::{Receiver, Sender, bounded};
 use midir::{Ignore, MidiInput as MidirInput, MidiInputConnection};
-#[cfg(target_os = "linux")]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 /// A single MIDI Control Change message (channel 0..=15, cc 0..=127, value 0..=127).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,13 +52,10 @@ impl MidiCc {
 struct JackMidiState {
     _active: jack::AsyncClient<JackMidiNotify, JackMidiProcess>,
     rx: Receiver<MidiCc>,
-    connected: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
-struct JackMidiNotify {
-    connected: Arc<AtomicBool>,
-}
+struct JackMidiNotify;
 
 #[cfg(target_os = "linux")]
 fn jack_midi_config_path() -> Option<std::path::PathBuf> {
@@ -102,21 +94,20 @@ impl jack::NotificationHandler for JackMidiNotify {
         port_id_b: jack::PortId,
         are_connected: bool,
     ) {
-        if let Some(port) = client.port_by_name("nice-rack-midi:midi_in") {
-            let count = port.connected_count().unwrap_or(0);
-            self.connected
-                .store(count > 0 || (are_connected && count > 0), Ordering::Relaxed);
-            if are_connected {
-                let pa = client.port_by_id(port_id_a).and_then(|p| p.name().ok());
-                let pb = client.port_by_id(port_id_b).and_then(|p| p.name().ok());
-                let source = match (pa.as_deref(), pb.as_deref()) {
-                    (Some("nice-rack-midi:midi_in"), Some(other)) => Some(other),
-                    (Some(other), Some("nice-rack-midi:midi_in")) => Some(other),
-                    _ => None,
-                };
-                if let Some(name) = source {
-                    save_jack_midi_source(name);
-                }
+        // A connection naming our port is worth remembering, whatever the
+        // JACK emulation says about counts — PipeWire's `connected_count`
+        // and even `port_by_name` answer too often with the confidence of
+        // a stranger guessing house numbers.
+        if are_connected {
+            let pa = client.port_by_id(port_id_a).and_then(|p| p.name().ok());
+            let pb = client.port_by_id(port_id_b).and_then(|p| p.name().ok());
+            let source = match (pa.as_deref(), pb.as_deref()) {
+                (Some("nice-rack-midi:midi_in"), Some(other)) => Some(other),
+                (Some(other), Some("nice-rack-midi:midi_in")) => Some(other),
+                _ => None,
+            };
+            if let Some(name) = source {
+                save_jack_midi_source(name);
             }
         }
     }
@@ -148,12 +139,8 @@ fn open_jack_midi() -> Option<JackMidiState> {
         .register_port("midi_in", jack::MidiIn::default())
         .ok()?;
     let (tx, rx) = bounded(1024);
-    let connected = Arc::new(AtomicBool::new(false));
-    let notify = JackMidiNotify {
-        connected: Arc::clone(&connected),
-    };
     let process = JackMidiProcess { port, tx };
-    let active = client.activate_async(notify, process).ok()?;
+    let active = client.activate_async(JackMidiNotify, process).ok()?;
     if let Some(source) = load_jack_midi_source() {
         let _ = active
             .as_client()
@@ -162,7 +149,6 @@ fn open_jack_midi() -> Option<JackMidiState> {
     Some(JackMidiState {
         _active: active,
         rx,
-        connected,
     })
 }
 
@@ -223,15 +209,19 @@ impl MidiInput {
 
     /// Non-blocking receive of the next queued CC message, if any.
     ///
-    /// On Linux, when the JACK MIDI input port is connected, JACK takes
-    /// precedence and queued ALSA-seq messages are discarded.
+    /// Under PipeWire the ALSA-seq port and the JACK port are two doors to
+    /// one bridge, and neither reports its connections honestly to the other.
+    /// So no door is trusted to be the only one: the JACK queue is drained
+    /// first, and the ALSA queue answers when it is quiet. A source plugged
+    /// into both doors arrives twice — a Control Change set to the same value
+    /// twice is the same value, and losing the player's gesture outright is
+    /// the worse crime.
     pub fn try_recv(&self) -> Option<MidiCc> {
         #[cfg(target_os = "linux")]
         if let Some(jack) = &self.jack
-            && jack.connected.load(Ordering::Relaxed)
+            && let Some(cc) = jack.rx.try_recv().ok()
         {
-            while self.rx.try_recv().is_ok() {}
-            return jack.rx.try_recv().ok();
+            return Some(cc);
         }
         self.rx.try_recv().ok()
     }
