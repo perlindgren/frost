@@ -2183,11 +2183,16 @@ fn what_a_user_chooses_is_what_the_next_host_is_offered() {
     };
     niceazo::settings::write(want_rate, want_frames).unwrap_or_else(|why| {
         panic!(
-            "a valid choice should be accepted. A refusal here is this machine refusing the write \
-             rather than the device refusing the number: HKCU\\{} is an ordinary user key, so a \
-             shell whose security policy denies registry writes to freshly built binaries fails \
-             this leg without the driver being involved. Run it from a build directory the policy \
-             allows before believing it. {why}",
+            "a valid choice should be accepted. A refusal here is this machine refusing the \
+             write rather than the device refusing the number: HKCU\\{} is an ordinary user \
+             key, and what decides whether it can be written is the directory this test \
+             executable sits in. Measured: these same bytes copied to the repository's parent \
+             write both numbers and pass, while a program that loads no driver is refused this \
+             key, a second key with no space in its name, and writes to `LOCALAPPDATA`, \
+             `APPDATA` and `TEMP` alike, from inside the repository - the working directory \
+             makes no difference, and a PowerShell started from the Start bar refuses it too, \
+             so the policy is the directory and not the shell. Build the DLL legs with a \
+             `--target-dir` outside the repository before believing a refusal here. {why}",
             niceazo::settings::REG_KEY
         )
     });

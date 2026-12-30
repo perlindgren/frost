@@ -235,7 +235,11 @@ Not built, in the order the milestones below imply:
 4. The CI legs: a `nice-azo` suite in `tools/gate-plan.py` and the matching step in
    `.github/workflows/gate.yml`, plus a line in `.githooks/pre-commit`. Until then the planner
    calls this member a stranger and runs everything for any change that reaches it, which is
-   safe and wasteful rather than wrong.
+   safe and wasteful rather than wrong. Whatever that suite grows, the legs that load the built
+   DLL have to run from a `--target-dir` outside the repository: measured on the machine this
+   device is for, an executable standing inside a source tree is refused the registry write
+   `what_a_user_chooses_is_what_the_next_host_is_offered` needs, so the default `target\` would
+   carry a permanently red leg for a reason that is not the driver.
 
 ## The two threads, and what keeps them off each other
 
@@ -470,10 +474,22 @@ Run on this machine, Windows, x86-64, rustc 1.100.1:
     this is the first time the ten legs met the DLL a host actually loads - after OBS released it, and
     `nice-azo-panel.exe` was built beside it, which is what makes `controlPanel` answer `ASE_OK` from
     this directory. The failure is `what_a_user_chooses_is_what_the_next_host_is_offered`, on
-    `RegCreateKeyExW: Access is denied`, and it is this machine's policy refusing a registry write to a
-    freshly built binary: the identical leg, freshly recompiled, passes from the directory above, and
-    `reg.exe` writes the same key from a shell that cannot. The leg now says that in its own failure
-    message rather than letting a policy look like a driver bug.
+    `RegCreateKeyExW: Access is denied`, and it is this machine's policy refusing the write. What
+    decides is the directory the executable runs from, not how newly it was built: a 30-line program
+    that loads no driver is refused `ERROR_ACCESS_DENIED` for this key and for a second key with no
+    space in its name, and refused writes to `LOCALAPPDATA`, `APPDATA` and `TEMP` as well, while the
+    identical bytes succeed from the repository's parent, from elsewhere in `Documents`, from
+    `C:\Users\Public` and from `%TEMP%`. The working directory makes no difference, and a PowerShell
+    started from the Start bar reproduces it, so the policy is the directory and not the shell -
+    while `reg.exe`, which lives in `System32`, writes the same key from either. The leg now says
+    that in its own failure message rather than letting a policy look like a driver bug, and the legs
+    that load the built DLL belong in a `--target-dir` outside the repository for this reason.
+    Re-measured here with nothing feeding the device: the workspace run is 10 passed and 2 failed, the
+    second failure `a_reader_that_keeps_going_long_enough_to_be_looked_at` meeting its own stated
+    precondition - a reader claims its slot on the clock thread only once the page names a producer,
+    and with no producer the page has not even been formatted, since `Writer::claim` in `bus.rs` is
+    the only thing that writes a header - while the same legs built outside the repository are 11
+    passed and 1 failed, that one the reader leg.
   Two of them need the bus to themselves (they claim the producer's lease, and a lease is only
   taken from a producer that stopped beating), so the order on a machine with a rack running is: these,
   then the rack, then the reader leg. That ordering was measured rather than reasoned about. With the

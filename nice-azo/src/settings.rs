@@ -14,8 +14,18 @@
 //! [this repository's own host](crate::win::register) reads from `HKLM` and only there, a
 //! setting has no cross-user meaning. Not a file beside the DLL, because in a development
 //! tree that is a build directory that gets deleted, and in an installed one it is a
-//! directory a user may not write to. Not the bus, because the setting has to outlive the
-//! rack.
+//! directory a user may not write to. Not a file in `%LOCALAPPDATA%` either,
+//! though that is where an application's own numbers conventionally go: the
+//! machine this driver is for refuses, to an executable run from inside a
+//! source tree, writes to `LOCALAPPDATA`, `APPDATA`, `TEMP` and to this key
+//! alike - error 5 every time, the working directory irrelevant, the same
+//! bytes accepted from the repository's parent and from `%TEMP%`. So the
+//! choice of store cannot rescue a leg run out of a build directory, and a
+//! file would still have to earn what this store gives for free: an absent
+//! value *is* the default, and one `REG_DWORD` either lands or does not,
+//! where a file needs a write-to-a-temporary-name plus rename and a reader
+//! for the bytes a crash left behind. Not the bus, because the setting has to
+//! outlive the rack.
 //!
 //! Per-user also happens to be elevation-proof: a host started *Run as administrator* runs
 //! as the same user with a different token, so its `HKCU` is this one. The case that is
