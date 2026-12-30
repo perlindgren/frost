@@ -304,6 +304,9 @@ pub(super) fn open<P: Preferences>(
                 counters: counter.clone(),
                 stale_limit,
                 stale_keep,
+                // JACK is born on one clock and could grow the cushion road;
+                // until it does it has no fixed queue to hold a lap to.
+                cushion: None,
             }),
         )
     };

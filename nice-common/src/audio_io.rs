@@ -61,19 +61,43 @@ pub struct Counters {
     /// nobody — a cushion still filling before its first play — is not
     /// counted here either.
     pub xruns: AtomicU64,
+    /// Output frames the fixed cushion's drain threw away because they stood
+    /// above the chosen cushion: audio the chain had already made, which
+    /// would have reached the listener later than the latency the operator
+    /// counted out. [`Self::dropouts`] counts audio the ring never had;
+    /// this counts audio it had too much of, and is the price of the same
+    /// incident seen from the other side: a lap that arrived late enough to
+    /// starve the ring also left its own output standing too high to play.
+    pub surplus: AtomicU64,
+    /// How many callbacks trimmed a surplus away: the event beside the frame
+    /// count, one per callback however many frames it discarded, which is
+    /// [`Self::xruns`]' shape applied to the overfed side. This is the
+    /// counter that says the latency contract was broken and repaired, and
+    /// it is the number to read beside `xruns` when the dial and the ear
+    /// disagree about how far ahead the sound is.
+    pub resyncs: AtomicU64,
     /// Frames standing in the output ring when the device last came around,
-    /// and the lowest that reading reached within the current window of
-    /// callbacks. The counts are raw frames; [`Self::out_cushion`] is the
-    /// share they are read against. A smoothed DSP load can sit at fifty
-    /// percent while one block in a thousand misses its deadline and drains
-    /// this ring toward zero — these are the numbers that see the drain
-    /// coming before the dropouts counter has anything to report.
+    /// and the lowest and highest that reading reached within the current
+    /// window of callbacks. The counts are raw frames; [`Self::out_cushion`]
+    /// is the share they are read against. A smoothed DSP load can sit at
+    /// fifty percent while one block in a thousand misses its deadline and
+    /// drains this ring toward zero — these are the numbers that see the
+    /// drain coming before the dropouts counter has anything to report.
+    /// The high is read *before* the fixed cushion's trim, because a fill
+    /// that has been steered back to the cushion no longer shows how far it
+    /// had strayed: the low is how close the crack came, the high is how
+    /// much the chain ran ahead of the latency it promised.
     pub out_fill: AtomicU64,
     pub out_worst: AtomicU64,
-    /// The callback index the window of `out_worst` opened at, counted on
-    /// [`Self::output`]: the window is a length of transport, not of wall
-    /// time, so it means the same thing on every driver.
+    pub out_high: AtomicU64,
+    /// The callback index each extreme's window opened at, counted on
+    /// [`Self::output`]: the windows are lengths of transport, not of wall
+    /// time, so they mean the same thing on every driver. They are kept
+    /// apart on purpose — a healthy fill oscillates, which would keep a
+    /// shared window open forever and pin the low at its all-time value
+    /// instead of the last second's.
     pub out_worst_at: AtomicU64,
+    pub out_high_at: AtomicU64,
     /// The monitor's standing cushion in frames — what a healthy fill sits
     /// at — published by the first callback that had a monitor to ask.
     /// Zero says no worker-path monitor ever ran, and a reader that has no
@@ -99,6 +123,18 @@ impl Counters {
         if reopened || (fill as u64) <= self.out_worst.load(Ordering::Relaxed) {
             self.out_worst.store(fill as u64, Ordering::Relaxed);
             self.out_worst_at.store(block.max(1), Ordering::Relaxed);
+        }
+        // The same window's rule, the other edge of the fill. A ring the
+        // fixed cushion trims never stands high at the end of a callback, so
+        // the chain's worst overstep is only visible in this reading, taken
+        // as it arrived; a road that never oversteps shows the fill's own
+        // ceiling. Its anchor is its own, so a fill that keeps making new
+        // highs cannot keep the low's window open.
+        let since_high = self.out_high_at.load(Ordering::Relaxed);
+        let reopened = since_high == 0 || block.saturating_sub(since_high) >= WINDOW;
+        if reopened || (fill as u64) >= self.out_high.load(Ordering::Relaxed) {
+            self.out_high.store(fill as u64, Ordering::Relaxed);
+            self.out_high_at.store(block.max(1), Ordering::Relaxed);
         }
     }
     /// One callback's dry read on the output side, in frames: `dropouts`
@@ -461,6 +497,29 @@ pub struct Endpoints {
     /// enough for the worker's next block and nothing more, so the listener
     /// returns to the present tense in one callback instead of minutes.
     pub stale_keep: usize,
+    /// The fixed cushion this transport steers its output ring to, on the
+    /// one road that has a fixed cushion at all. It is the transport's own
+    /// arithmetic — the depth the operator counted out, and the device
+    /// block it was counted in — handed to the application's worker so a
+    /// lap can be bounded by the queue that has to absorb it without
+    /// knowing anything about the driver underneath. `None` is the other
+    /// roads: the elastic monitor, whose standing fill *is* its answer to
+    /// two clocks running at different rates, and whose backlog is therefore
+    /// the mechanism rather than the accident this road treats it as.
+    pub cushion: Option<Cushion>,
+}
+/// The two numbers of a fixed cushion, in frames: the standing queue and the
+/// device block it was counted out in. The block is the floor of the first,
+/// because a road whose queue is one callback deep is the driver's callback
+/// wearing a different name, and a worker told to stay inside a queue
+/// smaller than one block would be told to do nothing.
+pub struct Cushion {
+    /// Frames the output ring stands at, between the chain and silence.
+    pub frames: usize,
+    /// One device callback's worth of frames, in each direction: the
+    /// smallest piece of work that reaches the driver, so the smallest
+    /// bound a lap may be given and still be given something.
+    pub block: usize,
 }
 impl Endpoints {
     /// The freshness policy of a live chain: when the input backlog has
@@ -489,6 +548,42 @@ impl Endpoints {
             self.counters.stale.fetch_add(dropped, Ordering::Relaxed);
         }
         dropped
+    }
+    /// The most output one lap of the chain may be worth, on the fixed
+    /// cushion's road: the standing queue the transport keeps, with a device
+    /// block as its floor. `None` says this is a road with no fixed cushion
+    /// to stay inside, where a long lap is allowed on purpose.
+    ///
+    /// The bound is what keeps a single slip from becoming the very
+    /// overstep the drain exists to repair. A lap is the unit of work the
+    /// chain's thread may lose to the scheduler, and its whole cost lands on
+    /// the callback's deadline: bound it by the cushion and the worst late
+    /// lap spends exactly the queue the operator chose to spend on lateness,
+    /// which is the queue that was counted out for exactly that. Left at the
+    /// application's own ceiling instead — a fixed block chosen for the
+    /// plugin's arithmetic, not for this clock — one late lap can carry
+    /// more audio than the largest cushion the settings offer, and the
+    /// surplus it pushes is heard as latency until the drain throws it
+    /// away.
+    pub fn lap_budget(&self) -> Option<usize> {
+        self.cushion
+            .as_ref()
+            .map(|cushion| cushion.frames.max(cushion.block))
+    }
+    /// Whether the output ring stands above the cushion right now, on the
+    /// word of the callback that owns it: the frames this lap would produce
+    /// are late enough that the next callback will discard them rather than
+    /// play them late. Only the fixed cushion's road answers `true`, and it
+    /// answers `false` while the device is not coming around, because the
+    /// callback is what ends this state: a worker that sat idle on a fill
+    /// reported by a transport that has stopped would never be told
+    /// otherwise. `transport_running` is that question, answered by whoever
+    /// has watched the transport's own block count move.
+    pub fn overfed(&self, transport_running: bool) -> bool {
+        transport_running
+            && self.cushion.as_ref().is_some_and(|cushion| {
+                self.counters.out_fill.load(Ordering::Relaxed) > cushion.frames as u64
+            })
     }
 }
 /// Owner of whatever carries the two rings. The variants differ only in who
@@ -778,10 +873,12 @@ enum Body {
 /// device blocks at open, never renegotiated. That fill is also the
 /// cushion — when the chain's thread loses a lap to a DPC storm or a
 /// solver marathon, the callback spends the standing queue instead of the
-/// silence the worker road counts as a dropout. Silence arrives only when
-/// the whole cushion is gone, and the ledger sees it coming: the fill is
-/// reported every callback, against the cushion, in the same row that
-/// `Monitor` reports from.
+/// silence the worker road counts as a dropout. The same depth is a ceiling
+/// as well as a floor: what stands above it is audio that would reach the
+/// listener later than the latency it was made for, and the drain ends that
+/// rather than playing it. Silence arrives only when the whole cushion is
+/// gone, and the ledger sees it coming: the fill is reported every callback,
+/// against the cushion, in the same row `Monitor` reports from.
 struct Cushioned {
     drain: rtrb::Consumer<StereoFrame>,
     counters: Arc<Counters>,
@@ -794,6 +891,17 @@ struct Cushioned {
     /// many frames of the block went out silent.
     dry: bool,
 }
+/// The fixed cushion's plain drain: it keeps the ring at the depth the
+/// operator counted out, from both sides. Below the cushion the chain is
+/// late and the callback spends what stands there, counting the silence
+/// when there is nothing left to spend; above it the chain is early, and the
+/// frames above have already missed the latency they were made for — so the
+/// oldest of them go, counted, and the next callback reads the ring at the
+/// chosen depth. That is the re-anchor, and it is the drain's own job: the
+/// surplus can only be removed from the reading end, which belongs to this
+/// thread, and the chain on the other end cannot see the clock it is ahead
+/// of. One `slots` read and a discard loop bounded by what the chain
+/// overproduced, which [`Endpoints::lap_budget`] keeps to a cushion.
 impl Cushioned {
     /// This callback slot's frame, or silence with its reason counted:
     /// before priming the ring is still filling and nothing is owed; after
@@ -804,6 +912,13 @@ impl Cushioned {
             if self.drain.slots() < self.cushion {
                 return None;
             }
+            // The queue has reached its depth — and the chain may be well
+            // past it, having run ahead while the ring filled or through a
+            // stall this drain never saw. Playing from the head of that
+            // surplus would begin the session at the latency the cushion
+            // exists to prevent, so the stale head goes first and the first
+            // frame the listener hears is the freshest of what has arrived.
+            self.trim_surplus();
             self.primed = true;
         }
         match self.drain.pop() {
@@ -815,15 +930,42 @@ impl Cushioned {
             }
         }
     }
+    /// Discard the frames standing above the cushion, oldest first, and
+    /// count what went: the latency the dial does not show, ended in this
+    /// callback rather than ridden out at the listener's expense. Returns
+    /// the frames discarded, which is zero on every healthy callback — the
+    /// two `slots` reads are the whole cost of asking.
+    fn trim_surplus(&mut self) -> u64 {
+        let fill = self.drain.slots();
+        if fill <= self.cushion {
+            return 0;
+        }
+        let mut dropped = 0u64;
+        for _ in 0..fill - self.cushion {
+            if self.drain.pop().is_err() {
+                break;
+            }
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.counters.surplus.fetch_add(dropped, Ordering::Relaxed);
+            self.counters.resyncs.fetch_add(1, Ordering::Relaxed);
+        }
+        dropped
+    }
     /// Once the block has been written: the fill the ledger's ring row
     /// reads, against the cushion the operator chose, and — if any slot
-    /// of the block went out silent — the one xrun the block owes.
+    /// of the block went out silent — the one xrun the block owes. The
+    /// fill is reported as it arrived, before the surplus is steered away,
+    /// so the row can show a ring standing at three times the cushion
+    /// rather than the tidy depth left behind the trim.
     fn report(&mut self) {
         if std::mem::take(&mut self.dry) {
             self.counters.xruns.fetch_add(1, Ordering::Relaxed);
         }
         self.counters
             .note_output_fill(self.drain.slots(), self.cushion);
+        self.trim_surplus();
     }
 }
 /// Whether a settings' device can carry the fixed cushion: the single-clock
@@ -997,16 +1139,20 @@ pub(super) fn rings(
 /// callback out of the standing fill since. Twice the cushion plus eight
 /// quanta covers that worst case with room to spare — which is what makes
 /// an output ring on this road *never* fill, and what lets the worker
-/// loops' silent `let _ = push` stay silent forever.
+/// loops' silent `let _ = push` stay silent forever. The drain's own
+/// ceiling ([`Cushioned::trim_surplus`]) keeps the standing fill at the
+/// cushion, but it is not what the sizing leans on: a bound the callback
+/// enforces after the fact cannot be trusted to be the reason a push fits.
 #[cfg(all(windows, feature = "asio-host"))]
 pub(super) struct FixedRings {
     pub capture: rtrb::Producer<[f32; 2]>,
     pub input: rtrb::Consumer<[f32; 2]>,
     pub output: rtrb::Producer<StereoFrame>,
     pub drain: rtrb::Consumer<StereoFrame>,
-    /// Frames the drain will not read before: the chosen cushion, and the
+    /// Frames the drain will not read before, and will not stand above: the
+    /// chosen cushion, in the device block it was counted out in, and the
     /// fill's denominator in the ledger's ring row forever after.
-    pub cushion: usize,
+    pub cushion: Cushion,
     pub stale_limit: usize,
     pub stale_keep: usize,
 }
@@ -1020,20 +1166,32 @@ pub(super) fn fixed_rings(
     if !(1..=65536).contains(&input_frames) || !(1..=65536).contains(&output_frames) {
         return Err("Buffer sizes must be between 1 and 65536 frames".into());
     }
-    let cushion = blocks as usize * output_frames;
-    // The quantum every burst is measured against: a callback of either
-    // direction, and one worker block. The transport does not know its
-    // application's loop — this file's own `PULL_SPAN` is the widest
+    // One callback of either direction is the smallest piece of work there
+    // is, so it is the floor of the queue counted above it: a cushion of one
+    // block is the driver's own callback under another name, and a lap bound
+    // below a block would be a bound to do nothing.
+    let block = input_frames.max(output_frames);
+    let cushion = Cushion {
+        frames: blocks as usize * output_frames,
+        block,
+    };
+    // The quantum the ring's *capacity* is measured against: a callback of
+    // either direction, and one worker block. The transport does not know
+    // its application's loop — this file's own `PULL_SPAN` is the widest
     // block any of them pushes in one lap (the rack's is a quarter of
     // it), and the eightfold margin is not spent on guessing smaller.
-    let quantum = input_frames.max(output_frames).max(PULL_SPAN);
+    let quantum = block.max(PULL_SPAN);
     // The backlog an honest stall leaves is skipped back to nothing: on
     // this road the agreed latency lives in the output ring, so an input
     // backlog is pure accident and replaying any of it would only add
-    // latency the dial does not show.
-    let stale_limit = cushion + 2 * quantum;
+    // latency the dial does not show. The ceiling on that accident is
+    // counted in the dial's own units — the chosen queue, plus four
+    // callbacks of arrival slack — because a bound taken from `quantum`
+    // would be taken from a scratch buffer's width, and would let a backlog
+    // reach a tenth of a second while calling itself within policy.
+    let stale_limit = cushion.frames + 4 * block;
     let stale_keep = 0;
-    let capacity = (2 * cushion + 8 * quantum)
+    let capacity = (2 * cushion.frames + 8 * quantum)
         .next_power_of_two()
         .max(2 * quantum);
     if capacity > 4 * 1024 * 1024 {
@@ -1304,6 +1462,10 @@ fn open_asio<P: Preferences>(
                     counters: counters.clone(),
                     stale_limit,
                     stale_keep,
+                    // The elastic road: its standing fill is the answer to
+                    // two clocks, not a queue chosen in device blocks, so it
+                    // sets no bound on a lap and reports no surplus.
+                    cushion: None,
                 }),
             )
         }
@@ -1322,7 +1484,7 @@ fn open_asio<P: Preferences>(
                 Body::Cushioned(Cushioned {
                     drain,
                     counters: counters.clone(),
-                    cushion,
+                    cushion: cushion.frames,
                     primed: false,
                     dry: false,
                 }),
@@ -1332,6 +1494,7 @@ fn open_asio<P: Preferences>(
                     counters: counters.clone(),
                     stale_limit,
                     stale_keep,
+                    cushion: Some(cushion),
                 }),
             )
         }
@@ -1569,6 +1732,8 @@ fn open_cpal<P: Preferences>(
                 counters: counter.clone(),
                 stale_limit,
                 stale_keep,
+                // Two clocks under cpal: no fixed cushion to bound a lap by.
+                cushion: None,
             }),
         )
     };
@@ -1660,6 +1825,7 @@ mod tests {
                 counters: Arc::new(Counters::default()),
                 stale_limit: limit,
                 stale_keep: keep,
+                cushion: None,
             },
             capture,
         )
@@ -1769,6 +1935,185 @@ mod tests {
         // A clean report, with no dry pop before it, owes no second run.
         assert_eq!(counters.xruns.load(Ordering::Relaxed), 1);
     }
+    /// The cushion's other edge. A chain that loses a lap does not only
+    /// leave the ring short: whatever it then catches up with stands above
+    /// the chosen queue, and every frame up there is audio that would reach
+    /// the listener later than the latency the dial promises. The drain ends
+    /// that in the callback that sees it — the surplus can only be removed
+    /// from the reading end, and that end belongs to this thread, which is
+    /// why the chain on the writing end cannot do it — and counts what it
+    /// threw away, because a latency repaired in silence cannot be told
+    /// apart from a machine that never strayed until the next crack.
+    #[test]
+    fn a_surplus_above_the_cushion_is_ended_rather_than_played() {
+        let (mut fill, drain) = rtrb::RingBuffer::new(64);
+        let counters = Arc::new(Counters::default());
+        let mut cushioned = Cushioned {
+            drain,
+            counters: counters.clone(),
+            cushion: 4,
+            primed: false,
+            dry: false,
+        };
+        // A lap's worth of catch-up, ten frames into a queue of four.
+        for frame in 1..=10 {
+            fill.push(StereoFrame([frame as f32, 0.0])).unwrap();
+        }
+        for frame in 7..=10 {
+            assert_eq!(
+                cushioned.pop().unwrap().0,
+                [frame as f32, 0.0],
+                "the six frames that stood above the queue are gone and the freshest four are played"
+            );
+        }
+        assert_eq!(
+            counters.surplus.load(Ordering::Relaxed),
+            6,
+            "the surplus is counted in frames, the way a dropout is"
+        );
+        assert_eq!(counters.resyncs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters.dropouts.load(Ordering::Relaxed),
+            0,
+            "nothing went out silent: this is the same accident seen from the full side"
+        );
+        cushioned.report();
+        assert_eq!(
+            counters.surplus.load(Ordering::Relaxed),
+            6,
+            "a ring at or below its depth asks the question in one read and moves nothing"
+        );
+        assert_eq!(counters.resyncs.load(Ordering::Relaxed), 1);
+        // A second overstep is a second event, and the ledger is told what
+        // stood there rather than what the trim left behind: a row that can
+        // only ever say 100% cannot show that the chain ran at twice the
+        // promised latency for a block, which is the fact the next
+        // conversation about the dial needs.
+        for frame in 11..=18 {
+            fill.push(StereoFrame([frame as f32, 0.0])).unwrap();
+        }
+        cushioned.report();
+        assert_eq!(counters.out_fill.load(Ordering::Relaxed), 8);
+        assert_eq!(counters.out_high.load(Ordering::Relaxed), 8);
+        assert_eq!(counters.surplus.load(Ordering::Relaxed), 10);
+        assert_eq!(counters.resyncs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            counters.out_worst.load(Ordering::Relaxed),
+            0,
+            "the low of the window still belongs to the emptiness the first report found"
+        );
+        for frame in 15..=18 {
+            assert_eq!(cushioned.pop().unwrap().0, [frame as f32, 0.0]);
+        }
+    }
+    /// The prime is the ordinary case, and the overstep above is the
+    /// exception to it: a queue that reaches its chosen depth plays its
+    /// head in order, throws nothing away and moves no counter — at the
+    /// start of a session too, where the silence before the queue exists
+    /// is the chain running ahead of the driver rather than a fault.
+    #[test]
+    fn priming_at_the_chosen_depth_plays_the_head_in_order() {
+        let (mut fill, drain) = rtrb::RingBuffer::new(64);
+        let counters = Arc::new(Counters::default());
+        let mut cushioned = Cushioned {
+            drain,
+            counters: counters.clone(),
+            cushion: 4,
+            primed: false,
+            dry: false,
+        };
+        for frame in 1..=4 {
+            fill.push(StereoFrame([frame as f32, 0.0])).unwrap();
+        }
+        for frame in 1..=4 {
+            assert_eq!(cushioned.pop().unwrap().0, [frame as f32, 0.0]);
+        }
+        cushioned.report();
+        assert_eq!(counters.surplus.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.resyncs.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.xruns.load(Ordering::Relaxed), 0);
+    }
+    /// What the transport tells the chain's thread about the queue it feeds,
+    /// so a lap can be bounded by the budget that has to absorb it instead
+    /// of by a block size chosen for the plugin's arithmetic: the most one
+    /// lap may be worth, and whether the next block it would make is already
+    /// too late to play. The elastic road answers neither way, because there
+    /// a deep ring and a long lap are the mechanism for two clocks rather
+    /// than an accident of one.
+    #[test]
+    fn the_transport_bounds_its_workers_lap_by_its_own_queue() {
+        let (elastic, _backlog) = endpoints(usize::MAX, 0);
+        assert_eq!(
+            elastic.lap_budget(),
+            None,
+            "the road that exists to absorb a moving backlog sets no bound on a lap"
+        );
+        assert!(
+            !elastic.overfed(true),
+            "…and a fill above its nominal level is its working depth, not a surplus"
+        );
+        let counters = Arc::new(Counters::default());
+        let fixed = Endpoints {
+            input: rtrb::RingBuffer::new(1024).1,
+            output: rtrb::RingBuffer::new(1024).0,
+            counters: counters.clone(),
+            stale_limit: 4096,
+            stale_keep: 0,
+            cushion: Some(Cushion {
+                frames: 128,
+                block: 64,
+            }),
+        };
+        assert_eq!(
+            fixed.lap_budget(),
+            Some(128),
+            "a lap is worth exactly the queue the operator counted out"
+        );
+        let thin = Endpoints {
+            cushion: Some(Cushion {
+                frames: 32,
+                block: 64,
+            }),
+            ..fixed
+        };
+        assert_eq!(
+            thin.lap_budget(),
+            Some(64),
+            "a queue thinner than one callback cannot bound a lap below one: the floor is the block that plays it"
+        );
+    }
+    /// The worker's one cheap look at the clock it cannot see: the callback
+    /// publishes the fill it last found, and a fill above the cushion means
+    /// the frames this lap would make are late enough to be discarded before
+    /// they are played. The answer is refused when the device is not coming
+    /// around, because the callback is what ends that state and a worker that
+    /// believed a stale reading would wait on it forever.
+    #[test]
+    fn a_worker_told_to_wait_still_works_when_the_transport_goes() {
+        let counters = Arc::new(Counters::default());
+        let fixed = Endpoints {
+            input: rtrb::RingBuffer::new(1024).1,
+            output: rtrb::RingBuffer::new(1024).0,
+            counters: counters.clone(),
+            stale_limit: 4096,
+            stale_keep: 0,
+            cushion: Some(Cushion {
+                frames: 128,
+                block: 64,
+            }),
+        };
+        counters.out_fill.store(200, Ordering::Relaxed);
+        assert!(fixed.overfed(true));
+        assert!(
+            !fixed.overfed(false),
+            "a transport that is not calling cannot trim what it reported, so the worker works on"
+        );
+        counters.out_fill.store(128, Ordering::Relaxed);
+        assert!(
+            !fixed.overfed(true),
+            "standing at the chosen depth is the latency, not a sign to stop"
+        );
+    }
     /// The fixed cushion's ring capacity is an argument, not a guess. The
     /// worker loop's push is silent when the ring is full — a dropped
     /// frame there would be a click inside the cushion, which the whole
@@ -1781,14 +2126,31 @@ mod tests {
     fn the_cushion_ring_cannot_be_filled_by_the_burst_it_sized_for() {
         // Four blocks of 64 on a 48 kHz road: the settings' ×4 step.
         let rings = fixed_rings(64, 64, 4).unwrap();
-        assert_eq!(rings.cushion, 256, "four 64-frame blocks stand filled");
+        assert_eq!(
+            rings.cushion.frames, 256,
+            "four 64-frame blocks stand filled"
+        );
+        assert_eq!(
+            rings.cushion.block, 64,
+            "the queue's unit is the callback that plays it"
+        );
         assert_eq!(
             rings.stale_keep, 0,
             "the agreed latency lives in the output, so a skipped input backlog replays nothing"
         );
         assert!(
-            rings.stale_limit >= rings.cushion,
+            rings.stale_limit >= rings.cushion.frames,
             "the freshness policy must trust at least the standing queue's worth of arrival jitter"
+        );
+        assert_eq!(
+            rings.stale_limit,
+            rings.cushion.frames + 4 * rings.cushion.block,
+            "the ceiling on a backlog is counted in the dial's own units: the chosen queue plus a few callbacks of arrival slack"
+        );
+        assert!(
+            rings.stale_limit - rings.cushion.frames <= 4 * rings.cushion.block,
+            "the slack over the chosen queue is arrival jitter, and jitter is measured in callbacks: {} frames of it stood allowed here",
+            rings.stale_limit - rings.cushion.frames
         );
         // The ring's true capacity, measured the way the worker will
         // meet it: push until it refuses and count what fit.
@@ -1799,7 +2161,7 @@ mod tests {
         }
         // The worst lap named above, with both span allowances the worker
         // loop's size could demand.
-        let worst = rings.cushion + rings.stale_limit + 2 * PULL_SPAN;
+        let worst = rings.cushion.frames + rings.stale_limit + 2 * PULL_SPAN;
         assert!(
             capacity > worst,
             "a road that drops frames at a full ring has no cushion: capacity {capacity} ≤ worst burst {worst}"

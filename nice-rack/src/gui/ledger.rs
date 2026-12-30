@@ -141,17 +141,21 @@ pub(super) fn solver_line(solver: Option<(f32, f32)>) -> Option<Slots> {
 }
 
 /// The output ring's fill, as the header words it: what stood between the
-/// chain and silence when the device last came around, and the lowest that
-/// margin reached in the current window — both as a share of the cushion the
-/// transport steers toward, which is the number that means the same thing at
-/// every buffer size. `None` where no worker-path monitor has run to ask.
-pub(super) fn ring_line(ring: Option<(f64, f64)>) -> Option<Slots> {
-    let (fill, lowest) = ring?;
+/// chain and silence when the device last came around, and the lowest and
+/// highest that margin reached in the current window — all three as a share
+/// of the cushion the transport steers toward, which is the number that
+/// means the same thing at every buffer size. A sagging low is a coming
+/// crack; a high past 100% is the chain having run ahead of the latency the
+/// dial promises. `None` where no worker-path monitor has run to ask.
+pub(super) fn ring_line(ring: Option<(f64, f64, f64)>) -> Option<Slots> {
+    let (fill, lowest, highest) = ring?;
     let mut line = Slots::default();
     line.text(" · ring ");
     line.field("9999% ", format!("{:.0}% ", fill * 100.0));
     line.text("low ");
     line.field("9999%", format!("{:.0}%", lowest * 100.0));
+    line.text(" high ");
+    line.field("9999%", format!("{:.0}%", highest * 100.0));
     Some(line)
 }
 
@@ -253,8 +257,8 @@ mod tests {
     #[test]
     fn the_ring_line_keeps_its_columns_whatever_the_ring_holds() {
         let measure = |words: &str| words.chars().count() as f32;
-        let dry = ring_line(Some((0.02, 0.0))).unwrap();
-        let full = ring_line(Some((1.0, 0.75))).unwrap();
+        let dry = ring_line(Some((0.02, 0.0, 0.05))).unwrap();
+        let full = ring_line(Some((1.0, 0.75, 1.5))).unwrap();
         assert!(
             ring_line(None).is_none(),
             "a road with no ring says nothing"
@@ -262,6 +266,6 @@ mod tests {
         let (dry_starts, dry_width) = dry.layout(&measure);
         let (full_starts, full_width) = full.layout(&measure);
         assert_eq!(dry_starts, full_starts, "a sagging fill moves no word");
-        assert_eq!(dry_width, full_width);
+        assert_eq!(dry_width, full_width, "nor does a fill past 100%");
     }
 }

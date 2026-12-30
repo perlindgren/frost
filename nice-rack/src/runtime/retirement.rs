@@ -116,6 +116,7 @@ mod tests {
                 counters: Default::default(),
                 stale_limit: usize::MAX,
                 stale_keep: 0,
+                cushion: None,
             }),
         };
         assert!(!pending.finished());

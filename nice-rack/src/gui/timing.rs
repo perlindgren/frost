@@ -45,23 +45,26 @@ pub(super) struct TimingMeter {
     /// Transport faults, for the master meter only: a card measures work,
     /// the master can also say what the transport lost. Input frames
     /// discarded by a full ring, output frames delivered as silence,
-    /// input frames the worker skipped as too late to matter, and — on a
-    /// graphed transport — frames whose input never arrived at all.
+    /// input frames the worker skipped as too late to matter, on a graphed
+    /// transport frames whose input never arrived at all, and on the fixed
+    /// cushion's road the output frames it threw away rather than play past
+    /// the chosen latency — with how many callbacks had to.
     pub overflows: Option<u64>,
     pub dropouts: Option<u64>,
     pub stale: Option<u64>,
     pub gaps: Option<u64>,
+    pub surplus: Option<(u64, u64)>,
     /// The worst block of the last second, as a share of its deadline. The
     /// lifetime peak beside it says what ever happened; this says what has
     /// been happening lately, which is the tense a crack in the audio is
     /// asked about.
     pub worst: Option<f64>,
     /// The output ring at the end of the chain: frames queued when the
-    /// device last came around, the lowest that margin reached in the
-    /// current window, and the cushion they are read against — all in
+    /// device last came around, the lowest and highest that margin reached in
+    /// the current window, and the cushion they are read against — all in
     /// frames. `None` while no worker-path monitor has run to answer; a
     /// graphed chain has no such ring to report.
-    pub ring: Option<(u64, u64, u64)>,
+    pub ring: Option<(u64, u64, u64, u64)>,
     /// What the hosted plugin answered when last asked about its solver:
     /// Newton steps per tick, smoothed, and the worst tick lately — plain
     /// passes, normalized shares unwound on the way in. `None` for every
@@ -357,6 +360,16 @@ impl TimingMeter {
                 row.text(" | gaps ");
                 row.field("999999999", gaps.to_string());
             }
+            // The fixed cushion's mirror of the dropouts above, and the
+            // opposite accident: not audio that never arrived, but audio that
+            // arrived into a queue already at its chosen depth and was
+            // thrown away rather than played at a latency the dial does not
+            // admit to. Quiet on a road with no cushion to overstep, and on
+            // one keeping its word.
+            if let Some((surplus, trims)) = self.surplus.filter(|(surplus, _)| *surplus > 0) {
+                row.text(" | too late ");
+                row.field("999999999/99999", format!("{surplus}/{trims}"));
+            }
             rows.push(row);
         } else {
             let mut row = Slots::default();
@@ -434,7 +447,9 @@ impl TimingMeter {
         // the one number that says how close the chain came to feeding
         // silence. Both readings are a share of the standing cushion, so
         // the row means the same thing at every buffer size.
-        if let Some((fill, lowest, cushion)) = self.ring.filter(|(_, _, cushion)| *cushion > 0) {
+        if let Some((fill, lowest, highest, cushion)) =
+            self.ring.filter(|(_, _, _, cushion)| *cushion > 0)
+        {
             let share = |frames: u64| 100.0 * frames as f64 / cushion as f64;
             let mut row = Slots::default();
             row.text("Output ring: ");
@@ -445,6 +460,10 @@ impl TimingMeter {
             row.field("999999", lowest.to_string());
             row.text(" (");
             row.field("9999%", format!("{:.0}%", share(lowest)));
+            row.text(") · highest lately ");
+            row.field("999999", highest.to_string());
+            row.text(" (");
+            row.field("9999%", format!("{:.0}%", share(highest)));
             row.text(")");
             rows.push(row);
         }

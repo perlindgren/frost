@@ -1827,21 +1827,27 @@ impl Runtime {
         })
     }
     /// The output ring's margin between the chain and silence, as
-    /// `(frames, lowest lately, cushion)`: what stood readable in the ring
-    /// when the device last came around, the lowest that reading reached in
-    /// the transport's current window, and the standing cushion the
-    /// transport steers back toward — the denominator that makes the first
-    /// two mean the same thing at every buffer size. `None` where no such
-    /// ring is being watched: no transport open, or the graphed road, whose
-    /// chain answers the device directly and keeps no queue to run dry.
+    /// `(frames, lowest lately, highest lately, cushion)`: what stood
+    /// readable in the ring when the device last came around, the lowest and
+    /// highest that reading reached in the transport's current window, and
+    /// the standing cushion the transport steers back toward — the
+    /// denominator that makes the first three mean the same thing at every
+    /// buffer size. `None` where no such ring is being watched: no transport
+    /// open, or the graphed road, whose chain answers the device directly and
+    /// keeps no queue to run dry.
+    ///
     /// This is the number a crack in the audio is asked about first — a
     /// smoothed DSP load can read idle while one late block in a thousand
     /// drains this ring toward zero, and the dropouts counter only speaks
-    /// after the ring already did. The reading is the callback's own last
-    /// word, written in the same callback that bumps the transport's block
-    /// count: while the device is calling, it is current to one block, and
-    /// when the transport goes the `io` it is read from goes with it.
-    pub(crate) fn output_fill(&self) -> Option<(u64, u64, u64)> {
+    /// after the ring already did. The high is asked about second, and it is
+    /// the other complaint's witness: a fill standing at twice the cushion is
+    /// twice the latency the dial promises, which on the fixed cushion's road
+    /// is measured as it arrives and then trimmed away, so nothing but this
+    /// reading remembers it. The reading is the callback's own last word,
+    /// written in the same callback that bumps the transport's block count:
+    /// while the device is calling, it is current to one block, and when the
+    /// transport goes the `io` it is read from goes with it.
+    pub(crate) fn output_fill(&self) -> Option<(u64, u64, u64, u64)> {
         let io = self.io.as_ref()?;
         if self.graph.is_some() {
             return None;
@@ -1857,8 +1863,26 @@ impl Runtime {
         Some((
             io.counters.out_fill.load(Ordering::Acquire),
             io.counters.out_worst.load(Ordering::Acquire),
+            io.counters.out_high.load(Ordering::Acquire),
             cushion,
         ))
+    }
+    /// What the fixed cushion threw away rather than play late, as
+    /// `(frames, callbacks)`: audio the chain had already made which stood
+    /// above the chosen queue, and how many times a callback had to end that.
+    /// The mirror of the dropouts the master's tooltip wears — those count
+    /// audio the ring never had, these count audio it held past the latency
+    /// the dial promises — and the pair to read beside the xruns when the
+    /// ear says the sound is dragging while the dial still says 2.7 ms.
+    /// Zero on a road with no fixed cushion to overstep, and on one that is
+    /// healthy.
+    pub(crate) fn output_surplus(&self) -> (u64, u64) {
+        self.io.as_ref().map_or((0, 0), |io| {
+            (
+                io.counters.surplus.load(Ordering::Acquire),
+                io.counters.resyncs.load(Ordering::Acquire),
+            )
+        })
     }
     /// Stand in for a rack whose chain came up. `Runtime::new` starts with the
     /// action that would bring the chain up, and [`Runtime::busy`] reads that as
@@ -3355,6 +3379,18 @@ fn block_peak(meters: &mut [TruePeak; 2], left: &[f32], right: &[f32]) -> f32 {
     }
     meters[0].take().max(meters[1].take())
 }
+/// How many frames this lap may hand the chain. Three owners have a say:
+/// the device, which has delivered `arrived`; the graph, which was prepared
+/// for a block of `BLOCK`; and, on the fixed cushion's road, the clock the
+/// two of them share, whose whole promise is a queue of a chosen depth. A
+/// lap is the unit of work the scheduler can lose, and its cost lands on the
+/// callback's deadline, so the tightest of the three is the only bound all
+/// three can honour — a lap that could carry more audio than the cushion
+/// could absorb is a lap that can cost more lateness than the machine was
+/// told to be late by.
+fn lap_frames(arrived: usize, budget: Option<usize>) -> usize {
+    arrived.min(BLOCK).min(budget.unwrap_or(usize::MAX))
+}
 /// Start the device-independent DSP owner. The matching main-thread session
 /// must be serviced and stopped before joining this worker.
 pub fn spawn_dsp(
@@ -3389,13 +3425,39 @@ pub fn spawn_dsp(
         // a crest that lands across a block boundary is still found.
         let mut meter_in = [TruePeak::new(), TruePeak::new()];
         let mut meter_out = [TruePeak::new(), TruePeak::new()];
+        // The transport's own heartbeat, to tell a fill the callback is still
+        // renewing from one it published on its way out of the process.
+        let mut seen_blocks = io.counters.output.load(Ordering::Acquire);
         loop {
             // A stalled worker or a replaying provider leaves a backlog no
             // one should faithfully replay: discard the stale head so the
             // listener returns to the present in one lap, counted `stale`
             // rather than suffered as minutes of inflated latency.
             io.trim_stale();
-            let count = io.input.slots().min(BLOCK);
+            // The same honesty from the full side. On the fixed cushion's
+            // road the callback discards whatever stands above the chosen
+            // queue, because that audio is already later than the latency
+            // the operator counted out — so a lap begun on top of that
+            // surplus spends the chain on frames the next callback throws
+            // away. The callback ends the state within one block of its own,
+            // which is why this waits rather than drains, and why it only
+            // believes the reading while the transport's block count moves:
+            // a fill published by a transport that has stopped would be a
+            // reason to wait forever.
+            let blocks = io.counters.output.load(Ordering::Acquire);
+            let running = blocks != seen_blocks;
+            seen_blocks = blocks;
+            if io.overfed(running) {
+                std::thread::park_timeout(Duration::from_micros(250));
+                continue;
+            }
+            // And one lap's work is bounded by the queue that has to absorb
+            // it, not by the block size the plugins were sized for: a late
+            // lap then costs exactly the cushion, which is the sum the
+            // standing queue was counted out to spend on being late. The
+            // roads without a fixed cushion — the elastic monitor, whose
+            // backlog is its answer to two clocks — keep the wide lap.
+            let count = lap_frames(io.input.slots(), io.lap_budget());
             let mut energy = 0.0f64;
             for frame in 0..count {
                 let samples = io.input.pop().unwrap();
@@ -3598,13 +3660,43 @@ mod tests {
                 input,
                 output,
                 counters: Default::default(),
-                // A test queue this small earns no freshness policy at all.
+                // A test queue this small earns no freshness policy at
+                // all, and no fixed cushion: the wide lap is what these
+                // legs drove before the cushion road grew a bound.
                 stale_limit: usize::MAX,
                 stale_keep: 0,
+                cushion: None,
             },
             capture,
             consumer,
         )
+    }
+    /// The three owners of one lap's size, and the smallest of them winning.
+    /// The cushion road is the one this binds: its promise is a queue of a
+    /// depth the operator counted out in milliseconds, and a catch-up lap
+    /// sized for the plugin's arithmetic instead could carry more audio than
+    /// that queue can absorb — lateness the dial never admitted to, and a
+    /// crack the operator has no way to predict.
+    #[test]
+    fn a_lap_carries_no_more_than_the_tightest_of_its_three_owners() {
+        // A 64-frame device with two blocks standing as cushion.
+        assert_eq!(lap_frames(64, Some(128)), 64, "what arrived is due");
+        assert_eq!(
+            lap_frames(512, Some(128)),
+            128,
+            "a stall's backlog is bled a cushion at a time, not a block at a time"
+        );
+        assert_eq!(
+            lap_frames(4096, Some(2048)),
+            BLOCK,
+            "a cushion wider than the graph's block cannot widen the block"
+        );
+        assert_eq!(
+            lap_frames(4096, None),
+            BLOCK,
+            "the elastic road keeps its wide lap: a deep backlog is its answer to two clocks, not an accident of one"
+        );
+        assert_eq!(lap_frames(0, Some(128)), 0, "nothing has arrived");
     }
     #[test]
     fn an_expression_seats_its_cards_in_signal_order() {

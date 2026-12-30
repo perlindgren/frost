@@ -288,11 +288,12 @@ pub struct RackUi {
     solver_asked: Option<u64>,
     /// The ledger's two guest numbers, kept between the card loop that
     /// polls them and the header line that wears them: the hardest-solving
-    /// card's pair, and the output ring's fill beside its cushion, in
-    /// frames. `None` says nobody answered — no solver on any card, no
-    /// watched ring on this road — and the header line keeps quiet.
+    /// card's pair, and the output ring's fill between its lowest and its
+    /// highest lately, beside its cushion, in frames. `None` says nobody
+    /// answered — no solver on any card, no watched ring on this road —
+    /// and the header line keeps quiet.
     ledger_solver: Option<(f32, f32)>,
-    ledger_ring: Option<(u64, u64, u64)>,
+    ledger_ring: Option<(u64, u64, u64, u64)>,
     /// The open transport's xrun tally, as the same poll that fills the
     /// ledger's guest numbers last read it: the status sentence wears it,
     /// on the title bar or the hosted canvas line alike. `None` says no
@@ -5042,6 +5043,7 @@ impl RackUi {
         master.dropouts = Some(dropouts);
         master.stale = Some(stale);
         master.gaps = Some(gaps);
+        master.surplus = Some(rack.output_surplus());
         master.graphed = rack.graphed();
         // The graph's own worst of the last second, and the ring the
         // device last drained: the master reads the whole chain's clock,
@@ -5443,9 +5445,16 @@ impl RackUi {
         if let Some(extra) = ledger::solver_line(self.ledger_solver) {
             line.join(extra);
         }
-        if let Some(extra) = ledger::ring_line(self.ledger_ring.map(|(fill, lowest, cushion)| {
-            (fill as f64 / cushion as f64, lowest as f64 / cushion as f64)
-        })) {
+        if let Some(extra) =
+            ledger::ring_line(self.ledger_ring.map(|(fill, lowest, highest, cushion)| {
+                let cushion = cushion as f64;
+                (
+                    fill as f64 / cushion,
+                    lowest as f64 / cushion,
+                    highest as f64 / cushion,
+                )
+            }))
+        {
             line.join(extra);
         }
         let title_end =
@@ -5488,10 +5497,12 @@ impl RackUi {
                 if self.ledger_ring.is_some() {
                     lines.extend([
                         "ring: frames standing in the output queue as the device last",
-                        "came around, and the lowest that margin reached in the current",
-                        "window — both against the cushion the transport steers toward.",
-                        "A sagging low is a coming crack, heard here before the",
-                        "dropouts counter has a single one to report.",
+                        "came around, and the lowest and highest that margin reached in",
+                        "the current window — all against the cushion the transport",
+                        "steers toward. A sagging low is a coming crack, heard here",
+                        "before the dropouts counter has a single one to report; a high",
+                        "past 100% is the chain running ahead of the latency the dial",
+                        "promises, which is trimmed away and worn as `too late`.",
                     ]);
                 }
                 if self.ledger_solver.is_some() {
