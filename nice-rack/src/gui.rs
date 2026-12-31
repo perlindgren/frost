@@ -299,12 +299,14 @@ pub struct RackUi {
     /// past — the half of the latency a sagging chain used to add without
     /// the dial seeing it.
     ledger_backlog: Option<(u64, u64, u64)>,
-    /// The open transport's xrun tally, as the same poll that fills the
-    /// ledger's guest numbers last read it: the status sentence wears it,
-    /// on the title bar or the hosted canvas line alike. `None` says no
-    /// transport is open to run dry — a rack that hears nothing wears no
-    /// tally of zero it never earned.
-    xruns: Option<u64>,
+    /// The open transport's two observable faults, as the same poll that
+    /// fills the ledger's guest numbers last read them: `(spilled, dry)`
+    /// frames — input that overflowed the allowance, and output the
+    /// listener received as silence because a readout had run dry. The
+    /// status sentence wears them, on the title bar or the hosted canvas
+    /// line alike. `None` says no transport is open to spill or starve —
+    /// a rack that hears nothing wears no tally of zero it never earned.
+    faults: Option<(u64, u64)>,
     /// The rack's own canvas pass, frame by frame: the cost every frame
     /// carries before any plugin paints, worn in amber by the `IN` card
     /// at the chain's head and joining every bar downstream in green.
@@ -448,14 +450,24 @@ const LEVEL: Color = style::GREEN;
 /// The rack's status, in words: the preset it wears — or the word `live`
 /// while it wears its own unsaved work, or both sides' names while an A/B
 /// walk is on — a star while the undo stack holds work no save has kept,
-/// the last thing the rack said about itself, and the transport's xrun
-/// tally while a transport is open. The star is the undo stack's
+/// the last thing the rack said about itself, and, while a transport is
+/// open, the two artefacts a transport can actually leave behind: `spilled`
+/// frames of input that overflowed the freshness allowance, and `dry`
+/// frames of output the listener received as silence because a readout had
+/// run dry. The star is the undo stack's
 /// own fact rather than a feeling: the family's rule that a save is offered
 /// by work, not by mood. The last fact is the runtime's message, which every
 /// door in the rack already writes and each stage overwrites, so the standing
 /// words are the last true statement rather than news that goes stale.
 ///
-/// The tally stands last and eight columns wide — from zero to ninety-nine
+/// Not `xruns`, because that is not a fact this rack can witness: an xrun
+/// is the driver's own word for a drop it reports, and this process hears
+/// nothing when a driver runs dry on the far side of its callback. These two
+/// counters are the same misfortune at the only two points the rack can see
+/// — audio it threw away for being too old, and silence it handed out for
+/// the want of audio — and they are the pair the ear complains to.
+///
+/// Both counters stand last and eight columns wide — from zero to ninety-nine
 /// million the same width — because a counter that changes width would move
 /// every word before it on the hosted line, which is anchored to its right:
 /// a number that counts must not shove the sentence it belongs to.
@@ -469,7 +481,7 @@ fn status_line(
     preset: Option<&str>,
     dirty: bool,
     news: Option<&str>,
-    xruns: Option<u64>,
+    faults: Option<(u64, u64)>,
 ) -> String {
     let mut line = preset.unwrap_or("live").to_owned();
     if dirty {
@@ -478,14 +490,19 @@ fn status_line(
     if let Some(news) = news {
         line.push_str(&format!(" — {news}"));
     }
-    if let Some(xruns) = xruns {
-        line.push_str(&format!(" \u{b7} xruns {xruns:08}"));
+    if let Some((spilled, dry)) = faults {
+        line.push_str(&format!(" \u{b7} spilled {spilled:08} \u{b7} dry {dry:08}"));
     }
     line
 }
 /// The same sentence, addressed to the window itself.
-fn caption(preset: Option<&str>, dirty: bool, news: Option<&str>, xruns: Option<u64>) -> String {
-    format!("Nice Rack — {}", status_line(preset, dirty, news, xruns))
+fn caption(
+    preset: Option<&str>,
+    dirty: bool,
+    news: Option<&str>,
+    faults: Option<(u64, u64)>,
+) -> String {
+    format!("Nice Rack — {}", status_line(preset, dirty, news, faults))
 }
 fn hit(mouse: Option<[f32; 2]>, x: f32, y: f32, w: f32, h: f32) -> bool {
     mouse.is_some_and(|p| (p[0] - x).abs() <= w && (p[1] - y).abs() <= h)
@@ -2957,7 +2974,7 @@ pub(crate) fn canvas(
         ledger_solver: None,
         ledger_ring: None,
         ledger_backlog: None,
-        xruns: None,
+        faults: None,
         gain_drag: None,
         gain_edit: None,
         gain_click: GainClick::default(),
@@ -5041,11 +5058,16 @@ impl RackUi {
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default();
         master.summary = rack.timings.graph_summary();
-        let (overflows, dropouts, spilled, gaps, xruns) = rack.transport_faults();
-        // The tally rides to the status sentence with the frame's other
-        // transport facts; `graphed()` is the fact that a transport is
-        // open at all, either road — no transport, no tally.
-        self.xruns = rack.graphed().map(|_| xruns);
+        let (overflows, dropouts, spilled, gaps) = rack.transport_faults();
+        // The two artefacts ride to the status sentence with the frame's
+        // other transport facts; `graphed()` is the fact that a transport
+        // is open at all, either road — no transport, no tally. `dry`
+        // sums the two silences because each road can only make one of
+        // them: `dropouts` is the worker's ring running dry, `gaps` the
+        // graphed chain's input arriving short, and the other counter
+        // stands at a structurally true zero on each. What the listener
+        // received either way is silence, and this says how many frames.
+        self.faults = rack.graphed().map(|_| (spilled, dropouts + gaps));
         master.overflows = Some(overflows);
         master.dropouts = Some(dropouts);
         master.spill = Some(spilled);
@@ -5129,7 +5151,7 @@ impl RackUi {
                 worn.as_deref(),
                 self.history.can_undo(),
                 Self::said(rack),
-                self.xruns,
+                self.faults,
             ));
         }
         if ctx.close_requested() {
@@ -5509,7 +5531,7 @@ impl RackUi {
                     "Late@Hz: slots missed in the last half second, against the beat",
                     "the frames prove — a display past its reported rate is read at",
                     "the faster one. A healed stall goes dark; a slept frame is no",
-                    "miss. Includes scheduling delays, not xruns.",
+                    "miss. Includes scheduling delays, not audio faults.",
                 ];
                 if self.ledger_ring.is_some() {
                     lines.extend([
@@ -7525,7 +7547,7 @@ impl RackUi {
                 worn.as_deref(),
                 self.history.can_undo(),
                 Self::said(rack),
-                self.xruns,
+                self.faults,
             );
             let asked = 14.0;
             let measured = ctx.text_width(&self.font, &words, asked, 500.0);
@@ -8346,7 +8368,8 @@ mod tests {
         // or `live` while it wears its own unsaved work — whether anything
         // is unkept, which is a fact about the undo stack rather than a
         // mood, and what just happened, for as long as it is still news.
-        // A fourth rides along only while a transport runs: the xrun tally.
+        // A fourth rides along only while a transport runs: the two
+        // artefacts it can witness, spilled input and dry output.
         assert_eq!(caption(None, false, None, None), "Nice Rack — live");
         assert_eq!(caption(Some("warm"), false, None, None), "Nice Rack — warm");
         assert_eq!(
@@ -8376,33 +8399,38 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_wears_the_xrun_tally_in_a_fixed_field() {
+    fn the_status_line_wears_both_fault_tallies_in_fixed_fields() {
         // No transport means no tally: a rack that hears nothing wears no
-        // zero it never earned (the three-fact sentence above proves it).
+        // zeros it never earned (the three-fact sentence above proves it).
         assert_eq!(status_line(None, false, None, None), "live");
-        // With a transport open, the tally stands last and eight columns
-        // wide, so a counter counting never moves a word before it. Zero
-        // is shown, not hidden: a running transport at zero is the good
-        // news the player is watching for.
+        // With a transport open, the pair stands last and eight columns
+        // wide each, so counters counting never move a word before them.
+        // Zeros are shown, not hidden: a running transport at zero on both
+        // is the good news the player is watching for.
         assert_eq!(
-            status_line(None, false, None, Some(0)),
-            "live \u{b7} xruns 00000000"
+            status_line(None, false, None, Some((0, 0))),
+            "live \u{b7} spilled 00000000 \u{b7} dry 00000000"
         );
         assert_eq!(
-            status_line(Some("warm"), true, Some("Loaded preset warm"), Some(7)),
-            "warm * — Loaded preset warm \u{b7} xruns 00000007"
+            status_line(
+                Some("warm"),
+                true,
+                Some("Loaded preset warm"),
+                Some((7, 128))
+            ),
+            "warm * — Loaded preset warm \u{b7} spilled 00000007 \u{b7} dry 00000128"
         );
-        // The field is the same width from zero up to nine digits' worth,
-        // which is the whole claim of "fixed position": the sentence's
-        // left edge never twitches as the number counts.
-        let small = status_line(None, false, None, Some(1));
-        let large = status_line(None, false, None, Some(99_999_999));
+        // Both fields are the same width from zero up to nine digits'
+        // worth, which is the whole claim of "fixed position": the
+        // sentence's left edge never twitches as either number counts.
+        let small = status_line(None, false, None, Some((1, 1)));
+        let large = status_line(None, false, None, Some((99_999_999, 99_999_999)));
         assert_eq!(
             small.chars().count(),
             large.chars().count(),
-            "the tally field must not change the sentence's width as it counts"
+            "the tally fields must not change the sentence's width as they count"
         );
-        assert!(large.ends_with("xruns 99999999"));
+        assert!(large.ends_with("spilled 99999999 \u{b7} dry 99999999"));
     }
 
     #[test]

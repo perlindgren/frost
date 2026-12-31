@@ -1803,27 +1803,27 @@ impl Runtime {
         self.io.as_ref().map(|_| self.graph.is_some())
     }
     /// The transport faults since the devices were opened, as
-    /// `(overflows, dropouts, spill, gaps, xruns)`: input frames the capture
+    /// `(overflows, dropouts, spill, gaps)`: input frames the capture
     /// callbacks threw away because the worker had not drained the ring;
     /// output frames the device received as silence because the worker's
     /// ring ran dry; input frames that stood above the allowance the
     /// transport may honestly be late by and were discarded oldest-first
     /// as what overflowed it; on a graphed transport only, frames played as
-    /// silence because their input never arrived; and the whole of that
-    /// loss counted as events — the times a readout ran dry rather than
-    /// the frames of silence the times cost, which is the number the
-    /// player's status line wears. Zero while no devices
+    /// silence because their input never arrived. Zero while no devices
     /// run. The master meter's tooltip wears them all beside the graph's
     /// overrun count, because an overrun absorbed by the ring is jitter
-    /// and these are the parts that were actually lost.
-    pub(crate) fn transport_faults(&self) -> (u64, u64, u64, u64, u64) {
-        self.io.as_ref().map_or((0, 0, 0, 0, 0), |io| {
+    /// and these are the parts that were actually lost. The status
+    /// sentence wears the pair a listener can hear: `spilled` is the third
+    /// number, and `dry` is the second plus the fourth — the two silences
+    /// no road can both make, since the worker's ring cannot arrive short
+    /// and the graphed chain keeps no ring to run dry.
+    pub(crate) fn transport_faults(&self) -> (u64, u64, u64, u64) {
+        self.io.as_ref().map_or((0, 0, 0, 0), |io| {
             (
                 io.counters.overflows.load(Ordering::Acquire),
                 io.counters.dropouts.load(Ordering::Acquire),
                 io.counters.spill.load(Ordering::Acquire),
                 io.counters.gaps.load(Ordering::Acquire),
-                io.counters.xruns.load(Ordering::Acquire),
             )
         })
     }
@@ -1873,8 +1873,8 @@ impl Runtime {
     /// above the chosen queue, and how many times a callback had to end that.
     /// The mirror of the dropouts the master's tooltip wears — those count
     /// audio the ring never had, these count audio it held past the latency
-    /// the dial promises — and the pair to read beside the xruns when the
-    /// ear says the sound is dragging while the dial still says 2.7 ms.
+    /// the dial promises — and the pair to read beside the dry tally when
+    /// the ear says the sound is dragging while the dial still says 2.7 ms.
     /// Zero on a road with no fixed cushion to overstep, and on one that is
     /// healthy.
     pub(crate) fn output_surplus(&self) -> (u64, u64) {
