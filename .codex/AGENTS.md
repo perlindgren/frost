@@ -46,6 +46,31 @@ printed the message, and read the machine, before either is reported.
   `--no-verify`. The hooks document that way out themselves, and the runner's
   `gate` is unconditional; state plainly which one was used.
 
+## Refreshing the build on this Windows machine
+
+The operator's standing order: before compiling the rack, check whether a rack
+process is up (`Get-Process *nice*`) and kill it — the live exe locks
+`target\release\nice-rack.exe`, and the linker answers with `Access is denied`
+rather than naming the lock. Killing forfeits any unsaved edits in that rack;
+the operator has accepted that by asking for the rule. Then:
+
+- `RUSTFLAGS="-Ctarget-cpu=x86-64-v3" cargo build --release -p nice-rack-standalone`
+  for the desktop exe, and
+- the full `cargo xtask bundle -p ... --release` of README's "Bundled plugins"
+  to refresh `target\bundled`, which is where the standalone rack finds the
+  plugin CLAPs it hosts. Re-bundle whenever plugin-visible code changed;
+  `Nice Rack.clap` is the rack itself and changes with every `nice-rack` edit.
+
+The bundling driver must be started from outside the repository: this machine
+denies file writes to executables launched from inside it, following the
+denial down the process tree, so an in-repo `target\debug\xtask.exe` makes its
+own cargo build die with `LNK1104` on a `lnk{...}.tmp` in `%TEMP%`. Build the
+driver to a target dir outside the repo (`cargo build --release -p xtask
+--target-dir <outside>`) and run that copy from the repo root — it still
+discovers the workspace and still writes `target\bundled` in the repo. The
+same trick carries any other in-repo-built exe that needs to run: launch a
+copy whose image path is outside the repository.
+
 ## How to talk to the human
 
 - Write in English.
