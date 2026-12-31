@@ -13,7 +13,8 @@
 //! (tuner/NAM dual-mono their own output because theirs is mono; the rack
 //! graph is stereo, so its second port carries the right channel).
 use super::{
-    Body, Counters, DeviceStreams, Endpoints, GraphHandle, OpenEnd, Pull, Rings, Streams, rings,
+    Body, Counters, DeviceStreams, Endpoints, GraphHandle, OpenEnd, Pull, Rings, Streams, Wake,
+    rings,
 };
 use crate::Preferences;
 use crate::resample::StereoFrame;
@@ -302,6 +303,9 @@ pub(super) fn open<P: Preferences>(
                 input,
                 output,
                 counters: counter.clone(),
+                // JACK could grow the same bell for its worker; until it
+                // does, this road's sleep is its backstop, as it was.
+                wake: Wake::new(),
                 stale_limit,
                 stale_keep,
                 // JACK is born on one clock and could grow the cushion road;

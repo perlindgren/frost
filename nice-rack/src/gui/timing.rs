@@ -45,13 +45,14 @@ pub(super) struct TimingMeter {
     /// Transport faults, for the master meter only: a card measures work,
     /// the master can also say what the transport lost. Input frames
     /// discarded by a full ring, output frames delivered as silence,
-    /// input frames the worker skipped as too late to matter, on a graphed
+    /// input frames that stood above the allowance the transport may be
+    /// late by and spilled as the overflow, on a graphed
     /// transport frames whose input never arrived at all, and on the fixed
     /// cushion's road the output frames it threw away rather than play past
     /// the chosen latency — with how many callbacks had to.
     pub overflows: Option<u64>,
     pub dropouts: Option<u64>,
-    pub stale: Option<u64>,
+    pub spill: Option<u64>,
     pub gaps: Option<u64>,
     pub surplus: Option<(u64, u64)>,
     /// The worst block of the last second, as a share of its deadline. The
@@ -65,6 +66,18 @@ pub(super) struct TimingMeter {
     /// frames. `None` while no worker-path monitor has run to answer; a
     /// graphed chain has no such ring to report.
     pub ring: Option<(u64, u64, u64, u64)>,
+    /// The input ring at the head of the chain: frames standing unread when
+    /// the capture callback last came around, the highest that reading
+    /// reached in the current window, and the allowance it spills past —
+    /// the other half of the latency promise, since audio the chain has
+    /// not reached yet is late besides the standing cushion. `None` under
+    /// the same conditions as [`Self::ring`].
+    pub backlog: Option<(u64, u64, u64)>,
+    /// Times the worker's sleep ran its full backstop instead of waking
+    /// on the transport's bell — the wake path's witness, worn in the
+    /// backlog row's tooltip. Beside a running transport it should never
+    /// move; a silent one walks it up meaning only that nothing arrived.
+    pub backstops: Option<u64>,
     /// What the hosted plugin answered when last asked about its solver:
     /// Newton steps per tick, smoothed, and the worst tick lately — plain
     /// passes, normalized shares unwound on the way in. `None` for every
@@ -350,9 +363,9 @@ impl TimingMeter {
                 row.text(" | dropouts ");
                 row.field("999999999", dropouts.to_string());
             }
-            if let Some(stale) = self.stale {
-                row.text(" | stale ");
-                row.field("999999999", stale.to_string());
+            if let Some(spill) = self.spill {
+                row.text(" | spilled ");
+                row.field("999999999", spill.to_string());
             }
             // Gaps belong to the graphed transport alone; a worker-path
             // master keeps a quiet ledger row rather than a permanent zero.
@@ -465,6 +478,38 @@ impl TimingMeter {
             row.text(" (");
             row.field("9999%", format!("{:.0}%", share(highest)));
             row.text(")");
+            rows.push(row);
+        }
+        // The queue at the chain's head, read beside the one at its tail:
+        // the output ring says how late the machine agreed to be, and this
+        // says how much later it currently is, because audio the chain has
+        // not reached yet is latency the old dial did not show. Both ring
+        // rows together are the whole distance between the device's two
+        // callbacks, and neither number moves without the panel knowing.
+        if let Some((fill, highest, allowance)) =
+            self.backlog.filter(|(_, _, allowance)| *allowance > 0)
+        {
+            let share = |frames: u64| 100.0 * frames as f64 / allowance as f64;
+            let mut row = Slots::default();
+            row.text("Input backlog: ");
+            row.field("999999", fill.to_string());
+            row.text(" frames (");
+            row.field("9999%", format!("{:.0}%", share(fill)));
+            row.text(" of allowance) · highest lately ");
+            row.field("999999", highest.to_string());
+            row.text(" (");
+            row.field("9999%", format!("{:.0}%", share(highest)));
+            row.text(") · past it, the overflow spilled");
+            // The wake path's own witness, worn on the row of the thing
+            // it wakes for: beside a running transport this number must
+            // stand still, because every block ends in a ring of the
+            // bell; a sleep that ran its length is a bell that went
+            // unanswered. A stopped transport walks it up and says only
+            // that nothing came.
+            if let Some(backstops) = self.backstops {
+                row.text(" · sleeps that ran out ");
+                row.field("999999", backstops.to_string());
+            }
             rows.push(row);
         }
         if let Some((mean, worst)) = self.solver {

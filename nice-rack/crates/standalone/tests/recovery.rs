@@ -108,6 +108,7 @@ fn native_rack_edits_and_device_independent_shutdown() {
             input,
             output,
             counters: Default::default(),
+            wake: Default::default(),
             stale_limit: usize::MAX,
             stale_keep: 0,
             cushion: None,

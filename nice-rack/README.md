@@ -500,7 +500,8 @@ are unchanged. No third-party sources or versions were changed.
 ### UI-thread load prototype
 
 The main-view header shows `UI CPU …% · … fps · Late@<Hz> …`, and beside it
-`ring …% low …%` while a worker-path transport is running and `solver … avg ·
+`ring …% low …% high …%` and `in …% high …%` while a worker-path transport is
+running and `solver … avg ·
 … peak` while a hosted plugin answers the solver query:
 
 - **UI CPU** is cumulative user+kernel CPU time for the rack UI thread divided
@@ -524,13 +525,26 @@ The main-view header shows `UI CPU …% · … fps · Late@<Hz> …`, and beside
   identify an individual plugin or prove a CPU overload. It neither changes
   redraw scheduling nor introduces an FPS limiter.
 - **ring** is the output queue at the end of the DSP chain: frames standing in
-  it when the device last came around, and the lowest that margin reached in
+  it when the device last came around, and the lowest and highest that margin
+  reached in
   the transport's current window, both read as a share of the cushion the
   transport steers toward. A smoothed DSP load can sit idle while one late
   block in a thousand drains this ring toward silence; the low number sees the
-  drain before the dropout counters have one to report. The graphed road runs
+  drain before the dropout counters have one to report. The high is the other
+  complaint's witness: a fill standing past 100% is the chain running ahead of
+  the latency the dial promises, and on the fixed cushion's road it is trimmed
+  away and worn as `too late`. The graphed road runs
   the chain inside the device's callback and keeps no such queue, so there the
   field is absent rather than zero.
+- **in** is the input queue at the head of the chain: frames the capture
+  callback delivered but the chain has not reached, and the highest that
+  backlog lately, both read as a share of the allowance the transport spills
+  past — the cushion on the fixed road, counted in the same device blocks.
+  Audio standing here is late besides the output cushion, which is why the
+  latency promise is only honest when both rows are read: at ×2 of 64 each
+  stands at most 128 frames, and 2 × 2.67 ms is the worst the dial admits to.
+  A backlog that reaches 100% and passes it spills its overflow, and the
+  master meter's tooltip counts what went as `spilled`.
 - **solver** is what a hosted plugin's solver costs, asked by name from two
   hidden parameters (Nice Dist's Face model publishes them): Newton steps per
   tick, smoothed, and the worst tick lately. A card that carries no solver

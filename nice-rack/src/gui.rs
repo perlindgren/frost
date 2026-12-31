@@ -294,6 +294,11 @@ pub struct RackUi {
     /// and the header line keeps quiet.
     ledger_solver: Option<(f32, f32)>,
     ledger_ring: Option<(u64, u64, u64, u64)>,
+    /// The same poll's word on the queue at the chain's head: frames
+    /// standing unread, their window high, and the allowance they spill
+    /// past — the half of the latency a sagging chain used to add without
+    /// the dial seeing it.
+    ledger_backlog: Option<(u64, u64, u64)>,
     /// The open transport's xrun tally, as the same poll that fills the
     /// ledger's guest numbers last read it: the status sentence wears it,
     /// on the title bar or the hosted canvas line alike. `None` says no
@@ -2951,6 +2956,7 @@ pub(crate) fn canvas(
         solver_asked: None,
         ledger_solver: None,
         ledger_ring: None,
+        ledger_backlog: None,
         xruns: None,
         gain_drag: None,
         gain_edit: None,
@@ -5013,6 +5019,7 @@ impl RackUi {
             self.ledger_solver = hardest;
         }
         self.ledger_ring = rack.output_fill();
+        self.ledger_backlog = rack.input_backlog();
         // The `IN` card wears a DSP bar as its own, fed by the head card's
         // incoming: the block's own clock says how long it spent delivering
         // the input before the first plugin saw a sample. The head is the
@@ -5034,14 +5041,14 @@ impl RackUi {
             .entry(NodeId(MASTER_WIRE_KEY))
             .or_default();
         master.summary = rack.timings.graph_summary();
-        let (overflows, dropouts, stale, gaps, xruns) = rack.transport_faults();
+        let (overflows, dropouts, spilled, gaps, xruns) = rack.transport_faults();
         // The tally rides to the status sentence with the frame's other
         // transport facts; `graphed()` is the fact that a transport is
         // open at all, either road — no transport, no tally.
         self.xruns = rack.graphed().map(|_| xruns);
         master.overflows = Some(overflows);
         master.dropouts = Some(dropouts);
-        master.stale = Some(stale);
+        master.spill = Some(spilled);
         master.gaps = Some(gaps);
         master.surplus = Some(rack.output_surplus());
         master.graphed = rack.graphed();
@@ -5051,6 +5058,8 @@ impl RackUi {
         // before it is any card's.
         master.worst = rack.timings.graph_recent_worst();
         master.ring = rack.output_fill();
+        master.backlog = rack.input_backlog();
+        master.backstops = Some(rack.backstops());
         // The kept answer, not the local: the tooltip opens whenever the
         // pointer asks, and three quarters of frames are not the frame
         // that asked.
@@ -5457,6 +5466,14 @@ impl RackUi {
         {
             line.join(extra);
         }
+        if let Some(extra) =
+            ledger::backlog_line(self.ledger_backlog.map(|(fill, highest, allowance)| {
+                let allowance = allowance as f64;
+                (fill as f64 / allowance, highest as f64 / allowance)
+            }))
+        {
+            line.join(extra);
+        }
         let title_end =
             -w / 2.0 + 110.0 + ctx.text_width(&self.font, "NICE RACK", 28.0, 650.0) / 2.0;
         let tools_left = nice_common::presets::positions(&arrows)[0][0] - arrows.touch;
@@ -5503,6 +5520,16 @@ impl RackUi {
                         "before the dropouts counter has a single one to report; a high",
                         "past 100% is the chain running ahead of the latency the dial",
                         "promises, which is trimmed away and worn as `too late`.",
+                    ]);
+                }
+                if self.ledger_backlog.is_some() {
+                    lines.extend([
+                        "in: frames standing unread at the chain's head as the capture",
+                        "callback last came around, and the highest lately — against",
+                        "the allowance the transport spills past. This is the other half",
+                        "of the latency: audio waiting here is late besides the standing",
+                        "cushion, and a sag that reaches 100% spills its overflow, which",
+                        "the master's tooltip counts as `spilled`.",
                     ]);
                 }
                 if self.ledger_solver.is_some() {

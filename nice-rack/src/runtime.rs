@@ -1803,11 +1803,12 @@ impl Runtime {
         self.io.as_ref().map(|_| self.graph.is_some())
     }
     /// The transport faults since the devices were opened, as
-    /// `(overflows, dropouts, stale, gaps, xruns)`: input frames the capture
+    /// `(overflows, dropouts, spill, gaps, xruns)`: input frames the capture
     /// callbacks threw away because the worker had not drained the ring;
     /// output frames the device received as silence because the worker's
-    /// ring ran dry; input frames the worker discarded as too late to be
-    /// worth hearing; on a graphed transport only, frames played as
+    /// ring ran dry; input frames that stood above the allowance the
+    /// transport may honestly be late by and were discarded oldest-first
+    /// as what overflowed it; on a graphed transport only, frames played as
     /// silence because their input never arrived; and the whole of that
     /// loss counted as events — the times a readout ran dry rather than
     /// the frames of silence the times cost, which is the number the
@@ -1820,7 +1821,7 @@ impl Runtime {
             (
                 io.counters.overflows.load(Ordering::Acquire),
                 io.counters.dropouts.load(Ordering::Acquire),
-                io.counters.stale.load(Ordering::Acquire),
+                io.counters.spill.load(Ordering::Acquire),
                 io.counters.gaps.load(Ordering::Acquire),
                 io.counters.xruns.load(Ordering::Acquire),
             )
@@ -1883,6 +1884,49 @@ impl Runtime {
                 io.counters.resyncs.load(Ordering::Acquire),
             )
         })
+    }
+    /// Times the worker's sleep ran its full backstop rather than
+    /// waking on the transport's bell: the wake path's own witness.
+    /// Beside a running transport this should never move — every block
+    /// ends in a ring of the bell, so a sleep that ran out is a bell
+    /// that went unanswered, and this is where that would first show.
+    /// A stopped or silent transport walks it up at the backstop's
+    /// pace and is only saying that nothing arrived.
+    pub(crate) fn backstops(&self) -> u64 {
+        self.io
+            .as_ref()
+            .map_or(0, |io| io.counters.backstops.load(Ordering::Acquire))
+    }
+    /// The input ring's backlog between the device and the chain, as
+    /// `(frames, highest lately, allowance)`: what stood readable when the
+    /// capture callback last came around, the highest that reading reached
+    /// in the transport's current window, and the ceiling the transport
+    /// spills past. This is the other half of the latency the dial owes:
+    /// the output ring's fill says how late the machine agreed to be, and
+    /// audio standing here is late *besides* that — a chain sagging by a
+    /// block and a half inside its allowance is heard late, and the reading
+    /// is what keeps that honest rather than a number the panel does not
+    /// show. The capture callback publishes it, not the worker: a stalled
+    /// worker is a gauge that stopped moving, and the backlog is the thing
+    /// to see while that is true. `None` where no capture has published a
+    /// backlog to read against: no transport open, or the graphed road,
+    /// whose chain answers the device directly.
+    pub(crate) fn input_backlog(&self) -> Option<(u64, u64, u64)> {
+        let io = self.io.as_ref()?;
+        if self.graph.is_some() {
+            return None;
+        }
+        // A backlog without its allowance is a frame count that means a
+        // different depth at every buffer size, same rule as the ring row.
+        let allowance = io.counters.in_allowance.load(Ordering::Acquire);
+        if allowance == 0 {
+            return None;
+        }
+        Some((
+            io.counters.in_fill.load(Ordering::Acquire),
+            io.counters.in_high.load(Ordering::Acquire),
+            allowance,
+        ))
     }
     /// Stand in for a rack whose chain came up. `Runtime::new` starts with the
     /// action that would bring the chain up, and [`Runtime::busy`] reads that as
@@ -3382,12 +3426,13 @@ fn block_peak(meters: &mut [TruePeak; 2], left: &[f32], right: &[f32]) -> f32 {
 /// How many frames this lap may hand the chain. Three owners have a say:
 /// the device, which has delivered `arrived`; the graph, which was prepared
 /// for a block of `BLOCK`; and, on the fixed cushion's road, the clock the
-/// two of them share, whose whole promise is a queue of a chosen depth. A
+/// two of them share, which allots one device block to each decision. A
 /// lap is the unit of work the scheduler can lose, and its cost lands on the
 /// callback's deadline, so the tightest of the three is the only bound all
-/// three can honour — a lap that could carry more audio than the cushion
-/// could absorb is a lap that can cost more lateness than the machine was
-/// told to be late by.
+/// three can honour. What the standing queue absorbs, the bound makes
+/// frequent: one lost lap then costs one block of surplus or sag on each
+/// ring — the exact piece the next single callback already knows how to
+/// trim, or already spent.
 fn lap_frames(arrived: usize, budget: Option<usize>) -> usize {
     arrived.min(BLOCK).min(budget.unwrap_or(usize::MAX))
 }
@@ -3410,6 +3455,13 @@ pub fn spawn_dsp(
         // was given, and the ledger's ring row will show what that rank
         // costs.
         let _ = nice_common::audio_io::raise_thread_priority();
+        // Name this thread to the transport's bell before the first look
+        // at the rings — that order is the arm of the no-missed-signal
+        // argument the wake keeps (`Wake::register` in the transport's
+        // own file). A rebuilt chain reusing these rings replaces the
+        // retired generation's handle with this thread's here, once,
+        // before any check a racing bell could fool.
+        io.wake.register();
         // The transport carries a two-channel frame each way, which is as
         // wide as any route the settings can describe gets. Feeding the rack
         // fewer channels than that, and reading back only what it has to
@@ -3429,10 +3481,13 @@ pub fn spawn_dsp(
         // renewing from one it published on its way out of the process.
         let mut seen_blocks = io.counters.output.load(Ordering::Acquire);
         loop {
-            // A stalled worker or a replaying provider leaves a backlog no
-            // one should faithfully replay: discard the stale head so the
-            // listener returns to the present in one lap, counted `stale`
-            // rather than suffered as minutes of inflated latency.
+            // The input allowance, honoured from the consuming end: a
+            // stalled worker or a replaying provider leaves a backlog no
+            // one should faithfully replay, but only what stands past the
+            // allowance spills — audio inside it is slack the chain will
+            // still hear, the capture side publishes how deep the ring
+            // stands, and the listener returns inside the dial's own worst
+            // case in one lap. The discards are counted, not suffered.
             io.trim_stale();
             // The same honesty from the full side. On the fixed cushion's
             // road the callback discards whatever stands above the chosen
@@ -3448,7 +3503,11 @@ pub fn spawn_dsp(
             let running = blocks != seen_blocks;
             seen_blocks = blocks;
             if io.overfed(running) {
-                std::thread::park_timeout(Duration::from_micros(250));
+                // The drain callback's bell ends this wait on the first
+                // fill low enough to work against — the sleep is woken
+                // by the very callback that lowers the fill it waits
+                // for, not by the backstop that only re-asks.
+                io.wait_for_wake(Duration::from_micros(250));
                 continue;
             }
             // And one lap's work is bounded by the queue that has to absorb
@@ -3482,7 +3541,16 @@ pub fn spawn_dsp(
                 break;
             }
             if count == 0 {
-                std::thread::park_timeout(Duration::from_micros(250));
+                // Nothing has arrived. The capture callback rings the
+                // moment a block becomes readable — after the push,
+                // after the backlog reading, after the block counter —
+                // so this sleep ends at the frame that caused it. The
+                // half-250-µs mean of the old polling wait, six to
+                // twelve frames of uncounted latency at 48 kHz, is gone
+                // from the path: the backstop is for a chain stopping
+                // mid-sleep, and the `backstops` counter proves that is
+                // all it ever is beside a running transport.
+                io.wait_for_wake(Duration::from_micros(250));
                 continue;
             }
             if status.is_err() {
@@ -3660,6 +3728,7 @@ mod tests {
                 input,
                 output,
                 counters: Default::default(),
+                wake: Default::default(),
                 // A test queue this small earns no freshness policy at
                 // all, and no fixed cushion: the wide lap is what these
                 // legs drove before the cushion road grew a bound.

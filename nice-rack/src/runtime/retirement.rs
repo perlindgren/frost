@@ -114,6 +114,7 @@ mod tests {
                 input,
                 output,
                 counters: Default::default(),
+                wake: Default::default(),
                 stale_limit: usize::MAX,
                 stale_keep: 0,
                 cushion: None,

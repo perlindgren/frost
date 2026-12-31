@@ -159,6 +159,24 @@ pub(super) fn ring_line(ring: Option<(f64, f64, f64)>) -> Option<Slots> {
     Some(line)
 }
 
+/// The input side of the same promise, in the same share units: the
+/// backlog standing between the capture callback and the chain, as a
+/// share of the allowance the transport spills past. Audio inside the
+/// allowance is honest slack — late, and shown as late; a sag that crosses
+/// 100% spilled, and the spill counter says how much. A high above 100%
+/// is the chain losing laps. Unlike the ring row there is no low: an
+/// empty input ring is a chain fully caught up, which is the wish rather
+/// than the warning. `None` where no capture callback has published one.
+pub(super) fn backlog_line(backlog: Option<(f64, f64)>) -> Option<Slots> {
+    let (fill, highest) = backlog?;
+    let mut line = Slots::default();
+    line.text(" · in ");
+    line.field("9999% ", format!("{:.0}% ", fill * 100.0));
+    line.text("high ");
+    line.field("9999%", format!("{:.0}%", highest * 100.0));
+    Some(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +285,26 @@ mod tests {
         let (full_starts, full_width) = full.layout(&measure);
         assert_eq!(dry_starts, full_starts, "a sagging fill moves no word");
         assert_eq!(dry_width, full_width, "nor does a fill past 100%");
+    }
+
+    #[test]
+    fn the_backlog_line_keeps_its_columns_whatever_the_ring_holds() {
+        let measure = |words: &str| words.chars().count() as f32;
+        let caught = backlog_line(Some((0.0, 0.5))).unwrap();
+        let spilling = backlog_line(Some((1.5, 2.0))).unwrap();
+        assert!(
+            backlog_line(None).is_none(),
+            "a road with no capture callback to ask says nothing"
+        );
+        let (caught_starts, caught_width) = caught.layout(&measure);
+        let (spilling_starts, spilling_width) = spilling.layout(&measure);
+        assert_eq!(
+            caught_starts, spilling_starts,
+            "a sagging chain moves no word"
+        );
+        assert_eq!(
+            caught_width, spilling_width,
+            "nor does a backlog past its allowance"
+        );
     }
 }
