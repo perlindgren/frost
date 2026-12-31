@@ -458,26 +458,17 @@ impl TimingMeter {
         // chain and the device are separated by this queue, and how much
         // of the cushion stood in it when the device last came around is
         // the one number that says how close the chain came to feeding
-        // silence. Both readings are a share of the standing cushion, so
-        // the row means the same thing at every buffer size.
+        // silence. Plain text, not the header's reserved columns: the
+        // columns exist so a live row cannot jitter, and a tooltip has no
+        // continuity to jitter against — it would only pay in gaps.
         if let Some((fill, lowest, highest, cushion)) =
             self.ring.filter(|(_, _, _, cushion)| *cushion > 0)
         {
-            let share = |frames: u64| 100.0 * frames as f64 / cushion as f64;
             let mut row = Slots::default();
-            row.text("Output ring: ");
-            row.field("999999", fill.to_string());
-            row.text(" frames (");
-            row.field("9999%", format!("{:.0}%", share(fill)));
-            row.text(" of cushion) · lowest lately ");
-            row.field("999999", lowest.to_string());
-            row.text(" (");
-            row.field("9999%", format!("{:.0}%", share(lowest)));
-            row.text(") · highest lately ");
-            row.field("999999", highest.to_string());
-            row.text(" (");
-            row.field("9999%", format!("{:.0}%", share(highest)));
-            row.text(")");
+            row.text(format!(
+                "Output ring: {fill} / {cushion} frames ({:.0}%) · lowest lately {lowest} · highest lately {highest}",
+                100.0 * fill as f64 / cushion as f64
+            ));
             rows.push(row);
         }
         // The queue at the chain's head, read beside the one at its tail:
@@ -486,30 +477,18 @@ impl TimingMeter {
         // not reached yet is latency the old dial did not show. Both ring
         // rows together are the whole distance between the device's two
         // callbacks, and neither number moves without the panel knowing.
+        // `sleeps that ran out` is the wake path's witness: beside a
+        // running transport it must stand still, because every block ends
+        // in a ring of the bell.
         if let Some((fill, highest, allowance)) =
             self.backlog.filter(|(_, _, allowance)| *allowance > 0)
         {
-            let share = |frames: u64| 100.0 * frames as f64 / allowance as f64;
             let mut row = Slots::default();
-            row.text("Input backlog: ");
-            row.field("999999", fill.to_string());
-            row.text(" frames (");
-            row.field("9999%", format!("{:.0}%", share(fill)));
-            row.text(" of allowance) · highest lately ");
-            row.field("999999", highest.to_string());
-            row.text(" (");
-            row.field("9999%", format!("{:.0}%", share(highest)));
-            row.text(") · past it, the overflow spilled");
-            // The wake path's own witness, worn on the row of the thing
-            // it wakes for: beside a running transport this number must
-            // stand still, because every block ends in a ring of the
-            // bell; a sleep that ran its length is a bell that went
-            // unanswered. A stopped transport walks it up and says only
-            // that nothing came.
-            if let Some(backstops) = self.backstops {
-                row.text(" · sleeps that ran out ");
-                row.field("999999", backstops.to_string());
-            }
+            row.text(format!(
+                "Input backlog: {fill} / {allowance} frames ({:.0}%) · highest lately {highest} · sleeps that ran out {}",
+                100.0 * fill as f64 / allowance as f64,
+                self.backstops.unwrap_or(0)
+            ));
             rows.push(row);
         }
         if let Some((mean, worst)) = self.solver {

@@ -5516,20 +5516,25 @@ impl RackUi {
                         "ring: frames standing in the output queue as the device last",
                         "came around, and the lowest and highest that margin reached in",
                         "the current window — all against the cushion the transport",
-                        "steers toward. A sagging low is a coming crack, heard here",
-                        "before the dropouts counter has a single one to report; a high",
-                        "past 100% is the chain running ahead of the latency the dial",
-                        "promises, which is trimmed away and worn as `too late`.",
+                        "steers toward. The reading is the queue's bottom — the device",
+                        "has just spent its block, so ×2 of a cushion rests at 50% and",
+                        "that is health, not sag. A sagging low is a coming crack, heard",
+                        "here before the dropouts counter has a single one to report; a",
+                        "high past 100% is the chain running ahead of the latency the",
+                        "dial promises, which is trimmed away and worn as `too late`.",
                     ]);
                 }
                 if self.ledger_backlog.is_some() {
                     lines.extend([
                         "in: frames standing unread at the chain's head as the capture",
                         "callback last came around, and the highest lately — against",
-                        "the allowance the transport spills past. This is the other half",
-                        "of the latency: audio waiting here is late besides the standing",
-                        "cushion, and a sag that reaches 100% spills its overflow, which",
-                        "the master's tooltip counts as `spilled`.",
+                        "the allowance the transport spills past. In step one block (the",
+                        "one arriving) stands unread, so ×2 rests at 50% here too; the",
+                        "allowance above it is slack the lagging chain will still hear.",
+                        "This is the other half of the latency: audio waiting here is",
+                        "late besides the standing cushion, and a backlog that reaches",
+                        "100% spills its overflow, which the master's tooltip counts",
+                        "as `spilled`.",
                     ]);
                 }
                 if self.ledger_solver.is_some() {
