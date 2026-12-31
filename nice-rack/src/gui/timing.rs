@@ -285,9 +285,6 @@ impl TimingMeter {
             return;
         };
         let (w, h) = ctx.size();
-        let half = (w / 2.0 - 16.0).min(250.0);
-        let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
-        let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
         // Every row of this ledger is a `Slots` line: the numbers move and
         // the columns stand still, each field reserved for the longest
         // words it can ever wear. A box of centered sentences re-centers
@@ -464,10 +461,19 @@ impl TimingMeter {
         if let Some((fill, lowest, highest, cushion)) =
             self.ring.filter(|(_, _, _, cushion)| *cushion > 0)
         {
+            // Two breaths, not one run-on: the sentence wraps where its
+            // first clause ends so it survives even the smallest window
+            // the rack will sit in, and the plate grows to whichever of
+            // its rows is widest regardless.
             let mut row = Slots::default();
             row.text(format!(
-                "Output ring: {fill} / {cushion} frames ({:.0}%) · lowest lately {lowest} · highest lately {highest}",
+                "Output ring: {fill} / {cushion} frames ({:.0}%)",
                 100.0 * fill as f64 / cushion as f64
+            ));
+            rows.push(row);
+            let mut row = Slots::default();
+            row.text(format!(
+                "\u{b7} lowest lately {lowest} \u{b7} highest lately {highest}"
             ));
             rows.push(row);
         }
@@ -485,8 +491,13 @@ impl TimingMeter {
         {
             let mut row = Slots::default();
             row.text(format!(
-                "Input backlog: {fill} / {allowance} frames ({:.0}%) · highest lately {highest} · sleeps that ran out {}",
-                100.0 * fill as f64 / allowance as f64,
+                "Input backlog: {fill} / {allowance} frames ({:.0}%)",
+                100.0 * fill as f64 / allowance as f64
+            ));
+            rows.push(row);
+            let mut row = Slots::default();
+            row.text(format!(
+                "\u{b7} highest lately {highest} \u{b7} sleeps that ran out {}",
                 self.backstops.unwrap_or(0)
             ));
             rows.push(row);
@@ -503,6 +514,22 @@ impl TimingMeter {
         if let Some(ledger) = self.gui_line {
             rows.push(super::ledger::ui_line(&ledger));
         }
+        // The box is grown to whatever its widest row actually needs,
+        // clamped only by the window's own edge: a plate with a fixed
+        // width and text that ignores it is a plate that lies about where
+        // the words end. Rows are drawn left-aligned from `tx − half`, so
+        // half the needed width plus a margin is the plate's half-extent;
+        // the floor keeps the short ledgers the quiet box they always had.
+        let widest = rows
+            .iter()
+            .map(|row| row.width(ctx, font, 13.0, 600.0))
+            .fold(0.0_f32, f32::max);
+        let half = (w / 2.0 - 16.0)
+            .min(250.0)
+            .max(widest / 2.0 + 12.0)
+            .min(w / 2.0 - 8.0);
+        let tx = (mx + half + 15.0).clamp(-w / 2.0 + half + 8.0, w / 2.0 - half - 8.0);
+        let ty = (my + 65.0).clamp(-h / 2.0 + 60.0, h / 2.0 - 60.0);
         let height = 52.0 + 24.0 * rows.len().saturating_sub(3) as f32;
         ctx.rectangle(tx, ty, half, height, nice_common::style::FLOAT, 0.9);
         let left = tx - half + 10.0;
