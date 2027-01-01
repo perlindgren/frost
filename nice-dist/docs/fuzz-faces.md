@@ -218,7 +218,9 @@ gains are; they fall out of the solve, which is the model's first witness.
   impedance instead of the source's, pulling the input corner down and
   filling part of the famous hole. With the pad the jack is loaded by
   roughly 8.5 kΩ instead of a few hundred ohms. Every other circuit on the
-  panel reads the selector and ignores it, bit for bit.
+  panel reads the selector and runs its share at the jack — the buffered
+  seven have no pad position, because a buffered jack gives an L-pad
+  nothing to load.
 
 ### What is not
 
@@ -255,8 +257,14 @@ any particular pedal and no claim to sound identical to one.
   must be.
 - `the_pad_buys_the_loud_note_headroom` — the note that squares the bare
   box away stays linear through the pad, by the odd-order tell.
-- `the_pad_touches_only_the_boxes_built_for_a_bare_pickup` — every other
-  circuit answers the selector bit for bit with what it answered the jack.
+- `the_input_selector_reaches_every_box_at_its_own_input` — the two
+  bare-pickup boxes answer the pad with their own divider's arithmetic;
+  every buffered jack, met with the pad's saved number, crosswalks to the
+  bare ninth and answers with exactly its ninetieth of the energy.
+- `the_clean_cuts_answer_the_bare_box_with_the_scaled_track` — on the
+  buffered seven, a cut answers a hot track with bit for bit what the
+  un-cut box answers a track scaled by the same share: the scale is the
+  whole attenuator there, and it is one multiplication nowhere hidden.
 - `the_build_choice_reaches_only_the_face` — the one model with two tables
   answers them differently; every other model is one circuit with one table
   and answers the pick bit for bit with what it answered the default with.
@@ -394,7 +402,8 @@ exponential curves by the note itself.
   pad is a twenty-seventh; into this follower's published megohm it is the
   divider and little else, a ninth — which is what its witness measures, on
   its own reference rows. Every other circuit on the panel reads the
-  selector and ignores it, bit for bit.
+  selector and runs its share at the jack; the buffered seven carry no pad
+  position, because a buffered jack gives an L-pad nothing to load.
 
 ### What is not
 

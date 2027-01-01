@@ -13,7 +13,7 @@ we link to drawings/manuals rather than package their images or scans.
 
 | Our displayed name | Inspiration/reference | Saved model index |
 |---|---|---|
-| Nice Dist / BS808 | Ibanez TS808 | 0 |
+| Nice Dist / BS808 | Ibanez TS808; the INPUT selector on this and the other buffered boxes is a clean input attenuator (a declared share of the jack at zero ohms, witnessed exact), not a pad: a buffered input gives an L-pad nothing to load | 0 |
 | Nice Dist / BS9 | Ibanez TS9 | 1 |
 | Nice Dist / SH-1 | BOSS SD-1 | 2 |
 | Nice Dist / OH-1 | BOSS OD-1 | 3 |
@@ -21,7 +21,9 @@ we link to drawings/manuals rather than package their images or scans.
 | Nice Dist / Clone | Klon Centaur circuit literature; Behringer Centaur control descriptions | 5 in Nice Dist |
 | Nice Dist / Small Bluff | Classic American silicon four-transistor fuzz, as described by published third-party circuit analyses: the Electrosmash analysis (live mirror at mas-effects), the Guitar Player 1993 analysis reprinted at Gerald's Guitars, and Big Muff Page's version list with its Electrosmash summaries; our parts and realization, no schematic or art copied | 7 |
 | Nice Dist / Shit Face | Classic two-germanium-transistor fuzz, as described by published third-party circuit analyses: Mitchell A. Buchanan's circuit-technology article (Internet Archive), the Electrosmash analysis (Internet Archive), and the General Guitar Gadgets FF5 germanium parts list; our words describe our own model, no schematic or art copied; the INPUT pad selector is a declared anachronism of the modern reissues' kind (a declared 8k2/1k L-pad behind the input capacitor), not a part of the original circuit | 6 |
-| Nice Dist / Fizz Tune | Early-1960s Gibson/Maestro Fuzz-Tone FZ1-A, as described by published third-party documents: the inventors' patent US 3,213,181, Coda Effects' bench repair write-up of a 1966 FZ1-A, a traced repair log of a 1962 FZ-1 (Rothstein Guitars), and David Morrin's schematic compilation, whose traced 470k reading this model follows against the patent's printed value; our words describe our own model, no schematic or art copied; the declared germanium device table, cell sag and 1 nF built-in-cable capacitance are declared values, stated as such in our notes; the INPUT pad selector is the same declared anachronism as on Shit Face | 8 |
+| Nice Dist / Fizz Tune | Early-1960s Gibson/Maestro Fuzz-Tone FZ1-A, as described by published third-party documents: the inventors' patent US 3,213,181, Coda Effects' bench repair write-up of a 1966 FZ1-A, a traced repair log of a 1962 FZ-1 (Rothstein Guitars), and David Morrin's schematic compilation, whose traced 470k reading this model follows against the patent's printed value; our words describe our own model, no schematic or art copied; the declared germanium device table, cell sag and 1 nF built-in-cable capacitance are declared values, stated as such in our notes; the INPUT pad selector is the same declared anachronism as on Shit Face; unlike the buffered boxes,
+these two can load that pad, and each one's real load is what its witnesses
+measure | 8 |
 | Nice Echo / Tape | Roland RE-201 Space Echo descriptions and service literature | echo_type 0 (default) |
 | Nice Echo / Drum | Binson Echorec magnetic-drum/four-head architecture; timings and coloration are independent approximations | echo_type 1 |
 | Nice Pi Face | Mu-Tron Bi-Phase manual and service-document notes | unchanged |

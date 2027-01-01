@@ -279,12 +279,15 @@ impl Knob {
     }
 }
 
-/// The sentence the INPUT field speaks on the boxes that wire the pad:
-/// the declared divider, and what it does to this particular box — which
-/// is not the same sentence twice, because one box loads the pad almost
-/// not at all and the other loads it for half its dimming. Both are
-/// witnessed numbers, not figures of speech: about a ninth into the
-/// Fuzz-Tone's megohm, near twenty-seven into the Face's low input.
+/// The sentence the INPUT field speaks on every box: the physical
+/// divider and what it does to this particular circuit — which is not
+/// the same sentence twice, because one fuzz loads the pad almost not
+/// at all and the other loads it for half its dimming — and the clean
+/// shares, which in front of a buffered jack are the whole attenuator
+/// there can honestly be. All of it witnessed numbers, not figures of
+/// speech: about a ninth into the Fuzz-Tone's megohm, near
+/// twenty-seven into the Face's low input, the exact fraction at every
+/// buffered one.
 fn pad_hint(model: Variant, pad: Pad) -> &'static str {
     match (model, pad) {
         (Variant::Face, Pad::Guitar) => "the pickup arrives at the input capacitor direct",
@@ -307,9 +310,20 @@ fn pad_hint(model: Variant, pad: Pad) -> &'static str {
         (Variant::Fz1, Pad::Cut29) => {
             "a clean twenty-seventh at zero ohms: deeper than this box's pad, none of its resistance"
         }
-        // Unreachable while the field follows `Variant::wires_pad`, but
-        // true of the circuit that would ask.
-        _ => "this circuit wires the jack to its input and has no pad to switch",
+        // The buffered seven: a buffered jack gives a resistor nothing
+        // to load, so the shares arrive as pure dimming — exact, and
+        // witnessed exact, at every frequency.
+        (_, Pad::Guitar) => "your track arrives at the jack at recorded level, as it always did",
+        (_, Pad::Cut19) => {
+            "one ninth at zero ohms: a full-scale transient lands like a humbucker's hardest attack"
+        }
+        (_, Pad::Cut23) => {
+            "one fourteen at zero ohms: a full-scale transient lands like a single coil's attacks"
+        }
+        // Unreachable while the field follows `Pad::positions`, but true
+        // of the buffered jack that would be asked to load a pad.
+        (_, Pad::Pad) => "a buffered jack gives the pad's resistors nothing to load",
+        (_, Pad::Cut29) => "this box's dropdown stops at the fourteen a buffered jack deserves",
     }
 }
 
@@ -1201,6 +1215,12 @@ impl Process for DistUi {
             .iter()
             .map(|o| (o.label(), OVER_FIELD_SIZE * fit))
             .collect();
+        // The field stands on every box now, and its words come from the
+        // family's widest table either way — the dropdowns list the met
+        // box's rows just below, but the plate keeps one width across the
+        // nine so the header's geometry does not jog when the model
+        // changes. `−29 dB` is the family's widest position and stands
+        // for both vocabularies.
         let pad_words: Vec<(&str, f32)> = Pad::ALL
             .iter()
             .map(|p| (p.label(), PAD_FIELD_SIZE * fit))
@@ -1276,7 +1296,6 @@ impl Process for DistUi {
             .copied()
             .filter(|kind| kind.active(model, build))
             .collect();
-        let pad_shown = model.wires_pad();
         let build_shown = model.shows_build();
         let x = |i: usize| (i as f32 - (row.len() as f32 - 1.0) / 2.0) * KNOB_PITCH * fit;
         // The corner chrome by the toolbar law, ridden to this panel's
@@ -1359,8 +1378,7 @@ impl Process for DistUi {
         {
             hover = Some(Hover::Oversampling);
         }
-        if pad_shown
-            && !menu_was_open
+        if !menu_was_open
             && mouse.is_some_and(|at| {
                 (at[0] - pad_at[0]).abs() <= pad_half[0] && (at[1] - pad_at[1]).abs() <= pad_half[1]
             })
@@ -1657,12 +1675,16 @@ impl Process for DistUi {
             self.oversampling(&params).label().into(),
             OVER_FIELD_SIZE * fit,
         );
-        // The INPUT field stands only on the two boxes with a pad in the
-        // netlist (`pad_shown`, by the row). The chosen position is not
-        // reset when it goes off — the parameter, the settings and the
-        // preset picture all carry it through — so walking to a germanium
-        // box brings back exactly the selector the operator left there.
-        if pad_shown {
+        // The INPUT field stands on every box: the two germanium ones
+        // wire the pad itself, and the buffered seven take the same
+        // selector's clean share at their jacks. The chosen position is
+        // not reset when the model changes — the parameter, the settings
+        // and the preset picture all carry it through — and a number
+        // the met box does not offer runs as its nearest delivered
+        // neighbour (`Pad::for_variant`), so walking a saved PAD from a
+        // fuzz to a screamer dims it by the ninth the fuzz tooltips
+        // already promise.
+        {
             self.text(
                 ctx,
                 pad_at[0],
@@ -1678,7 +1700,7 @@ impl Process for DistUi {
                 pad_half,
                 fit,
                 0.48,
-                self.pad(&params).label().into(),
+                self.pad(&params).for_variant(model).label().into(),
                 PAD_FIELD_SIZE * fit,
             );
         }
@@ -1812,7 +1834,7 @@ impl Process for DistUi {
             );
         }
         if hover == Some(Hover::Pad) && !self.pad_open {
-            let pad = self.pad(&params);
+            let pad = self.pad(&params).for_variant(model);
             nice_common::tooltip::draw(
                 ctx,
                 &self.font,
@@ -1895,21 +1917,23 @@ impl Process for DistUi {
                 self.over_open = false;
             }
         }
-        // The input selector, third of the header's fields on the boxes
-        // that wire the pad, opened the same way as its neighbours: two
-        // positions, one door. The two menus it closes with its pick are
-        // the same doors the oversampling selector and the model selector
-        // answer to. One loose end is worth naming: the chords answer
-        // while a menu is open, so an undo walked through a model step
-        // can take the field from under an open menu — and a menu hanging
-        // off a field that is no longer drawn is neither chosen nor
-        // choosable, so it closes with the field. Nobody picked anything,
-        // and nothing was recorded.
-        if self.pad_open && !pad_shown {
+        // The input selector, third of the header's fields on every box,
+        // opened the same way as its neighbours: the met model's own
+        // positions — four on the two germanium boxes, three clean shares
+        // on the buffered seven — one door. The two menus it closes with
+        // its pick are the same doors the oversampling selector and the
+        // model selector answer to. One loose end is worth naming: the
+        // chords answer while a menu is open, so an undo walked through a
+        // model step can change the vocabulary under an open menu — and a
+        // menu offering rows the field no longer speaks is neither chosen
+        // nor choosable, so it closes with the vocabulary. Nobody picked
+        // anything, and nothing was recorded.
+        let positions = Pad::positions(model);
+        if self.pad_open && !positions.iter().any(|p| *p == self.pad(&params)) {
             self.pad_open = false;
         }
         if self.pad_open {
-            let items: Vec<_> = Pad::ALL
+            let items: Vec<_> = positions
                 .iter()
                 .map(|p| (p.label().to_owned(), p.index().to_string()))
                 .collect();
@@ -1923,12 +1947,12 @@ impl Process for DistUi {
                 pressed,
                 &items,
                 // The row the dropdown highlights is the position in
-                // `ALL` the dropdown lists, not the number the parameter
-                // saves: the pad keeps its historical 1 while the row it
-                // wears is its place in the table.
-                Pad::ALL
+                // this box's table, not the number the parameter saves:
+                // the pad keeps its historical 1 while the row it wears
+                // is its place in the table.
+                positions
                     .iter()
-                    .position(|p| *p == self.pad(&params))
+                    .position(|p| *p == self.pad(&params).for_variant(model))
                     .unwrap_or(0),
                 "",
                 "Input",
@@ -1937,7 +1961,7 @@ impl Process for DistUi {
                 &mut self.pad_dragging,
             );
             if let Some(index) = response.picked {
-                self.set_pad(&params, Pad::ALL[index]);
+                self.set_pad(&params, positions[index]);
                 self.pad_open = false;
             } else if (pressed && !response.consumed) || ctx.key_down(frost::KeyCode::Escape) {
                 self.pad_open = false;
@@ -2279,19 +2303,38 @@ mod tests {
     }
 
     #[test]
-    fn the_input_field_stands_only_on_the_boxes_that_wire_the_pad() {
-        // The panel shows INPUT exactly where `Circuit::new` routes the
-        // pad: the two germanium boxes and nobody else. The routing and
-        // the field are one fact in two places, and this is where they
-        // are held to each other.
+    fn the_input_field_stands_on_every_box_with_that_boxs_own_words() {
+        // The panel shows INPUT everywhere now: the two germanium boxes
+        // because `Circuit::new` wires the pad into them, and the
+        // buffered seven because the same selector's clean shares are
+        // the entire honest attenuator a buffered jack can carry. What
+        // differs is the vocabulary, and the dropdown's rows are
+        // `Pad::positions`: four on the pad boxes, three clean shares
+        // beside the jack's own level. The saved number rides the
+        // families' crosswalk, never renumbered.
         for variant in Variant::ALL {
-            assert_eq!(
-                variant.wires_pad(),
-                matches!(variant, Variant::Face | Variant::Fz1),
-                "{:?} shows or hides the INPUT field wrongly",
-                variant
-            );
+            let positions = Pad::positions(variant);
+            if variant.wires_pad() {
+                assert_eq!(
+                    positions,
+                    Pad::ALL,
+                    "{variant:?} lost a row of the pad's own table"
+                );
+            } else {
+                assert_eq!(
+                    positions,
+                    Pad::SCALAR,
+                    "{variant:?} shows the pad's resistors to a buffered jack",
+                );
+            }
+            // And every row of the met box's table runs the circuit —
+            // no position hides behind a `wires_pad` gate any more.
+            assert!(!positions.is_empty());
         }
+        // Crosswalked numbers keep the dropdown honest: a saved PAD seen
+        // by a screamer highlights the ninth, not the row it cannot
+        // offer.
+        assert_eq!(Pad::Pad.for_variant(Variant::Bs808), Pad::Cut19);
     }
 
     #[test]
@@ -2361,11 +2404,9 @@ mod tests {
                     "{kind:?} on {variant:?} says nothing"
                 );
             }
-            if variant.wires_pad() {
-                for pad in Pad::ALL {
-                    let hint = pad_hint(variant, pad);
-                    assert!(!hint.is_empty(), "{variant:?}'s {pad:?} says nothing");
-                }
+            for pad in Pad::positions(variant) {
+                let hint = pad_hint(variant, *pad);
+                assert!(!hint.is_empty(), "{variant:?}'s {pad:?} says nothing");
             }
             if variant.shows_build() {
                 for build in Build::ALL {

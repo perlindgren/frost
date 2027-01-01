@@ -250,6 +250,9 @@ pub(super) struct Fz1 {
 
 impl Fz1 {
     pub(super) fn new(rate: f64, controls: [f64; 3], pad: Pad) -> Self {
+        // A scalar-only share (`Cut23`) met by this box arrives already
+        // crosswalked by `Pad::for_variant`; the arm is the belt,
+        // matching `Pad::cut_share`'s own.
         let (pad_share, pad_z) = match pad {
             Pad::Guitar => (1.0, 0.0),
             Pad::Pad => (
@@ -258,6 +261,7 @@ impl Fz1 {
             ),
             Pad::Cut19 => (CUT_19, 0.0),
             Pad::Cut29 => (CUT_29, 0.0),
+            Pad::Cut23 => (pad.cut_share(), 0.0),
         };
         let mut this = Self {
             rate,

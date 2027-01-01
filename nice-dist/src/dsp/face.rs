@@ -255,9 +255,11 @@ impl Face {
 
     /// The box as one build wired at one sensitivity. `Pad::Guitar` is
     /// the bare jack; `Pad::Pad` hangs the declared L-pad in front of C1;
-    /// the two cuts are the pad's shares driven through no resistance at
+    /// the cuts are the pad's shares driven through no resistance at
     /// all, which the folded source pair below spells as a scaled input
-    /// and nothing else.
+    /// and nothing else. A scalar-only share (`Cut23`) met by this box
+    /// arrives already crosswalked by `Pad::for_variant`; the arm is the
+    /// belt, matching `Pad::cut_share`'s own.
     pub(super) fn with_build(rate: f64, controls: [f64; 3], build: Build, pad: Pad) -> Self {
         let (pad_share, pad_z) = match pad {
             Pad::Guitar => (1.0, 0.0),
@@ -267,6 +269,7 @@ impl Face {
             ),
             Pad::Cut19 => (CUT_19, 0.0),
             Pad::Cut29 => (CUT_29, 0.0),
+            Pad::Cut23 => (pad.cut_share(), 0.0),
         };
         let mut this = Self {
             build,

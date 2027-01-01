@@ -7,11 +7,14 @@ They are inspired by the TS808, TS9, OD-1, SD-1, RAT, Klon Centaur, the classic
 American silicon fuzz, the classic two-germanium fuzz and the first fuzz ever
 sold, a three-germanium 1.5 V box, respectively; no manufacturer
 affiliation or endorsement is claimed. The
-OS selector controls oversampling, and the INPUT selector switches the boxes
-built for a bare pickup between the bare guitar jack and a declared input pad
-(≈−30 dB into Shit Face's low input, about a ninth into Fizz Tune's megohm);
-the selector is shown only on those two boxes, and every other circuit
-ignores the pad bit for bit. The TRANSISTOR selector is shown only on Shit
+OS selector controls oversampling, and the INPUT selector dims the jack on
+every box: the two boxes built for a bare pickup switch a declared physical
+pad in front of their input capacitor (≈−30 dB into Shit Face's low input,
+about a ninth into Fizz Tune's megohm) beside its clean cuts, while the
+buffered seven take the selector's clean shares alone — a resistor has
+nothing to load at a 1 MΩ input — so their dropdown reads `0 dB`, `−19 dB`,
+`−23 dB`: unity, and the transient peaks a modern humbucker and a single
+coil actually deliver. The TRANSISTOR selector is shown only on Shit
 Face, which is documented in two transistor tables — the first-release
 germanium teardown and the published silicon reprint of the same netlist —
 and picks which one the box wears; the silicon reprint carries the output-
@@ -417,8 +420,36 @@ two-germanium box's published few-hundred-ohm input the pad is the ≈−30 dB
 dimming the panel states, with its bass hole partly filled by the pad's own
 impedance; into the follower-box's published megohm the divider is nearly
 whole, about a ninth, and its witness measures exactly that. The witnesses
-prove both levels, and prove every circuit that does not wire the pad in
-answers the selector bit for bit with what it answered the bare jack with.
+prove both levels, and hold every box — these two included — to the
+arithmetic its own input owes the selector.
+
+## The INPUT selector as an attenuator
+
+A sample of 1.0 is one volt at the jack, and a track recorded hot arrives at
+a volt-scale the pickup never delivers: hardest attacks ride at 0.05–0.2 V
+against the model's full scale. The INPUT selector closes that gap on every
+box, and it says which of two different things it is doing. On the two
+germanium boxes the dropdown reads `0 dB · −19 dB · −29 dB · PAD`: the bare
+jack, the pad's own two numbers delivered behind no resistance at all, and
+the physical L-pad with its 891 Ω of output impedance and its bass corner —
+the last position is a circuit fact, witnessed at each box's published
+input, not a trim. On the buffered seven — the screamers, the OD-1, the
+RAT, the Clone, the Small Bluff — the dropdown reads `0 dB · −19 dB · −23 dB`:
+unity and two clean shares, a ninth and a fourteen, delivered at zero ohms.
+There is no PAD position there because a buffered jack gives an L-pad
+nothing to load; a resistor in front of a 1 MΩ input is theater, and this
+panel does not build theater.
+
+The two cuts are the transient classes a full-scale track stands in for:
+`−19 dB` lands a modern humbucker's hardest attack (0.11 V), and `−23 dB` a
+single coil's (0.07 V). A saved choice is a number, not a row: a PAD
+crosswalked from a fuzz to a buffered box runs as the bare ninth the fuzz
+tooltips already promise, a `−29 dB` met by a buffered box as its `−23 dB`,
+and a `−23 dB` met by a fuzz as its `−19 dB`. The witnesses: each clean cut
+must answer a hot track with exactly what the un-cut box answers a track
+scaled by the same share — every sample, every frequency, bit for bit —
+which is the one claim a stateless scale makes, and it is witnessed alone,
+with the fuzzes' pad levels held by their own arithmetic witnesses as ever.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone

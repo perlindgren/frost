@@ -130,19 +130,20 @@ impl Variant {
             })
     }
 }
-/// What feeds the box: a guitar straight in, the same guitar through the
-/// sensitivity switch the modern reissues of the sixties fuzzes carry, or
-/// one of two clean cuts. The pad is wired into the boxes that were
-/// designed for a bare pickup; every circuit that does not wire it in
-/// reads `Guitar` and behaves exactly as if the selector did not exist.
-/// The pad itself is declared, not period: an 8k2 series, 1k shunt L-pad
-/// in front of the input capacitor, about −30 dB into the germanium boxes'
-/// published low input impedance, lifting the jack's load to roughly
-/// 8.5 kΩ. The two cuts are that dimming's own two numbers delivered
-/// without its resistors: fixed shares at zero output impedance — a
-/// ninth, the bare divider's own ratio, and a twenty-seventh, the pad's
-/// measured dim into the Face's input at the mids. A line level entering
-/// a box scaled for a pickup can pay for its headroom in the divider's
+/// What feeds the box. Every model answers the INPUT selector: the two
+/// boxes designed for a bare pickup switch a physical L-pad in front of
+/// their input capacitor, and the buffered seven take a clean share of
+/// the jack instead — a fixed fraction delivered at zero output
+/// impedance, which in front of a buffered input is the entire honest
+/// thing a pad could do there. The physical pad is declared, not period:
+/// an 8k2 series, 1k shunt L-pad in front of C1, about −30 dB into the
+/// germanium boxes' published low input impedance, lifting the jack's
+/// load to roughly 8.5 kΩ. The cuts are dimming's own numbers delivered
+/// without resistors: a ninth (−19 dB) and a fourteen (−23 dB) answer a
+/// line-level guest with the transient peaks a modern humbucker's and a
+/// single coil's attacks actually carry, and the germanium boxes add the
+/// pad's measured twenty-seventh (−29 dB). A line level entering a box
+/// scaled for a pickup can pay for its headroom in the divider's
 /// resistors — and in the solver's iterations, because 891 ohms make the
 /// base's exponential modulate its own drive — or in one multiplication,
 /// which is what a cut is; the witnesses measure the shares as exact.
@@ -159,13 +160,37 @@ pub enum Pad {
     Cut19 = 2,
     /// One twenty-seventh, likewise: −29 dB, the pad's measured dim.
     Cut29 = 3,
+    /// One fourteen, the same way: −23 dB, a single coil's attacks
+    /// against a full-scale line. Arrived with the buffered seven, which
+    /// needed a shallower deep stop than the pad's own dim; it takes the
+    /// next free number and renumbers nothing.
+    Cut23 = 4,
 }
 impl Pad {
-    /// The dropdown's order — the dimmings first, the pad's own resistors
-    /// last. A saved file or a host names the discriminant, never a row,
-    /// so `Pad` keeps its historical 1 while the row it wears is its
-    /// position in this table.
+    /// The pad boxes' dropdown order — the dimmings first, the pad's own
+    /// resistors last. A saved file or a host names the discriminant,
+    /// never a row, so `Pad` keeps its historical 1 while the row it
+    /// wears is its position in this table.
     pub const ALL: [Self; 4] = [Self::Guitar, Self::Cut19, Self::Cut29, Self::Pad];
+    /// The buffered seven's dropdown: the three clean shares, no
+    /// resistor to switch in front of a buffered jack.
+    pub const SCALAR: [Self; 3] = [Self::Guitar, Self::Cut19, Self::Cut23];
+    /// Every name a host or file may ever have written, for parsing.
+    const EVERY: [Self; 5] = [
+        Self::Guitar,
+        Self::Pad,
+        Self::Cut19,
+        Self::Cut29,
+        Self::Cut23,
+    ];
+    /// The positions one box offers.
+    pub fn positions(model: Variant) -> &'static [Self] {
+        if model.wires_pad() {
+            &Self::ALL
+        } else {
+            &Self::SCALAR
+        }
+    }
     pub fn index(self) -> i32 {
         self as i32
     }
@@ -174,13 +199,46 @@ impl Pad {
             1 => Self::Pad,
             2 => Self::Cut19,
             3 => Self::Cut29,
+            4 => Self::Cut23,
             _ => Self::Guitar,
+        }
+    }
+    /// The position a given box actually runs on for a saved choice that
+    /// belongs to the other family: a number the box does not offer
+    /// crosswalks to the offered one nearest in decibels, and the
+    /// physical pad, met by a buffered jack with nothing to load it,
+    /// crosswalks to its own bare-divider ninth — the sentence the
+    /// germanium tooltips already say about it.
+    pub fn for_variant(self, model: Variant) -> Self {
+        let legal = Self::positions(model);
+        if legal.contains(&self) {
+            return self;
+        }
+        match (self, model.wires_pad()) {
+            (Self::Pad, false) => Self::Cut19,
+            (Self::Cut23, true) => Self::Cut19,
+            (Self::Cut29, false) => Self::Cut23,
+            _ => Self::Guitar,
+        }
+    }
+    /// What a clean share delivers at a buffered jack, as the exact
+    /// fraction the label claims. The physical pad answers for itself —
+    /// the two fuzz modules bake their own `pad_share` into the netlist
+    /// — and the crosswalk means this never sees `Pad` or `Cut29` on a
+    /// scalar box; those arms read one and are here as the belt.
+    pub fn cut_share(self) -> f64 {
+        match self {
+            Self::Guitar => 1.0,
+            Self::Cut19 => 1.0 / 9.0,
+            Self::Cut23 => 1.0 / 14.0,
+            Self::Cut29 | Self::Pad => 1.0,
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Guitar => "0 dB",
             Self::Cut19 => "\u{2212}19 dB",
+            Self::Cut23 => "\u{2212}23 dB",
             Self::Cut29 => "\u{2212}29 dB",
             Self::Pad => "PAD",
         }
@@ -191,13 +249,14 @@ impl Pad {
     /// plain bytes never round-trips a U+2212 minus.
     pub fn parse_label(text: &str) -> Option<Self> {
         let text = text.trim();
-        Self::ALL
+        Self::EVERY
             .into_iter()
             .find(|pad| pad.label().eq_ignore_ascii_case(text))
             .or_else(|| {
                 [
                     ("GUITAR", Self::Guitar),
                     ("-19 dB", Self::Cut19),
+                    ("-23 dB", Self::Cut23),
                     ("-29 dB", Self::Cut29),
                 ]
                 .into_iter()
@@ -280,6 +339,7 @@ mod naming_tests {
             (Pad::Pad, 1),
             (Pad::Cut19, 2),
             (Pad::Cut29, 3),
+            (Pad::Cut23, 4),
         ] {
             assert_eq!(pad.index(), index);
             assert_eq!(Pad::from_index(index), pad);
@@ -287,9 +347,38 @@ mod naming_tests {
         }
         assert_eq!(Pad::from_index(9), Pad::Guitar);
         assert_eq!(Pad::ALL, [Pad::Guitar, Pad::Cut19, Pad::Cut29, Pad::Pad]);
+        assert_eq!(
+            Pad::SCALAR,
+            [Pad::Guitar, Pad::Cut19, Pad::Cut23],
+            "the buffered seven's dropdown must stop where a buffered jack's honesty stops"
+        );
         assert_eq!(Pad::parse_label("GUITAR"), Some(Pad::Guitar));
         assert_eq!(Pad::parse_label("-19 dB"), Some(Pad::Cut19));
+        assert_eq!(Pad::parse_label("-23 dB"), Some(Pad::Cut23));
         assert_eq!(Pad::parse_label("\u{2212}29 dB"), Some(Pad::Cut29));
         assert_eq!(Pad::parse_label("unknown"), None);
+        // A saved number the met box does not offer crosswalks to the
+        // offered neighbour nearest in decibels, and the physical pad
+        // met by a buffered jack with nothing to load becomes the ninth
+        // its tooltip already promises there.
+        assert_eq!(Pad::Pad.for_variant(Variant::Bs808), Pad::Cut19);
+        assert_eq!(Pad::Cut23.for_variant(Variant::Bs808), Pad::Cut23);
+        assert_eq!(Pad::Cut29.for_variant(Variant::Bs808), Pad::Cut23);
+        assert_eq!(Pad::Cut23.for_variant(Variant::Face), Pad::Cut19);
+        assert_eq!(Pad::Pad.for_variant(Variant::Fz1), Pad::Pad);
+        // The shares the labels print, witnessed as the exact fractions:
+        // −19 dB is a ninth, −23 dB a fourteen, −29 dB a twenty-seventh.
+        for (pad, share) in [
+            (Pad::Guitar, 1.0),
+            (Pad::Cut19, 1.0 / 9.0),
+            (Pad::Cut23, 1.0 / 14.0),
+        ] {
+            assert!(
+                (pad.cut_share() - share).abs() < 1e-12,
+                "{pad:?} delivers {} and not {}",
+                pad.cut_share(),
+                share
+            );
+        }
     }
 }

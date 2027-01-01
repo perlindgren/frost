@@ -465,46 +465,61 @@ impl Screamer {
 // every model through it.
 #[allow(clippy::large_enum_variant)]
 enum Circuit {
-    Screamer(Screamer),
-    Cat(cat::Cat),
-    Clone(nice_common::clone_drive::Circuit),
+    Screamer(
+        Screamer,
+        /// The selector's clean share, applied in front of a buffered
+        /// jack that has nothing else to load. Unity at the direct
+        /// position, so a cut is one multiplication of the sample.
+        f64,
+    ),
+    Cat(cat::Cat, f64),
+    Clone(nice_common::clone_drive::Circuit, f64),
     Face(face::Face),
-    Muff(muff::Muff),
+    Muff(muff::Muff, f64),
     Fz1(fz1::Fz1),
 }
 impl Circuit {
-    /// `pad` engages the input attenuator on the boxes that were built for
-    /// a bare pickup — both germanium ones; every other circuit is wired
-    /// straight to the jack and never reads it. `build` picks which of the
-    /// Face's two documented transistor tables the box wears; every other
+    /// `pad` engages the input attenuator on every box: the two built
+    /// for a bare pickup switch the physical L-pad or the pad's own
+    /// clean cuts at the input capacitor, and the buffered seven take
+    /// the selector's clean share of the jack — a scale in front of a
+    /// buffered input, which is the whole honest thing a pad could be
+    /// there. A number the met box does not offer crosswalks first
+    /// (`Pad::for_variant`), so the saved word means the nearest thing
+    /// that box can actually deliver. `build` picks which of the Face's
+    /// two documented transistor tables the box wears; every other
     /// circuit is one table and never reads that either.
     fn new(rate: f64, c: [f64; 3], variant: Variant, pad: Pad, build: Build) -> Self {
+        let pad = pad.for_variant(variant);
         match variant {
-            Variant::Cat => Self::Cat(cat::Cat::new(rate, c)),
-            Variant::Clone => Self::Clone(nice_common::clone_drive::Circuit::new(rate, c)),
+            Variant::Cat => Self::Cat(cat::Cat::new(rate, c), pad.cut_share()),
+            Variant::Clone => Self::Clone(
+                nice_common::clone_drive::Circuit::new(rate, c),
+                pad.cut_share(),
+            ),
             Variant::Face => Self::Face(face::Face::new(rate, c, pad, build)),
-            Variant::Muff => Self::Muff(muff::Muff::new(rate, c)),
+            Variant::Muff => Self::Muff(muff::Muff::new(rate, c), pad.cut_share()),
             Variant::Fz1 => Self::Fz1(fz1::Fz1::new(rate, c, pad)),
-            _ => Self::Screamer(Screamer::new(rate, c, variant)),
+            _ => Self::Screamer(Screamer::new(rate, c, variant), pad.cut_share()),
         }
     }
     fn tune(&mut self, c: [f64; 3]) {
         match self {
-            Self::Screamer(circuit) => circuit.tune(c),
-            Self::Cat(circuit) => circuit.tune(c),
-            Self::Clone(circuit) => circuit.tune(c),
+            Self::Screamer(circuit, _) => circuit.tune(c),
+            Self::Cat(circuit, _) => circuit.tune(c),
+            Self::Clone(circuit, _) => circuit.tune(c),
             Self::Face(circuit) => circuit.tune(c),
-            Self::Muff(circuit) => circuit.tune(c),
+            Self::Muff(circuit, _) => circuit.tune(c),
             Self::Fz1(circuit) => circuit.tune(c),
         }
     }
     fn tick(&mut self, x: f64) -> f64 {
         match self {
-            Self::Screamer(circuit) => circuit.tick(x),
-            Self::Cat(circuit) => circuit.tick(x),
-            Self::Clone(circuit) => circuit.tick(x),
+            Self::Screamer(circuit, cut) => circuit.tick(x * *cut),
+            Self::Cat(circuit, cut) => circuit.tick(x * *cut),
+            Self::Clone(circuit, cut) => circuit.tick(x * *cut),
             Self::Face(circuit) => circuit.tick(x),
-            Self::Muff(circuit) => circuit.tick(x),
+            Self::Muff(circuit, cut) => circuit.tick(x * *cut),
             Self::Fz1(circuit) => circuit.tick(x),
         }
     }
@@ -872,16 +887,15 @@ mod tests {
         }
     }
     #[test]
-    fn the_pad_touches_only_the_boxes_built_for_a_bare_pickup() {
-        // The selector stands on the panel only where the netlist wires it,
-        // and this is the netlist's half of the same fact: the two boxes
-        // whose published input was a bare germanium pickup are wired
-        // to it. Every other circuit must answer a pad with bit for bit the
-        // same signal it answers the jack with — and the two germanium
-        // boxes, each at its own input impedance's arithmetic, must answer
-        // with something else: the Face's famous few-hundred-ohm load makes
-        // the divider a twenty-seventh, the follower's published megohm a
-        // ninth.
+    fn the_input_selector_reaches_every_box_at_its_own_input() {
+        // Every box now answers the INPUT selector — each at its own
+        // input's arithmetic. The two germanium ones carry the physical
+        // pad in front of the input capacitor: the Face's famous
+        // few-hundred-ohm load makes the divider a twenty-seventh, the
+        // follower's published megohm a ninth. The buffered seven take
+        // the pad's number as the crosswalk delivers it — the bare
+        // ninth — and a bare ninth in front of a buffered jack is the
+        // scalar's exact fraction: a ninetieth of the energy.
         for variant in Variant::ALL {
             let mut bare = Circuit::new(
                 48_000.0,
@@ -902,7 +916,7 @@ mod tests {
             // A millivolt note: every circuit here, both fuzzes included,
             // is under its own clipping knee at this level, so the padded
             // one's energy must answer the divider's arithmetic and the
-            // unpadded ones must answer bit for bit.
+            // buffered ones the scale's.
             for i in 0..4_000 {
                 let x = 0.001 * (i as f64 * 0.017).sin();
                 let (a, b) = (bare.tick(x), padded.tick(x));
@@ -934,7 +948,83 @@ mod tests {
                         padded_power / bare_power
                     );
                 }
-                _ => assert!(!differs, "{variant:?} noticed a pad it was never wired to"),
+                // A buffered jack gives the pad's resistors nothing to
+                // load, so the crosswalk delivers the bare ninth — and a
+                // bare ninth is one multiplication, exact at every
+                // frequency: a ninetieth of the energy and no corner.
+                _ => {
+                    assert!(differs, "{variant:?} ignored the pad entirely");
+                    let ratio = padded_power / bare_power;
+                    assert!(
+                        (ratio - 1.0 / 81.0).abs() < 2e-3,
+                        "{variant:?}'s crosswalked pad left {ratio}, not a ninetieth"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_clean_cuts_answer_the_bare_box_with_the_scaled_track() {
+        // The scalar's one claim, witnessed whole: on the seven buffered
+        // boxes, a cut answers the host with exactly what the un-cut box
+        // answers a track scaled by the same share — every sample, every
+        // frequency, bit for bit. The cut is one multiplication of the
+        // jack's sample, and this is where the multiplication is held to
+        // the sentence the tooltip says.
+        for variant in Variant::ALL {
+            if variant.wires_pad() {
+                continue; // the germanium cuts answer the solver, not a scale
+            }
+            for cut in [Pad::Cut19, Pad::Cut23] {
+                let share = cut.cut_share();
+                let mut scaled_bare = Circuit::new(
+                    48_000.0,
+                    [0.6, 0.5, 0.7],
+                    variant,
+                    Pad::Guitar,
+                    Build::Germanium,
+                );
+                let mut cut_box =
+                    Circuit::new(48_000.0, [0.6, 0.5, 0.7], variant, cut, Build::Germanium);
+                for i in 0..6_000 {
+                    // Past the knee at this drive, and through two
+                    // frequencies at once so both pass the clipper.
+                    let t = i as f64;
+                    let hot = 0.5 * (t * 0.02).sin() + 0.2 * (t * 0.13).sin();
+                    let (a, b) = (scaled_bare.tick(hot * share), cut_box.tick(hot));
+                    assert!(a.is_finite() && b.is_finite());
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{variant:?} on {cut:?} diverged from the scaled jack at sample {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_crosswalk_delivers_the_nearest_offered_dimming() {
+        // A saved number the met box does not offer must run as the
+        // offered row nearest in decibels — the physical pad becomes
+        // its own bare ninth at the buffered jack, the deep
+        // twenty-seventh becomes the buffered fourteen, and the
+        // buffered fourteen met by a fuzz is the ninth its own table
+        // already offers. And every crosswalk lands inside the met
+        // box's table, so no number can name a circuit a box does not
+        // have.
+        assert_eq!(Pad::Pad.for_variant(Variant::Bs9), Pad::Cut19);
+        assert_eq!(Pad::Cut29.for_variant(Variant::Bs9), Pad::Cut23);
+        assert_eq!(Pad::Cut23.for_variant(Variant::Face), Pad::Cut19);
+        assert_eq!(Pad::Cut23.for_variant(Variant::Fz1), Pad::Cut19);
+        for pad in [Pad::Guitar, Pad::Pad, Pad::Cut19, Pad::Cut29, Pad::Cut23] {
+            for variant in Variant::ALL {
+                let runs = pad.for_variant(variant);
+                assert!(
+                    Pad::positions(variant).contains(&runs),
+                    "{variant:?} would run {runs:?}, which is not in its table"
+                );
             }
         }
     }
