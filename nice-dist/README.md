@@ -465,9 +465,16 @@ guitar; the plateau, its indifference to the cuts, and that reversal are all
 held by a witness. The germanium boxes answer a cut with their own physics
 rather than a clean scale: a hot raw track sags the Face's declared cell and
 gates it, so at noon knobs a measured `−19 dB` came back *louder* still
-(+2 dB) — the documented gate at work, not the selector failing. Across
-boxes, then, the selector evens the drive sensation at each jack, and panel
-loudness remains the Level and volume knobs' work, as it always was.
+(+2 dB) — the documented gate at work, not the selector failing. Fizz Tune
+answers the same cut from the other side of its own gate: the cut lands a
+typical hot track near 40 mV on its megohm input, on the ramp where its
+declared rule is that quiet notes stay small, so it sits about 5 dB under the
+pinned Face and Muff until the FUZZ knob — witnessed to walk the bias — and
+the picking hand walk it up. That is the gate the patent printed doing in the
+plugin what made the real Fuzz-Tone the one of the three that demands to be
+played hard. Across boxes, then, the selector evens the drive sensation at
+each jack, and panel loudness remains the Level and volume knobs' work, as it
+always was.
 
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone
