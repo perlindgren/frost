@@ -67,7 +67,7 @@ const ICON_PITCH: f32 = 35.0;
 /// measured word is measured at (nice-eq's arrangement — proportions live
 /// in one place so a layout change moves the window with the drawing
 /// instead of letterboxing it).
-pub(crate) const DESIGN_W: f32 = 860.0;
+pub(crate) const DESIGN_W: f32 = 1_032.0;
 pub(crate) const DESIGN_H: f32 = 440.0;
 /// The smallest `fit` this panel draws at: `MIN_SIZE`'s readability floor
 /// on the design canvas — the equaliser's derivation, the same 0.85.
@@ -1754,28 +1754,34 @@ impl Process for DistUi {
         self.shared
             .meters
             .tick(&mut self.input_meter, &mut self.output_meter, now);
-        // The meters ride the two bottom corners by the house word law:
-        // the family's margin at each edge, `IN` reading from the left
-        // border with the bar — after its `−48`, which reaches half a
-        // numeral past the bar's end — following it, and `OUT` reading
-        // from the right border with its bar mirrored before it. The
-        // words live at the edges and never between the rails. A window
-        // too narrow for the strip it wants takes the difference out of
-        // both bars, never over the edge.
+        // The meters ride the two bottom corners by the house word law —
+        // and now by the Eq's stride too: from each word's centre to the
+        // ink of the rail it names stand twenty of fit, `meter_label_gap`
+        // from nice-eq adopted here so both panels read the same rhythm
+        // between word and meter. The end digits reach past the bar into
+        // that air exactly as the Eq's do, and the window's twenty extra
+        // percent is what pays for thirteen of them: their pitch at the
+        // canvas is its own witness. The words live at the edges and
+        // never between the rails. A window too narrow for the strip it
+        // wants takes the difference out of both bars, never over the
+        // edge — and leaves the middle air the inner digits lean into.
         let (in_label, out_label) = ("IN", "OUT");
         let scale = 12.0 * fit;
         let in_w = self.fit_width(ctx, in_label, 12.0, fit);
         let out_w = self.fit_width(ctx, out_label, 12.0, fit);
         let numeral = self.fit_width(ctx, "-48", 16.0, fit) / 2.0;
-        let gap = 16.0 * fit;
+        let stride = 20.0 * fit; // nice-eq's `meter_label_gap`, made law
         // A quarter more rail than this row was built with, paid for by
         // the middle air the rails used to leave each other. The growth
         // stays under the row's own `available` clamp — the same law as
         // ever: what will not fit comes out of the bars, never over the
         // edge, and a maximised window wide enough to swallow the middle
-        // takes the quarter back rather than let the rails collide.
+        // takes the quarter back rather than let the rails collide. The
+        // clamp still leaves two numerals' width of air between the
+        // rails' inner ends, where `24` and `−48` lean out to meet.
         let wanted = w / 4.0 - 100.0 * fit;
-        let available = (w - 2.0 * edge - 3.0 * gap - in_w - out_w - 4.0 * numeral) / 4.0;
+        let available =
+            (w - 2.0 * edge - 2.0 * stride - (in_w + out_w) / 2.0 - 2.0 * numeral) / 4.0;
         let half = (1.25 * wanted).min(available).max(0.0);
         let left = -w / 2.0 + edge;
         let right = w / 2.0 - edge;
@@ -1790,7 +1796,7 @@ impl Process for DistUi {
         self.input_meter.draw_rail_at(
             ctx,
             &self.font,
-            [left + in_w + gap + numeral + half, meter_y],
+            [left + in_w / 2.0 + stride + half, meter_y],
             half,
             fit,
             INCOMING,
@@ -1808,7 +1814,7 @@ impl Process for DistUi {
         self.output_meter.draw_rail_at(
             ctx,
             &self.font,
-            [right - out_w - gap - numeral - half, meter_y],
+            [right - out_w / 2.0 - stride - half, meter_y],
             half,
             fit,
             OUTGOING,
@@ -2604,15 +2610,16 @@ mod tests {
         let glyph = |size: f32| 10.0 * (size / 12.0) * fit;
         let (in_w, out_w) = (2.0 * glyph(12.0), 3.0 * glyph(12.0));
         let numeral = 3.0 * glyph(16.0) / 2.0;
-        let gap = 16.0 * fit;
+        let stride = 20.0 * fit;
         let wanted = w / 4.0 - 100.0 * fit;
-        let available = (w - 2.0 * 22.0 * fit - 3.0 * gap - in_w - out_w - 4.0 * numeral) / 4.0;
+        let available =
+            (w - 2.0 * 22.0 * fit - 2.0 * stride - (in_w + out_w) / 2.0 - 2.0 * numeral) / 4.0;
         let half = (1.25 * wanted).min(available).max(0.0);
         let left = -w / 2.0 + 22.0 * fit;
         let right = w / 2.0 - 22.0 * fit;
         (
-            left + in_w + gap + numeral + half,
-            right - out_w - gap - numeral - half,
+            left + in_w / 2.0 + stride + half,
+            right - out_w / 2.0 - stride - half,
             half,
             numeral,
             -h / 2.0 + METER_BAND * fit,
@@ -2653,13 +2660,18 @@ mod tests {
                 in_bar + half < out_bar - half,
                 "the two bars collide across the middle at {w} x {h}"
             );
-            // The house word law: the words ride the borders, each rail
-            // stands between its word and the middle, and nothing of the
-            // pair ever stands between the rails.
-            let out_word_centre = w / 2.0 - 22.0 * fit - 1.5 * (10.0 * fit);
+            // The Eq's stride, pinned: the bar's ink stands exactly twenty
+            // of fit off its word's centre, both sides, and the end digits
+            // may reach into that air the way the Eq's own row does.
+            let left = -w / 2.0 + 22.0 * fit;
+            let right = w / 2.0 - 22.0 * fit;
             assert!(
-                out_word_centre - 1.5 * (10.0 * fit) > out_bar + half + numeral,
-                "the OUT word stands on the output's scale at {w} x {h}"
+                (in_bar - half - (left + 10.0 * fit + 20.0 * fit)).abs() < 1e-3,
+                "the input bar broke the Eq's stride at {w} x {h}"
+            );
+            assert!(
+                (out_bar + half - (right - 15.0 * fit - 20.0 * fit)).abs() < 1e-3,
+                "the output bar broke the Eq's stride at {w} x {h}"
             );
             // The numerals print `NUMERALS_BELOW` of fit under the bar — the
             // close row the echo's drum panel hangs — and the band was
@@ -2698,6 +2710,22 @@ mod tests {
         assert!(
             wide < 1.25 * (6_000.0 / 4.0 - 100.0),
             "the clamp let a maximised window grow the rails into the middle"
+        );
+    }
+
+    #[test]
+    fn every_six_decibels_seats_its_digit_at_the_canvas() {
+        // The thirteen digits earned their room by widening the window,
+        // not by thinning the row: at the design canvas the distance
+        // between neighbouring digits is a sixth of a rail's half-width,
+        // and the widest digit ("−48", some twenty of the fit the Eq
+        // measures its own crowding by) must sit in it with room to
+        // spare — the same bound nice-eq's layout test holds.
+        let (_, _, half, _, _) = meter_row(DESIGN_W, DESIGN_H);
+        let pitch = half / 6.0;
+        assert!(
+            pitch > 20.0 + 10.0,
+            "digits sit {pitch} apart at the canvas, next to no air past the widest one"
         );
     }
 

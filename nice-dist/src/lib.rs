@@ -40,8 +40,9 @@ pub static STANDALONE_MODE: AtomicBool = AtomicBool::new(false);
 /// units) print at 11.9 px and the smallest words — the meter captions,
 /// eleven units — at 9.35. Below that the type turns to texture, which is
 /// the only thing a minimum exists to prevent. The equaliser's floor, the
-/// same 0.85 of the design canvas and the same reasoning.
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(731.0, 731.0 * ui::DESIGN_H / ui::DESIGN_W);
+/// same 0.85 of the design canvas and the same reasoning — and stated as
+/// that fraction, so the minimum grows whenever the canvas does.
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(0.85 * ui::DESIGN_W, 0.85 * ui::DESIGN_H);
 const DEFAULT_SIZE: LogicalSize<f32> = LogicalSize::new(ui::DESIGN_W, ui::DESIGN_H);
 /// The editor keeps the design canvas's proportions: standalone windows hold
 /// the ratio (a native drag lock where the platform wrapper offers it, an
