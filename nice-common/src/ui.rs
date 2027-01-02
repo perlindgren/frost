@@ -215,7 +215,26 @@ pub fn audio_equal<P>(a: &Settings<P>, b: &Settings<P>) -> bool {
         && a.output_cushion == b.output_cushion
 }
 impl<P: Preferences + PartialEq> AudioPanel<P> {
-    pub fn new(draft: Settings<P>, applied: Settings<P>, saved: Settings<P>, cold: bool) -> Self {
+    pub fn new(
+        mut draft: Settings<P>,
+        mut applied: Settings<P>,
+        mut saved: Settings<P>,
+        cold: bool,
+    ) -> Self {
+        // A file that names the output driver as the carrier with no group
+        // behind it has said "one output group" in last year's words — the page
+        // settles all three copies onto the row's leading "None" before anything
+        // reads them. A group with no carrier named keeps its filing and gets
+        // the carrier spelled out where it draws: that copy rides the driver the
+        // first group is already on.
+        for settings in [&mut draft, &mut applied, &mut saved] {
+            if settings.asio_second_output.is_none()
+                && settings.asio_second_device.is_some()
+                && settings.asio_second_device == settings.output_device
+            {
+                settings.asio_second_device = None;
+            }
+        }
         Self {
             draft,
             applied,
@@ -292,28 +311,12 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
                 .input_device
                 .clone()
                 .or(self.snapshot.def_in.clone());
-            // A second driver named that is the driver the copy is copied from,
-            // which is what naming nothing means.
-            self.same_driver_is_no_driver();
             self.ask_second_reach();
             self.prune_second_output();
         } else {
             self.second_reach = None;
         }
         self.sync_linked();
-    }
-    /// Write the copy's carrier back the short way: the row offers "Same as
-    /// output" and a list of other drivers, and a file naming this one says the
-    /// first of those in the second row's words.
-    fn same_driver_is_no_driver(&mut self) {
-        if self
-            .draft
-            .asio_second_device
-            .as_deref()
-            .is_some_and(|driver| Some(driver) == self.draft.output_device.as_deref())
-        {
-            self.draft.asio_second_device = None;
-        }
     }
     /// The driver the copy rides on, or `None` when it rides the one carrying the
     /// live stream. Only a name other than the output row's is another driver.
@@ -483,21 +486,27 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
         }
         self.sync_linked();
     }
-    /// The drivers a copy can ride on: every ASIO driver this machine has apart
-    /// from the one the Output row already names, because naming that one is what
-    /// the leading "Same as output" row means.
+    /// The drivers a copy can ride on: the Output row's own driver named as the
+    /// carrier ("Same as output"), then every other driver this machine has.
+    /// The list's leading row — "None", the second output unwanted — arrives
+    /// through `rows` with the empty default, like every other row's default.
     fn second_device_rows(&self) -> Vec<(String, String)> {
         let output = self
             .draft
             .output_device
             .as_deref()
             .or(self.snapshot.def_out.as_deref());
-        self.snapshot
-            .outputs
-            .iter()
-            .filter(|driver| Some(driver.as_str()) != output)
-            .map(|driver| (driver.clone(), driver.clone()))
-            .collect()
+        let mut rows = output
+            .map(|driver| vec![("Same as output".into(), driver.to_owned())])
+            .unwrap_or_default();
+        rows.extend(
+            self.snapshot
+                .outputs
+                .iter()
+                .filter(|driver| Some(driver.as_str()) != output)
+                .map(|driver| (driver.clone(), driver.clone())),
+        );
+        rows
     }
     /// Every start whose copy fits: the channels the carrier has after the first
     /// group, each labelled with the span it lands on — "3–4" for a route reaching
@@ -682,13 +691,18 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
     fn default_label(&self, field: Field) -> Option<String> {
         if field == Field::SecondOutput {
             // The empty value means one output group. "Off" says that better
-            // than the dash this panel otherwise uses for "no default".
-            return Some("Off".into());
+            // than the dash this panel otherwise uses — but only while a copy
+            // is promised or chosen; a page that chose none shows the dash its
+            // disabled row is drawn in.
+            let carrier =
+                self.draft.asio_second_device.is_some() || self.draft.asio_second_output.is_some();
+            return carrier.then(|| "Off".to_string());
         }
         if field == Field::SecondDevice {
-            // And the empty value there means the driver the first group is
-            // already on, which is the whole alternative to choosing.
-            return Some("Same as output".into());
+            // The leading answer of the carrier's list: no second output, so no
+            // driver, so no channel to name. Everything else this row can say
+            // is a promise of a copy.
+            return Some("None".into());
         }
         if field == Field::OutputCh && self.backend() != "jack" {
             return self.snapshot.default_output_channels.map(|v| v.label());
@@ -827,7 +841,19 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             Field::InputCh => self.draft.input_channel.map(|v| v.to_string()),
             Field::OutputCh if self.backend() == "jack" => self.draft.jack_output_right.clone(),
             Field::OutputCh => self.draft.output_channels.map(|v| v.raw()),
-            Field::SecondDevice => self.draft.asio_second_device.clone(),
+            Field::SecondDevice => self.draft.asio_second_device.clone().or_else(|| {
+                // A file's short spelling — a group with no carrier named —
+                // says the copy rides the output driver, and the row answers
+                // with that driver's name so "Same as output" gets drawn.
+                match self.draft.asio_second_output {
+                    Some(_) => self
+                        .draft
+                        .output_device
+                        .clone()
+                        .or_else(|| self.snapshot.def_out.clone()),
+                    None => None,
+                }
+            }),
             Field::SecondOutput => self.draft.asio_second_output.map(|v| v.to_string()),
             Field::Rate => self.draft.sample_rate.map(rate),
             Field::OutputRate => self.draft.output_sample_rate.map(rate),
@@ -878,6 +904,12 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             || (field == Field::OutputBuffer && self.snapshot.buffers_linked)
             || (field == Field::SecondDevice && self.second_device_rows().is_empty())
             || (field == Field::SecondOutput && self.second_output_rows().is_empty())
+            // Chose "None" on the carrier row and there is nothing for this row
+            // to decide: the second output is off, drawn as the dash, and only
+            // the carrier row can turn it back on.
+            || (field == Field::SecondOutput
+                && self.draft.asio_second_device.is_none()
+                && self.draft.asio_second_output.is_none())
             || (field == Field::OutputRate && self.snapshot.rates_linked)
             || (matches!(field, Field::OutputCh | Field::OutputRate)
                 && (self
@@ -973,11 +1005,12 @@ impl<P: Preferences + PartialEq> AudioPanel<P> {
             Field::SecondDevice => {
                 self.draft.asio_second_device = value;
                 // A start channel is a channel on a particular driver, and this
-                // row has just said which driver that is.
+                // row has just said which driver that is. A named carrier is a
+                // copy promised but not yet placed, and Apply says so until a
+                // start follows; "None" cancels the promise, row and all.
                 self.draft.asio_second_output = None;
                 // The live driver is untouched by this choice, so the only question
                 // worth asking again is the one about the carrier.
-                self.same_driver_is_no_driver();
                 self.ask_second_reach();
                 self.prune_second_output();
             }
@@ -1796,6 +1829,18 @@ mod tests {
     #[test]
     fn a_second_output_offers_the_spans_that_fit_after_the_first_one() {
         let mut p = asio_panel(8);
+        p.draft.output_device = Some("First driver".into());
+        p.applied.output_device = Some("First driver".into());
+        // The carrier leads: with "None" chosen there is no second output, the
+        // row is disabled, and it draws as the dash.
+        assert!(p.disabled(Field::SecondOutput));
+        assert_eq!(p.value_text(Field::SecondOutput), "—");
+        // "Same as output" is a carrier like any other, written with the Output
+        // row's own driver's name; choosing it promises a copy and puts the
+        // second output row on the page to place it.
+        p.pick(Field::SecondDevice, 1);
+        assert_eq!(p.draft.asio_second_device.as_deref(), Some("First driver"));
+        assert!(!p.disabled(Field::SecondOutput));
         // Every start whose copy lands inside the driver, not one per aligned
         // pair: a stereo route on 1–2 has a second pair waiting on 4–5 too.
         assert_eq!(
@@ -1812,24 +1857,29 @@ mod tests {
         p.pick(Field::SecondOutput, 5);
         assert_eq!(p.draft.asio_second_output, Some(7));
         assert_eq!(p.value_text(Field::SecondOutput), "7–8");
-        // The row on top means one output group, and stores nothing.
+        // The row on top means one output group, and stores nothing — not even
+        // a carrier that would have nothing to carry.
         p.pick(Field::SecondOutput, 0);
         assert_eq!(p.draft.asio_second_output, None);
-        assert_eq!(p.value_text(Field::SecondOutput), "Off");
+        assert_eq!(p.draft.asio_second_device, None);
+        assert_eq!(p.value_text(Field::SecondOutput), "—");
+        assert!(p.disabled(Field::SecondOutput));
         assert!(audio_equal(&p.draft, &p.applied));
-        p.pick(Field::SecondOutput, 1);
-        assert!(!audio_equal(&p.draft, &p.applied));
     }
     #[test]
     fn a_device_without_room_for_a_second_group_offers_no_start() {
         // Four channels, stereo route: 3–4 is the last pair the driver has.
-        let p = asio_panel(4);
+        let mut p = asio_panel(4);
+        p.draft.output_device = Some("First driver".into());
+        p.pick(Field::SecondDevice, 1);
         assert_eq!(p.rows(Field::SecondOutput).0.len(), 2);
         assert!(!p.disabled(Field::SecondOutput));
         // A driver whose channels the first group already fills, and one leaving
         // a single channel over, both have no span to hand out.
         for width in [2, 3] {
-            let p = asio_panel(width);
+            let mut p = asio_panel(width);
+            p.draft.output_device = Some("First driver".into());
+            p.pick(Field::SecondDevice, 1);
             assert!(p.disabled(Field::SecondOutput));
             assert_eq!(p.rows(Field::SecondOutput).0.len(), 1);
             assert_eq!(p.value_text(Field::SecondOutput), "Off");
@@ -1838,6 +1888,8 @@ mod tests {
     #[test]
     fn a_second_output_is_as_wide_as_the_route_it_copies() {
         let mut p = asio_panel(8);
+        p.draft.output_device = Some("First driver".into());
+        p.pick(Field::SecondDevice, 1);
         p.pick(Field::SecondOutput, 1); // 3–4 behind a stereo route
         assert_eq!(p.draft.asio_second_output, Some(3));
         // On a mono route the same numbers mean different spans, so the rows are
@@ -1920,28 +1972,32 @@ mod tests {
     }
     /// A second driver is a second set of channels: the starts are counted on it,
     /// from its channel 1, and the first driver's width has nothing to say about
-    /// them.
+    /// them. The carrier row leads with "None" — the second output unwanted —
+    /// and every other answer it can give names a driver to put it on.
     #[test]
     fn a_copy_on_a_second_driver_starts_where_that_driver_starts() {
         let mut p = asio_panel(8);
-        // One driver on the machine, so the row says what the copy rides on and
-        // offers nothing else.
+        // One driver on the machine: the row can say "None", or name that one
+        // as the carrier. Both answers exist even when no other driver does.
         p.snapshot.outputs = vec!["First driver".into()];
         p.draft.output_device = Some("First driver".into());
         assert_eq!(
             p.rows(Field::SecondDevice).0,
-            vec![("Same as output".into(), String::new())]
+            vec![
+                ("None".into(), String::new()),
+                ("Same as output".into(), "First driver".into()),
+            ]
         );
-        assert!(p.disabled(Field::SecondDevice));
-        assert_eq!(p.value_text(Field::SecondDevice), "Same as output");
-        // A second driver appears in the row, and the live one does not: naming it
-        // would say what "Same as output" says.
-        p.snapshot.outputs.push("Second driver".into());
         assert!(!p.disabled(Field::SecondDevice));
+        assert_eq!(p.value_text(Field::SecondDevice), "None");
+        // A second driver joins the list, and the live one stays under the
+        // "Same as output" name rather than in the list twice.
+        p.snapshot.outputs.push("Second driver".into());
         assert_eq!(
             p.rows(Field::SecondDevice).0,
             vec![
-                ("Same as output".into(), String::new()),
+                ("None".into(), String::new()),
+                ("Same as output".into(), "First driver".into()),
                 ("Second driver".into(), "Second driver".into()),
             ]
         );
@@ -1962,15 +2018,16 @@ mod tests {
         p.draft.asio_second_output = Some(1);
         p.prune_second_output();
         assert_eq!(p.draft.asio_second_output, Some(1));
-        // And the copy's channel is remembered per carrier: turning the choice back
-        // to "same as output" starts the counting behind the first group again.
+        // And the copy's channel is remembered per carrier: turning the choice
+        // back to "None" clears it with the promise it belonged to.
         p.draft.asio_second_device = None;
         p.prune_second_output();
         assert_eq!(p.draft.asio_second_output, None);
     }
-    /// The two rows are one decision: turning the copy off leaves no driver named
-    /// to carry it, and naming the driver the copy comes from is what naming
-    /// nothing means.
+    /// The two rows are one decision: the carrier leads, its "None" is the whole
+    /// answer of a page that wants no second output, and naming a carrier — the
+    /// output driver's own name included — promises a copy whose start Apply
+    /// then demands before it will open anything.
     #[test]
     fn the_two_copy_rows_answer_for_each_other() {
         let mut p = asio_panel(8);
@@ -1989,22 +2046,40 @@ mod tests {
         );
         p.pick(Field::SecondOutput, 1);
         assert_eq!(p.draft.asio_second_output, Some(1));
-        // Off means no copy, so the carrier goes with it.
+        // Off means no copy, so the carrier goes with it — and the pair's own
+        // leading answer is what the page settles on when both halves are off.
         p.pick(Field::SecondOutput, 0);
         assert_eq!(p.draft.asio_second_output, None);
         assert_eq!(p.draft.asio_second_device, None);
-        assert_eq!(p.value_text(Field::SecondDevice), "Same as output");
-        // And the row's own empty answer means the same thing: no copy rides
-        // anywhere but where the first group already is.
+        assert_eq!(p.value_text(Field::SecondDevice), "None");
+        assert_eq!(p.value_text(Field::SecondOutput), "—");
+        assert!(p.disabled(Field::SecondOutput));
+        // "None" picked from the carrier row cancels the pair from this side too:
+        // the start a previous choice left behind goes with the promise.
         p.draft.asio_second_output = Some(3);
         p.pick(Field::SecondDevice, 0);
         assert_eq!(p.draft.asio_second_device, None);
         assert_eq!(p.draft.asio_second_output, None);
-        // A file naming the driver the copy is copied from says the same thing in
-        // the other row's words, and the page writes it back the short way.
-        p.draft.asio_second_device = Some("First driver".into());
-        p.same_driver_is_no_driver();
+        // A file naming the driver the copy is copied from, with nothing riding
+        // on it, is "None" in last year's words, and the page settles it there
+        // the moment the settings arrive — in the draft and both mirrors alike.
+        let settled = Settings::<NoPreferences> {
+            asio_second_device: Some("First driver".into()),
+            output_device: Some("First driver".into()),
+            ..Default::default()
+        };
+        let p = AudioPanel::new(settled.clone(), settled.clone(), settled, false);
         assert_eq!(p.draft.asio_second_device, None);
+        assert_eq!(p.applied.asio_second_device, None);
+        // And a file whose group names no carrier keeps that filing where it is
+        // written, while the row says whose channels they are: the one the first
+        // group already plays.
+        let mut p = asio_panel(8);
+        p.draft.output_device = Some("First driver".into());
+        p.draft.asio_second_output = Some(3);
+        assert_eq!(p.value_text(Field::SecondDevice), "Same as output");
+        assert_eq!(p.draft.asio_second_device, None);
+        assert!(!p.disabled(Field::SecondOutput));
     }
     #[test]
     fn a_card_page_shows_one_side_of_the_route_with_its_own_labels() {

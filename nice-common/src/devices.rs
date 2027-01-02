@@ -1394,19 +1394,17 @@ impl Snapshot {
         }
         // Which driver carries the copy: the one named, when naming it means
         // something. A file that names the output driver as the carrier has said
-        // "the copy stays where the signal is", which is exactly what naming
-        // nothing says; the shorter spelling is the one this writes back, so a
-        // hand-edited file settles into the shape the panel uses. And a carrier
-        // named with no second group behind it is the second output left
-        // optional: the name is dropped like the twice-named driver is, and one
-        // output group applies. Refusing Apply for half a decision would hold
-        // the whole panel hostage to a row whose choices may not even be
-        // enumerable — a carrier asleep says nothing about its channels.
+        // "the copy stays where the signal is", which for the stream is what
+        // naming nothing says; the panel keeps that name visible because its row
+        // spells the carrier out, and only the run shortens it. The pair is
+        // optional as a pair — the carrier row leads with "None", and a page
+        // that picks it stores neither half — but half a pair is not a third
+        // choice: a named carrier is a copy promised, and Apply wants the promise
+        // placed on a channel before it will open a stream on it.
         let copy = resolved
             .asio_second_device
             .as_deref()
-            .filter(|driver| Some(*driver) != resolved.output_device.as_deref())
-            .filter(|_| resolved.asio_second_output.is_some());
+            .filter(|driver| Some(*driver) != resolved.output_device.as_deref());
         if backend != "asio" && (resolved.asio_second_output.is_some() || copy.is_some()) {
             return Err(
                 "A second output pair needs ASIO, the one backend where this host drives the \
@@ -1419,6 +1417,16 @@ impl Snapshot {
         {
             return Err(format!(
                 "Select an available second ASIO driver: '{driver}' is not one"
+            ));
+        }
+        if let Some(driver) = resolved
+            .asio_second_device
+            .as_deref()
+            .filter(|_| resolved.asio_second_output.is_none())
+        {
+            return Err(format!(
+                "'{driver}' is chosen to carry a copy, so pick which output channel the copy \
+                 starts on, or choose None to keep one output group"
             ));
         }
         // A second output pair is a copy of the first one, and whose channels it
@@ -2255,9 +2263,10 @@ mod tests {
     /// A copy on a driver of its own lives on that driver's channels: a start of 1
     /// is ordinary there, the room behind the first group is not its business, and
     /// what the second driver takes for a rate and a period is a question it is
-    /// asked when the stream opens. Naming a driver without a group is the second
-    /// output left optional — the name drops and one group applies — and naming
-    /// the driver the copy comes from is one decision twice.
+    /// asked when the stream opens. Naming a driver without a group is half a
+    /// decision — a promise the panel refuses to Apply until the start is chosen
+    /// or the carrier returns to None — and naming the driver the copy comes
+    /// from is a promise like any other, owed a channel too.
     #[test]
     fn a_copy_on_a_second_driver_is_measured_on_that_driver() {
         let mut snapshot = eight_channel_snapshot();
@@ -2282,21 +2291,32 @@ mod tests {
                 .resolve_settings(&request(9, Some("ReaRoute 3")))
                 .is_ok()
         );
-        // A carrier named with no channel behind it is optional made explicit:
-        // Apply succeeds, no copy opens, and the name — a carrier for nothing —
-        // is written back absent, exactly as a name meaning "same as output" is.
+        // The half where a driver was chosen and no channel was is Apply objecting
+        // in words, and the words name both ways out: a channel, or None.
         let no_channel = crate::settings::Settings::<crate::settings::NoPreferences> {
             backend: Some("asio".into()),
             asio_second_device: Some("ReaRoute 3".into()),
             ..Default::default()
         };
-        let optional = snapshot
-            .resolve_settings(&no_channel)
-            .expect("a second output left chosen no");
-        assert_eq!(optional.asio_second_output, None);
-        assert_eq!(
-            optional.asio_second_device, None,
-            "a carrier named with no group behind it survived into a setting that has no copy"
+        assert!(
+            snapshot
+                .resolve_settings(&no_channel)
+                .unwrap_err()
+                .contains("starts on")
+        );
+        // The output driver's own name promises a copy just as loudly: "same as
+        // output" is a carrier like any other, and its copy needs a place too.
+        let same_name = crate::settings::Settings::<crate::settings::NoPreferences> {
+            backend: Some("asio".into()),
+            asio_second_device: Some("Speakers".into()),
+            output_device: Some("Speakers".into()),
+            ..Default::default()
+        };
+        assert!(
+            snapshot
+                .resolve_settings(&same_name)
+                .unwrap_err()
+                .contains("starts on")
         );
         // But a real copy — start and all — naming a driver this machine does
         // not have is still Apply objecting in words, not a stream opening on

@@ -101,12 +101,15 @@ pub struct Settings<P = NoPreferences> {
     /// interfaces slowly walking apart.
     pub asio_second_output: Option<u32>,
     /// ASIO only: the driver carrying the copy named by `asio_second_output`.
-    /// Absent — or saved as the same name as `output_device`, which means the same
-    /// thing and is read back as absent — the copy stays on the output driver's own
-    /// channels. Any other name is a second driver, opened beside the first and
-    /// fed a copy of the same signal. A name saved with no group behind it names a
-    /// carrier for nothing, and is written back absent too: the second output is
-    /// what must be chosen, the carrier only says where its channels are.
+    /// Absent — the copy stays on the output driver's own channels, one clock
+    /// and a bit-for-bit copy; the panel draws that carrier under its own name,
+    /// "Same as output", and a file may spell the name out to say the same
+    /// thing. Any other name is a second driver, opened beside the first and
+    /// fed a copy of the same signal. Either way a named carrier promises that
+    /// copy, so a name saved with no group behind it is half a decision the
+    /// panel refuses to Apply until the start is chosen — or the carrier row
+    /// returns to its leading answer, "None", which wants no second output and
+    /// stores neither half.
     pub asio_second_device: Option<String>,
     /// Standalone window geometry (top-left in physical screen px; size
     /// in logical units). None = never saved → the window centers itself
