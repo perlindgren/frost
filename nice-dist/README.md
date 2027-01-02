@@ -176,7 +176,10 @@ frequency can affect comparisons, especially the upper percentiles.
 ## Folded-energy comparison
 
 Measured with `cargo run -p nice-dist --release --example folded_energy`
-on 2026-11-19. Raw amplitudes and powers are recorded in
+on 2026-11-19; the RAT rows joined on 2027-01-02 against the current model,
+the same run reconfirming the older rows to printed precision (it now spells
+their labels BS808/BS9, where the log keeps the names they were written
+under). Raw amplitudes and powers are recorded in
 [`measurements/folded_energy.csv`](measurements/folded_energy.csv).
 
 The stimulus is a coherent 9 kHz sine, peak 0.7 (the model convention is volts),
@@ -196,6 +199,10 @@ means less folded energy relative to the 9 kHz fundamental.
 | TS9 | 2x | 1.157982e-04 | -26.479 | 13.007 dB |
 | TS9 | 4x | 5.128740e-05 | -30.181 | 16.709 dB |
 | TS9 | 8x | 2.522240e-06 | -43.313 | 29.841 dB |
+| CAT | Off | 1.635986e-04 | -2.112 | 0.000 dB |
+| CAT | 2x | 3.769493e-05 | -8.917 | 6.806 dB |
+| CAT | 4x | 2.411564e-06 | -21.298 | 19.187 dB |
+| CAT | 8x | 7.684919e-07 | -26.329 | 24.217 dB |
 
 These are the summed visible folded odd-harmonic bins for this particular
 symmetric circuit/stimulus. Harmonics folding onto the fundamental cannot be
@@ -205,6 +212,16 @@ excluded from this TS-only probe because its asymmetric clipper adds even
 harmonics that require a different measurement interpretation. The almost
 identical normalized figures are expected here: only the linear output network
 differs between models, and its frequency response is nearly flat at these bins.
+
+The RAT reads worst on the dBc scale and that needs the whole table read, not
+the column: its tiny 9 kHz fundamental (0.023 V, where the TS808 answers 0.33)
+is the harshest possible denominator, and in absolute folded power the RAT at
+8x is actually a third of the TS808's at 8x. What the rows do say is that the
+full square wave is where oversampling earns its keep: with the rate off, the
+RAT's folded bins sit near its own fundamental — that is the fizz a player
+hears as noise — and 8x takes them down 24 dB from there. Of the nine models
+this is the one whose digital sound depends most on the Oversampling row;
+4x and 8x are the listening settings, which is why 8x is the default.
 
 The earlier 22.9 dB result measured only the folded 21 kHz bin; this combined-bin
 metric is different. Individual bins need not improve monotonically: the CSV
