@@ -11,7 +11,10 @@
 //!   display below the level it is measuring;
 //! * the whole meter goes red while the shown marker is above 0 dBFS, which
 //!   is the one thing the -48..0 scale cannot show by position
-//!   ([`PeakMeter::clipping`]);
+//!   ([`PeakMeter::clipping`]); a rail drawn past full scale
+//!   ([`PeakMeter::draw_rail`]) additionally marks everything above the
+//!   report line with a clip's background, permanently — there, position
+//!   can say it;
 //! * a meter built by [`PeakMeter::latching`] holds that red after the marker
 //!   has fallen back, until someone acknowledges it with
 //!   [`PeakMeter::clear_clip`] — the rack's rule, not a plugin's;
@@ -273,10 +276,7 @@ impl PeakMeter {
         use frost::Color;
         if self.clipping() {
             MeterColors {
-                track: Color {
-                    a: 0.5,
-                    ..CLIP_TRACK
-                },
+                track: Self::clip_track(),
                 tick: Color { a: 0.6, ..CLIP },
                 numeral: CLIP,
                 bar: CLIP,
@@ -293,6 +293,18 @@ impl PeakMeter {
                 bar: main,
                 marker: Color { a: 0.9, ..FG },
             }
+        }
+    }
+
+    /// The background of a clip: what a clipping meter puts under the whole
+    /// rail, and what an extended rail puts under its overshoot band always
+    /// ([`PeakMeter::draw_rail`]). One constant, so a crossing fills the rail
+    /// seamlessly and the standing band is never a near-miss of the
+    /// reporting colour.
+    fn clip_track() -> frost::Color {
+        frost::Color {
+            a: 0.5,
+            ..CLIP_TRACK
         }
     }
 
@@ -345,9 +357,12 @@ impl PeakMeter {
     /// The scale stretches at the right end — full scale keeps its colour
     /// rule and its red, and gains room above it to stand in; every tick,
     /// digit and pixel of the -48..0 part keeps its meaning, only its
-    /// position within a wider rail. This is the drawing half only:
-    /// [`Self::clipping`], the stick and the fall answer to [`CLIP_DB`]
-    /// exactly as they always did.
+    /// position within a wider rail. The rail's background speaks where
+    /// the digits now stand: everything above the report line wears
+    /// [`Self::clip_track`] permanently, the rule the rack's hot columns
+    /// were built with, so the band itself says where reporting begins.
+    /// This is the drawing half only: [`Self::clipping`], the stick and
+    /// the fall answer to [`CLIP_DB`] exactly as they always did.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in `knob::draw`
     pub fn draw_rail(
         &self,
@@ -388,11 +403,38 @@ impl PeakMeter {
         let c = self.colors(main);
         let [cx, y] = center;
         let half = half_width;
-        ctx.rectangle(cx, y, half, 2.5 * fit, c.track, 0.05);
-        // dBFS scale: `top_db` at the right end, -48 at the left, every
+        let top = top_db.max(CLIP_DB);
+        // The rail in two backgrounds: the report line's left is the normal
+        // track, and everything above full scale — the overshoot band —
+        // always wears a clip's red, the rule the rack's hot columns have
+        // lived by since they were built. The band says by position where
+        // news stops and reporting begins, in the same red a clipping meter
+        // puts on its track ([`Self::clip_track`]). At `top` of full scale
+        // the band has no pixels and the left half is exactly the single
+        // rectangle the rail has always drawn, pixel for pixel — which is
+        // how the rack cannot notice any of this.
+        let zero = Self::rail_pos(CLIP_DB, half, top);
+        ctx.rectangle(
+            cx + (-half + zero) / 2.0,
+            y,
+            (zero + half) / 2.0,
+            2.5 * fit,
+            c.track,
+            0.05,
+        );
+        if zero < half {
+            ctx.rectangle(
+                cx + (zero + half) / 2.0,
+                y,
+                (half - zero) / 2.0,
+                2.5 * fit,
+                Self::clip_track(),
+                0.05,
+            );
+        }
+        // dBFS scale: `top` at the right end, -48 at the left, every
         // 6 dB. Short ticks (±4) with numerals well below — digit tops must
         // not crowd the ticks.
-        let top = top_db.max(CLIP_DB);
         let ticks = ((top + 48.0) / 6.0).round() as u32 + 1;
         for i in 0..ticks {
             let xv = cx + half - i as f32 * (2.0 * half / (ticks - 1) as f32);
@@ -1100,6 +1142,41 @@ mod scale {
         assert!(
             !quiet.clipping(),
             "under it, past-zero reading is position only"
+        );
+    }
+
+    #[test]
+    fn the_overshoot_band_alone_marks_the_reporting_half_of_a_rail() {
+        let half = 100.0;
+        // A plain rail's band has no pixels: the report line is its right
+        // end, so `draw_rail_at` still draws exactly the one track
+        // rectangle it always drew — the rack cannot notice the band.
+        assert_eq!(PeakMeter::rail_pos(CLIP_DB, half, CLIP_DB), half);
+        // The extended rail's band covers exactly the part above the line:
+        // its left edge stands on full scale — the family's +24 rail puts
+        // that a third of the half-width right of centre — and its right
+        // edge is the rail's own end, with nothing of the -48..0 part
+        // painted over.
+        let zero = PeakMeter::rail_pos(CLIP_DB, half, RAIL_TOP_DB);
+        assert!((zero - half / 3.0).abs() < 1e-4);
+        let centre = (zero + half) / 2.0;
+        let band = (half - zero) / 2.0;
+        assert!(
+            (centre - band - zero).abs() < 1e-4,
+            "the band starts below full scale"
+        );
+        assert!(
+            (centre + band - half).abs() < 1e-4,
+            "the band stops short of the rail end"
+        );
+        // And it is one constant with the red a clipping meter's track
+        // wears: a crossing fills the whole rail in one colour, no seam.
+        let mut m = PeakMeter::new(0);
+        m.tick(-20.0, CLIP_DB + 0.5, 16);
+        assert_eq!(
+            m.colors(crate::knob::GREEN).track,
+            PeakMeter::clip_track(),
+            "the standing band and the reporting red are different colours"
         );
     }
 }
