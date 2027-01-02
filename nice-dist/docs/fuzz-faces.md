@@ -404,6 +404,22 @@ exponential curves by the note itself.
   its own reference rows. Every other circuit on the panel reads the
   selector and runs its share at the jack; the buffered seven carry no pad
   position, because a buffered jack gives an L-pad nothing to load.
+- **The full-attack panel is bounded, and the bound is arithmetic.** A player
+  asked why a hot track cut to `−19 dB` reads nearly unity on this box even
+  with FUZZ and VOLUME maxed. The published rest point answers for it: a
+  collector resting near a 1.5 V cell behind the stamped 10k load carries a
+  few tens of microamperes, and those microamperes over 25.85 mV are all the
+  gm the box will ever have. The ceiling those parts allow is the 6.4× (16 dB)
+  jack-to-out at 1.5 kHz the reference stamps for exactly those knobs, rows
+  the fixture now carries, and the plateau the output chain allows is about
+  half a volt RMS at full VOLUME. A box with a half-volt ceiling and 16 dB of
+  gain squares at roughly a tenth of a volt at the jack — a modern
+  humbucker's hardest attack, the very ruler the `−19 dB` position is named
+  for, is where this box reaches full; a 39 mV cut track sits under it, and
+  what the meter reads is the crawl the gate is famous for. The loudness the
+  Face and the Muff hand out at those knobs is not this circuit's to give,
+  and no leakage-table trim changes that: the bound follows from the stamped
+  loads and the published rest point, not from the fitted part.
 
 ### What is not
 

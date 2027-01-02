@@ -397,3 +397,10 @@ with Path(__file__).with_name('ac.csv').open('w', newline='') as file:
         for f in [375,1500,6000]:
             h = response(f,drive,tone,.7,8,1)
             w.writerow([f,drive,tone,.7,8,h.real,h.imag,1])
+    # The Fuzz-Tone's panel as a player actually sets it: FUZZ and VOLUME
+    # both maxed, the tone knob absent as ever. The reference stamps what
+    # that panel can offer jack-to-out, and docs/fuzz-faces.md explains
+    # why the published rest point itself bounds the answer near 16 dB.
+    for f in [375,1500,6000]:
+        h = response(f,1.0,1.0,1.0,8)
+        w.writerow([f,1.0,1.0,1.0,8,h.real,h.imag])
