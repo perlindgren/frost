@@ -66,6 +66,16 @@ These links were already cited by the implementation READMEs:
 
 The per-plugin READMEs retain component choices, assumptions and historical
 benchmarks. No physical-unit calibration or exact sonic match is asserted.
+One consequence of that, measured on this machine 2027-01-02 and stated
+plainly because players will hit it: the models are not loudness-matched to
+each other at equal knob numbers. At the reference knobs (Drive 1.0, Tone
+1.0, Level 0.8) a 0.7-volt sine leaves the BS808 at about 0.33 V, the OH-1
+at about 0.08 V and the Clone near 1.1 V — spread of the same order as the
+real boxes and the Centaur's famous real boost among them. Within any one
+model, knob numbers are comparable across the family because the saved
+values are the same parameter IDs; across models, level is the ears' and
+the OUTPUT pot's work, and the INPUT selector sets each box's drive
+sensation from a common volts base.
 
 ## Nice Echo
 
