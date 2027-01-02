@@ -1768,9 +1768,15 @@ impl Process for DistUi {
         let out_w = self.fit_width(ctx, out_label, 12.0, fit);
         let numeral = self.fit_width(ctx, "-48", 16.0, fit) / 2.0;
         let gap = 16.0 * fit;
+        // A quarter more rail than this row was built with, paid for by
+        // the middle air the rails used to leave each other. The growth
+        // stays under the row's own `available` clamp — the same law as
+        // ever: what will not fit comes out of the bars, never over the
+        // edge, and a maximised window wide enough to swallow the middle
+        // takes the quarter back rather than let the rails collide.
         let wanted = w / 4.0 - 100.0 * fit;
         let available = (w - 2.0 * edge - 3.0 * gap - in_w - out_w - 4.0 * numeral) / 4.0;
-        let half = wanted.min(available).max(0.0);
+        let half = (1.25 * wanted).min(available).max(0.0);
         let left = -w / 2.0 + edge;
         let right = w / 2.0 - edge;
         self.text(
@@ -2601,7 +2607,7 @@ mod tests {
         let gap = 16.0 * fit;
         let wanted = w / 4.0 - 100.0 * fit;
         let available = (w - 2.0 * 22.0 * fit - 3.0 * gap - in_w - out_w - 4.0 * numeral) / 4.0;
-        let half = wanted.min(available).max(0.0);
+        let half = (1.25 * wanted).min(available).max(0.0);
         let left = -w / 2.0 + 22.0 * fit;
         let right = w / 2.0 - 22.0 * fit;
         (
@@ -2673,6 +2679,26 @@ mod tests {
                 "the bars shrink to {half} at {w} x {h}, below what reads"
             );
         }
+    }
+
+    #[test]
+    fn the_meter_rails_are_the_asked_quarter_over_their_row() {
+        // The row was built with `w / 4 - 100` of fit for a rail; the
+        // player asked for a quarter more, funded by the middle air.
+        // At the design canvas that quarter fits inside `available`
+        // unclamped — the rails print it — and on a maximised window
+        // wide enough to eat the middle, the old clamp takes the quarter
+        // back before the bars can meet.
+        let (_, _, half, _, _) = meter_row(DESIGN_W, DESIGN_H);
+        assert!(
+            (half - 1.25 * (DESIGN_W / 4.0 - 100.0)).abs() < 1e-3,
+            "the rails did not take the quarter: {half}"
+        );
+        let (_, _, wide, _, _) = meter_row(6_000.0, DESIGN_H);
+        assert!(
+            wide < 1.25 * (6_000.0 / 4.0 - 100.0),
+            "the clamp let a maximised window grow the rails into the middle"
+        );
     }
 
     /// The two gaps the panel was redrawn to wear, and the room between two
