@@ -1029,6 +1029,68 @@ mod tests {
         }
     }
     #[test]
+    fn the_clipper_ceiling_outranks_the_jack_on_the_rat() {
+        // A player noticed the honest consequence of the selector and it
+        // deserves a witness, because it looks like a bug and is not one:
+        // the RAT's clipper sits behind enough inverting gain that anything
+        // above a few millivolts at the jack is already pinned at the
+        // square-wave ceiling, so the cut cannot dim the loudness — it only
+        // dims the screamer boxes, whose output still tracks the jack, and
+        // the RAT ends up the loudest box on the panel after a cut that was
+        // meant to even them. A real RAT does the same: its level is set by
+        // the clipper and the volume knob, not by the picking hand. The
+        // plateau, its indifference to the selector, and the reversal are
+        // all held here, in relations so a retrim cannot silently pass.
+        let rms = |variant, amp, pad| {
+            let mut c = Circuit::new(48_000.0, [0.5, 0.5, 0.5], variant, pad, Build::Germanium);
+            let (mut acc, n) = (0.0f64, 8_192.0f64);
+            for i in 0..(8_192 + 8_192) {
+                let x = amp * (std::f64::consts::PI * i as f64 / 24.0).sin();
+                let y = c.tick(x);
+                assert!(y.is_finite());
+                if i >= 8_192 {
+                    acc += y * y;
+                }
+            }
+            (acc / n).sqrt()
+        };
+        // Pinned from 30 mV at the jack up: the plateau is flat to a decibel.
+        let low = rms(Variant::Cat, 0.03, Pad::Guitar);
+        let high = rms(Variant::Cat, 1.0, Pad::Guitar);
+        assert!(high / low < 1.13, "the RAT plateau grew by more than 1 dB");
+        // And the selector cannot dim what is pinned: at most a fraction of
+        // a decibel, where a linear box would drop nineteen.
+        let bare = rms(Variant::Cat, 0.35, Pad::Guitar);
+        let cut = rms(Variant::Cat, 0.35, Pad::Cut19);
+        assert!(
+            (bare / cut).ln().abs() < 0.025,
+            "a cut dimmed the RAT plateau"
+        );
+        // The screamer does answer the cut, though well under nineteen dB —
+        // it was compressed at the ceiling and the cut walks it back down.
+        let ts_bare = rms(Variant::Bs808, 1.0, Pad::Guitar);
+        let ts_cut = rms(Variant::Bs808, 1.0, Pad::Cut19);
+        assert!(
+            ts_bare / ts_cut > 1.5 && ts_bare / ts_cut < 4.0,
+            "the cut dimmed the TS808 by {}x",
+            ts_bare / ts_cut
+        );
+        // The reversal a player hears, at one hot track both boxes share:
+        // direct, the TS808 answers it louder than the RAT does; cut, the
+        // order flips, and at a slightly gentler track the RAT already
+        // leads before any cut at all.
+        let cat_bare = rms(Variant::Cat, 1.0, Pad::Guitar);
+        assert!(ts_bare > cat_bare * 1.1, "direct, the TS808 did not lead");
+        assert!(
+            rms(Variant::Cat, 1.0, Pad::Cut19) > ts_cut * 1.5,
+            "cut, the RAT did not overtake the TS808"
+        );
+        assert!(
+            rms(Variant::Cat, 0.35, Pad::Guitar) > rms(Variant::Bs808, 0.35, Pad::Guitar) * 1.1,
+            "at a 0.35 V track the RAT did not already lead"
+        );
+    }
+    #[test]
     fn the_build_choice_reaches_only_the_face() {
         // Two transistor tables are documented for one circuit. The Face
         // wears whichever the selector picks — germanium's leaky pair and

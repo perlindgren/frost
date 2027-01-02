@@ -451,6 +451,24 @@ scaled by the same share — every sample, every frequency, bit for bit —
 which is the one claim a stateless scale makes, and it is witnessed alone,
 with the fuzzes' pad levels held by their own arithmetic witnesses as ever.
 
+One consequence is worth knowing before it sounds like a fault. The selector
+dims the jack, not the loudness, and a box pinned at its clipper ceiling
+barely notices. The RAT's clipper sits behind so much inverting gain that
+anything above a few millivolts at the jack is already full square wave:
+measured at noon knobs, its output holds 0.120 V RMS from 30 mV at the jack
+up to a full volt, and the `−19 dB` position moves it by a tenth of a dB
+while dimming the TS808 by six to eight. So cutting a hot track can make the
+RAT the loudest box on the panel — the cut did not raise it, it lowered
+everyone whose output still tracks the picking hand. A real RAT behaves the
+same way, which is why its players balance with the volume knob, not the
+guitar; the plateau, its indifference to the cuts, and that reversal are all
+held by a witness. The germanium boxes answer a cut with their own physics
+rather than a clean scale: a hot raw track sags the Face's declared cell and
+gates it, so at noon knobs a measured `−19 dB` came back *louder* still
+(+2 dB) — the documented gate at work, not the selector failing. Across
+boxes, then, the selector evens the drive sensation at each jack, and panel
+loudness remains the Level and volume knobs' work, as it always was.
+
 The editor/window bridge is shared in [nice-plugin](../nice-plugin/README.md).
 Plugin-specific view construction lives in `src/editor.rs`; standalone
 activation follows the shared activate/reset sequence.
