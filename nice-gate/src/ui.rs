@@ -52,9 +52,12 @@ const TEXT_WEIGHT: f32 = 700.0;
 /// `fit = min(w / DESIGN_W, h / DESIGN_H)`, and the window is locked to
 /// this ratio, so the face below is the face you get at every size.
 /// The canvas grew when the state column moved out of the glass, and
-/// shrank when the meters were pulled up under the lever — the height
-/// is exactly the stack from chrome to meter feet, and nothing else.
-pub const DESIGN_W: f32 = 720.0;
+/// shrank when the meters were pulled up under the lever — and grew by
+/// forty percent when the player widened the window for the meters,
+/// the rails taking a quarter of that and the row's middle the rest.
+/// The height is still exactly the stack from chrome to meter feet,
+/// and nothing else.
+pub const DESIGN_W: f32 = 1_008.0;
 pub const DESIGN_H: f32 = 368.0;
 
 // One skin, read from the shared palette, as every nice panel keeps it:
@@ -82,7 +85,7 @@ const AMBER: Color = nice_common::style::AMBER;
 // minimum's fit, so scaling by `fit` lands on the family size exactly
 // at 480 wide and grows with the window from there.
 const MARGIN: f32 = 22.0;
-/// The fit at the smallest window the shell allows: 480 of the 720
+/// The fit at the smallest window the shell allows: 480 of the 1_008
 /// design units — the floor the corner never shrinks below.
 const FIT_MIN: f32 = crate::MIN_SIZE.width / DESIGN_W;
 const ICON: f32 = nice_common::fonts::TOOLBAR_ICON_SIZE / FIT_MIN;
@@ -130,8 +133,11 @@ const NAMES_RIGHT: f32 = CRT_LX - 12.0;
 const CARET_TIP: f32 = CRT_LX - 54.0;
 const LEVEL_RIGHT: f32 = CRT_LX - 66.0;
 /// Trace columns: a max-hold per column, one per design pixel of the
-/// glass, newest on the right where the next sample lands.
-const TRACE_COLUMNS: usize = 472;
+/// glass, newest on the right where the next sample lands. Read off the
+/// glass's own width rather than stated beside it, so a canvas that
+/// grows grows the columns with it and the "one per pixel" law cannot
+/// drift from the glass it counts.
+const TRACE_COLUMNS: usize = (2.0 * CRT_HALF) as usize;
 
 /// The door's state, spelled out in the shrunk right strip: the word,
 /// the door's own number off the ladder, the gain the door is applying
@@ -215,6 +221,19 @@ const _: () = {
 /// fraction of the font size. Every tabular slot, right-hand anchor and
 /// caret column below is this one number times an integer.
 const GLYPH_CELL: f32 = 0.6;
+
+/// What the 720 canvas's meter row gave each rail: everything between
+/// the words and their air and a 24-unit centre clearance — the two
+/// rails pressed each other in the middle of the row. Historical now:
+/// the record of what the rails grew from, written as the row wrote it.
+const RAIL_HALF_OLD: f32 =
+    (720.0 - 2.0 * MARGIN - 5.0 * GLYPH_CELL * 13.0 - 2.0 * 10.0 - 24.0) / 4.0;
+const _: () = assert!(RAIL_HALF_OLD == 148.25, "the row the 720 canvas left");
+/// The rails the player asked for with the wider window: a quarter over
+/// that row, not the canvas's forty percent. The rails hold this width
+/// and what the wider canvas does not spend on them becomes the air
+/// between them — the row reads `IN rail · air · rail OUT`.
+const RAIL_HALF: f32 = RAIL_HALF_OLD * 1.25;
 
 /// A two-click window, shared by every double-click the face answers: the
 /// CRT's reset, the lever's, and the readout's. Four hundred milliseconds
@@ -1052,7 +1071,9 @@ impl Process for GateUi {
 
         // The meter row, reading inward from the borders like the family's:
         // word, air, rail — mirrored. Every width is the glyph count times
-        // the cell; the shaper is never asked.
+        // the cell; the shaper is never asked. The rails hold [`RAIL_HALF`],
+        // the grown quarter the player asked for, and what the wider canvas
+        // does not spend on them stands as air between the two.
         let meter_y = -h / 2.0 + 28.0 * s;
         let meter_size = 13.0 * s;
         let rail_edge_l = border;
@@ -1060,8 +1081,7 @@ impl Process for GateUi {
         let in_word = 2.0 * GLYPH_CELL * meter_size;
         let out_word = 3.0 * GLYPH_CELL * meter_size;
         let word_air = 10.0 * s;
-        let rail_half =
-            ((rail_edge_r - rail_edge_l) - in_word - out_word - 2.0 * word_air - 24.0 * s) / 4.0;
+        let rail_half = RAIL_HALF * s;
         let in_label = rail_edge_l + in_word / 2.0;
         let out_label = rail_edge_r - out_word / 2.0;
         let in_rail = rail_edge_l + in_word + word_air + rail_half;
@@ -1990,6 +2010,33 @@ mod tests {
         assert!(
             (TOUCH * FIT_MIN * 2.0 - PITCH * FIT_MIN).abs() < 0.01,
             "targets tile the pitch"
+        );
+    }
+
+    #[test]
+    fn the_meters_grew_a_quarter_and_the_wider_canvas_paid_for_air() {
+        // The rails grew a quarter over the row the 720 canvas left, not
+        // with the canvas's forty percent: what the wider window does not
+        // spend on the rails is the air between them, and the middle that
+        // once held twelve units each side now holds more than six times
+        // that — at the design size and, scaled with the fit, at the
+        // smallest window the shell allows.
+        assert!(
+            (RAIL_HALF - 185.3125).abs() < 1e-3,
+            "the rails grew by more than the asked quarter: {RAIL_HALF}"
+        );
+        let inner = DESIGN_W - 2.0 * MARGIN;
+        let words = 5.0 * GLYPH_CELL * 13.0;
+        let gap = inner - words - 2.0 * 10.0 - 4.0 * RAIL_HALF;
+        assert!(
+            (gap - 163.75).abs() < 1e-3,
+            "between the rails at design size: {gap}, where the 720 row left 24"
+        );
+        let min_fit = crate::MIN_SIZE.width / DESIGN_W;
+        assert!(
+            gap * min_fit > 60.0,
+            "the smallest window squeezes the rails: {}",
+            gap * min_fit
         );
     }
 
