@@ -104,7 +104,9 @@ pub struct Settings<P = NoPreferences> {
     /// Absent — or saved as the same name as `output_device`, which means the same
     /// thing and is read back as absent — the copy stays on the output driver's own
     /// channels. Any other name is a second driver, opened beside the first and
-    /// fed a copy of the same signal.
+    /// fed a copy of the same signal. A name saved with no group behind it names a
+    /// carrier for nothing, and is written back absent too: the second output is
+    /// what must be chosen, the carrier only says where its channels are.
     pub asio_second_device: Option<String>,
     /// Standalone window geometry (top-left in physical screen px; size
     /// in logical units). None = never saved → the window centers itself
