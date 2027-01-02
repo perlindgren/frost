@@ -72,9 +72,7 @@ panels draw to `RAIL_TOP_DB` (+24, the same overshoot the rack's hot wires read)
 so a box running past full scale stands by position instead of pinning at zero.
 On those extended rails the part above full scale permanently wears the red a
 clipping meter puts on its track — the rack's hot-column rule — so the rail
-itself says where reporting begins. Where thirteen digits out-crowd a narrow
-rail, they thin to every 12 or 24 dB (measured against the font's own widest
-digit); ticks always mark every 6. The extension is drawing only: ballistics,
+itself says where reporting begins. The extension is drawing only: ballistics,
 the red at `CLIP_DB` and every latch rule stay exactly where peak metering put
 them. `tooltip::draw` provides the
 pointer-relative tooltip used by the tuner, keeping it inside the window.
