@@ -361,8 +361,11 @@ impl PeakMeter {
     /// the digits now stand: everything above the report line wears
     /// [`Self::clip_track`] permanently, the rule the rack's hot columns
     /// were built with, so the band itself says where reporting begins.
-    /// This is the drawing half only: [`Self::clipping`], the stick and
-    /// the fall answer to [`CLIP_DB`] exactly as they always did.
+    /// Where the thirteen digits would collide, they thin to every 12 or
+    /// 24 dB — measured against the font's own widest digit, never a
+    /// guess — while the ticks keep counting every 6. This is the
+    /// drawing half only: [`Self::clipping`], the stick and the fall
+    /// answer to [`CLIP_DB`] exactly as they always did.
     #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in `knob::draw`
     pub fn draw_rail(
         &self,
@@ -436,19 +439,36 @@ impl PeakMeter {
         // 6 dB. Short ticks (±4) with numerals well below — digit tops must
         // not crowd the ticks.
         let ticks = ((top + 48.0) / 6.0).round() as u32 + 1;
+        // Digits thin before they collide. The plain rails keep the nine
+        // digits' density they have always drawn, unthinned and pixel
+        // for pixel; the extended thirteen want a seat per digit, and a
+        // narrow rail — the Dist's corner bars — cannot seat "-48" every
+        // 6 dB. Measure the widest digit in this font at this size, and
+        // print every second or fourth one until they sit with room.
+        // Ticks stay every 6 dB: a hairline never crowds, and the marks
+        // keep counting dB whatever the digits choose to say.
+        let every = if top > CLIP_DB {
+            let pitch = 2.0 * half / (ticks - 1) as f32;
+            let widest = ctx.text_width(font, &Self::rail_label(-48), 16.0 * fit, 550.0);
+            Self::label_every(pitch, widest + 2.0 * fit)
+        } else {
+            1
+        };
         for i in 0..ticks {
             let xv = cx + half - i as f32 * (2.0 * half / (ticks - 1) as f32);
             ctx.rectangle(xv, y, 1.0 * fit, 4.0 * fit, c.tick, 0.06);
-            ctx.text(
-                xv,
-                y - numerals_below * fit,
-                font,
-                Self::rail_label((top - 6.0 * i as f32) as i32),
-                16.0 * fit,
-                550.0,
-                c.numeral,
-                0.06,
-            );
+            if i % every == 0 || i + 1 == ticks {
+                ctx.text(
+                    xv,
+                    y - numerals_below * fit,
+                    font,
+                    Self::rail_label((top - 6.0 * i as f32) as i32),
+                    16.0 * fit,
+                    550.0,
+                    c.numeral,
+                    0.06,
+                );
+            }
         }
         // Bar: current level.
         let m = self.level_db().clamp(-48.0, top);
@@ -492,6 +512,18 @@ impl PeakMeter {
     /// read cleaner without it.
     fn rail_label(db: i32) -> String {
         format!("{db}")
+    }
+
+    /// The digit-thinning step: the smallest multiple of the 6 dB tick
+    /// pitch whose pixels seat the widest digit plus its air (`need`).
+    /// 1 prints every digit, 2 every 12 dB, 4 every 24 — and since the
+    /// rails run from -48 to a multiple of 24, every step keeps both the
+    /// floor and the top named: `24 0 -24 -48` at the thinnest.
+    fn label_every(pitch: f32, need: f32) -> u32 {
+        [1u32, 2, 4]
+            .into_iter()
+            .find(|k| pitch * *k as f32 >= need)
+            .unwrap_or(4)
     }
 
     /// Whether a point is over the bar or the numerals hanging
@@ -1143,6 +1175,24 @@ mod scale {
             !quiet.clipping(),
             "under it, past-zero reading is position only"
         );
+    }
+
+    #[test]
+    fn the_digits_thin_to_the_pitch_the_rail_actually_has() {
+        // The pitch decides, measured against the widest digit: the Eq's
+        // rails seat `-48` every 6 dB and print the full thirteen; the
+        // Dist's corner bars cannot and print every 12 dB; a bar half
+        // again as tight prints every 24.
+        let widest = 29.0; // "−48" in the house font at 16 * fit, near enough
+        assert_eq!(PeakMeter::label_every(31.9, widest + 2.0), 1);
+        assert_eq!(PeakMeter::label_every(23.96, widest + 2.0), 2);
+        assert_eq!(PeakMeter::label_every(12.0, widest + 2.0), 4);
+        // And the thinned row still names both its ends: the thirteen
+        // ticks of a -48..+24 rail divide by every step thinning may pick,
+        // so -48 is never the digit that gets dropped.
+        for every in [1u32, 2, 4] {
+            assert_eq!((13 - 1) % every, 0, "step {every} would skip the floor");
+        }
     }
 
     #[test]
