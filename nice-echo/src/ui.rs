@@ -3151,7 +3151,7 @@ impl Process for EchoUi {
         // `-48..0` numerals on the readout's line for free, and the tape's
         // bar, where it has always stood, now wears the same close row.
         let numerals_below = nice_common::meter::NUMERALS_BELOW;
-        self.input_meter.draw_at(
+        self.input_meter.draw_rail_at(
             ctx,
             &self.font,
             [row.in_bar, y_meter],
@@ -3159,9 +3159,10 @@ impl Process for EchoUi {
             fit,
             nice_common::meter::INCOMING,
             numerals_below,
+            nice_common::meter::RAIL_TOP_DB,
         );
         self.text(ctx, row.out_label, y_meter, out_label.into(), scale, MUTED);
-        self.output_meter.draw_at(
+        self.output_meter.draw_rail_at(
             ctx,
             &self.font,
             [row.out_bar, y_meter],
@@ -3169,6 +3170,7 @@ impl Process for EchoUi {
             fit,
             nice_common::meter::OUTGOING,
             numerals_below,
+            nice_common::meter::RAIL_TOP_DB,
         );
 
         if !drum {

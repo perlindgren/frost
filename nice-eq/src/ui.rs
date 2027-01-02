@@ -1934,13 +1934,14 @@ impl Process for EqUi {
             11.0 * fit,
             MUTED,
         );
-        self.input_meter.draw(
+        self.input_meter.draw_rail(
             ctx,
             &self.font,
             [meters.input, meters.y],
             meters.half,
             fit,
             nice_common::meter::INCOMING,
+            nice_common::meter::RAIL_TOP_DB,
         );
         self.text(
             ctx,
@@ -1950,13 +1951,14 @@ impl Process for EqUi {
             11.0 * fit,
             MUTED,
         );
-        self.output_meter.draw(
+        self.output_meter.draw_rail(
             ctx,
             &self.font,
             [meters.output, meters.y],
             meters.half,
             fit,
             nice_common::meter::OUTGOING,
+            nice_common::meter::RAIL_TOP_DB,
         );
 
         // The cog, last of the chrome: the icon on its own, as the two

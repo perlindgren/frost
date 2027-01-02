@@ -7,7 +7,7 @@ use nice_common::dropdown::{FIELD_HALF_HEIGHT, Placement, draw_dropdown, draw_fi
 use nice_common::history::buttons::{Ink, Pair};
 use nice_common::history::{Command, Direction, History};
 use nice_common::knob;
-use nice_common::meter::{INCOMING, NUMERALS_BELOW, OUTGOING, PeakMeter};
+use nice_common::meter::{INCOMING, NUMERALS_BELOW, OUTGOING, PeakMeter, RAIL_TOP_DB};
 use nice_common::oversample::Oversampling;
 use nice_plug::context::gui::GuiContext;
 use nice_plugin::controls;
@@ -1781,7 +1781,7 @@ impl Process for DistUi {
             scale,
             MUTED,
         );
-        self.input_meter.draw_at(
+        self.input_meter.draw_rail_at(
             ctx,
             &self.font,
             [left + in_w + gap + numeral + half, meter_y],
@@ -1789,6 +1789,7 @@ impl Process for DistUi {
             fit,
             INCOMING,
             NUMERALS_BELOW,
+            RAIL_TOP_DB,
         );
         self.text(
             ctx,
@@ -1798,7 +1799,7 @@ impl Process for DistUi {
             scale,
             MUTED,
         );
-        self.output_meter.draw_at(
+        self.output_meter.draw_rail_at(
             ctx,
             &self.font,
             [right - out_w - gap - numeral - half, meter_y],
@@ -1806,6 +1807,7 @@ impl Process for DistUi {
             fit,
             OUTGOING,
             NUMERALS_BELOW,
+            RAIL_TOP_DB,
         );
         if hover == Some(Hover::Variant) && !self.variant_open {
             nice_common::tooltip::draw(

@@ -451,6 +451,14 @@ pub mod layout;
 mod tests {
     use super::*;
     #[test]
+    fn the_hot_wires_ceiling_and_the_family_rail_top_are_one_number() {
+        // The rack's hot wire columns read to TRIM_DB and the effect rails
+        // draw to nice_common::meter::RAIL_TOP_DB: one agreement about the
+        // overshoot the family shows, so disagreeing becomes a test failure
+        // rather than a panel disagreement.
+        assert_eq!(TRIM_DB, nice_common::meter::RAIL_TOP_DB);
+    }
+    #[test]
     fn instance_states_and_editor_geometry_round_trip_independently() {
         let path = frost::scratch::claim("rack-settings").join("rack.ron");
         let mut settings = Settings::default();

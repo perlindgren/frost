@@ -1657,21 +1657,23 @@ impl Process for GateUi {
         // leaves — and the scale's numerals on the house row under them.
         self.glyph_line(ctx, in_label, meter_y, "IN", meter_size, MUTED);
         self.glyph_line(ctx, out_label, meter_y, "OUT", meter_size, MUTED);
-        self.input_meter.draw(
+        self.input_meter.draw_rail(
             ctx,
             &self.font,
             [in_rail, meter_y],
             rail_half,
             fit,
             nice_common::meter::INCOMING,
+            nice_common::meter::RAIL_TOP_DB,
         );
-        self.output_meter.draw(
+        self.output_meter.draw_rail(
             ctx,
             &self.font,
             [out_rail, meter_y],
             rail_half,
             fit,
             nice_common::meter::OUTGOING,
+            nice_common::meter::RAIL_TOP_DB,
         );
 
         // The two arrows, last of the chrome and first to answer a press:

@@ -722,21 +722,23 @@ impl Process for NamUi {
         let in_w = ctx.text_width(&self.font, in_word, 14.0 * fit, TEXT_WEIGHT);
         let out_w = ctx.text_width(&self.font, out_word, 14.0 * fit, TEXT_WEIGHT);
         let (half, meter_x) = meter_row(w, fit, in_w, out_w);
-        let input_hover = self.input_meter.draw(
+        let input_hover = self.input_meter.draw_rail(
             ctx,
             &self.font,
             [-meter_x, meter_y],
             half,
             fit,
             nice_common::meter::INCOMING,
+            nice_common::meter::RAIL_TOP_DB,
         );
-        self.output_meter.draw(
+        self.output_meter.draw_rail(
             ctx,
             &self.font,
             [meter_x, meter_y],
             half,
             fit,
             nice_common::meter::OUTGOING,
+            nice_common::meter::RAIL_TOP_DB,
         );
         let word_edge = 14.0 * fit;
         ctx.text(

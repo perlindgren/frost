@@ -66,9 +66,15 @@ The `ui` feature also enables `widgets`.
 audio transport or a UI. Feed it levels in dBFS and a millisecond clock through
 `tick`. With `widgets`, its `draw` method renders the input bar, peak marker and
 dBFS scale at a caller-specified position, width, scale and bar color, returning
-the hover state. `tooltip::draw` provides the pointer-relative tooltip used by
-the tuner, keeping it inside the window. Applications supply the tooltip text
-and decide whether hovering or clicking opens a control.
+the hover state. The scale's floor is always −48 dBFS; `draw` tops it at full
+scale, while `draw_rail`/`draw_rail_at` raise the top — the family's effect
+panels draw to `RAIL_TOP_DB` (+24, the same overshoot the rack's hot wires read)
+so a box running past full scale stands by position instead of pinning at zero.
+The extension is drawing only: ballistics, the red at `CLIP_DB` and every latch
+rule stay exactly where peak metering put them. `tooltip::draw` provides the
+pointer-relative tooltip used by the tuner, keeping it inside the window.
+Applications supply the tooltip text and decide whether hovering or clicking
+opens a control.
 
 ## Settings file format
 

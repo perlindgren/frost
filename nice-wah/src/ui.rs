@@ -2237,21 +2237,23 @@ impl Process for WahUi {
         let in_w = self.text_width(ctx, in_word, 13.0 * fit);
         let out_w = self.text_width(ctx, out_word, 13.0 * fit);
         let (meter_half, meter_x) = meter_row(w, fit, in_w, out_w, trim_reserve);
-        self.input_meter.draw(
+        self.input_meter.draw_rail(
             ctx,
             &self.font,
             [-meter_x, y_meter],
             meter_half,
             fit,
             nice_common::meter::INCOMING,
+            nice_common::meter::RAIL_TOP_DB,
         );
-        self.output_meter.draw(
+        self.output_meter.draw_rail(
             ctx,
             &self.font,
             [meter_x, y_meter],
             meter_half,
             fit,
             nice_common::meter::OUTGOING,
+            nice_common::meter::RAIL_TOP_DB,
         );
         let word_edge = 14.0 * fit;
         self.text(

@@ -80,6 +80,16 @@ pub const SILENCE_DB: f32 = -120.0;
 /// the top of the drawn range too, so a true peak over it has nowhere to be
 /// plotted — colour is the only channel left to say "beyond full scale".
 pub const CLIP_DB: f32 = 0.0;
+/// The top effect panels draw their IN and OUT rails to: full scale plus
+/// the same 24 dB of overshoot the rack's hot wires agreed to read
+/// (`nice_rack::TRIM_DB` — a test on the rack's side holds the two numbers
+/// together). A box that runs past full scale — a fuzz pinned at its
+/// plateau, the RAT's square — stands on the rail where it reads instead
+/// of pinning at zero. Only the scale moves: the meter's own law, the red
+/// that begins at full scale, the stick and the fall all stay exactly where
+/// [`CLIP_DB`] puts them, because that law is peak metering and this is
+/// drawing.
+pub const RAIL_TOP_DB: f32 = 24.0;
 
 impl PeakMeter {
     pub fn new(now_ms: u64) -> Self {
@@ -318,21 +328,80 @@ impl PeakMeter {
         main: frost::Color,
         numerals_below: f32,
     ) -> bool {
+        self.draw_rail_at(
+            ctx,
+            font,
+            center,
+            half_width,
+            fit,
+            main,
+            numerals_below,
+            CLIP_DB,
+        )
+    }
+
+    /// [`Self::draw`] on a rail whose scale runs past full scale, up to
+    /// `top_db`: the family's effect panels, reading to [`RAIL_TOP_DB`].
+    /// The scale stretches at the right end — full scale keeps its colour
+    /// rule and its red, and gains room above it to stand in; every tick,
+    /// digit and pixel of the -48..0 part keeps its meaning, only its
+    /// position within a wider rail. This is the drawing half only:
+    /// [`Self::clipping`], the stick and the fall answer to [`CLIP_DB`]
+    /// exactly as they always did.
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in `knob::draw`
+    pub fn draw_rail(
+        &self,
+        ctx: &mut frost::Context,
+        font: &std::sync::Arc<[u8]>,
+        center: [f32; 2],
+        half_width: f32,
+        fit: f32,
+        main: frost::Color,
+        top_db: f32,
+    ) -> bool {
+        self.draw_rail_at(
+            ctx,
+            font,
+            center,
+            half_width,
+            fit,
+            main,
+            NUMERALS_BELOW,
+            top_db,
+        )
+    }
+
+    /// [`Self::draw_rail`] with the numeral row placed by the caller, as in
+    /// [`Self::draw_at`].
+    #[allow(clippy::too_many_arguments)] // immediate-mode draw call, as in `knob::draw`
+    pub fn draw_rail_at(
+        &self,
+        ctx: &mut frost::Context,
+        font: &std::sync::Arc<[u8]>,
+        center: [f32; 2],
+        half_width: f32,
+        fit: f32,
+        main: frost::Color,
+        numerals_below: f32,
+        top_db: f32,
+    ) -> bool {
         let c = self.colors(main);
         let [cx, y] = center;
         let half = half_width;
         ctx.rectangle(cx, y, half, 2.5 * fit, c.track, 0.05);
-        // dBFS scale: 0 at the right end, -48 at the left, every 6 dB.
-        // Short ticks (±4) with numerals well below — digit tops must
+        // dBFS scale: `top_db` at the right end, -48 at the left, every
+        // 6 dB. Short ticks (±4) with numerals well below — digit tops must
         // not crowd the ticks.
-        for i in 0..=8u32 {
-            let xv = cx + half - i as f32 * (half / 4.0);
+        let top = top_db.max(CLIP_DB);
+        let ticks = ((top + 48.0) / 6.0).round() as u32 + 1;
+        for i in 0..ticks {
+            let xv = cx + half - i as f32 * (2.0 * half / (ticks - 1) as f32);
             ctx.rectangle(xv, y, 1.0 * fit, 4.0 * fit, c.tick, 0.06);
             ctx.text(
                 xv,
                 y - numerals_below * fit,
                 font,
-                format!("{}", -(6 * i as i32)),
+                Self::rail_label((top - 6.0 * i as f32) as i32),
                 16.0 * fit,
                 550.0,
                 c.numeral,
@@ -340,8 +409,8 @@ impl PeakMeter {
             );
         }
         // Bar: current level.
-        let m = self.level_db().clamp(-48.0, 0.0);
-        let xv = half * (1.0 + m / 24.0);
+        let m = self.level_db().clamp(-48.0, top);
+        let xv = Self::rail_pos(m, half, top);
         if xv > -half + 0.5 {
             ctx.rectangle(
                 cx + (-half + xv) / 2.0,
@@ -356,13 +425,33 @@ impl PeakMeter {
         }
         // Peak marker: a thin bright line at the held peak, above the
         // bar in z; sits at the bar while rising, sticks after it falls.
-        let p = self.peak_db().clamp(-48.0, 0.0);
-        let px = half * (1.0 + p / 24.0);
+        let p = self.peak_db().clamp(-48.0, top);
+        let px = Self::rail_pos(p, half, top);
         if p > -47.5 {
             ctx.rectangle(cx + px, y, 1.5 * fit, 6.0 * fit, c.marker, 0.08);
         }
 
         Self::over_scale(ctx.mouse_position(), cx, y, half, numerals_below, fit)
+    }
+
+    /// Where a dBFS reading stands on a rail running -48..`top_db`, in
+    /// pixels right of the centre: -`half` at the floor, +`half` at the
+    /// top. At `top_db` of zero this is the form the family has always
+    /// drawn, bit for bit (`half * (1.0 + db / 24.0)`), which is what lets
+    /// one function carry both the plain rails and the rails extended to
+    /// [`RAIL_TOP_DB`].
+    fn rail_pos(db: f32, half: f32, top_db: f32) -> f32 {
+        half * (1.0 + (db - top_db) * 2.0 / (top_db + 48.0))
+    }
+
+    /// A scale digit: signed only above full scale, so "+12" reads as the
+    /// overshoot it is and "-48" stays exactly the string it always was.
+    fn rail_label(db: i32) -> String {
+        if db > 0 {
+            format!("+{db}")
+        } else {
+            format!("{db}")
+        }
     }
 
     /// Whether a point is over the bar or the numerals hanging
@@ -955,5 +1044,64 @@ mod house_row {
                 "the band overshoots the numerals at drop {drop} x {fit}"
             );
         }
+    }
+}
+
+/// The rail's two tops, tested: the plain one draws the scale it always
+/// drew, bit for bit, so the rack cannot notice the parameter that let the
+/// effect rails extend; the extended one keeps the floor, raises the roof,
+/// and leaves the reporting line — the whole of peak metering — exactly
+/// where [`CLIP_DB`] puts it.
+#[cfg(all(test, feature = "widgets"))]
+mod scale {
+    use super::*;
+
+    #[test]
+    fn a_top_of_full_scale_draws_the_scale_it_always_drew() {
+        // `draw_at` now delegates with `CLIP_DB`; the rack's meters come
+        // through here and must land on the old pixels exactly.
+        for db in [-60.0f32, -48.0, -37.5, -24.0, -0.001, 0.0, 6.0] {
+            let m = db.clamp(-48.0, 0.0);
+            assert_eq!(
+                PeakMeter::rail_pos(m, 137.0, CLIP_DB),
+                137.0 * (1.0 + m / 24.0),
+                "the plain rail moved a pixel"
+            );
+        }
+        assert_eq!(PeakMeter::rail_label(-48), "-48");
+        assert_eq!(PeakMeter::rail_label(-6), "-6");
+        assert_eq!(PeakMeter::rail_label(0), "0");
+    }
+
+    #[test]
+    fn the_extended_rail_keeps_the_floor_and_raises_the_roof() {
+        let half = 100.0;
+        assert_eq!(PeakMeter::rail_pos(-48.0, half, RAIL_TOP_DB), -half);
+        assert_eq!(PeakMeter::rail_pos(RAIL_TOP_DB, half, RAIL_TOP_DB), half);
+        let zero = PeakMeter::rail_pos(0.0, half, RAIL_TOP_DB);
+        assert!(
+            (zero - half / 3.0).abs() < 1e-4,
+            "full scale should stand a third from the right end, got {zero}"
+        );
+        assert!(PeakMeter::rail_pos(6.0, half, RAIL_TOP_DB) > zero);
+        assert!(PeakMeter::rail_pos(-6.0, half, RAIL_TOP_DB) < zero);
+        assert_eq!(PeakMeter::rail_label(6), "+6");
+        assert_eq!(PeakMeter::rail_label(24), "+24");
+    }
+
+    #[test]
+    fn the_reporting_line_ignores_the_drawn_top() {
+        // Peak metering untouched by the wider rail: a crest a fifth of a
+        // decibel over full scale is a report on a +24 rail the same as on
+        // a plain one, and below it the rail just stands where it reads.
+        let mut m = PeakMeter::new(0);
+        m.tick(-20.0, CLIP_DB + 0.2, 16);
+        assert!(m.clipping(), "the red still begins at full scale");
+        let mut quiet = PeakMeter::new(0);
+        quiet.tick(-20.0, CLIP_DB - 0.2, 16);
+        assert!(
+            !quiet.clipping(),
+            "under it, past-zero reading is position only"
+        );
     }
 }
