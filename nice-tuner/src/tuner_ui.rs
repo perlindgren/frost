@@ -57,7 +57,7 @@ use std::sync::{Arc, atomic::Ordering};
 // own, so a window the detector is confident about is a verdict whatever its
 // dB level (see process()).
 /// Half-width of the gauge, in fit units: the reach of the rail under it, so
-/// the gauge's two ends stand exactly over the meter's `-48` and `0` and the two
+/// the gauge's two ends stand exactly over the meter's `-48` and `24` and the two
 /// scales read as one instrument with one width. `cents_to_units` normalises its
 /// curve by the ±50 ¢ edge, so this is the gauge's width at every knee the panel
 /// offers — and forty-five units inside the window's ink border at every size,
@@ -487,9 +487,10 @@ const ROW_REACH: f32 = 294.0;
 /// length when the word changes spelling.
 const MUTE_ROOM: f32 = 35.0;
 /// The rail's half-width, and so the ruler's spread: `ROW_REACH` less the
-/// word's box. Half of `-48..0` is `-24`, and the widget draws the bar and its
-/// ruler symmetrically about the point it is given, so this row's `-24` stands
-/// on the face's centre line whatever the rail measures.
+/// word's box. The rail reads the family's `-48..+24`, whose middle is `-12`,
+/// and the widget draws the bar and its ruler symmetrically about the point it
+/// is given, so this row's `-12` stands on the face's centre line whatever the
+/// rail measures.
 const METER_HALF: f32 = ROW_REACH - MUTE_ROOM;
 /// The two ruled lines under the ring, in fit units. Each sits as far under the
 /// last of the ink above it as that sits under the ring's foot — 57.5 units
@@ -1918,8 +1919,9 @@ impl Process for TunerUi {
         // listening signal's level and held peak, and the row measures itself
         // ink-to-ink as the drum's does: the word's ink ends on the columns'
         // reach, the rail takes the rest of it, and the ruler's own middle —
-        // −24 dB — stands on the face's centre line, because the widget draws
-        // the bar and its ruler symmetrically about the rail's centre.
+        // −12 dB on the rail's −48..+24 scale, the family's extended read —
+        // stands on the face's centre line, because the widget draws the bar
+        // and its ruler symmetrically about the rail's centre.
         // The house row, like the family's other feet: the bar stands
         // twenty-eight above the bottom border and the numerals hang the
         // house sixteen under it. What used to be the one stated exception
@@ -1928,13 +1930,14 @@ impl Process for TunerUi {
         // gaps now stand 57.5 each way, and the chain of crest, ring,
         // gauge, rail and numerals stays closed by the witness in this
         // file exactly as before.
-        self.meter.draw(
+        self.meter.draw_rail(
             ctx,
             font,
             [0.0, meter_y],
             METER_HALF * fit,
             fit,
             nice_common::meter::INCOMING,
+            nice_common::meter::RAIL_TOP_DB,
         );
         // The mute truth lives in one quiet word outboard of the rail's
         // right end: `out` in the caption's ink while the output answers,
@@ -6454,8 +6457,8 @@ mod tests {
     /// ENDS on the columns' reach, so the longer spelling grows inboard, toward
     /// the rail, and never out through the border. The rail's own length is a
     /// constant measured against that longer spelling, which is what keeps the
-    /// instrument the same length in both states — the row's `−24`, being half
-    /// of the widget's `−48..0` ruler drawn symmetrically about the centre it is
+    /// instrument the same length in both states — the row's `−12`, being the
+    /// middle of the widget's `−48..+24` ruler drawn symmetrically about the centre it is
     /// handed, stays on the face's centre line at any width.
     #[test]
     fn the_meter_row_ends_flush_with_the_column_above_it() {
@@ -6533,7 +6536,7 @@ mod tests {
     #[test]
     fn gauge_scale_endpoints_symmetry_and_midroom() {
         // Endpoints land exactly on the gauge edges — and those edges are the
-        // meter's `-48` and `0`, the two scales being drawn to one reach — at
+        // meter's `-48` and `24`, the two scales being drawn to one reach — at
         // EVERY selectable knee (the panel can pick any of them).
         for &knee in &GAUGE_KNEE_OPTIONS {
             assert!((cents_to_units(50.0, knee) - METER_HALF).abs() < 1e-2);
