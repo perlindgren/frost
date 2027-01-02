@@ -444,14 +444,12 @@ impl PeakMeter {
         half * (1.0 + (db - top_db) * 2.0 / (top_db + 48.0))
     }
 
-    /// A scale digit: signed only above full scale, so "+12" reads as the
-    /// overshoot it is and "-48" stays exactly the string it always was.
+    /// A scale digit, printed as a bare signed number: a player asked for
+    /// the plus back out of the positive row — the ticks and full scale's
+    /// third-of-the-rail seat say "overshoot" well enough, and the digits
+    /// read cleaner without it.
     fn rail_label(db: i32) -> String {
-        if db > 0 {
-            format!("+{db}")
-        } else {
-            format!("{db}")
-        }
+        format!("{db}")
     }
 
     /// Whether a point is over the bar or the numerals hanging
@@ -1085,8 +1083,8 @@ mod scale {
         );
         assert!(PeakMeter::rail_pos(6.0, half, RAIL_TOP_DB) > zero);
         assert!(PeakMeter::rail_pos(-6.0, half, RAIL_TOP_DB) < zero);
-        assert_eq!(PeakMeter::rail_label(6), "+6");
-        assert_eq!(PeakMeter::rail_label(24), "+24");
+        assert_eq!(PeakMeter::rail_label(6), "6");
+        assert_eq!(PeakMeter::rail_label(24), "24");
     }
 
     #[test]

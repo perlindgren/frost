@@ -621,8 +621,11 @@ impl Layout {
         // type never share a row.
         let meter_band = 48.0 * fit;
         // Wide, because the scale prints a numeral at every 6 dB across the
-        // bar: a narrower one puts those nine numbers shoulder to shoulder.
-        let meter_half = (w * 0.17).min(240.0 * fit);
+        // bar from -48 to +24: thirteen numbers want room, and a narrower
+        // rail puts them shoulder to shoulder. A quarter over what the
+        // nine-number row had: the player asked for bigger meters when the
+        // top went up, and the rail's own ends stay pinned where they were.
+        let meter_half = (w * 0.17).min(240.0 * fit) * 1.25;
         // Far enough left of its bar that the word is not sitting on it.
         let meter_label_gap = 20.0 * fit;
         let plot_top = y_settings - settings_h * 0.6;
@@ -3069,13 +3072,15 @@ mod tests {
                 meters.input + meters.half < meters.output - meters.half,
                 "the two meters overlap"
             );
-            // The scale prints nine numerals across a bar, one to each quarter
-            // of it, and "−48" drawn at 16 * fit is some twenty of them wide:
-            // below this width the numbers of the scale start to touch.
+            // The scale prints thirteen numerals across a bar, one to each
+            // sixth of its half-width, and "−48" drawn at 16 * fit is some
+            // twenty of them wide: below this width the numbers of the
+            // scale start to touch. The rails carry a quarter more bar for
+            // them than the nine-number row did.
             assert!(
-                meters.half / 4.0 > 20.0 * fit,
+                meters.half / 6.0 > 20.0 * fit,
                 "the scale's numerals have no room: {} for a digit",
-                meters.half / 4.0
+                meters.half / 6.0
             );
             // The drop counter the standalone build prints stands at the centre
             // of the panel, so both ends of the row have to stay out of the
